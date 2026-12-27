@@ -16,6 +16,8 @@ export interface CommandsPage {
   browser: Browser; page: Page; cdp: CDPSession; origin: string;
   /** The person's policy, as tavya sent it: change it between commands. */
   policy: Record<string, unknown>;
+  /** The host's large files (tavya's browser on a person's computer: src/relay/transfers.mjs); none, as in the extension, by default. */
+  files?: { receive(files: unknown[], asked: unknown): Promise<unknown>; path(file: unknown, asked: unknown): Promise<string> };
   /** Serve `html` (with `head` first) at a new address and open it in the tab; the snapshot of it. */
   open(html: string, head?: string): Promise<string>;
   /** Serve a response at `path` (for links and downloads). */
@@ -74,6 +76,7 @@ export async function commandsPage(): Promise<CommandsPage> {
       show: async () => {},
     },
     taskOf: async () => task.id,
+    get files() { return self.files; },
   });
   for (const event of EVENTS) cdp.on(event as any, (params: unknown) => commands.onEvent(TAB, event, params));
   return self;

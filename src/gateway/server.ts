@@ -235,6 +235,7 @@ import { WorldRegistry } from '../world/registry.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { AGENT_DIAGNOSTIC_ROLES, readAgentDiagnostics } from '../agent/home-diagnostics.js';
 import { LocalObjectStore, type ObjectStore } from '../store/objects.js';
+import { PersonBrowserUploads } from '../platform/person-browser-uploads.js';
 import { ConversationExportExpired, createCodexConversationExport, readCodexConversationExport } from '../store/conversation-exports.js';
 import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
@@ -1357,6 +1358,8 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  /** Where large uploads are staged: the managed store, else this host's own (self-hosted without one). */
+  private personUploadObjects?: ObjectStore;
   screenHub!: BrowserHub<'screen'>;
   personScreen!: PersonScreen;
   private personScreenRoutes!: PersonScreenRoutes;
@@ -1553,6 +1556,8 @@ export class Gateway {
             console.warn(`[browser] could not route site request ${out.requestId} to the Authorizer:`, error instanceof Error ? error.message : error));
         return { status: 'needs_approval', requestId: out.requestId };
       },
+      // Large uploads (upload_file over 10 MB): staged in the object store, streamed to the person's computer by their relay.
+      uploads: new PersonBrowserUploads({ store: deps.store, objects: () => (this.personUploadObjects ??= this.deps.objects ?? new LocalObjectStore(paths().objects)) }),
       // A person's browser came back: the agents refused while it was away are woken, as for a relay (api.relayNotice).
       ...(noticeApi ? { tell: (taskId: string, text: string, opts: { wake: boolean }) => noticeApi.relayNotice(taskId, text, opts) } : {}) });
     this.handovers = new SignInHandovers({ store: deps.store, broker: deps.broker,

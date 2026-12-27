@@ -628,21 +628,45 @@ export async function nodeFrom(tabId, ref, fn, args = []) {
 /** The file input behind a node of the last snapshot (FILE_INPUT_OF), as a ref, or undefined. */
 export const fileInputOf = (tabId, ref) => nodeFrom(tabId, ref, FILE_INPUT_OF);
 
+/**
+ * Call a page-files function `fn(made, …rest)` on a node (a ref) with `files`, made into Files in the page (withFiles):
+ * in its frame's isolated world, or (`main`) its own world. Files the agent sent travel as data ({name, type, data});
+ * files on this computer ({path}: a large upload tavya's browser on a person's computer received first) are given by
+ * path to a file input of that same world, as DOM.setFileInputFiles gives a person's choice, and the function gets that
+ * input (FILES_OF reads its Files): Chrome reads them from disk as the page reads them, so their bytes never pass
+ * through this process, the protocol or the page's memory. Its result by value, or (`main`) as a remote object.
+ */
+async function callWithFiles(tabId, ref, fn, files, rest = [], { main = false } = {}) {
+  const { node, frame, session } = refOf(ref);
+  const contextId = main ? undefined : await isolated(tabId, frame, session);
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: node, ...(contextId ? { executionContextId: contextId } : {}) }, session);
+  let given = { value: files };
+  if (files.some((file) => file.path)) {
+    if (!files.every((file) => file.path)) throw new Error('files on this computer and files sent as data cannot go together');
+    // A detached input of the node's own document in the same world: the page never sees it.
+    const scratch = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, returnByValue: false,
+      functionDeclaration: 'function () { const doc = this.ownerDocument || document; const input = doc.createElement("input"); input.type = "file"; input.multiple = true; return input; }' }, session);
+    if (scratch.exceptionDetails || !scratch.result?.objectId) throw new Error('the page refused');
+    await send(tabId, 'DOM.setFileInputFiles', { files: files.map((file) => file.path), objectId: scratch.result.objectId }, session);
+    given = { objectId: scratch.result.objectId };
+  }
+  const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: withFiles(fn),
+    arguments: [given, ...rest.map((value) => ({ value }))], returnByValue: !main, awaitPromise: !main }, session);
+  if (main) return result.exceptionDetails || !result.result?.objectId ? undefined : { objectId: result.result.objectId, session };
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'the page refused');
+  return result.result.value;
+}
+
 /** Set the files of a file input (a ref): {count, accept, multiple} or {error}. */
-export const setFiles = (tabId, ref, files) => callOn(tabId, ref, withFiles(SET_FILES), [files]);
+export const setFiles = (tabId, ref, files) => callWithFiles(tabId, ref, SET_FILES, files);
 
 /** Drop the files on a node (a ref): {took, count}. */
-export const dropFiles = (tabId, ref, files) => callOn(tabId, ref, withFiles(DROP_FILES), [files]);
+export const dropFiles = (tabId, ref, files) => callWithFiles(tabId, ref, DROP_FILES, files);
 
 /** Arm showOpenFilePicker in the node's own window for `ms` (ARM_PICKER): the remote object to read with pickerUsed. */
 export async function armPicker(tabId, ref, files, ms) {
-  const { node, session } = refOf(ref);
-  // No executionContextId: the node in its frame's own (main) world, where the page's showOpenFilePicker lives.
-  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: node }, session);
-  const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: withFiles(ARM_PICKER),
-    arguments: [{ value: files }, { value: ms }], returnByValue: false }, session);
-  if (result.exceptionDetails || !result.result?.objectId) return undefined;
-  return { objectId: result.result.objectId, session };
+  // Its frame's own (main) world, where the page's showOpenFilePicker lives.
+  return callWithFiles(tabId, ref, ARM_PICKER, files, [ms], { main: true });
 }
 
 /** What the page did with an armed picker: {used, error}; `disarm` puts its own function back now. */

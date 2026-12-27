@@ -15,7 +15,7 @@ describe('upload_file’s files', () => {
       { name: 'extension.zip', type: 'application/zip', data: Buffer.from('bytes of dist/extension.zip').toString('base64') },
       { name: 'shot.PNG', type: 'image/png', data: Buffer.from('bytes of shot.PNG').toString('base64') },
     ] });
-    expect(await uploadFiles(['big.mp4'], read)).toEqual({ refused: 'Files up to 10 MB in all can be uploaded.' });
+    expect(await uploadFiles(['big.mp4'], read)).toEqual({ refused: 'Files up to 10 MB in all can be sent with the command itself.' });
     expect(await uploadFiles([], read)).toEqual({ refused: expect.stringMatching(/needs file_path/) });
   });
 });

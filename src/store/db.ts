@@ -14090,6 +14090,8 @@ export class Store {
       case 'conversation-exports': return exists('SELECT 1 FROM conversation_exports WHERE objectKey=?', key);
       case 'agent-histories': return exists('SELECT 1 FROM agent_history_archives WHERE files LIKE ?', `%${JSON.stringify(key)}%`);
       case 'resource-uploads': return exists("SELECT 1 FROM kv WHERE k LIKE 'resource-upload:%' AND v LIKE ?", `%${key}%`);
+      // person-uploads/<task>/<upload>/<n>: staged for a person's computer until it arrives (src/platform/person-browser-uploads.ts).
+      case 'person-uploads': return !!parts[2] && exists("SELECT 1 FROM kv WHERE k=? AND v NOT LIKE '%\"receivedAt\"%'", `person-upload:${parts[2]}`);
       default: return false;
     }
   }

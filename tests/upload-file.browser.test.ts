@@ -2,9 +2,13 @@
 // through the very command layer the extension and tavya's browser on a person's computer run
 // (browser-extension/lib/commands.js), over the same CDP calls chrome.debugger makes (tavya #1786: the Chrome Web
 // Store's "Select file" button, whose real <input type=file> is hidden, could not be given a file).
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 // @ts-expect-error plain ES module of the extension, no types
-import { acceptNote } from '../browser-extension/lib/commands.js';
+import { LARGE_FILES_TEXT, acceptNote } from '../browser-extension/lib/commands.js';
 import { commandsPage, uidIn as uid, type CommandsPage } from './helpers/agent-commands-page.js';
 
 let at: CommandsPage;
@@ -100,4 +104,59 @@ it('notes a file the input does not ask for (accept)', () => {
   expect(acceptNote('.zip,application/zip', [{ name: 'a.zip', type: 'application/zip' }])).toBeUndefined();
   expect(acceptNote('image/*', [{ name: 'shot.png', type: 'image/png' }, { name: 'a.pdf', type: 'application/pdf' }])).toBe('The page asks for image/*: it may refuse a.pdf.');
   expect(acceptNote('', [{ name: 'a.pdf', type: 'application/pdf' }])).toBeUndefined();
+});
+
+// #1815: a large file reaches tavya's browser on the person's computer first (src/relay/transfers.mjs); the command then
+// names it ({name, type, size, sha256}) and the page gets it from disk, through each of the same doors: no byte of it
+// crosses the protocol or the page's memory as data. The extension, which has no way to their disk, says where it goes.
+describe('files on the person’s computer (large uploads)', () => {
+  let folder: string;
+  let onDisk: { name: string; type: string; size: number; sha256: string };
+  const asked: Array<{ sha256: string; tabId: number }> = [];
+  const disk = {
+    receive: async () => ({ files: [] }),
+    path: async (file: any, where: any) => { asked.push({ sha256: file.sha256, tabId: where.tabId }); return path.join(folder, file.sha256, file.name); },
+  };
+  beforeAll(() => {
+    folder = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-on-disk-'));
+    const bytes = crypto.randomBytes(3 * 1024 * 1024);
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    fs.mkdirSync(path.join(folder, sha256));
+    fs.writeFileSync(path.join(folder, sha256, 'tavya-1.3.2-x64.appx'), bytes);
+    onDisk = { name: 'tavya-1.3.2-x64.appx', type: 'application/vnd.ms-appx', size: bytes.length, sha256 };
+  });
+  afterAll(() => { at.files = undefined; fs.rmSync(folder, { recursive: true, force: true }); });
+  const RECEIVES = `<script>window.got = []; window.take = (files, how) => { for (const f of files) { got.push({ name: f.name, size: f.size, how }); window.last = f; } };</script>`;
+  const openOnDisk = (html: string) => at.open(html, RECEIVES);
+
+  it('a file input, a "Select file" button’s chooser, showOpenFilePicker and a drop zone each get the file from disk', async () => {
+    at.files = disk;
+    let snap = await openOnDisk(`<input id="f" type="file" aria-label="Package" onchange="take(this.files, 'input')">`);
+    expect(await run('upload_file', { uid: uid(snap, /Package/), files: [onDisk] })).toMatchObject({ uploaded: 'tavya-1.3.2-x64.appx', via: 'input' });
+    snap = await openOnDisk(`<button onclick="f.click()">Select file</button><input id="f" type="file" hidden onchange="take(this.files, 'chooser')">`);
+    expect(await run('upload_file', { uid: uid(snap, /button "Select file"/), files: [onDisk] })).toMatchObject({ via: 'chooser' });
+    expect(await got()).toEqual([{ name: 'tavya-1.3.2-x64.appx', size: onDisk.size, how: 'chooser' }]);
+    snap = await openOnDisk(`<button onclick="showOpenFilePicker().then(async (h) => take([await h[0].getFile()], 'picker'))">Open package</button>`);
+    expect(await run('upload_file', { uid: uid(snap, /button "Open package"/), files: [onDisk] })).toMatchObject({ via: 'picker' });
+    await expect.poll(got).toEqual([expect.objectContaining({ name: 'tavya-1.3.2-x64.appx', size: onDisk.size, how: 'picker' })]);
+    snap = await openOnDisk(`<div id="zone" role="region" aria-label="Packages" style="width:300px;height:120px">Drop your package here</div><script>
+      zone.addEventListener('dragover', (e) => e.preventDefault());
+      zone.addEventListener('drop', (e) => { e.preventDefault(); take(e.dataTransfer.files, 'drop'); });</script>`);
+    expect(await run('upload_file', { uid: uid(snap, /region "Packages"/), files: [onDisk] })).toMatchObject({ via: 'drop' });
+    expect(await got()).toEqual([{ name: 'tavya-1.3.2-x64.appx', size: onDisk.size, how: 'drop' }]);
+    // The page reads it from disk, byte for byte.
+    expect(await at.page.evaluate(`(async () => {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', await globalThis.last.arrayBuffer());
+      return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    })()`)).toBe(onDisk.sha256);
+    expect(asked.length).toBe(4);
+    expect(asked.every((each) => each.sha256 === onDisk.sha256 && each.tabId === 1)).toBe(true);
+  });
+
+  it('the extension (no files of its own) refuses a large file and says it goes through tavya’s browser on their computer', async () => {
+    at.files = undefined;
+    const snap = await open(`<input type="file" aria-label="Package">`);
+    await expect(run('upload_file', { uid: uid(snap, /Package/), files: [{ name: 'big.appx', type: '', size: 50_000_000, sha256: 'a'.repeat(64) }] })).rejects.toThrow(LARGE_FILES_TEXT);
+    await expect(run('receive_files', { files: [] })).rejects.toThrow(/tavya’s browser on the person’s computer/);
+  });
 });

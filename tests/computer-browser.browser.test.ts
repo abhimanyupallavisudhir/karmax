@@ -38,6 +38,8 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { BROWSER_PROTOCOL } from '../src/relay/local-browser.mjs';
+import crypto from 'node:crypto';
+import { prepareUpload } from '../src/domain/person-browser-tool.js';
 import { BudgetService, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
 const CHROMIUM = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || chromium.executablePath();
@@ -118,6 +120,24 @@ const PAGES: Record<string, string> = {
   'pay.example/upload': `<!doctype html><title>Upload</title><button onclick="other.click()">Choose a file</button>
     <input id="other" type="file" hidden onchange="other.files[0].text().then((text) => { state.textContent = 'Frame got ' + other.files[0].name + ': ' + text; })"><p id="state"></p>`,
 };
+// #1815: Partner Center's Packages page, reduced: a file input and a drop zone, each reading the whole file it gets
+// (its size and a checksum of every byte), as a site's uploader reads it to send it.
+PAGES['store.example/packages'] = `<!doctype html><title>Packages</title><h1>Packages</h1>
+  <label>Package file <input type="file" id="pkg" accept=".appx,.msix"></label>
+  <div id="zone" role="region" aria-label="Drop your packages here" style="width:400px;height:150px;border:2px dashed">Drop your packages here</div>
+  <p id="seen"></p><script>
+  // Every byte read, into a checksum (FNV-1a; crypto.subtle needs a secure context, which this test site is not).
+  const read = async (file, how) => {
+    let h = 0x811c9dc5;
+    for (let at = 0; at < file.size; at += 16 * 1024 * 1024) {
+      const bytes = new Uint8Array(await file.slice(at, at + 16 * 1024 * 1024).arrayBuffer());
+      for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
+    }
+    seen.textContent = how + ' ' + file.name + ' ' + file.size + ' ' + h.toString(16);
+  };
+  pkg.addEventListener('change', () => read(pkg.files[0], 'input'));
+  zone.addEventListener('dragover', (e) => e.preventDefault());
+  zone.addEventListener('drop', (e) => { e.preventDefault(); read(e.dataTransfer.files[0], 'drop'); });</script>`;
 // A checkout whose card form is a payment provider's frame from another site (its own process), as Stripe's or
 // Braintree's: a number box that moves focus on by itself once complete, MM / YY and CVC. The frame says what it holds
 // only as checks (never the digits); its own boxes show nothing else. Also: a page of another site that embeds the same
@@ -488,6 +508,83 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(framed, JSON.stringify(framed)).toMatchObject({ status: 'done', via: 'chooser' });
     expect(await personBrowser(token, { action: 'wait_for', text: 'Frame got logo.zip: the packaged extension', page_id: pageId })).toMatchObject({ status: 'done' });
   });
+
+  // KARMAX_LARGE_UPLOAD_MB sizes the package (default 220; #1815 ran it once at 2100 to prove 2 GB).
+  const LARGE_MB = Number(process.env.KARMAX_LARGE_UPLOAD_MB) || 220;
+  it(`a ${LARGE_MB} MB package reaches the person’s computer in checked chunks, and a file input and a drop zone get it from disk (#1815)`, async () => {
+    const own = await task(ABHI, 'Submit the Store package');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://store.example:${sitePort}/packages` });
+    expect(opened, JSON.stringify(opened)).toMatchObject({ status: 'done' });
+    const pageId = opened.page_id;
+    const snap = (await personBrowser(token, { action: 'take_snapshot', page_id: pageId })).snapshot as string;
+
+    // The package, in the agent's world.
+    const file = path.join(directory, 'tavya-1.3.2-x64.appx');
+    const size = LARGE_MB * 1024 * 1024 + 4321;
+    const hash = crypto.createHash('sha256');
+    let fnv = 0x811c9dc5;
+    const out = fs.openSync(file, 'w');
+    for (let at = 0; at < size; at += 8 * 1024 * 1024) {
+      const bytes = crypto.randomBytes(Math.min(8 * 1024 * 1024, size - at));
+      hash.update(bytes);
+      for (let i = 0; i < bytes.length; i++) fnv = Math.imul(fnv ^ bytes[i]!, 16777619) >>> 0;
+      fs.writeSync(out, bytes);
+    }
+    fs.closeSync(out);
+    const sha256 = hash.digest('hex');
+    const checksum = fnv.toString(16);
+    // The agent's tool (src/platform/mcp.ts does this): staged in tavya a chunk at a time, under the task's token.
+    const call = async (method: string, route: string, body?: string | Uint8Array, type = 'application/json') => {
+      const response = await fetch(`${server.url}${route}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': type }, ...(body ? { body } : {}) });
+      const answer = await response.json() as any;
+      if (!response.ok) throw new Error(answer.error ?? `HTTP ${response.status}`);
+      return answer;
+    };
+    const stage = async () => {
+      const prepared = await prepareUpload([file], {
+        size: async (p) => fs.statSync(p).size,
+        read: async (p, start, end) => { const bytes = Buffer.alloc(end - start); const fd = fs.openSync(p, 'r'); fs.readSync(fd, bytes, 0, bytes.length, start); fs.closeSync(fd); return bytes; },
+        request: (method, route, body) => call(method, route, JSON.stringify(body)),
+        put: async (target, bytes) => { if ('url' in target) throw new Error('this gateway has no store addresses'); await call('POST', target.path, new Uint8Array(bytes), 'application/octet-stream'); },
+      }, { browser: 'computer', page_id: pageId });
+      expect(prepared, JSON.stringify(prepared)).toEqual({ uploads: [expect.any(String)] });
+      return (prepared as { uploads: string[] }).uploads;
+    };
+    // upload_file names the staged file; while it is still arriving the answer says how far it got, and the same call goes on.
+    const upload = async (uid: string, uploads: string[]) => {
+      for (let round = 0; ; round++) {
+        const answer = await personBrowser(token, { action: 'upload_file', uid, page_id: pageId, uploads });
+        if (answer.status !== 'transferring' || round > 20) return answer;
+        expect(answer.files[0]).toMatchObject({ name: 'tavya-1.3.2-x64.appx', size });
+      }
+    };
+    const uploads = await stage();
+    const viaInput = await upload(uidOf(snap, /Package file/)!, uploads);
+    expect(viaInput, JSON.stringify(viaInput)).toMatchObject({ status: 'done', uploaded: 'tavya-1.3.2-x64.appx', via: 'input' });
+    const seen = await personBrowser(token, { action: 'wait_for', text: `input tavya-1.3.2-x64.appx ${size} ${checksum}`, page_id: pageId, timeout_ms: 30_000 * Math.ceil(LARGE_MB / 220) });
+    expect(seen, JSON.stringify(seen)).toMatchObject({ status: 'done' });
+    // It arrived in the relay's own folder, under its own name; tavya's staged copy is gone; it counted once against the person's day.
+    const received = path.join(`${path.join(config, 'browser', new URL(server.url).host.replace(/[^A-Za-z0-9.-]/g, '_'), ABHI)}-uploads`, sha256, 'tavya-1.3.2-x64.appx');
+    expect(fs.statSync(received).size).toBe(size);
+    expect(fs.statSync(path.dirname(path.dirname(received))).mode & 0o777).toBe(0o700);
+    const service = (gateway as any).personBrowser.uploads;
+    await until(async () => (await service.wasReceived(uploads[0])), 5_000, 'tavya to hear it arrived');
+    expect(await service.today(ABHI)).toEqual({ used: size, pending: 0 });
+    expect(relayOutput).toMatch(/file {2}tavya-1\.3\.2-x64\.appx {2}received/);
+
+    // The same package for the drop zone: the agent's call stages nothing again, and nothing crosses their connection again.
+    const again = await stage();
+    expect(again).toEqual(uploads);
+    const viaDrop = await upload(uidOf(snap, /region "Drop your packages here"/)!, again);
+    expect(viaDrop, JSON.stringify(viaDrop)).toMatchObject({ status: 'done', via: 'drop' });
+    const dropped = await personBrowser(token, { action: 'wait_for', text: `drop tavya-1.3.2-x64.appx ${size} ${checksum}`, page_id: pageId, timeout_ms: 30_000 * Math.ceil(LARGE_MB / 220) });
+    expect(dropped, JSON.stringify(dropped)).toMatchObject({ status: 'done' });
+    expect((await service.today(ABHI)).used).toBe(size);
+    // Its tab closed: the file goes from their computer.
+    expect(await personBrowser(token, { action: 'close_page', page_id: pageId })).toMatchObject({ status: 'done' });
+    await until(() => !fs.existsSync(received), 5_000, 'the received file to be deleted');
+  }, 240_000 * Math.ceil(LARGE_MB / 220));
 
   it('another site’s frame is read and driven like the page: snapshot, fill, click, wait_for, the key it gets', async () => {
     const own = await task(ABHI, 'Register as a developer');

@@ -33,6 +33,7 @@ import { consoleOrigin, tabAnchor, taskPath } from '../domain/console-links.js';
 import { tabLabel } from '../domain/tab-links.js';
 import { slug } from '../cli/ref-syntax.js';
 import type { PersonDevices } from './person-devices.js';
+import { UploadRefused, type PersonBrowserUploads, type ReceivableFile } from './person-browser-uploads.js';
 
 export const PERSON_BROWSER_FLAG = 'person-browser';
 export const BROWSER_CLIENT_ID = 'tavya-browser';
@@ -54,6 +55,9 @@ export const organizationSettingKey = (organizationId: string) => `person-browse
 const LOG_KEPT = 500;
 /** How long one command may take in the browser (a page load, wait_for's longest wait). */
 const COMMAND_MS = 75_000;
+/** How long upload_file waits for a large file to reach the person's computer before it answers `transferring`
+ *  (the transfer goes on, and the task is told when it is there). */
+export const TRANSFER_WAIT_MS = 120_000;
 /** A task stays attached to a browser this long after its last command (its pages keep it attached anyway). */
 const ATTACHED_MS = 30 * 60_000;
 /** How long a command waits for a browser that dropped lately to reconnect before it is refused (the extension's backoff and heartbeat fit inside). */
@@ -79,7 +83,9 @@ export interface BrowserLogEntry {
 /** What the agent is told. */
 export type BrowserAnswer = { status: 'done' } & Record<string, unknown>
   | { status: 'refused'; code: string; reason: string } & Record<string, unknown>
-  | { status: 'waiting'; card: string; reason: string };
+  | { status: 'waiting'; card: string; reason: string }
+  /** Large files still on their way to the person's computer (upload_file: wiki features/browser-capabilities § Large files). */
+  | { status: 'transferring'; files: Array<{ name: string; state: string; received: number; size: number }>; note: string };
 
 export interface PersonBrowserDeps {
   store: Store;
@@ -98,6 +104,10 @@ export interface PersonBrowserDeps {
   tell?(taskId: string, text: string, opts: { wake: boolean }): Promise<void>;
   /** The one mechanism that wakes work waiting on a person's device (wiki features/person-devices): the only one that wakes. */
   devices: PersonDevices;
+  /** Large uploads, staged here and streamed to the person's computer (wiki features/browser-capabilities § Large files). */
+  uploads?: PersonBrowserUploads;
+  /** Tests: how long upload_file waits for a large file to arrive before it answers `transferring` (default TRANSFER_WAIT_MS). */
+  transferWaitMs?: number;
 }
 
 /** The public suffix list's registrable domain; the host for anything else. */
@@ -127,6 +137,9 @@ class Refused extends Error {
 const TAVYA_ITSELF = 'tavya itself is never open to agents in a person’s browser: use tavya’s own tools for it.';
 
 export class PersonBrowser {
+  /** Large uploads staged here (the routes' /api/person-browser/uploads and the relay's chunks). */
+  get uploads(): PersonBrowserUploads | undefined { return this.deps.uploads; }
+
   constructor(private deps: PersonBrowserDeps) {}
 
   private renewals?: RenewalHooks;
@@ -364,12 +377,14 @@ export class PersonBrowser {
     return renewalPageUrl(url);
   }
 
-  private async runCommand(input: RunInput, internal: { opensRenewal?: boolean; credential?: CredentialFill } = {}): Promise<BrowserAnswer> {
+  /**
+   * Whose browser a task's call goes to, and which of theirs: the feature and the organization's switch, the person
+   * (named, a renewal's signer on its own page, the one this task was lent, else the one it acts for, a member), and
+   * the browser (named, else the one holding this task's pages, else their own: the extension). A refusal otherwise.
+   */
+  private async target(input: RunInput, internal: { credential?: boolean; opensRenewal?: boolean } = {}) {
     const { store } = this.deps;
     const action = input.action as BrowserAction;
-    // fill_credential is tavya's own (the vault's value): never an action an agent sends with a value of its own.
-    const credential = (action as string) === 'fill_credential' ? internal.credential : undefined;
-    if (!BROWSER_ACTIONS.includes(action) && !credential) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
     const task = await store.getTask(input.taskId);
     if (!task) return refused('bad_request', 'No such task');
     const project = await store.getProject(task.projectId);
@@ -383,7 +398,7 @@ export class PersonBrowser {
     const renewal = await this.renewals?.active(task.id);
     // A renewal its owner allowed on its card covers its own page and nothing else (onRenewalPage): the page it
     // opens, and commands on that page while it shows Claude's consent page. Every other command is the task's own.
-    const renewalPage = !credential && !!renewal && (!named || named === renewal.owner)
+    const renewalPage = !internal.credential && !!renewal && (!named || named === renewal.owner)
       && ((internal.opensRenewal === true && action === 'new_page') || await this.onRenewalPage(renewal, task.id, action, input.args));
     const owner = named ?? (renewalPage ? renewal!.owner : undefined) ?? (await store.kvGet(taskOwnerKey(task.id))) ?? person;
     if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s browser is its to use.');
@@ -394,6 +409,18 @@ export class PersonBrowser {
     if (asked !== undefined && asked !== null && asked !== '' && !BROWSER_CHOICES.includes(asked as BrowserKind))
       return refused('bad_request', `browser must be one of ${BROWSER_CHOICES.join(', ')}`);
     const kind: BrowserKind = renewalPage ? 'extension' : (asked as BrowserKind | undefined) || this.deps.hub.holdingKind(owner, task.id) || 'extension';
+    return { task, project, organizationId, person, named, renewal, renewalPage, owner, ownerName, kind };
+  }
+
+  private async runCommand(input: RunInput, internal: { opensRenewal?: boolean; credential?: CredentialFill } = {}): Promise<BrowserAnswer> {
+    const { store } = this.deps;
+    const action = input.action as BrowserAction;
+    // fill_credential is tavya's own (the vault's value): never an action an agent sends with a value of its own.
+    const credential = (action as string) === 'fill_credential' ? internal.credential : undefined;
+    if (!BROWSER_ACTIONS.includes(action) && !credential) return refused('bad_request', `action must be one of ${BROWSER_ACTIONS.join(', ')}`);
+    const target = await this.target(input, { credential: !!credential, opensRenewal: internal.opensRenewal });
+    if ('status' in target) return target;
+    const { task, project, organizationId, person, named, renewal, renewalPage, owner, ownerName, kind } = target;
     const label = kind === 'computer' ? `${possessive(ownerName)} tavya browser` : `${possessive(ownerName)} browser`;
     const renewing = renewalPage && renewal!.owner === owner;
     const context: Context = { task, organizationId, person, owner, ownerName, label, input, kind, ...(renewing ? { renewing } : {}),
@@ -449,6 +476,15 @@ export class PersonBrowser {
         if (vault) throw new Answered(vault);
         args.domains = credential.domains;
         args.secret = credential.secret;
+      }
+      // Large files (wiki features/browser-capabilities § Large files): staged in tavya, they reach the person's computer
+      // first; the command then names them there, and the page gets them from disk.
+      if (action === 'upload_file' && Array.isArray(args.uploads)) {
+        const delivered = await this.deliver(context, connection, args.uploads, pageId);
+        if ('status' in delivered) return delivered;
+        if (delivered.connection !== connection) attach(connection = delivered.connection);
+        args.files = delivered.files;
+        delete args.uploads;
       }
       // A browser before #1786 reads one file as name, type and data (and gives it to a file input only).
       if (action === 'upload_file' && !connection.files) {
@@ -698,7 +734,11 @@ export class PersonBrowser {
     if (raw.full_page !== undefined) out.full_page = raw.full_page === true;
     if (raw.dbl_click !== undefined) out.dbl_click = raw.dbl_click === true;
     if (raw.timeout_ms !== undefined) out.timeout_ms = Math.min(Number(raw.timeout_ms) || 10_000, 60_000);
-    if (action === 'upload_file') {
+    if (action === 'upload_file' && Array.isArray(raw.uploads)) {
+      // Staged large files (prepareUpload): their ids; deliver() makes them files on the person's computer.
+      out.uploads = raw.uploads.slice(0, PERSON_BROWSER_UPLOAD_MAX_FILES).map((id: unknown) => String(id ?? ''));
+      for (const key of ['name', 'data', 'mime', 'type']) delete out[key];
+    } else if (action === 'upload_file') {
       const listed = Array.isArray(raw.files) ? raw.files : raw.data !== undefined ? [{ name: raw.name, type: raw.mime, data: raw.data }] : [];
       out.files = listed.slice(0, PERSON_BROWSER_UPLOAD_MAX_FILES).map((file: any) => ({ name: String(file?.name ?? 'file').slice(0, 200),
         type: String(file?.type ?? ''), data: String(file?.data ?? '') }));
@@ -724,12 +764,93 @@ export class PersonBrowser {
   }
 
   /** Too old for what this command needs (#1786: an upload through a button, a dialog, hover, drag): tavya's browser on a computer waits for its update (its step says so). */
-  private async olderBrowser(context: Context, connection: BrowserConnection, what: string): Promise<Refused> {
+  private async olderBrowser(context: Context, connection: BrowserConnection, what: string, versions: BrowserVersions = FILES_VERSIONS): Promise<Refused> {
     if (connection.kind === 'computer') {
-      const minVersion = connection.app === 'desktop' ? FILES_VERSIONS.desktop : FILES_VERSIONS.cli;
+      const minVersion = connection.app === 'desktop' ? versions.desktop : versions.cli;
       await this.deps.devices.wait({ user: context.owner, kind: deviceKindOf('computer'), minVersion, feature: 'upload_file' }, context.task.id).catch(() => undefined);
     }
-    return new Refused('update_browser', olderBrowserText(context, connection, what));
+    return new Refused('update_browser', olderBrowserText(context, connection, what, versions));
+  }
+
+  /**
+   * Large files to the person's computer, before upload_file gives them to the page (wiki features/browser-capabilities
+   * § Large files): their relay streams each from tavya's staged copy (receive_files, sent again until all are there,
+   * each answer within 45 s), for up to TRANSFER_WAIT_MS. Then the files as the command names them there; else
+   * `transferring` with how far each got (the transfer goes on there, and this task is told once they are all there),
+   * or a refusal: their own browser (the extension) takes none, an older relay none either.
+   */
+  private async deliver(context: Context, connection: BrowserConnection, ids: unknown[], pageId: number | undefined):
+    Promise<{ files: Array<{ name: string; type: string; size: number; sha256: string }>; connection: BrowserConnection } | BrowserAnswer> {
+    const { uploads } = this.deps;
+    const { task, owner, ownerName } = context;
+    if (!uploads) throw new Refused('unavailable', 'Files over 10 MB cannot be sent to a person’s computer on this tavya.');
+    if (connection.kind === 'extension') throw new Refused('bad_request', largeFilesInExtensionText(ownerName));
+    if (!connection.transfers) throw await this.olderBrowser(context, connection, 'take a file over 10 MB', TRANSFERS_VERSIONS);
+    let files: ReceivableFile[];
+    try { files = await uploads.receivable(ids, task.id, owner); } catch (error) {
+      if (error instanceof UploadRefused) throw new Refused(error.code, error.message);
+      throw error;
+    }
+    const deadline = Date.now() + (this.deps.transferWaitMs ?? TRANSFER_WAIT_MS);
+    let states: Array<{ name: string; sha256?: string; state: string; received: number; size: number; error?: string }> = [];
+    do {
+      const asked = Date.now();
+      const result = await this.deps.hub.commandOn(connection, { taskId: task.id, name: 'receive_files', args: { files },
+        task: { id: task.id, num: task.num, title: task.title } }, COMMAND_MS, randomUUID());
+      if (!result.ok && result.code === 'offline') {
+        // Their computer dropped (sleep, a network change): what arrived stays there, and the transfer goes on once it is back.
+        connection = await this.browserFor(context, pageId, { dropped: true });
+        continue;
+      }
+      if (!result.ok) throw new Refused(String(result.code ?? 'failed'), String(result.error ?? 'The file could not be sent to their computer.'));
+      states = Array.isArray(result.data.files) ? result.data.files as typeof states : [];
+      const failed = states.find((state) => state.state === 'failed');
+      if (failed) {
+        // One their computer had received, gone since (tavya's browser restarted, which clears its files): sent again next time.
+        const lost = files.find((file) => file.name === failed.name && file.sha256 === (failed as { sha256?: string }).sha256);
+        if (lost && await uploads.wasReceived(lost.upload)) {
+          await uploads.lost(lost.upload, task.id);
+          throw new Refused('failed', `${failed.name} is no longer on ${possessive(ownerName)} computer (tavya’s browser there restarted): call upload_file again to send it again.`);
+        }
+        throw new Refused('failed', `${failed.name} could not reach ${possessive(ownerName)} computer: ${failed.error ?? 'it failed'}.`);
+      }
+      if (states.length === files.length && states.every((state) => state.state === 'ready'))
+        return { files: files.map(({ name, type, size, sha256 }) => ({ name, type, size, sha256 })), connection };
+      // The relay holds each answer until the files settle (or 45 s): one that answers at once is never asked in a spin.
+      const spare = Math.min(1_000 - (Date.now() - asked), deadline - Date.now());
+      if (spare > 0) await new Promise((resolve) => setTimeout(resolve, spare));
+    } while (Date.now() < deadline);
+    await uploads.awaited(files.map((file) => file.upload), task.id);
+    return transferringAnswer(states, ownerName);
+  }
+
+  /**
+   * POST /api/person-browser/uploads: register a large file a task's agent is about to send (prepareUpload). Refused
+   * at once where it cannot go, before any byte moves: their own browser (the extension) takes none, and the caps
+   * (PersonBrowserUploads.create) hold.
+   */
+  async stage(input: RunInput): Promise<Record<string, unknown>> {
+    const { uploads } = this.deps;
+    if (!uploads) return refused('unavailable', 'Files over 10 MB cannot be sent to a person’s computer on this tavya.');
+    const target = await this.target({ ...input, action: 'upload_file' });
+    if ('status' in target) return target;
+    if (target.kind === 'extension') return refused('bad_request', largeFilesInExtensionText(target.ownerName));
+    try {
+      return await uploads.create({ taskId: target.task.id, owner: target.owner, name: String(input.args.name ?? ''), size: Number(input.args.size) });
+    } catch (error) {
+      if (error instanceof UploadRefused) return refused(error.code, error.message);
+      throw error;
+    }
+  }
+
+  /** A large file arrived whole on a person's computer (their relay said so): its staged copy goes, and a task told
+   *  `transferring` hears it is there (woken if it waits). */
+  async received(connection: BrowserConnection, file: { upload?: unknown }): Promise<void> {
+    const said = await this.deps.uploads?.received(connection.userId, String(file?.upload ?? ''));
+    if (!said?.allThere || !said.upload.awaitedBy) return;
+    const ownerName = (await this.deps.store.userDisplayName(connection.userId)) ?? 'The person';
+    await this.deps.tell?.(said.upload.awaitedBy, `The file${said.upload.name ? ` ${said.upload.name}` : ''} you uploaded is on ${possessive(ownerName)} computer now: `
+      + 'repeat your upload_file call (same arguments) to give it to the page.', { wake: true });
   }
 
   private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome']): Promise<void> {
@@ -743,20 +864,41 @@ export class PersonBrowser {
   }
 }
 
+type BrowserVersions = { extension: string; cli: string; desktop: string };
 /** The first versions with #1786: files through any door (a button, a drop zone, showOpenFilePicker), dialogs, hover, drag. */
-export const FILES_VERSIONS = { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' } as const;
+export const FILES_VERSIONS: BrowserVersions = { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' };
+/** The first versions of tavya's browser on a computer that receive large files (#1815); the extension never does. */
+export const TRANSFERS_VERSIONS: BrowserVersions = { extension: '', cli: '1.13.0', desktop: '1.5.0' };
+
+/** Why the extension takes no large file, and the way that does. */
+export function largeFilesInExtensionText(ownerName: string): string {
+  return `${possessive(ownerName)} own browser (the tavya extension) takes files up to 10 MB: an extension cannot reach their disk, and a larger file `
+    + 'would have to cross tavya’s connection to it inside the page. Files of any size up to 5 GB go through tavya’s browser on their computer: '
+    + 'open the page there (new_page with browser: "computer"; ask_person with browser: "computer" if it is not running) and call upload_file there.';
+}
+
+/** What an agent hears while large files are still on their way to the person's computer. */
+export function transferringAnswer(states: Array<{ name: string; state: string; received: number; size: number }>, ownerName: string): BrowserAnswer {
+  const mb = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
+  const files = states.map(({ name, state, received, size }) => ({ name, state, received, size }));
+  const left = states.reduce((sum, state) => sum + Math.max(0, state.size - state.received), 0);
+  const said = states.map((state) => `${state.name} ${mb(state.received)} of ${mb(state.size)}`).join(', ');
+  return { status: 'transferring', files, note: `Still arriving on ${possessive(ownerName)} computer (${said}; ${mb(left)} to go over their connection). `
+    + 'It goes on by itself, also across a drop of their connection; nothing was given to the page yet. You are told when it is all there: '
+    + 'then repeat this upload_file call (same arguments). Meanwhile do other work, or pause.' };
+}
 
 /** What an agent hears when the person's browser is too old to `what` (an upload before #1786), and what to do. */
-function olderBrowserText(context: Context, connection: BrowserConnection, what: string): string {
+function olderBrowserText(context: Context, connection: BrowserConnection, what: string, versions: BrowserVersions = FILES_VERSIONS): string {
   const version = connection.device.version ? ` (${connection.device.version})` : '';
   const owner = context.ownerName;
   if (connection.kind === 'extension') {
     const upload = /file/.test(what);
-    return `${possessive(owner)} tavya extension${version} is too old to ${what}. Version ${FILES_VERSIONS.extension} can; Chrome updates it from the Chrome Web Store by itself. `
+    return `${possessive(owner)} tavya extension${version} is too old to ${what}. Version ${versions.extension} can; Chrome updates it from the Chrome Web Store by itself. `
       + `Until then, ${upload ? 'if the snapshot shows the file input itself, give upload_file its uid; else ' : ''}`
       + 'open the page in tavya’s browser on their computer (browser: "computer"), or ask them to do that step by hand.';
   }
-  const program = connection.app === 'desktop' ? `the tavya app (${FILES_VERSIONS.desktop} or later)` : `the tavya CLI (${FILES_VERSIONS.cli} or later: ${CLI_UPDATE}, then restart \`tavya relay\`)`;
+  const program = connection.app === 'desktop' ? `the tavya app (${versions.desktop} or later)` : `the tavya CLI (${versions.cli} or later: ${CLI_UPDATE}, then restart \`tavya relay\`)`;
   return `${possessive(owner)} tavya browser${version} is too old to ${what}. It needs ${program}. `
     + 'Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya for this step"}: they get one step to update it, and this task resumes by itself.';
 }

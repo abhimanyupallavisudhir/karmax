@@ -2,11 +2,17 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.6.0
+
+**Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
+
+## 1.5.0
+
+**Agents can upload large files in tavya’s browser.** A Store package, a video or a disk image of up to 5 GB now reaches a page’s file field, “Select file” button or drop zone (it used to stop at 10 MB). The app downloads the file in the background into a private folder of its own, checks every piece, picks up where it stopped after a dropped connection or sleep, and keeps 2 GB of your disk free; the page reads it from your disk, as if you had chosen it. Each file is deleted once the tab that got it closes, after a day, or when the app quits. Agents may send at most 15 GB a day to your computer.
+
 ## 1.4.0
 
 **Let agents use this screen (Linux, early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this computer, as you would: a click, typing, a key. A thin amber frame and a pill at the top show when one is at work and what it does; move your mouse or press a key and it waits for you; **Esc** (or **Stop** on the pill) stops it until you resume. Browsers are hidden from agents (they use your browser through tavya instead), tavya’s own windows, password prompts and password fields are never touched, and an app with your accounts in it (mail, messages, password managers, banking) asks you once before agents use it. Linux first: on X11, and on GNOME with Wayland (Ubuntu 24.04 and other GNOME 45+ desktops; sign out and in once after ticking it). Other Wayland desktops, the Mac and Windows follow.
-
-**Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
 
 **Agents can choose files for you in tavya’s browser.** A site’s “Select file” or “Browse” button (whose real file field is often hidden), a drop zone, or a page that asks through its own file picker now gets the file an agent gives it, without a file dialog on your screen.
 
