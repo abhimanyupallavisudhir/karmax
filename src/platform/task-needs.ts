@@ -61,7 +61,7 @@ export async function computeTaskNeeds(store: Store, taskId: string): Promise<{ 
   // For you lists for them), whatever the task waits on meanwhile: a timed ask whose minutes passed,
   // or one asked before the agent paused on a timer, still needs them (the owner, 2026-12-27: such
   // tasks read "Waiting until …" while they waited for him).
-  const question = !!(await store.unreachedAsk(taskId));
+  const question = !!(await store.unreachedAsk(taskId, { questionsOnly: true }));
   if (!requests.length && !steps && !question) return { scope, open: [] };
   const urgencies = requests.length ? await store.requestUrgencies(taskId) : new Map<string, number>();
   const asking = requests.filter((request) => !request.step);

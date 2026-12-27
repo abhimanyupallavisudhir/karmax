@@ -8273,13 +8273,17 @@ export class Store {
    * with the people it waits on (selectors: `@creator`, `user:…`, `@admins`…),
    * or undefined. Its derivation is kept per task while the task's state and
    * asks are unchanged; whether a task it was put to still works is read anew
-   * each time (it changes without this task changing).
+   * each time (it changes without this task changing). With `questionsOnly`,
+   * a wait on a request (permission, authorization…) is no question: the
+   * request is its own need (task-needs), open or decided.
    */
-  async unreachedAsk(taskId: string): Promise<{ ask: TodoAsk; audience: string[] } | undefined> {
+  async unreachedAsk(taskId: string, options: { questionsOnly?: boolean } = {}): Promise<{ ask: TodoAsk; audience: string[] } | undefined> {
     const derived = await this.openAsks(taskId);
     if (!derived) return undefined;
+    const requestWait = derived.wait?.reason === 'request' || derived.wait?.reason === 'authorization';
     const working = new Map<string, boolean>();
     for (const ask of derived.asks) {
+      if (options.questionsOnly && ask.wait && requestWait) continue;
       const above = new Set([...(ask.to ?? []).filter((selector) => selector.startsWith('task:')).map((selector) => selector.slice(5)),
         ...(ask.wait && derived.wait?.kind === 'parent' ? [derived.wait.reviewerTask ?? derived.parentTaskId ?? ''] : [])].filter(Boolean));
       for (const id of above) if (!working.has(id)) working.set(id, agentWorks((await this.taskMetadataAsync(id))?.lastView));
