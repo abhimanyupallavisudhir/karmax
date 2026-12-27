@@ -2302,6 +2302,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
    a desktop, stacked on a phone. The suggested option wears the accent. */
 .ask-key { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; margin-right: 6px; border: 1px solid var(--line-strong);
   border-bottom-width: 2px; border-radius: 5px; background: var(--surface); color: var(--ink-3); font: 600 11px/1 var(--font-mono); vertical-align: 1px; }
+.ask-key::before { content: attr(data-key); }
 @media not ((hover: hover) and (pointer: fine)) { .ask-key { display: none; } }
 .ask-rec { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak); color: var(--accent);
   font-size: var(--fs-11); font-weight: 600; letter-spacing: .01em; vertical-align: 1px; white-space: nowrap; }

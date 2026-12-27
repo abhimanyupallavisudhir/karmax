@@ -630,7 +630,8 @@
     const zoom = option.media && kind !== 'audio' ? `<button type="button" class="ask-zoom" data-media-open="${esc(option.media)}" aria-label="${esc(`Enlarge ${option.label}`)}" title="Enlarge">${FORM_ICON.expand}</button>` : '';
     return `<div class="ask-card${option.recommended ? ' rec' : ''}${kind ? ` media-${kind}` : ''}">${kind === 'audio' ? mediaView(option.media, option.label) : ''}${pickOpen}${face}<span class="ask-pick-strip">${keyCap(n, keys)}<span class="ask-pick-label">${esc(option.label)}</span>${recTagFn(option)}</span>${pickClose}${zoom}</div>`;
   }
-  const keyCap = (n, keys) => keys && n < 9 ? `<kbd class="ask-key" aria-hidden="true">${n + 1}</kbd>` : '';
+  // The digit is drawn, not written: it stays out of the option's text (its name, a copy, a test).
+  const keyCap = (n, keys) => keys && n < 9 ? `<kbd class="ask-key" data-key="${n + 1}" aria-hidden="true"></kbd>` : '';
   const recTag = (option) => option.recommended ? '<span class="ask-rec">Recommended</span>' : '';
   const ACCEPT_ATTR = { image: 'image/*', video: 'video/*', audio: 'audio/*', pdf: 'application/pdf', any: '' };
   const DROP_WORDS = { image: ['camera', 'Add a photo'], video: ['file', 'Add a video'], audio: ['file', 'Add audio'], pdf: ['file', 'Add a PDF'], any: ['file', 'Add a file'] };

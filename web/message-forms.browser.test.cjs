@@ -158,7 +158,10 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       assert.equal(await page.locator('#ck-thread details.ask-form-problem summary').innerText(), "Form not shown: save POST /api/organizations/o/members isn't an allowed settings route.");
       const form = page.locator('#ck-thread form.ask-form.live');
       await form.waitFor();
-      assert.equal(await form.locator('.ask-title').innerText(), 'Google OAuth client for tavya');
+      // An open question is the message's heading, said once (wiki features/form-media § Decisions).
+      const asking = page.locator('#ck-thread .msg.agent', { has: page.locator('form.ask-form.live') });
+      assert.equal(await asking.locator('.ask-head .ask-q').innerText(), 'Google OAuth client for tavya');
+      assert.equal(await form.locator('.ask-title').count(), 0, 'not repeated in the form');
       assert.match(await form.locator('.ask-note').innerText(), /Saved to Sign-in apps, not into the conversation/);
       const text = await page.locator('#ck-thread .msg.agent', { has: page.locator('form.ask-form.live') }).innerText();
       assert.ok(text.includes('Sign-in apps is live on tavya.io.') && text.includes("After you save, I'll ask admin_docs #6"), 'the rest of the message stays plain text');
@@ -235,7 +238,7 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       assert.equal(await page.locator('#ck-thread form.ask-form.live').count(), 1);
       assert.ok(await forms.first().locator('button.ask-choice').first().isDisabled(), 'an answered form cannot be sent again');
       const live = page.locator('#ck-thread form.ask-form.live');
-      assert.equal(await live.locator('.ask-title').innerText(), 'Deploy');
+      assert.equal(await page.locator('#ck-thread .msg.agent', { has: page.locator('form.ask-form.live') }).locator('.ask-q').innerText(), 'Deploy');
       // Required fields are asked for before anything is sent.
       await live.locator('.ask-submit').click();
       assert.equal(signals(sent).length, 0, 'nothing is sent while a required answer is missing');
