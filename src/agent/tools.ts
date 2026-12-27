@@ -7,7 +7,7 @@ import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
 import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, serverActionWarnings, validateReviewInfoCall } from './review-info.js';
-import { World, worldWorkingDirectory } from '../world/types.js';
+import { World, worldRelativePath, worldWorkingDirectory, worldWorkingRelativePath } from '../world/types.js';
 import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, personScreenHandler, worldHasDesktop } from './desktop-tool.js';
 import type { ToolHandlers } from './tool-output.js';
 
@@ -46,7 +46,7 @@ import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/att
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { isAuthorizerSelector } from '../domain/authorizer.js';
 import { RENEW_MODEL_LOGIN_DESCRIPTION, RENEW_MODEL_LOGIN_PARAMETERS } from '../domain/model-login-sign-in.js';
-import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, keepDownloads, uploadFiles, uploadPaths } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
 export const MAX_WAIT_MINUTES = 7 * 24 * 60;
@@ -1608,6 +1608,18 @@ export const COMPUTERLESS_TOOL_SCHEMAS: ToolSchema[] = (() => {
   return [...own, ...formerToolSchemas(own)];
 })();
 
+/**
+ * A path an agent names (person_browser's file_path), as the world's file API takes it (relative to the world's root):
+ * relative to the agent's own directory (its checkout, where it runs), or absolute inside the world. #1786: a path
+ * relative to its checkout was read from the world's root, and missed.
+ */
+export function agentFilePath(world: World, file: string): string {
+  if (!file.startsWith('/')) return worldWorkingRelativePath(world.handle, file);
+  const root = String(world.handle.root ?? world.handle.workdir ?? '').replace(/\/+$/, '');
+  if (root && file.startsWith(`${root}/`)) return worldRelativePath(file.slice(root.length + 1));
+  throw new Error(`${file} is outside your world (${root || 'its folder'}): give a path inside it, relative or absolute`);
+}
+
 /** A file of the world to upload, relative to the agent's directory: as given, or an absolute path inside the world. */
 export function uploadPath(world: World, file: string): string {
   if (!file.startsWith('/')) return file;
@@ -2223,25 +2235,29 @@ export function platformToolHandlers(
     },
     // A person's own browser (wiki features/browser-extension): files cross between it and this world.
     async person_browser(args) {
-      const { file_path: filePath, ...rest } = (args ?? {}) as Record<string, unknown>;
+      const { file_path: filePath, file_paths: filePaths, ...rest } = (args ?? {}) as Record<string, unknown>;
       const action = String(rest.action ?? '');
       const computerless = isComputerless(world?.handle?.kind);
       if (action === 'upload_file') {
         if (computerless) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} There is no file to upload.` });
-        const path = String(filePath ?? '').trim();
-        if (!path) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'upload_file needs file_path: a file in your world' });
-        const bytes = await world.readFileBuffer(path);
-        if (bytes.length > PERSON_BROWSER_UPLOAD_MAX_BYTES) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'Files up to 10 MB can be uploaded.' });
-        const name = path.split('/').pop() || 'file';
-        Object.assign(rest, { name, mime: uploadMediaType(name), data: bytes.toString('base64') });
+        const read = await uploadFiles(uploadPaths({ file_path: filePath, file_paths: filePaths }), (path) => world.readFileBuffer(agentFilePath(world, path)));
+        if ('refused' in read) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: read.refused });
+        rest.files = read.files;
       }
-      const result = await platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
+      let result = await platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
+      // A file the page downloaded (the person lets agents download there): into this world.
+      result = await keepDownloads(result, computerless || !world.writeFileBuffer ? undefined : async (path, bytes) => {
+        await world.writeFileBuffer!(path, bytes);
+        ctx.emit(`downloaded ${path}`);
+        return path;
+      });
       if (action === 'take_screenshot' && typeof result?.png === 'string') {
         const png = Buffer.from(result.png, 'base64');
         delete result.png;
         if (computerless || !world.writeFileBuffer) return JSON.stringify({ ...result, screenshot: 'not saved: this task has no computer to keep it in' });
-        const where = String(filePath ?? '').trim() || `${PERSON_BROWSER_SHOTS}/page-${result.page_id ?? 0}-${Date.now()}.png`;
-        await world.writeFileBuffer(where, png);
+        const named = String(filePath ?? '').trim();
+        const where = named || `${PERSON_BROWSER_SHOTS}/page-${result.page_id ?? 0}-${Date.now()}.png`;
+        await world.writeFileBuffer(named ? agentFilePath(world, named) : where, png);
         ctx.emit(`screenshot ${where}`);
         return JSON.stringify({ ...result, saved: where, next: 'Open the saved PNG with your file reader to see it.' });
       }
@@ -2441,7 +2457,7 @@ export function platformToolHandlers(
         // merge discarded the live policy instead of preserving it.
         const base = (projectId ? current?.override : (current?.organization ?? current)) ?? {};
         if (wantsResources) {
-          const resources: Record<string, unknown> = { ...(base.resources ?? {}) };
+          const resources: Record<string, unknown> = { ...base.resources };
           if (args?.cpu !== undefined) resources.cpu = args.cpu;
           if (args?.memory_mb !== undefined) resources.memoryMb = args.memory_mb;
           if (args?.disk_gb !== undefined) resources.diskGb = args.disk_gb;
@@ -2449,7 +2465,7 @@ export function platformToolHandlers(
           policy.resources = resources;
         }
         if (wantsNetwork) {
-          const network: Record<string, unknown> = { ...(base.network ?? {}) };
+          const network: Record<string, unknown> = { ...base.network };
           if (args?.unrestricted_internet !== undefined) network.unrestricted = args.unrestricted_internet;
           if (args?.basic_internet !== undefined) network.basic = args.basic_internet;
           if (args?.allow_domains !== undefined) network.allowDomains = args.allow_domains;

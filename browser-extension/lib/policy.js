@@ -117,7 +117,8 @@ export function refusedSignIn(sites, host) {
 export function actionRow(sites, verdict, site, siteOf = approxSite) {
   if (!verdict) return undefined;
   if (verdict.kind === 'purchase') return 'money';
-  if (verdict.kind === 'account') return 'security';
+  // A script can do anything the person can there: judged as a security change (always asks unless their table says otherwise).
+  if (verdict.kind === 'account' || verdict.kind === 'script') return 'security';
   const host = String(site ?? '').replace(/:\d+$/, '');
   return host && sensitive(sites, host, siteOf) ? 'sensitive' : 'ordinary';
 }

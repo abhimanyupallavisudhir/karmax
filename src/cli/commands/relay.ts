@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import { Api, selectorFor, SignedOutError } from '../api.js';
 import { CliError, EXIT, bytes, interactive, table, type Output } from '../util.js';
 import { VERSION } from '../version.js';
+import { PACKAGING, updateCheck } from '../update.js';
+import { autoUpdates, keepCurrent, RESTART_EXIT, run as runKept, type Kept } from '../self-update.js';
 import { decider } from './personal.js';
 import { createBudget, DEFAULT_CAPS, startRelay, type RelayEvent, type RelayHandle } from '../../relay/tunnel.mjs';
 import { findBrowser, LocalBrowser, noDisplay, profileDir, type LocalBrowserEvent } from '../../relay/local-browser.mjs';
@@ -223,6 +225,10 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
   if (cannotOpen && !out.json && !out.quiet) process.stderr.write(`tavya’s browser: not opened here: ${cannotOpen}.\n`);
   let finished: ((code: number) => void) | undefined;
   const done = new Promise<number>((resolve) => { finished = resolve; });
+  // How long no agent has used this relay (no stream open, no browser action): it updates itself only then.
+  let lastUse = Date.now();
+  let streams = 0;
+  const idleFor = () => streams > 0 ? 0 : Date.now() - lastUse;
   /** More than one account: each line says whose. */
   const several = () => served.size > 1 || store.signedIn(server).filter(wanted).length > 1;
   const tag = (entry: Served) => several() ? `  ${accountName(entry.account, store.accounts(server))}` : '';
@@ -259,7 +265,11 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
           if (event.status === 'replaced' || event.status === 'refused') settle();
         } else if (event.type === 'took') {
           print({ ...event, ...who }, `${clock()}${tag(entry)}  Took over from this computer’s other tavya relay, which stops serving this account.`);
-        } else if (event.type === 'open') {
+        }
+        if (event.type === 'open') { streams++; lastUse = Date.now(); }
+        if (event.type === 'close') { streams = Math.max(0, streams - 1); lastUse = Date.now(); }
+        if (event.type === 'status' || event.type === 'took') return;
+        if (event.type === 'open') {
           // Which task reaches which host, as it happens (never a path or what it carries).
           print({ ...event, ...who }, `${clock()}${tag(entry)}  ${taskName(event.task)}  ${event.host}`);
         } else if (event.type === 'close' && (event.outcome === 'refused' || event.outcome === 'failed')) {
@@ -286,6 +296,7 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
       },
       onEvent: (event: LocalBrowserEvent) => {
         if (event.type === 'action') {
+          lastUse = Date.now();
           // What an agent did in it, as it happens (never what a page holds).
           print({ ...event, browser: true, ...who }, `${clock()}${tag(entry)}  ${taskName(event.task)}  browser  ${event.action}${event.site ? `  ${event.site}` : ''}${event.outcome && event.outcome !== 'done' ? `  ${event.outcome}` : ''}`);
           return;
@@ -376,7 +387,16 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
   // The relay's own timers do not hold a process (an app embeds it): while it is offline between attempts nothing
   // else would, and `tavya relay` used to exit silently on any lost connection (a tavya restart, a network drop).
   const keepAlive = setInterval(() => {}, 60 * 60_000);
+  // A newer release: fetched and checked as it comes out, moved to once no agent uses this relay (wiki features/browsing-relay § Updates).
+  let moveTo: Kept | undefined;
+  const stopUpdates = autoUpdates(PACKAGING) && !context.bearer ? keepCurrent({
+    current: VERSION, how: PACKAGING, idleFor,
+    latest: () => updateCheck(VERSION, { server }).latest(),
+    restart: (next) => { moveTo = next; finished?.(RESTART_EXIT); },
+    say: (line) => print({ type: 'update', detail: line }, `${clock()}  ${line}`),
+  }) : undefined;
   const code = await done;
+  stopUpdates?.();
   clearInterval(keepAlive);
   clearInterval(poll);
   watcher?.close();
@@ -384,6 +404,11 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
   await Promise.all([...served.values()].map((entry) => entry.browser?.stop()));
   process.off('SIGINT', stop);
   process.off('SIGTERM', stop);
+  // The process that ran this one (self-update.ts run) or the service's manager (systemd, launchd) starts the kept
+  // version in its place; a relay started in a terminal runs it here.
+  if (moveTo && code === RESTART_EXIT && PACKAGING && autoUpdates(PACKAGING)) {
+    return service || process.env.TAVYA_KEPT_PARENT ? RESTART_EXIT : runKept(PACKAGING, moveTo, process.argv.slice(2));
+  }
   return code;
 }
 

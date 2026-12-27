@@ -608,6 +608,117 @@ async function closeHungPages() {
   }
 }
 
+// ── upload_file where chrome-devtools-mcp gives up (#1786) ────────────────
+// Its upload_file sets an <input type=file>'s files, or clicks the element and answers the file chooser that opens
+// (a "Select file" button over a hidden input works). It cannot answer showOpenFilePicker() (the File System Access
+// API: CDP's chooser names no input) nor a drop zone that takes files only when they are dropped. So before each
+// upload_file is passed on, every page is armed with the same page-side code tavya's browser on a person's computer
+// uses (browser-extension/lib/page-files.js, shipped beside this file): its showOpenFilePicker gives the file for
+// that one call, and the element the MCP clicks is noted. When the MCP then says nothing took the file, the page
+// either got it from its picker, or it is dropped on the clicked element; the answer says which.
+const UPLOAD_ARMED_MS = 20_000;
+const UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
+const UPLOAD_TYPES = { zip: 'application/zip', pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', svg: 'image/svg+xml', csv: 'text/csv', txt: 'text/plain', json: 'application/json', mp4: 'video/mp4', webm: 'video/webm',
+  mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', crx: 'application/x-chrome-extension', md: 'text/markdown', html: 'text/html' };
+
+let pageFiles;
+async function pageFilesModule() {
+  if (pageFiles !== undefined) return pageFiles;
+  for (const at of ['./page-files.mjs', '../../browser-extension/lib/page-files.js']) {
+    try { pageFiles = await import(new URL(at, import.meta.url).href); return pageFiles; } catch { /* the next place */ }
+  }
+  pageFiles = null;
+  return pageFiles;
+}
+
+/** One CDP connection to the browser: send(method, params, sessionId) → result (undefined after `ms`), close(). */
+async function browserSocket(ms = PROBE_MS) {
+  const version = await fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: AbortSignal.timeout(ms) }).then((r) => r.json());
+  const socket = new WebSocket(version.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+  let next = 0;
+  const pending = new Map();
+  socket.onmessage = (event) => {
+    const message = parse(String(event.data));
+    pending.get(message?.id)?.(message);
+    pending.delete(message?.id);
+  };
+  const send = (method, params = {}, sessionId) => new Promise((resolve) => {
+    const id = ++next;
+    pending.set(id, (message) => resolve(message?.result));
+    socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+    setTimeout(() => { if (pending.delete(id)) resolve(undefined); }, ms);
+  });
+  return { send, close: () => { try { socket.close(); } catch { /* gone */ } } };
+}
+
+/** Arm every page for an upload of `filePath`; `finish(failed)` says how the page took it ({via}) or undefined, and disarms. */
+export async function armUpload(filePath) {
+  const files = await pageFilesModule();
+  if (!files || typeof WebSocket !== 'function' || typeof filePath !== 'string') return undefined;
+  let bytes;
+  try { bytes = fs.readFileSync(filePath); } catch { return undefined; }
+  if (bytes.length > UPLOAD_MAX_BYTES) return undefined;
+  const name = path.basename(filePath);
+  const made = [{ name, type: UPLOAD_TYPES[name.split('.').pop()?.toLowerCase() ?? ''] ?? '', data: bytes.toString('base64') }];
+  const arm = `function (files, ms) {
+    const made = (${files.FILES_OF})(files);
+    const picker = (${files.ARM_PICKER}).call(this, made, ms);
+    const armed = { made, picker, target: null };
+    const noted = (event) => { armed.target = event.composedPath()[0] || event.target; };
+    this.document.addEventListener('click', noted, { capture: true, once: true });
+    armed.stop = () => { picker.restore?.(); this.document.removeEventListener('click', noted, { capture: true }); };
+    setTimeout(armed.stop, ms);
+    return armed;
+  }`;
+  let cdp;
+  try { cdp = await browserSocket(); } catch { return undefined; }
+  const armed = [];
+  const targets = (await cdp.send('Target.getTargets'))?.targetInfos?.filter((target) => target.type === 'page') ?? [];
+  await Promise.all(targets.map(async (target) => {
+    const sessionId = (await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true }))?.sessionId;
+    const global = sessionId && (await cdp.send('Runtime.evaluate', { expression: 'globalThis' }, sessionId))?.result?.objectId;
+    const object = global && (await cdp.send('Runtime.callFunctionOn', { objectId: global, functionDeclaration: arm,
+      arguments: [{ value: made }, { value: UPLOAD_ARMED_MS }] }, sessionId))?.result?.objectId;
+    if (object) armed.push({ sessionId, object });
+  }));
+  const call = (one, fn) => cdp.send('Runtime.callFunctionOn', { objectId: one.object, functionDeclaration: fn, returnByValue: true }, one.sessionId)
+    .then((answer) => answer?.result?.value);
+  return {
+    async finish(failed) {
+      try {
+        if (!failed) return undefined;
+        // The page may still be writing the picked file: give it a moment.
+        for (let tries = 0; tries < 20; tries++) {
+          const states = await Promise.all(armed.map((one) => call(one, 'function () { return { used: this.picker.used, done: this.picker.done, clicked: !!this.target }; }')));
+          if (states.some((state) => state?.done)) return { via: 'picker' };
+          if (!states.some((state) => state?.used)) {
+            for (const one of armed) {
+              const dropped = await call(one, `function () { return this.target ? (${files.DROP_FILES}).call(this.target, this.made) : undefined; }`);
+              if (dropped?.took) return { via: 'drop' };
+            }
+            return undefined;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return undefined;
+      } finally {
+        await Promise.all(armed.map((one) => call(one, 'function () { this.stop(); }')));
+        await Promise.all(armed.map((one) => cdp.send('Target.detachFromTarget', { sessionId: one.sessionId })));
+        cdp.close();
+      }
+    },
+  };
+}
+
+/** The answer to an upload_file the page took another way. */
+export function uploadedAnswer(message, filePath, via) {
+  const how = via === 'picker' ? 'the page asked for it with its file picker (showOpenFilePicker), which tavya answered'
+    : 'dropped on the element (it takes files only by drag and drop)';
+  return { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: `File uploaded from ${filePath}: ${how}.` }] } };
+}
+
 function hungMessage(tool, hung) {
   const pages = hung.map((page) => (page.title && page.title !== page.url ? `"${page.title}" (${page.url})` : page.url));
   const which = pages.length === 1 ? `the page ${pages[0]} stopped responding` : `these pages stopped responding: ${pages.join(', ')}`;
@@ -661,10 +772,10 @@ function watchCalls(mcp) {
       return;
     }
     const call = message?.method === 'tools/call' && message.id !== undefined && message.id !== null;
-    const pass = () => {
+    const pass = (extra = {}) => {
       if (call) {
         if (!calls.length) headSince = Date.now();
-        calls.push({ key: JSON.stringify(message.id), id: message.id, tool: message.params?.name ?? 'browser call', probedAt: 0, answered: false });
+        calls.push({ key: JSON.stringify(message.id), id: message.id, tool: message.params?.name ?? 'browser call', probedAt: 0, answered: false, ...extra });
       }
       mcp.stdin.write(`${line}\n`);
     };
@@ -675,7 +786,11 @@ function watchCalls(mcp) {
         if (refused) reply(refused);
         else pass();
       });
-    } else forward = forward.then(pass);
+    } else if (call && message.params?.name === 'upload_file') {
+      // An upload_file is passed on once its pages are armed (§ upload_file where chrome-devtools-mcp gives up).
+      const filePath = message.params?.arguments?.filePath;
+      forward = forward.then(async () => pass({ upload: await armUpload(filePath).catch(() => undefined), filePath }));
+    } else forward = forward.then(() => pass());
   });
   process.stdin.on('end', () => { forward = forward.then(() => mcp.stdin.end()); });
   mcp.stdin.on('error', () => { /* the MCP exited; its exit ends the launcher */ });
@@ -692,8 +807,12 @@ function watchCalls(mcp) {
     const [call] = calls.splice(index, 1);
     if (index === 0) headSince = Date.now();
     if (call.answered) return; // answered already, when its page was closed
-    if (RELAY_PROXY) void withNotes(explained(message)).then(reply);
-    else reply(explained(message));
+    const answered = async () => {
+      if (!call.upload) return explained(message);
+      const took = await call.upload.finish(Boolean(message.result?.isError)).catch(() => undefined);
+      return took ? uploadedAnswer(message, call.filePath, took.via) : explained(message);
+    };
+    void answered().then(async (answer) => reply(RELAY_PROXY ? await withNotes(answer) : answer));
   });
 
   setInterval(async () => {
