@@ -11076,9 +11076,12 @@ function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
   // A question or Review shows the evidence it was asked with (read from the task's Status asks).
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) ? rowRequestsHtml(t) : '');
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '');
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
+// A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
+// brought the task to the reader (#1573: listed by a mention, its Approve card was only on the task page).
+function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.needs?.[t.id])?.open > 0; }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
@@ -11175,7 +11178,7 @@ async function loadRowDecisions(t) {
   const load = { key };
   const promise = (async () => {
     // A row asking only a question or a Review reads only its Status asks (their evidence).
-    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested');
+    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested') || rowNeedsRequests(t);
     const none = async () => [];
     const [credential, permission, authorization, repository, connections, status] = await Promise.all([
       requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
@@ -36517,9 +36520,15 @@ async function hydrateScopeAutonomy(kind, id) {
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
-// question, or the organization's CEO.
-const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
-const ASK_TARGET_TIP = 'CEO: it can do any work and remembers every Ask. Quick task: it starts in seconds.';
+// question, or the organization's CEO. The setting's ⓘ is its own words, not the
+// glossary's `ask` (which points back here): what the button does, then each choice.
+// A quick task can start tasks: create_task is one of its own tools (ASK_TOOL_NAMES).
+const ASK_CEO_TIP = 'Goes to your organization’s CEO, its long-running coordinator. It remembers every Ask.';
+const askTargetTip = () => [
+  `Where the Ask ${siteName()} button sends what you type.`,
+  'CEO: your organization’s long-running coordinator. It can do any work and remembers every Ask.',
+  'Quick task: a fast, cheap assistant that answers and can start tasks for you.',
+].join('\n');
 async function hydrateAskTarget(organizationId) {
   const box = $('#organization-ask');
   if (!box) return;
@@ -36527,7 +36536,7 @@ async function hydrateAskTarget(organizationId) {
   try {
     const ask = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${conceptTip('ask', ASK_TARGET_TIP)}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${policyTip(askTargetTip())}</span>
       <span class="setting-value"><select id="ask-target" aria-label="Where Ask goes" ${ask.canManage ? '' : 'disabled'}>
         <option value="ceo" ${ask.target === 'ceo' ? 'selected' : ''}>CEO</option>
         <option value="task" ${ask.target === 'task' ? 'selected' : ''}>Quick task</option></select></span></div>`;

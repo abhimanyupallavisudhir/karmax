@@ -5,12 +5,15 @@
 // canary organization setup.mjs made.
 //
 //   CANARY_TOKEN=tvp_… node scripts/canary/canary.mjs --url https://staging.tavya.io \
-//     [--revision <sha>] [--only a,b] [--report canary.json] [--status <sha>] [--max-computers 10] [--timeout 35]
+//     [--revision <sha>] [--only a,b] [--report canary.json] [--status <sha>] [--max-computers 10] [--timeout 25]
 //
 // Scenarios run at once, at most --max-computers computers between them (E2B's
-// team is shared with production). Nothing is retried: a scenario that fails
-// fails the run, unless quarantine.json lists it, and the report says so in
-// the commit status Promote reads. The verdict is the commit status
+// team is shared with production). A scenario that fails fails the run, unless
+// quarantine.json lists it, or its failure is of a known shape that tests
+// nothing of tavya (KNOWN_FLAKES in lib.mjs): that one runs once more, with new
+// tasks, and the retry is in the report, the commit status Promote reads and a
+// workflow warning. The run's cost includes what the organization's CEO and
+// Authorizer spent on it. The verdict is the commit status
 // canary/staging (--status, with GH_TOKEN and GITHUB_REPOSITORY), pending while
 // it runs. Every task a run makes is cancelled and archived after it, and the
 // projects it made are deleted.
@@ -20,15 +23,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Api, CanaryFailure, Scenario, describeView, fail, markdownReport, sleep, slug, summarize } from './lib.mjs';
+import { Api, CanaryFailure, Scenario, describeView, fail, isQuarantined, knownFlake, markdownReport, sleep, slug, summarize } from './lib.mjs';
 import { CANARY_ORG, CHAT_FIXTURE_TITLE, MAX_COMPUTERS, PROJECTS } from './config.mjs';
-import { SCENARIOS } from './scenarios.mjs';
+import { SCENARIOS, projectTasks } from './scenarios.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const CONTEXT = 'canary/staging';
 
 export function parseArgs(argv) {
-  const options = { maxComputers: MAX_COMPUTERS, timeoutMinutes: 35 };
+  const options = { maxComputers: MAX_COMPUTERS, timeoutMinutes: 25 };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--url') options.url = argv[++i];
@@ -126,7 +129,9 @@ export async function runCanary(options, env = process.env, log = console.log) {
   const pool = new Pool(Math.max(1, options.maxComputers));
   const deadline = startedAt + options.timeoutMinutes * 60_000;
 
-  const results = await Promise.all(scenarios.map(async (spec) => {
+  const overheadBefore = await organizationUsage(api, fixture, startedAt);
+  /** One attempt at a scenario: its own tasks, steps and cleanup. */
+  const attempt = async (spec) => {
     const s = new Scenario({ id: spec.id, title: spec.title, api, run: { taskUrl }, log });
     const result = { id: spec.id, title: spec.title, covers: spec.covers ?? [], status: 'passed', steps: s.steps, tasks: s.tasks, notes: s.notes, ms: 0 };
     await pool.take(spec.computers ?? 0);
@@ -154,17 +159,24 @@ export async function runCanary(options, env = process.env, log = console.log) {
     result.cost = await costOf(api, s.tasks.filter((task) => task.cancel !== false));
     await cleanUp(api, s, log, result.status === 'failed');
     return result;
-  }));
+  };
+
+  const results = await Promise.all(scenarios.map((spec) => withFlakeRetry({ spec, attempt, api, quarantine, deadline, env, log })));
 
   // A run is of one commit: one staging moved under is no verdict.
   const after = await api.get('/api/health/ready').catch(() => undefined);
   const moved = options.revision && after?.revision !== options.revision;
   const verdict = summarize(results, quarantine);
-  const cost = results.reduce((sum, result) => ({ modelUsd: sum.modelUsd + (result.cost?.modelUsd ?? 0), computeUsd: sum.computeUsd + (result.cost?.computeUsd ?? 0),
-    known: sum.known && Boolean(result.cost) }), { modelUsd: 0, computeUsd: 0, known: true });
+  // What the organization's own CEO and Authorizer spent on the run (avatar-chain's CEO turn, its decide calls).
+  const overheadAfter = await organizationUsage(api, fixture, startedAt);
+  const overhead = overheadBefore && overheadAfter ? { modelUsd: overheadAfter.modelUsd - overheadBefore.modelUsd,
+    computeUsd: overheadAfter.computeUsd - overheadBefore.computeUsd, tasks: overheadAfter.tasks } : undefined;
+  if (overhead) overhead.totalUsd = overhead.modelUsd + overhead.computeUsd;
+  const cost = [...results.map((result) => result.cost), overhead].reduce((sum, part) => ({ modelUsd: sum.modelUsd + (part?.modelUsd ?? 0),
+    computeUsd: sum.computeUsd + (part?.computeUsd ?? 0), known: sum.known && Boolean(part) }), { modelUsd: 0, computeUsd: 0, known: true });
   cost.totalUsd = cost.modelUsd + cost.computeUsd;
   const endedAt = Date.now();
-  const report = { url: options.url, revision: options.revision, runId, startedAt, endedAt, results, quarantine, cost: cost.known ? cost : undefined, verdict,
+  const report = { url: options.url, revision: options.revision, runId, startedAt, endedAt, results, quarantine, cost: cost.known ? cost : undefined, overhead, verdict,
     requests: api.requests, networkRetries: api.retries };
   if (moved) { verdict.state = 'error'; verdict.description = `${options.url} moved to ${after?.revision ?? 'an unknown commit'} during the run; not judged`; }
   const markdown = markdownReport(report);
@@ -174,6 +186,39 @@ export async function runCanary(options, env = process.env, log = console.log) {
   const minutes = ((endedAt - startedAt) / 60_000).toFixed(0);
   await recordStatus(env, options.status, verdict.state, `${verdict.description} (${minutes} min${cost.known ? `, $${cost.totalUsd.toFixed(2)}` : ''})`, log);
   return report;
+}
+
+/**
+ * A scenario's result: its first attempt's, unless that failed in a known shape that tests nothing of tavya
+ * (KNOWN_FLAKES), when it is the second attempt's, which records the first (`retried`), its cost included. Never a
+ * third, and never for a quarantined failure (it decides nothing) or once the run's time is up.
+ */
+export async function withFlakeRetry({ spec, attempt, api, quarantine = {}, deadline = Infinity, env = {}, log = () => undefined, now = Date.now }) {
+  const first = await attempt(spec);
+  const flake = first.status === 'failed' && !isQuarantined(first, quarantine) && now() < deadline
+    ? await knownFlake(first, api).catch(() => undefined) : undefined;
+  if (!flake) return first;
+  log(`  RETRY ${spec.id}: ${flake.why}`);
+  const second = await attempt(spec);
+  second.retried = { flake: flake.id, why: flake.why, failedStep: first.failedStep, error: first.error, tasks: first.tasks, ms: first.ms };
+  second.ms += first.ms;
+  second.cost = first.cost && second.cost ? { modelUsd: first.cost.modelUsd + second.cost.modelUsd, computeUsd: first.cost.computeUsd + second.cost.computeUsd,
+    totalUsd: first.cost.totalUsd + second.cost.totalUsd } : undefined;
+  second.notes.unshift(`failed at "${first.failedStep}" as a known flake (${flake.why}), so it ran once more: ${String(first.error).slice(0, 300)}`);
+  if (env.GITHUB_ACTIONS) log(`::warning title=Canary retried ${spec.id}::${flake.why}; it ${second.status === 'passed' ? 'passed' : 'failed again'} on its retry`);
+  return second;
+}
+
+/**
+ * What the canary organization's standing tasks have spent, with the tasks of its CEO project made since `since`
+ * (the Authorizer's decide calls): the run's share is the difference across it. Those tasks are no scenario's own,
+ * so the scenarios' costs left them out (until #1790, about a third of a run's model tokens).
+ */
+async function organizationUsage(api, fixture, since) {
+  const ids = [fixture.ceo.id, fixture.avatarTaskId].filter(Boolean);
+  const made = (await projectTasks(api, fixture.ceoProject.id)).filter((task) => Number(task.createdAt) >= since && !ids.includes(task.id));
+  const cost = await costOf(api, [...ids, ...made.map((task) => task.id)].map((id) => ({ id })));
+  return cost && { ...cost, tasks: made.length };
 }
 
 /** What a scenario's tasks cost, from tavya's own records (GET /api/tasks/:id/usage). */
