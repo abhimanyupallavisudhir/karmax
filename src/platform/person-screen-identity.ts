@@ -2,7 +2,7 @@
  * How the person-screen service lends an app that holds a person's identity (wiki features/simple-permissions,
  * features/person-computer-use): #1796's one identity request, site `app:<key>` with reason `app`. One yes (their
  * Authorizer's first, else theirs) lends the app to every task acting for them, on every computer, until they revoke
- * it in Profile → Access. An app only they may lend (the Terminal) asks them alone, saying why.
+ * it in Profile → Agents (Lent to agents). An app only they may lend (the Terminal) asks them alone, saying why.
  */
 import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
 import { VaultItems } from '../autonomy/vault-items.js';

@@ -118,7 +118,7 @@ describe('lending an app on the person’s screen', () => {
     expect(await borrow((await task('abhi', 'Other')).id, 'Thunderbird', 'Thunderbird')).toEqual({ status: 'granted' });
     expect(await lentSites(store, 'abhi')).toEqual([expect.objectContaining({ site: 'app:thunderbird', name: 'Thunderbird', via: 'approval', by: 'user:abhi' })]);
 
-    // Revoked (Profile → Access, the route's own tests): the next use asks again.
+    // Revoked (Profile → Agents, Lent to agents; the route's own tests): the next use asks again.
     expect(await revokeSite(store, 'abhi', 'app:thunderbird')).toBe(true);
     expect(await identity().lent('abhi')).toEqual([]);
     expect((await borrow((await task('abhi', 'Third')).id, 'thunderbird', 'Thunderbird')).status).toBe('needs_approval');
