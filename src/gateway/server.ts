@@ -1,4 +1,5 @@
 import { loopbackPorts } from '../domain/loopback.js';
+import { sharedSiteRefusal } from '../domain/site-domains.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
@@ -62,6 +63,7 @@ import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
+import { LOGIN_NEEDS_ATTENTION_EVENT } from '../domain/model-login-sign-in.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
 import { AutonomyRoutes, autonomyRouteCapability, scopeAutonomyRoute } from './autonomy-routes.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
@@ -1622,6 +1624,11 @@ export class Gateway {
     // one listener for the whole gateway, whichever process recorded the event.
     this.fanout.on((event, projectId) => {
       if (projectId && filesChangedByEvent(event)) return this.filesChanged([projectId], undefined, false);
+      // A login a provider refused tells its owners at once, not at the hourly sweep (#1803).
+      if (projectId && event.type === LOGIN_NEEDS_ATTENTION_EVENT) return (async () => {
+        const organizationId = (await this.deps.store.getProject(projectId))?.organizationId;
+        if (organizationId) await this.notifyLoginAttention(organizationId);
+      })();
     });
     // Device OAuth finishes in the provider CLI after `/accounts/connect` has
     // returned. Refreshing only in that request races the eventual auth.json and
@@ -1629,11 +1636,7 @@ export class Gateway {
     this.stopLoginPoolSync = deps.login?.onStateChange(async (state) => {
       await this.refreshLoginPool();
       // A renewed sign-in withdraws its "sign in again" notice at once.
-      const { notifyCredentialAttention } = await import('../agent/credential-health.js');
-      const api = this.deps.api;
-      await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes,
-        ...(api && 'recordModelLoginEvents' in api ? { events: { emit: (organizationId: string, events: ProjectEventInput[]) => api.recordModelLoginEvents(organizationId, events) } } : {}) },
-      Date.now(), [state.organizationId]).catch(() => undefined);
+      await this.notifyLoginAttention(state.organizationId);
       if (!state.loggedIn) return;
       const credential = enumerateCredentials(await gatherCredentialSources({
         configHomes: this.deps.configHomes,
@@ -11983,6 +11986,9 @@ export class Gateway {
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
+          // A site many people's sites share (github.io), saved before saving refused one (src/domain/site-domains.ts).
+          const sharedSite = sharedSiteRefusal(item.label, item.domains);
+          if (sharedSite) return this.json(res, 400, { error: sharedSite });
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
           // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
@@ -13894,6 +13900,18 @@ export class Gateway {
 
   /** Re-register the connected-login pool with the account coordinator so lease
    *  rotation reflects the current set (called after connect/rename/delete). */
+  /** Tell an organization's owners about its logins that need a person: a
+   * sign-in ending or ended, or one its provider refused (#1803). Idempotent:
+   * each notice is told once, and one that no longer applies is withdrawn. */
+  private async notifyLoginAttention(organizationId: string): Promise<void> {
+    const { notifyCredentialAttention, coordinatorAccounts } = await import('../agent/credential-health.js');
+    const api = this.deps.api;
+    await notifyCredentialAttention({ store: this.deps.store, configHomes: this.deps.configHomes,
+      accounts: () => coordinatorAccounts(this.deps.client),
+      ...(api && 'recordModelLoginEvents' in api ? { events: { emit: (organizationId: string, events: ProjectEventInput[]) => api.recordModelLoginEvents(organizationId, events) } } : {}) },
+    Date.now(), [organizationId]).catch(() => undefined);
+  }
+
   private async refreshLoginPool(): Promise<void> {
     // Which models exist depends on which logins are connected.
     this.modelCatalog.invalidate();

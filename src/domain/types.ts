@@ -338,16 +338,23 @@ export interface ComputeNotice {
   prepaidOnly?: boolean;
 }
 
-/** A login only a person can restore: its sign-in lapses soon, or already did. */
+/** A login only a person can restore: its sign-in lapses soon, or already did,
+ * or its provider refuses it (`refused`: its plan ended, a payment is past due,
+ * its sign-in was revoked; #1803). */
 export interface CredentialNotice {
   kind: 'credential';
   credentialKey: string;
   provider: string;
   account: string;
-  reason: 'expiring' | 'signed-out';
+  reason: 'expiring' | 'signed-out' | 'refused';
+  /** The sign-in's end; for `refused`, when the provider refused it (one notice per refusal). */
   expiresAt: number;
   /** The login's vault handle (model-login:<org>:<provider>:<account>). */
   handle?: string;
+  /** `refused`: what the provider said, in its own words. */
+  detail?: string;
+  /** `refused`: the provider's page that fixes it (its billing or plan page). */
+  link?: string;
 }
 
 export interface DeliveryPreferences {
@@ -2505,6 +2512,9 @@ export interface TaskView {
   reviewerTask?: string;
   /** Live model-turn admission/execution state, separate from account leasing. */
   agentTurn?: { turnId: string; role: AgentRole; provider?: Provider; state: 'waiting-slot' | 'running' };
+  /** Its turn was let through the quota scheduler for the live flow it continues, which would otherwise have been
+   * held for higher-priority work (src/scheduling/live-flow.ts; read when the view is served, KarmaxApi.withLiveWait). */
+  letThrough?: 'code' | 'device' | 'answered';
   pointOfNoReturnPassed?: boolean;
   /** Authoritative lifecycle moves currently accepted by the platform. This is
    * enriched at the API edge because attempt commitment and terminal execution

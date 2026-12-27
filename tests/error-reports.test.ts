@@ -94,6 +94,19 @@ describe('error fingerprints', () => {
     expect(errorFingerprint('escalation', 'Error', tooLarge, acp)).toBe(errorFingerprint('escalation', 'Error', invalid, moved));
   });
 
+  it('tell apart what the agent harness said when tavya only relays it (e3bd1d135d18dce3)', () => {
+    // One adapter line relays every result Claude Code fails a turn with: a session
+    // missing on its login and a forked conversation too long to send were one key.
+    const sdk = at('ClaudeAdapter.runAgentSdkProcess (/app/src/agent/claude.ts:1038:37)', 'ClaudeAdapter.runAgentSdkAttempt (/app/src/agent/claude.ts:421:18)', 'runTurn (/app/src/agent/runtime.ts:534:96)');
+    const moved = at('ClaudeAdapter.runAgentSdkProcess (/app/src/agent/claude.ts:1052:37)', 'ClaudeAdapter.runAgentSdkAttempt (/app/src/agent/claude.ts:425:18)', 'runTurn (/app/src/agent/runtime.ts:540:96)');
+    const missing = (session: string) => `Claude Agent SDK turn failed (error_during_execution): No conversation found with session ID: ${session}`;
+    const tooLong = 'Claude provider invalid_request: Prompt is too long';
+    expect(errorFingerprint('escalation', 'HarnessError', tooLong, sdk))
+      .not.toBe(errorFingerprint('escalation', 'HarnessError', missing('fbfb33bb-0d4c-4b8f-9a4e-3c1f2d5e6a7b'), sdk));
+    expect(errorFingerprint('escalation', 'HarnessError', missing('fbfb33bb-0d4c-4b8f-9a4e-3c1f2d5e6a7b'), sdk))
+      .toBe(errorFingerprint('escalation', 'HarnessError', `Activity task failed → ${missing('a2453e1f-1111-4222-8333-944455556666')}`, moved));
+  });
+
   it('never carry a credential the error text did', () => {
     const text = scrubSecrets('push to https://x-access-token:ghs_abcdefghijklmnop1234@github.com/o/r failed; header Bearer abcdefghijklmnopqrstuvwx; key sk-ant-api03-abcdefghijkl');
     expect(text).not.toMatch(/ghs_abcdefghijklmnop1234|abcdefghijklmnopqrstuvwx|sk-ant-api03/);

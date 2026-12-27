@@ -164,3 +164,22 @@ export const RENEW_MODEL_LOGIN_PARAMETERS = {
   properties: { login: { type: 'string', description: 'The login’s handle: model-login:<organization>:<provider>:<account>.' } },
   required: ['login'],
 };
+
+/** A provider's own address in its refusal ("Pay or renew at https://claude.ai/settings/billing"). */
+const PROVIDER_PAGE = /https:\/\/(?:claude\.ai|console\.anthropic\.com|chatgpt\.com|platform\.openai\.com)\/[^\s)"'<>]*[^\s)"'<>.,;]/;
+/** Codes of a refused subscription whose fix is its plan or billing, not a new sign-in. */
+const PLAN_REFUSALS: Record<string, string> = {
+  oauth_org_not_allowed: 'https://claude.ai/settings/billing',
+  billing_error: 'https://claude.ai/settings/billing',
+};
+
+/** The page that fixes a login its provider refused (#1803): the one the
+ * provider named, else its billing page for a refused plan; none for a
+ * sign-in to redo (Settings → Agents does that). */
+export function refusalLink(message?: string, code?: string): string | undefined {
+  return PROVIDER_PAGE.exec(String(message ?? ''))?.[0] ?? (code ? PLAN_REFUSALS[code] : undefined);
+}
+
+/** The task event a login flagged as needing a person records, on the task
+ * whose turn its provider refused: it wakes the owners' notice at once (#1803). */
+export const LOGIN_NEEDS_ATTENTION_EVENT = 'login.needs-attention';

@@ -4,6 +4,7 @@ import { Context } from '@temporalio/activity';
 import { queryCoordinator } from './coordinator-query.js';
 import type { ProviderNativeDiagnostic } from '../agent/limits.js';
 import type { AccountLeaseAnswer } from '../coordinators/account.js';
+import { LOGIN_NEEDS_ATTENTION_EVENT } from '../domain/model-login-sign-in.js';
 import {
   MERGE_QUEUE_WORKFLOW,
   AGENT_QUEUE_WORKFLOW,
@@ -231,7 +232,14 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       if (!store?.taskTree || !store.kvEntries || !store.rootTaskArrivals || !store.taskCompletions || !store.endedTasks || !store.kvGet || !store.kvSet
         || !store.kvCompareAndSet) throw new Error('quota scheduler needs the store');
       const { planGrants } = await import('../scheduling/planner.js');
-      const plan = await planGrants(store as import('../scheduling/planner.js').PlannerStore, input);
+      const { liveFlowFacts } = await import('../platform/live-flow-facts.js');
+      const { letThroughKey } = await import('../scheduling/live-flow.js');
+      // The facts of each queued turn's live flow (a person just answered, a code is out, their browser is in use).
+      const plan = await planGrants(store as import('../scheduling/planner.js').PlannerStore, input, Date.now(),
+        (taskId, nowMs) => liveFlowFacts(store as import('../store/db.js').Store, taskId, nowMs));
+      // What a turn let through for its live flow says while it runs (KarmaxApi.withLiveWait): why it was not held.
+      for (const grant of plan.grants) if (grant.liveFlow)
+        await store.kvSet(letThroughKey(grant.taskId), JSON.stringify({ turnId: grant.turnId, reason: grant.liveFlow, at: Date.now() }));
       // Ask each yielding turn once, as a platform notice in its conversation.
       for (const turn of plan.yields ?? []) {
         if (store.kvClaim && !(await store.kvClaim(`scheduling:yielded:${turn.taskId}:${turn.turnId}`, String(Date.now())))) continue;
@@ -427,12 +435,15 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       failure?: FailureTransitionInput;
     }): Promise<void> {
       const { failure, ...availability } = args;
+      const transition = args.status !== 'available' ? transitionProvenance(failure) : undefined;
       await client.workflow.getHandle(accountCoordinatorId()).executeUpdate(UPD_SET_ACCOUNT_AVAILABILITY, {
-        args: [{
-          ...availability,
-          ...(args.status !== 'available' ? { transition: transitionProvenance(failure) } : {}),
-        }],
+        args: [{ ...availability, ...(transition ? { transition } : {}) }],
       });
+      // A turn's provider refused the login: its owners hear of it now (#1803).
+      if (args.status === 'needs-attention' && failure && transition?.sourceTaskId)
+        await Promise.resolve(deps.store?.appendEvent?.({ taskId: transition.sourceTaskId, type: LOGIN_NEEDS_ATTENTION_EVENT, ts: Date.now(),
+          payload: { login: args.accountId, ...(failure.kind ? { kind: failure.kind } : {}), ...(failure.provider ? { provider: failure.provider } : {}),
+            ...(failure.diagnostic?.code ? { code: failure.diagnostic.code } : {}) } })).catch(() => undefined);
     },
     /** Full account availability view for the dashboard (empty if not running). */
     async accountsView(): Promise<{ accounts: unknown[]; waiting: number }> {

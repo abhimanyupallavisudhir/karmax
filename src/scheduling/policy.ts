@@ -16,10 +16,11 @@ import type { SizeModel } from './size-model.js';
  *   adjust ranks minimally (order.ts).
  * - When: a login's next unit of quota is worth E[V_(c)] if kept: the rank of the
  *   c-th unit of demand that would want it before it resets, over sampled
- *   futures (pricing.ts). A 5-hour window is priced at E[max(V_(c), weekly
- *   price)]: a unit left in it keeps its weekly unit. A turn starts only on a
- *   login whose price its rank meets; near a reset the price falls to zero and
- *   what is left gets used.
+ *   futures (pricing.ts). Only work that runs on the login's provider counts:
+ *   a Claude tree never wants a Codex login's quota (admin-docs #12). A 5-hour
+ *   window is priced at E[max(V_(c), weekly price)]: a unit left in it keeps
+ *   its weekly unit. A turn starts only on a login whose price its rank
+ *   meets; near a reset the price falls to zero and what is left gets used.
  * - Where: the login holding the turn's session, when it can take the turn;
  *   else the login whose quota is cheapest (least needed), then the one that
  *   served the tree last (its prompt cache is warm there), then the soonest reset.
@@ -93,6 +94,8 @@ export interface TreeState {
   lastLogin?: string;
   /** Someone said to run it now: its quota is never kept back for better work (it still waits for a slot and a limit). */
   runNow?: boolean;
+  /** The providers whose logins its turns use: its demand counts only against their quota. Undefined: any provider's. */
+  providers?: string[];
 }
 
 export interface TurnRequest {
@@ -106,10 +109,18 @@ export interface TurnRequest {
   /** The login holding this agent's session (its last turn ran there): its
    *  prompt cache is warm there and its context needs no carrying over. */
   sessionLogin?: string;
+  /** It continues a flow that is live now (live-flow.ts: a person just answered, a code is out, the
+   *  person's browser is in use): never kept back for better work, and served first. It still waits
+   *  for a slot and never runs past a limit, and what it spends counts as any turn's. */
+  live?: boolean;
 }
 
 export interface Forecast {
   arrivals: Pick<ArrivalForecast, 'sample'>;
+  /** New trees by the provider whose logins they will use. When given, a login's
+   *  demand counts only its own provider's arrivals (none for a provider not
+   *  listed), instead of every arrival in `arrivals`. */
+  byProvider?: Record<string, Pick<ArrivalForecast, 'sample'>>;
   size: SizeModel;
   /** Spend per minute of one turn of a new tree, and the turns a new tree runs at once. */
   burnRate: number;
@@ -138,6 +149,10 @@ export interface QueueEntry {
   untilReset?: true;
   /** Its rank was moved by a person's order. */
   placed?: boolean;
+  /** A live-flow request (TurnRequest.live). */
+  live?: boolean;
+  /** Admitted although every login it may use would have kept its quota for better work: let through for its live flow. */
+  lifted?: boolean;
 }
 
 export interface Admission { requestId: string; loginId: string }
@@ -243,13 +258,18 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const demand = new SampledDemand(Math.max(1, horizon));
     const u = seeded(((input.seed ?? 0) * 1_000_003 + Math.round(now) * 31 + (kind === 'week' ? 7 : 0)) >>> 0);
     const runs = kind === 'session' ? params.scenarios : params.weekScenarios;
+    // Only work that can use this provider's logins wants its quota: an
+    // organization's Claude trees and arrivals once priced its Codex logins'
+    // weeks (2026-12-27, admin-docs #12: 1% used, held for days).
+    const users = [...trees.values()].filter((t) => !t.providers || t.providers.includes(login.provider));
+    const arrivals = forecast.byProvider ? forecast.byProvider[login.provider] : forecast.arrivals;
     for (let s = 0; s < runs; s++) demand.add((piece) => {
-      for (const t of trees.values()) {
+      for (const t of users) {
         const lanes = Math.max(1, t.running, t.lanes ?? 1);
         treeDemand(piece, forecast.size, u, t.attained + t.committed, params.weights[t.priority] * factor(t.id),
           lanes * t.burnRate, 0, horizon);
       }
-      for (const arrival of forecast.arrivals.sample(now, now + horizon, u)) {
+      for (const arrival of arrivals?.sample(now, now + horizon, u) ?? []) {
         treeDemand(piece, forecast.size, u, 0, params.weights[arrival.priority], forecast.lanes * forecast.burnRate,
           arrival.at - now, horizon);
       }
@@ -347,8 +367,9 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const adjusted = adjustRanks(local, order);
     for (const r of own) within.set(r.id, adjusted.get(r.taskId ?? r.id) ?? 1);
   }
+  // Live flows first: a person is waiting on them now, and they are short.
   const requests = input.requests.filter((r) => trees.has(r.treeId)).sort((a, b) =>
-    ranks.get(b.treeId)! - ranks.get(a.treeId)! || (a.treeId === b.treeId ? within.get(b.id)! - within.get(a.id)! : 0)
+    Number(!!b.live) - Number(!!a.live) || ranks.get(b.treeId)! - ranks.get(a.treeId)! || (a.treeId === b.treeId ? within.get(b.id)! - within.get(a.id)! : 0)
     || a.requestedAt - b.requestedAt);
 
   const admissions: Admission[] = [];
@@ -360,7 +381,7 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const allowed = request.logins.map((id) => byLogin.get(id)).filter((l): l is LoginState => !!l);
     const withQuota = allowed.filter((l) => hasQuota(l, now));
     const entry: QueueEntry = { requestId: request.id, treeId: tree.id, rank, status: 'quota',
-      ...(placed.has(tree.id) || placed.has(request.taskId ?? '') ? { placed: true } : {}) };
+      ...(placed.has(tree.id) || placed.has(request.taskId ?? '') ? { placed: true } : {}), ...(request.live ? { live: true } : {}) };
     // Out of quota now: when each login it may use comes back by itself.
     const outOfQuota = allowed.filter((l) => !withQuota.includes(l))
       .map((login) => ({ login, back: quotaBackAt(login, now) }))
@@ -371,7 +392,11 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
       queue.push(entry);
       continue;
     }
-    const affordable = tree.runNow ? withQuota : withQuota.filter((l) => rank >= priceOf(l, rank).session);
+    // Run now, or a live flow: never kept back for better work (a priority hold), only for a slot or a limit.
+    const affords = (l: LoginState) => rank >= priceOf(l, rank).session;
+    const affordable = tree.runNow || request.live ? withQuota : withQuota.filter(affords);
+    // Let through only because of its live flow: priced out of every login it may use.
+    const lifted = !!request.live && !tree.runNow && !withQuota.some(affords);
     const open = affordable.filter((l) => l.running < (l.maxConcurrent ?? params.maxConcurrent));
     if (open.length) {
       const sessionEnd = (l: LoginState) => { const w = windowOf(l, 'session'); return w ? expiry(w, now) : Infinity; };
@@ -387,7 +412,7 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
         || sessionEnd(a) - sessionEnd(b));
       const login = open[0]!;
       admissions.push({ requestId: request.id, loginId: login.id });
-      queue.push({ ...entry, status: 'admit', loginId: login.id });
+      queue.push({ ...entry, status: 'admit', loginId: login.id, ...(lifted ? { lifted: true } : {}) });
       login.running += 1;
       login.committed += tree.turnCost;
       for (const w of login.windows) if (w.resetAt === undefined && w.kind === 'session') w.resetAt = now + w.length;

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { World } from '../world/types.js';
 import { verifiedPage, type CdpSession } from './cdp.js';
+import { siteMatches } from '../domain/site-domains.js';
 
 /**
  * Remote-world credential fill (wiki plans/PLAN-passwords §5B, cloud path).
@@ -24,6 +25,9 @@ const HELPER_REL = '.karmax/cdp-fill.mjs';
 /** What a secret's fill tells the browser's tool launcher with (browser-secrets.mjs), beside the helper. */
 const BROWSER_SECRETS_SOURCE = fs.readFileSync(fileURLToPath(new URL('./browser-secrets.mjs', import.meta.url)), 'utf8');
 const BROWSER_SECRETS_REL = '.karmax/browser-secrets.mjs';
+/** What keeps a typed secret masked on the page (browser-extension/lib/keep-masked.js), beside the helper. */
+const KEEP_MASKED_SOURCE = fs.readFileSync(fileURLToPath(new URL('../../browser-extension/lib/keep-masked.js', import.meta.url)), 'utf8');
+const KEEP_MASKED_REL = '.karmax/keep-masked.mjs';
 
 export async function fillInWorld(world: World, args: {
   selector: string;
@@ -36,7 +40,8 @@ export async function fillInWorld(world: World, args: {
   timeoutMs?: number;
 }): Promise<{ origin: string }> {
   if (!args.expectDomains?.length) throw new Error('browser fill requires credential domains');
-  await Promise.all([world.writeFile(HELPER_REL, HELPER_SOURCE), world.writeFile(BROWSER_SECRETS_REL, BROWSER_SECRETS_SOURCE)]);
+  await Promise.all([world.writeFile(HELPER_REL, HELPER_SOURCE), world.writeFile(BROWSER_SECRETS_REL, BROWSER_SECRETS_SOURCE),
+    world.writeFile(KEEP_MASKED_REL, KEEP_MASKED_SOURCE)]);
   // writeFile is root-relative but exec defaults to the workdir, which a
   // single-repo world nests below the root — run from where the helper lives.
   const preflight = await world.exec('node', [HELPER_REL, args.selector, args.expectDomains.join(','), args.cdpUrl, '--check'], {
@@ -47,7 +52,15 @@ export async function fillInWorld(world: World, args: {
     try { error = JSON.parse(preflight.stdout).error || error; } catch {}
     throw new Error(error);
   }
-  const res = await world.exec('node', [HELPER_REL, args.selector, (args.expectDomains ?? []).join(','), args.cdpUrl, ...(args.secret ? ['--secret'] : [])], {
+  // The helper matched by suffix (it has no Public Suffix List): the page must be inside the registrable domain an
+  // item's site names (src/domain/site-domains.ts), and the value goes only to the host just checked.
+  let checked: { origin?: string } = {};
+  try { checked = JSON.parse(preflight.stdout); } catch { /* refused below */ }
+  let host = '';
+  try { host = new URL(String(checked.origin)).hostname; } catch { /* refused below */ }
+  if (!host || !args.expectDomains.some((domain) => siteMatches(host, domain)))
+    throw new Error(`refusing: the page origin (${checked.origin || 'unknown'}) does not match the expected domains (${args.expectDomains.join(', ')})`);
+  const res = await world.exec('node', [HELPER_REL, args.selector, host, args.cdpUrl, ...(args.secret ? ['--secret'] : [])], {
     cwd: world.handle.root,
     input: (await args.resolveText()),
     timeoutMs: args.timeoutMs ?? 30_000,

@@ -1,5 +1,6 @@
 import { openPage } from './cdp.js';
 import { registerBrowserSecrets } from './browser-secrets.mjs';
+import { KEEP_MASKED } from '../../browser-extension/lib/keep-masked.js';
 
 /**
  * Broker-side browser fill (wiki plans/PLAN-passwords §5B): the gateway — not the
@@ -132,8 +133,10 @@ type InPage = { origin: string } | { error: string };
 
 export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; field?: number; masked?: boolean }> {
   if (!args.expectDomains?.length) throw new Error('browser fill requires credential domains');
-  const domains = args.expectDomains;
-  const { session } = await openPage(args.cdpUrl, { expectDomains: domains, timeoutMs: args.timeoutMs });
+  // openPage checks the live origin against the item's sites (inside the registrable domain each names:
+  // src/domain/site-domains.ts); the page must still be on that very host when the value is written.
+  const { session, origin: checked } = await openPage(args.cdpUrl, { expectDomains: args.expectDomains, timeoutMs: args.timeoutMs });
+  const domains = [new URL(checked).hostname];
   try {
     // One isolated world for the current document: a navigation destroys it,
     // so a write can never land in the page that replaced the checked one.
@@ -163,7 +166,7 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; f
     // Verify the field before resolving the secret, so a refused target never
     // even reads (or audits) the vault value; the write checks again.
     await inPage(selector, null);
-    const field = args.describe || args.mask ? await element(selector) : undefined;
+    const field = args.describe || args.mask || args.secret ? await element(selector) : undefined;
     const text = (await args.resolveText?.({ attributes: field?.attributes ?? {} })) ?? args.text;
     if (text === undefined) throw new Error('credential fill has no value resolver');
     if (args.secret || args.mask) await registerBrowserSecrets(new URL(args.cdpUrl).port, [text]);
@@ -172,6 +175,10 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; f
     if (args.mask) {
       masked = !!field && await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: MASK_FIELD })
         .then(() => true, () => false);
+    } else if (args.secret && field) {
+      // A password stays masked while it is on the page, whatever the page's own Show password does (keep-masked.js).
+      await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: KEEP_MASKED.toString(), arguments: [{ value: text }] })
+        .catch(() => undefined);
     }
     return { origin, ...(field?.id !== undefined ? { field: field.id } : {}), ...(masked !== undefined ? { masked } : {}) };
   } finally {

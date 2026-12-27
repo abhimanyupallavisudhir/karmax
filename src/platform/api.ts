@@ -1,4 +1,5 @@
 import { credentialGrants as credentialGrantsOf } from '../domain/credential-grants.js';
+import { letThroughKey, type LetThrough } from '../scheduling/live-flow.js';
 import { creatorChain } from '../domain/creator-chain.js';
 import { reviewedBy } from '../domain/sub-task-responses.js';
 import { parseProjectFileRefs, type ProjectFileRef } from '../domain/project-file-ref.js';
@@ -7889,7 +7890,18 @@ export class KarmaxApi {
       const restoring = withRestoringWait(view, await restoringWait(this.deps.store, taskId).catch(() => undefined));
       if (restoring !== view) return restoring;
     }
-    return this.withLiveAccountWait(taskId, view);
+    return this.withLetThrough(taskId, await this.withLiveAccountWait(taskId, view));
+  }
+
+  /** A turn the quota scheduler let through for the live flow it continues (src/scheduling/live-flow.ts), while it
+   * runs: why it was not held (`letThrough`, its status's tooltip). Read only for a task whose turn is on. */
+  private async withLetThrough<V extends Pick<TaskView, 'status' | 'waitingFor'>>(taskId: string, view: V): Promise<V> {
+    const turn = (view as Partial<TaskView>).agentTurn;
+    if (!turn?.turnId || view.status === 'waiting') return view;
+    const raw = await this.deps.store.kvGet(letThroughKey(taskId)).catch(() => undefined);
+    let mark: LetThrough | undefined;
+    try { mark = raw ? JSON.parse(raw) as LetThrough : undefined; } catch { mark = undefined; }
+    return mark?.turnId === turn.turnId ? { ...view, letThrough: mark.reason } : view;
   }
 
   /**
@@ -15543,6 +15555,11 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const task = await this.deps.store.taskMetadataAsync(taskId);
     (await this.require(token, 'reorder_queue', { projectId: task!.projectId, taskId, organizationId }));
     return { organizationId, root: tree.root };
+  }
+
+  /** A person acted on `taskId` (live-flow-facts personActed): if its turn waits for a model login, plan again now. */
+  async replanForLiveFlow(taskId: string): Promise<void> {
+    if ((await this.deps.store.taskMetadataAsync(taskId))?.lastView?.waitingFor?.kind === 'account') await this.replanQuota();
   }
 
   /** Asks the account coordinator to plan again now (best effort: it also replans on its own). */

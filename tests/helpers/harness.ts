@@ -97,6 +97,7 @@ export async function bootHarness(
     githubPr?: import('../../src/integrations/github-pr.js').GithubPrApiOptions;
     githubApp?: import('../../src/integrations/github-app.js').GitHubAppService;
     probeUsage?: import('../../src/activities/core.js').CoreActivityDeps['probeUsage'];
+    probeAccess?: import('../../src/activities/core.js').CoreActivityDeps['probeAccess'];
     /** Providers the adapter override also answers for: a task made in the
      *  console's form names its default agent's provider (claude) explicitly. */
     alsoServe?: Provider[];

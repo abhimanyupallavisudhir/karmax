@@ -2,6 +2,7 @@
 // drives (wiki features/browser-extension § Mechanism). Only ever called with a
 // tab the extension opened for a task: background.js checks that first.
 
+import { KEEP_MASKED } from './lib/keep-masked.js';
 import { ARM_PICKER, DROP_FILES, FILE_INPUT_OF, FILES_OF, SET_FILES, withFiles } from './lib/page-files.js';
 
 /**
@@ -443,8 +444,12 @@ export function WRITE_SECRET(domains, value, mask) {
 
 /** WRITE_SECRET on a node of the last snapshot (a ref): its answer, or `page_changed` when the node or its frame is gone. */
 export async function writeSecret(tabId, ref, domains, value, mask) {
-  try { return await callOn(tabId, ref, WRITE_SECRET, [domains, value, mask]); }
+  let written;
+  try { written = await callOn(tabId, ref, WRITE_SECRET, [domains, value, mask]); }
   catch { return { error: 'page_changed' }; }
+  // A secret stays masked while it is on the page, whatever the page's own Show password does (lib/keep-masked.js).
+  if (mask && typeof value === 'string' && written && !written.error) await callOn(tabId, ref, KEEP_MASKED, [value]).catch(() => undefined);
+  return written;
 }
 
 /**
