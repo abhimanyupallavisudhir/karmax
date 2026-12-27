@@ -593,6 +593,16 @@ export interface WorldProviderConnection {
     /** Managed compute: the most of the account's budget one organization may
      * hold while another waits for room, in percent (default 50). */
     share?: number;
+    /** An organization's own account: "Always use first" (Settings →
+     * Computers) — Any tries it before cheaper computers. Off, it competes on
+     * price (wiki features/compute-routing). Absent means on: connections made
+     * before 2026-12-27 kept the rule they had (own accounts first); every
+     * connection made since stores it, off unless asked. */
+    alwaysFirst?: boolean;
+    /** Disconnect asked while computers still ran on it (epoch ms): it takes
+     * no new ones (enabled false) and is deleted once the last one is gone
+     * (WorldProviderConnectionService.finishDisconnects). */
+    disconnecting?: number;
   };
   /** What the provider account itself said it allows, from a probe or a
    * refused build (src/world/provider-limits.ts). */

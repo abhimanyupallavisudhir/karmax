@@ -459,6 +459,7 @@ async function main() {
   // one registry of their sandboxes for the turns, the sweep and the orphan reaper.
   const loginSandboxes = new LoginSandboxes({ store, worlds, connections: providerConnections });
   worldLifecycle.loginSandboxes = loginSandboxes;
+  worldLifecycle.providerConnections = providerConnections;
   // Each project's ready image (wiki features/ready-images): built and cleaned up by the sweep, chosen by world setup.
   const { readyImagesFor } = await import('./world/ready-images.js');
   const readyImages = readyImagesFor({ store, worlds, resources, githubApp, providerConnections,
