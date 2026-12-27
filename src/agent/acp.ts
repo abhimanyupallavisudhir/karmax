@@ -19,7 +19,7 @@ import {
   type SessionUpdate,
   type ToolCall,
 } from '@agentclientprotocol/sdk';
-import type { AgentProfile, Provider } from '../domain/types.js';
+import type { AgentProfile } from '../domain/types.js';
 import { platformMcpSpec, scrubbedEnv } from '../autonomy/config-homes.js';
 import {
   acpHomeArgs,

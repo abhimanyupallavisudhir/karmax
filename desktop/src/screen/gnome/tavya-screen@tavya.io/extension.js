@@ -34,8 +34,10 @@ const IFACE = `<node><interface name="io.tavya.Screen">
 </interface></node>`;
 const AMBER = '#f5a524';
 const EDGE = 4;
-/** How long after the agent's own input the person's is told apart from it (the idle clock resets for both). */
+/** How long after the Shell handled the agent's own input the person's is told apart from it (the idle clock resets for both). */
 const OWN_INPUT_MS = 150;
+/** The agent's input still on its way after this long is taken as handled (a Shell that draws no frames). */
+const OWN_IN_FLIGHT_MAX_MS = 5000;
 const BUTTONS = { 1: Clutter.BUTTON_PRIMARY, 2: Clutter.BUTTON_MIDDLE, 3: Clutter.BUTTON_SECONDARY };
 const SCROLL = { up: Clutter.ScrollDirection.UP, down: Clutter.ScrollDirection.DOWN, left: Clutter.ScrollDirection.LEFT, right: Clutter.ScrollDirection.RIGHT };
 
@@ -66,6 +68,8 @@ export default class TavyaScreen extends Extension {
     this._hideOverlay(true);
     if (this._pollId) GLib.source_remove(this._pollId);
     this._pollId = 0;
+    if (this._ownUpdateId) global.stage.disconnect(this._ownUpdateId);
+    this._ownUpdateId = 0;
     if (this._hideId) GLib.source_remove(this._hideId);
     this._hideId = 0;
     this._grabEscape(false);
@@ -162,7 +166,33 @@ export default class TavyaScreen extends Extension {
 
   _emit(signal, value) { this._exported?.emit_signal(signal, new GLib.Variant('(s)', [value])); }
   _now() { return GLib.get_monotonic_time(); }
-  _own() { this._lastOwn = GLib.get_monotonic_time() / 1000; this._queued = true; }
+  _own() {
+    this._lastOwn = this._ownSent = GLib.get_monotonic_time() / 1000;
+    this._queued = true;
+    this._watchOwnInput();
+  }
+
+  /**
+   * The agent's input is in flight from the moment it is sent until two whole frames after the last of it, when the
+   * Shell has handled it (it handles queued events at the start of a frame): the person's input is told apart from
+   * there. Timed from the send instead, a loaded Shell that handled it 200 ms later took it for the person's.
+   */
+  _watchOwnInput() {
+    this._ownFrames = 0;
+    if (!this._ownUpdateId) {
+      this._ownUpdateId = global.stage.connect('after-update', () => {
+        if (++this._ownFrames < 2) { global.stage.queue_redraw(); return; }
+        this._ownLanded();
+      });
+    }
+    global.stage.queue_redraw();
+  }
+
+  _ownLanded() {
+    if (this._ownUpdateId) global.stage.disconnect(this._ownUpdateId);
+    this._ownUpdateId = 0;
+    this._lastOwn = GLib.get_monotonic_time() / 1000;
+  }
 
   /**
    * Resolves once the input this extension queued has been handled: the Shell handles queued events at the start of a
@@ -227,7 +257,7 @@ export default class TavyaScreen extends Extension {
     });
   }
 
-  /** The person's own mouse or keys: any input the idle clock saw that was not the agent's, and the pointer moved by hand. */
+  /** The person's own mouse or keys: any input the idle clock saw while none of the agent's was in flight or just handled, and the pointer moved by hand. */
   _watchPerson() {
     const idle = global.backend.get_core_idle_monitor?.() ?? Meta.IdleMonitor.get_core();
     let last = null;
@@ -235,7 +265,8 @@ export default class TavyaScreen extends Extension {
       const now = GLib.get_monotonic_time() / 1000;
       const [x, y, mods] = global.get_pointer();
       let theirs = false;
-      const quiet = now - this._lastOwn > OWN_INPUT_MS;
+      if (this._ownUpdateId && now - this._ownSent > OWN_IN_FLIGHT_MAX_MS) this._ownLanded();
+      const quiet = !this._ownUpdateId && now - this._lastOwn > OWN_INPUT_MS;
       if (quiet && idle.get_idletime() < 60) theirs = true;
       if (last && (x !== last[0] || y !== last[1]) && !(this._expected && this._expected[0] === x && this._expected[1] === y) && quiet) theirs = true;
       if (quiet && (mods & (Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK | Clutter.ModifierType.BUTTON3_MASK))) theirs = true;
