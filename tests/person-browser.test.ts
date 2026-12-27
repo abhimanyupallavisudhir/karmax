@@ -185,6 +185,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; r
       arrivals.push(() => { clearTimeout(timer); resolve(true); });
     }),
     online: (userId: string, which: BrowserKind | 'any' = 'extension') => online.has(userId) && (which === 'any' || which === kind) ? [browser] : [],
+    closesWritten: async () => {},
     holdingKind: () => undefined,
     servingPerson: (userId: string) => online.has('ada') && userId === 'ada' ? [browser] : [],
     pick: (userId: string, _taskId?: string, _pageId?: number, which: BrowserKind = 'extension') => online.has(userId) && which === kind ? browser : undefined,

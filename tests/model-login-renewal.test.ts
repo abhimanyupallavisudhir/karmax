@@ -241,6 +241,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
       online: (userId: string) => online.has(userId) ? [connection(userId)] : [],
       servingPerson: (userId: string) => online.has(userId) ? [connection(userId)] : [],
       pick: (userId: string) => online.has(userId) ? connection(userId) : undefined,
+      closesWritten: async () => {},
       holdingKind: () => undefined,
       command: async (userId: string, command: any) => { sent.push({ userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },
       commandOn: async (c: any, command: any) => { sent.push({ userId: c.userId, name: command.name, args: command.args, approved: command.approved }); return respond(command); },

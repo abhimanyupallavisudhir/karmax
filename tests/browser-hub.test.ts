@@ -159,6 +159,27 @@ describe('connections', () => {
     expect(closes.at(-1)).toMatchObject({ endedBy: 'restarting' });
   });
 
+  it('a browser that just left is out at once, and closesWritten waits until its close is in the history', async () => {
+    let release!: () => void;
+    const written: string[] = [];
+    const hellos: BrowserConnection[] = [];
+    const hub = new BrowserHub({ hello: async (c) => { hellos.push(c); }, message: async () => {}, grantLive: async () => true,
+      closed: async (_c, close) => { await new Promise<void>((resolve) => { release = resolve; }); written.push(close.reason); } });
+    const ws = new Socket();
+    hub.accept(ws as never, { id: 'grant_1', userId: 'ada' });
+    ws.from({ type: 'hello', device: { id: 'p1', browser: 'Chrome', version: '1.5.0' } });
+    await vi.waitFor(() => expect(hellos).toHaveLength(1));
+    ws.close(1000, 'closed by the person');
+    expect(hub.online('ada')).toEqual([]);
+    let settled = false;
+    const waiting = hub.closesWritten().then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    release();
+    await waiting;
+    expect(written).toEqual(['closed by the person']);
+  });
+
   it('a socket that never says hello is not a browser: nothing recorded', async () => {
     const { hub, closes } = hubWith();
     const ws = new Socket();

@@ -90,6 +90,7 @@ select { padding: 3px 6px; border: 1px solid var(--line); border-radius: 7px; ba
 .give-refused { display: grid; gap: 8px; justify-items: start; }
 .give-refused[hidden], #give-fields[hidden] { display: none; }
 .give-refused p { margin: 0; color: var(--stop); font-size: 12px; }
+.give-refused .give-instead { color: inherit; }
 #give-fields { display: grid; gap: 8px; }
 .give-actions { display: flex; align-items: center; gap: 12px; }
 .give-go { padding: 7px 14px; border-radius: 8px; border: 0; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }

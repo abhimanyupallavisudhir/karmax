@@ -317,8 +317,9 @@ describeIf('sign-in handover', () => {
     expect(await refusal.locator('#give-go').isVisible()).toBe(false);
     expect(await refusal.locator('#give-fields').isVisible()).toBe(false);
     if (SHOTS) await refusal.locator('body').screenshot({ path: path.join(SHOTS, 'popup-google-refused.png') }).catch(() => {});
-    await refusal.locator('#give-use-here').click();
-    await expect.poll(async () => (await api('GET', '/api/user/browser')).sites?.['google.co.uk']?.access, { timeout: 15_000 }).toBe('allowed');
+    // What works instead: agents use it in this browser (they ask once to borrow it); the popup lends nothing itself.
+    expect(await refusal.locator('#give-instead').isVisible()).toBe(true);
+    expect((await api('GET', '/api/user/lent')).sites.map((s: any) => s.site)).not.toContain('google.co.uk');
     expect(await inExtension<any>('chrome.permissions.getAll()')).toMatchObject({ origins: [] });
     expect((await api('GET', '/api/user/browser')).signIns.map((g: any) => g.site)).toEqual(['shop.test']);
     await refusal.close().catch(() => {});

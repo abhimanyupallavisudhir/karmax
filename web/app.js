@@ -44681,7 +44681,7 @@ const AGENT_SURFACES = [['site', 'Your Chrome'], ['browser', 'Browser'], ['app',
 const AGENT_SINCE = [['', 'Last 90 days'], ['1', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days']];
 function profileAgentsPane() {
   return `<div class="card" data-personal="authorizers"><div class="section-h">Authorizer ${conceptTip('avatar')}</div><div class="personal-authorizers">Loading…</div></div>
-    <div class="card" data-personal="lent"><div class="section-h">Lent to agents ${policyTip('Sites of your Chrome and apps of your computer that agents use as you, in every task acting for you. Agents ask once for each; Revoke takes it back.')}</div>
+    <div class="card" data-personal="lent"><div class="section-h">Lent to agents ${conceptTip('lent')}</div>
       <div class="setting-rows ruled personal-lent">Loading…</div></div>
     <div class="card agents-log" data-personal="agent-actions"><div class="section-h">What agents did as you ${policyTip('What agents did with your sites, apps, vault items and cards. Kept 90 days.')}</div>
       <div class="agents-log-body">Loading…</div></div>`;
@@ -44842,7 +44842,7 @@ async function hydrateAuthorizers() {
   const approvals = approving.flatMap((org, index) => (Array.isArray(lists[index]) ? lists[index] : []).map((a) => ({ ...a, org: org.name }))).sort((a, b) => b.at - a.at);
   paintFolds(box, orgs.length ? `<div class="authorizer-row authorizer-head"><span>Organization</span>
       <span>Decides for you ${policyTip('An agent that decides what agents ask you for: your sites, apps, vault items and cards. What it can’t decide comes to you.')}</span>
-      <span>Approve all I hold ${policyTip('What your own tasks ask for that you could grant is approved at once. Never a payment.')}</span></div>${rows}${approvals.length ? foldRow({ key: 'approved', cls: 'auto-approvals', name: 'Approved automatically', value: String(approvals.length),
+      <span>Approve all I hold ${conceptTip('task-authorizer', 'On: what your own tasks ask for that you could grant is approved at once, never a payment.')}</span></div>${rows}${approvals.length ? foldRow({ key: 'approved', cls: 'auto-approvals', name: 'Approved automatically', value: String(approvals.length),
     body: approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
         <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
         <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(orgs.length > 1 ? `${a.org} · ` : '')}${esc(new Date(a.at).toLocaleDateString())}</span>

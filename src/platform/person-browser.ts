@@ -633,6 +633,8 @@ export class PersonBrowser {
     const pick = () => hub.pick(owner, task.id, pageId, kind);
     let connection = pick();
     if (connection) return connection;
+    // A browser that just left is out of the hub at once, its close written a moment later: read why it left, not the drop before.
+    await hub.closesWritten();
     const drop = lastDrop(await browserEvents(store, owner), kind);
     connection = pick();
     if (connection) return connection;

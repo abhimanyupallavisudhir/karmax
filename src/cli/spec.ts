@@ -77,8 +77,6 @@ const agent: FlagSpec = { name: 'agent', value: ['do', 'responder', 'confirm'], 
 const role: FlagSpec = { name: 'role', value: 'text', hidden: true, about: 'Former name of --agent' };
 const sharing: FlagSpec[] = [
   { name: 'visible', value: ['org', 'private'], about: 'Visible to your organizations, or only you' },
-  { name: 'own', value: ['allow', 'ask'], about: 'Your own tasks use it without asking, or ask' },
-  { name: 'decides', value: ['me', 'authorizer'], about: 'Who decides others’ requests' },
   { name: 'unshare', value: 'text', about: 'Stop always sharing with this person (user id)' },
 ];
 const attempt: FlagSpec = { name: 'attempt', value: 'text', about: 'Of this attempt' };

@@ -174,6 +174,9 @@ export class BrowserHub<K extends string = BrowserKind> {
     ws.on('error', () => {});
   }
 
+  /** Until the closes it is still writing to the history are written: what a command reads of that history then says why each browser left. */
+  async closesWritten(): Promise<void> { await Promise.allSettled(this.writes); }
+
   private ensureTimer() {
     if (this.timer) return;
     this.timer = setInterval(() => void this.ping(), PING_MS);
