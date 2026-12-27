@@ -330,7 +330,7 @@ export class PersonBrowserRoutes {
             if (!(await readable(taskId))) continue;
             tasks[taskId] = list;
             const address = await taskAddress(this.deps.store, taskId).catch(() => undefined);
-            if (address) paths[taskId] = new URL(address).pathname;
+            if (address) paths[taskId] = new URL(address, 'https://console.invalid').pathname;
           }
           return json(res, 200, { tasks, paths }), true;
         }

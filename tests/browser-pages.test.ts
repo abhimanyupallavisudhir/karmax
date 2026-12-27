@@ -238,7 +238,8 @@ describe('Tab links: an agent’s words are resolved against its task’s real t
     const tabs = await taskTabs(f.store, f.task.id);
     expect(tabs).toEqual([{ page: 2, title: 'Create your Trello account', site: 'trello.com' }]);
     const own = String(await taskAddress(f.store, f.task.id));
-    expect(own).toMatch(/^https?:\/\/[^/]+\/.+\/tasks\/\d+$/);
+    // Absolute where the console has an origin (KARMAX_PUBLIC_URL), else a path.
+    expect(own).toMatch(/^(https?:\/\/[^/]+)?\/.+\/tasks\/\d+$/);
     // As #12 wrote it, but for this task's address and its open tab.
     const said = `Please open [Tello checkout](${own}#tab-2), enter card ending 8390 privately`;
     expect(await resolveTaskTabLinks(f.store, f.task.id, said)).toEqual({ text: said, notes: [] });
