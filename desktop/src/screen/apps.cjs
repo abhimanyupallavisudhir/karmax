@@ -67,6 +67,9 @@ const SYSTEM_PROMPTS = [
   'com.apple.securityagent', 'securityagent', 'coreautha', 'com.apple.coreservicesuiagent', 'consent.exe', 'credentialuibroker.exe', 'userconsentverifier',
 ];
 
+/** A tavya console page's title (web/app.js syncDocumentTitle: "… · tavya"), "tavya" its own segment, whatever a wrapper adds. */
+const CONSOLE_TITLE = /(?:^|\s[·|•—–-]\s|^\(\d+\)\s)tavya(?:\.io)?(?:$|\s[·|•—–-]\s)/i;
+
 const slug = (name) => String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 const norm = (value) => String(value ?? '').trim().toLowerCase().replace(/\.desktop$/, '');
 
@@ -80,7 +83,10 @@ function judgeWindow({ ids = [], name, title = '', own = false, prompt = false }
   const keys = [...new Set(ids.map(norm).filter(Boolean))];
   const key = keys[0] ?? norm(name) ?? '';
   const shown = name || title || key || 'this window';
-  if (own) return { kind: 'blocked', key, name: 'tavya', why: 'That is tavya’s own window' };
+  if (own) return { kind: 'blocked', key, name: 'tavya', why: 'That is tavya’s own window', hide: true };
+  // tavya's console in a window that is no browser (a web-app wrapper, a PWA runtime we do not know): an agent's click
+  // there would decide the person's requests as them, the very gate #1816 keeps for their signed-in browser.
+  if (CONSOLE_TITLE.test(title)) return { kind: 'blocked', key, name: 'tavya', why: 'That is tavya’s console: requests are decided by the person', hide: true };
   if (prompt || keys.some((k) => SYSTEM_PROMPTS.includes(k) || k.startsWith('pinentry') || k.endsWith('askpass') || /polkit.*agent/.test(k)))
     return { kind: 'blocked', key, name: shown, why: 'That is a system permission or password prompt' };
   if (keys.some((k) => BROWSERS.includes(k))) return { kind: 'browser', key, name: shown };
@@ -94,4 +100,4 @@ function judgeWindow({ ids = [], name, title = '', own = false, prompt = false }
 /** The identity request's subject for an app (the server's appSite). */
 const appSite = (key) => `app:${norm(key)}`;
 
-module.exports = { BROWSERS, IDENTITY, SYSTEM_PROMPTS, judgeWindow, appSite, norm };
+module.exports = { BROWSERS, IDENTITY, SYSTEM_PROMPTS, CONSOLE_TITLE, judgeWindow, appSite, norm };

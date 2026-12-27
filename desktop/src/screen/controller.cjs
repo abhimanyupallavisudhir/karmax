@@ -201,7 +201,7 @@ class ScreenController {
     const shownWindow = focused ? { app: this.judge(focused, lentSet).name, title: this.visibleTitle(focused, lentSet) } : undefined;
     if (!look) return { done, ...(shownWindow ? { window: shownWindow } : {}) };
     const frame = await this.backend.frame();
-    const hide = (w) => { const j = this.judge(w, lentSet); return j.kind === 'browser' || j.kind === 'identity' || (j.kind === 'blocked' && w.own); };
+    const hide = (w) => this.hidden(this.judge(w, lentSet));
     const shot = screenshot(frame, hiddenAreas(after, hide));
     const hidden = [...new Set(after.filter(hide).map((w) => this.judge(w, lentSet).name))];
     return {
@@ -215,11 +215,11 @@ class ScreenController {
 
   async windows() { return (await this.backend.windows()).filter((window) => !this.passThrough(window)); }
 
+  /** What agents may not see: browsers, identity apps not lent, tavya's windows and console (a system prompt stays visible). */
+  hidden(judged) { return judged.kind === 'browser' || judged.kind === 'identity' || !!judged.hide; }
+
   /** A hidden window's title is not said either. */
-  visibleTitle(window, lent) {
-    const j = this.judge(window, lent);
-    return j.kind === 'ordinary' || (j.kind === 'blocked' && !window.own) ? window.title : '';
-  }
+  visibleTitle(window, lent) { return this.hidden(this.judge(window, lent)) ? '' : window.title; }
 
   close() { this.unwatch?.(); this.backend.close?.(); }
 }

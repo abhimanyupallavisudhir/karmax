@@ -46,6 +46,7 @@ function standInScreen({ width = 1280, height = 800, windows = [], focus, passwo
   };
   return screen;
 }
+const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 const win = (id, ids, rect, extra = {}) => ({ id, client: null, ids, name: ids[0], title: `${ids[0]} window`, rect, own: false, ...extra });
 const FULL = { x: 0, y: 0, width: 1280, height: 800 };
 
@@ -75,6 +76,13 @@ describe('what agents may do where (apps.cjs)', () => {
     for (const ids of [['org.gnome.Nautilus'], ['libreoffice-calc', 'soffice'], ['gnome-terminal-server'], ['org.gnome.Settings'], ['gimp']])
       assert.equal(judgeWindow({ ids }).kind, 'ordinary', ids[0]);
     assert.equal(appSite('Thunderbird'), 'app:thunderbird');
+  });
+
+  test('tavya’s console in a window that is no browser (a web-app wrapper) is blocked and hidden; other titles are not', () => {
+    for (const title of ['tavya', '(3) For me · tavya', 'Fix login #12 · Website · tavya', 'Settings · tavya - Nativefier', 'tavya.io — WebCatalog'])
+      assert.deepEqual(pick(judgeWindow({ ids: ['some-wrapper'], title }), ['kind', 'hide']), { kind: 'blocked', hide: true }, title);
+    for (const title of ['tavya-notes.md - gedit', 'Notes about tavya', 'karmax — ~/tavyafiles', 'Untitled · Document'])
+      assert.equal(judgeWindow({ ids: ['gedit'], title }).kind, 'ordinary', title);
   });
 
   test('keys: chords to keysyms, modifiers first; unknown names refused', () => {
@@ -169,6 +177,18 @@ describe('the controller: each action judged on the computer', () => {
     assert.doesNotMatch(JSON.stringify({ ...shot, image: '' }), /My bank/);
     const lent = await controller.run({ args: { action: 'screenshot' }, lent: ['app:signal'] });
     assert.equal(lent.hidden, 'Hidden from you: firefox');
+  });
+
+  test('tavya’s console in a web-app wrapper: no click, no keys, hidden from screenshots (decisions stay the person’s)', async () => {
+    const console_ = win(2, ['webcatalog'], { x: 0, y: 0, width: 300, height: 200 }, { title: 'Approve payment #12 · tavya' });
+    const screen = standInScreen({ windows: [win(1, ['gedit'], FULL), console_], focus: 2 });
+    const { controller } = controllerOn(screen);
+    assert.equal((await refusal(controller.run({ args: { action: 'click', x: 10, y: 10 } }))).code, 'blocked');
+    assert.equal((await refusal(controller.run({ args: { action: 'key', key: 'Return' } }))).code, 'blocked');
+    const shot = await controller.run({ args: { action: 'screenshot' } });
+    assert.equal(shot.hidden, 'Hidden from you: tavya');
+    assert.doesNotMatch(JSON.stringify({ ...shot, image: '' }), /Approve payment/);
+    assert.deepEqual(screen.done.filter(([what]) => what !== 'password?'), []);
   });
 
   test('a password field is never typed into, nor reached by Tab or Enter mid-text', async () => {
