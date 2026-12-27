@@ -287,7 +287,7 @@ import { agentOnlyRoute, organizationJudgeReaching, projectJudge } from '../plat
 import { inheritPersonalGithubProfile } from '../autonomy/git-profiles.js';
 import { actorPrincipal, identityAuditDetail, onlyYouText, personDecides, requireHumanSubject, requireInteractiveHuman,
   requirePersonDecides, resolveCallerIdentity, type CallerIdentity } from '../platform/identity.js';
-import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, decisionRouteOf, undecidingPerson } from '../platform/authz/presence.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, decideAsAgentText, decisionRouteOf, undecidingPerson } from '../platform/authz/presence.js';
 import { DEFAULT_EXPLANATION_SETTINGS, explanationProvider, knownProviderEndpoint, normalizeExplanationSettings,
   requestExplanation, type ExplanationSettings } from '../agent/explanation.js';
 import { avatarAllows, avatarCallableBy } from '../platform/avatars.js';
@@ -1254,6 +1254,8 @@ export class Gateway {
   private sessions = new Map<string, Session>();
   /** Each request's response, so a session renewed while authenticating it can send its cookie (identitySession). */
   private readonly responses = new WeakMap<http.IncomingMessage, http.ServerResponse>();
+  /** An agent behind a request (#1816): a token an agent made for its person, an MCP client, or its own; told how to decide instead. */
+  private readonly agentCallers = new WeakMap<http.ServerResponse, { mintedBy?: string; mcp?: boolean; own?: boolean }>();
   /** The time zone each person's pages last reported (quiet hours): written only when it changes. */
   private knownTimeZones = new Map<string, string>();
   private passwordlessSession?: Promise<{ sid: string; session: Session }>;
@@ -3848,6 +3850,10 @@ export class Gateway {
     let authRecord = (await this.deps.tokens.verify(token));
     if (!authRecord) return this.json(res, 401, { error: 'unauthorized' });
     let callerIdentity = resolveCallerIdentity(authRecord, session.userId);
+    const grant = session.appGrant;
+    if (grant?.createdBy?.kind === 'agent' || grant?.kind === 'mcp')
+      this.agentCallers.set(res, grant.createdBy?.kind === 'agent' ? { mintedBy: grant.createdBy.principal } : { mcp: true });
+    else if (callerIdentity.actor.kind === 'task-agent') this.agentCallers.set(res, { own: true });
     // What only a person decides, a token standing for them (the CLI, an MCP client, a personal token an agent
     // made) never does: refused before any handler, with the page where they decide it (presence.ts, #1816).
     if (callerIdentity.actor.kind === 'interactive-human' && !personDecides(callerIdentity)) {
@@ -18815,6 +18821,8 @@ export class Gateway {
       const path = new URL(res.req.url ?? '/', 'http://gateway.invalid').pathname;
       obj = { ...(obj as object), url: `${this.publicUrl(res.req)}${/^\/api\/(?:user|autonomy|chat-links)(?:\/|$)/.test(path) ? '/profile' : '/inbox'}` };
     }
+    const agent = status === 403 && (obj as { code?: unknown } | null)?.code === DECIDE_IN_BROWSER ? this.agentCallers.get(res) : undefined;
+    if (agent) obj = { ...(obj as object), error: decideAsAgentText((obj as { url?: string }).url, agent, (obj as { error?: string }).error), agent: true };
     const body = JSON.stringify(toPublicPayload(status >= 400 ? this.publicError(obj) : obj ?? null));
     // A measured request (a Files save) says where its time went (task #1579).
     const phases = currentPhases();

@@ -36,7 +36,7 @@ beforeAll(async () => {
   const human = await f.g.tokens.mintPrincipal(`user:${f.user.id}`, ['*'], f.site.id, 60_000, f.organization.id);
   const delegation = await f.g.tokens.delegateAuthorizedInteractiveHuman(human.token, { taskId, projectId: f.site.id, organizationId: f.organization.id });
   agentToken = (await f.g.tokens.mint({ taskId, profileId: 'do', role: 'do', principal: `user:${f.user.id}`, projectId: f.site.id, organizationId: f.organization.id,
-    ceiling: ['task:read', 'project:read', 'task:create', 'task:escalate', 'payment:write', 'credential:read'], grantorCaps: ['*'], delegationId: delegation!.id })).token;
+    ceiling: ['task:read', 'project:read', 'task:create', 'task:signal', 'task:escalate', 'payment:write', 'credential:read'], grantorCaps: ['*'], delegationId: delegation!.id })).token;
   const minted = await f.call('POST', '/api/user/tokens', { bearer: agentToken }, { name: 'from agent', expiresInDays: 7 });
   expect(minted.status).toBe(201);
   const own = await f.call('POST', '/api/user/tokens', { cookie: f.cookie }, { name: 'mine', expiresInDays: 7 });
@@ -166,7 +166,7 @@ describe('what agents may do without asking: a token tightens, only the browser 
   it('a task’s budget: a token lowers it, only the browser raises it (a raise is spend approved ahead)', async () => {
     const work = await f.g.store.createTask({ projectId: f.site.id, title: 'Buy', workflow: 'just-do', workflowVersion: '1',
       createdBy: { kind: 'user', userId: f.user.id }, params: { prompt: '', paymentPolicy: { cardIds: [], budget: 5_000, currency: 'usd' } } as any });
-    const budget = async () => (await f.g.store.getTask(work.id))!.params.paymentPolicy.budget;
+    const budget = async () => ((await f.g.store.getTask(work.id))!.params as any).paymentPolicy.budget;
     for (const bearer of Object.values(tokens)) {
       for (const raise of [9_000, null]) {
         const refused = await f.call('PUT', `/api/tasks/${work.id}/payments`, { bearer }, { cardIds: [], budget: raise, currency: 'usd' });
@@ -192,6 +192,60 @@ describe('what agents may do without asking: a token tightens, only the browser 
       expect((await f.call('GET', '/api/user/autonomy', { bearer })).status).toBe(200);
       expect((await f.call('GET', '/api/user/vault/items', { bearer })).status).toBe(200);
     }
+  });
+});
+
+describe('a Review its own credential asked for (#1816: whoever created a task confirms its work)', () => {
+  const review = async (id: string, audience: string[]) => f.g.store.saveView(id, { taskId: id, title: 'nightly', stage: 'review', status: 'active',
+    waitingFor: { kind: 'human', audience }, messages: [], actions: [], updatedAt: Date.now() } as any);
+  const asks = (id: string, signal: 'confirm' | 'openPr' | 'answer') =>
+    ({ kind: 'decide-request', type: 'confirmation', organizationId: f.organization.id, request: { taskId: id }, signal }) as never;
+  const apiToken = async (bearer: string) => (await (f.g.gateway as any).appGrantAuth(bearer, f.site.id)).apiToken as string;
+
+  it('is confirmed through the credential that created the task, and only that one; never its questions, nor a Review waiting on someone else', async () => {
+    const engine = engineFor({ store: f.g.store, tokens: f.g.tokens, authorization: f.g.authorization });
+    const created = await f.call('POST', `/api/projects/${f.site.id}/tasks`, { bearer: tokens['agent-minted'] }, { title: 'Nightly contract test', prompt: 'x', draft: true });
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    const id = created.body.id as string;
+    expect(await f.g.store.getTask(id)).toMatchObject({ createdBy: { kind: 'user', userId: f.user.id }, createdVia: { kind: 'token', grantId: expect.stringMatching(/^grant_/) } });
+    await review(id, ['@creator']);
+    const creator = await apiToken(tokens['agent-minted']);
+    for (const signal of ['confirm', 'openPr'] as const) {
+      const decision = await engine.authorize(creator, asks(id, signal));
+      expect({ signal, allow: decision.allow, rule: decision.reasons[0]?.rule }).toEqual({ signal, allow: true, rule: 'confirmation.creator' });
+    }
+    // Its agent's question is the person's to answer; another of their tokens did not ask for this work.
+    expect((await engine.authorize(creator, asks(id, 'answer'))).reasons[0]?.rule).toBe('person.decides');
+    for (const other of [tokens.cli, tokens['own personal token']])
+      expect((await engine.authorize(await apiToken(other), asks(id, 'confirm'))).reasons[0]?.rule).toBe('person.decides');
+    // A Review that waits on someone else is theirs: no rank through a token.
+    await review(id, ['@maintainers']);
+    expect((await engine.authorize(creator, asks(id, 'confirm'))).allow).toBe(false);
+    // A task the person created in their browser is never a token's to confirm.
+    const mine = await f.g.store.createTask({ projectId: f.site.id, title: 'mine', workflow: 'just-do', workflowVersion: '1.0.0',
+      createdBy: { kind: 'user', userId: f.user.id }, params: {} as any });
+    await review(mine.id, ['@creator']);
+    expect((await engine.authorize(creator, asks(mine.id, 'confirm'))).reasons[0]?.rule).toBe('person.decides');
+    expect((await engine.authorize(await apiToken(tokens.cli), asks(mine.id, 'confirm'))).reasons[0]?.rule).toBe('person.decides');
+  });
+
+  it('tells an agent holding a person’s token what it can do instead; the person is sent to their browser', async () => {
+    const mine = await f.g.store.createTask({ projectId: f.site.id, title: 'mine', workflow: 'just-do', workflowVersion: '1.0.0',
+      createdBy: { kind: 'user', userId: f.user.id }, params: {} as any });
+    await review(mine.id, ['@creator']);
+    const byAgent = await f.call('POST', `/api/tasks/${mine.id}/signal`, { bearer: tokens['agent-minted'] }, { signal: 'confirm' });
+    expect(byAgent.status).toBe(403);
+    expect(byAgent.body).toMatchObject({ code: DECIDE_IN_BROWSER, agent: true, url: `${f.g.url}/acme/site/tasks/${mine.num}/status` });
+    expect(byAgent.body.error).toMatch(/an agent made it \(task-agent:.+\)/);
+    expect(byAgent.body.error).toMatch(/token that created that task.*review:approve.*request_permission.*escalate_to_human/);
+    const byPerson = await f.call('POST', `/api/tasks/${mine.id}/signal`, { bearer: tokens.cli }, { signal: 'confirm' });
+    expect(byPerson.status).toBe(403);
+    expect(byPerson.body.agent).toBeUndefined();
+    expect(byPerson.body.error).toMatch(/from tavya in your browser/);
+    // The gate says the same to the agent on every decision route.
+    const gated = await f.call('POST', `/api/permission-requests/nope/resolve?organizationId=${f.organization.id}`, { bearer: tokens['agent-minted'] }, { action: 'approve' });
+    expect(gated.body).toMatchObject({ code: DECIDE_IN_BROWSER, agent: true });
+    expect(gated.body.error).toMatch(/request_permission/);
   });
 });
 

@@ -190,7 +190,7 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
-import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, refusedForPresence } from './authz/presence.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, confirmsOwnTask, refusedForPresence } from './authz/presence.js';
 import { onlyYouText } from './identity.js';
 import { slug } from '../cli/ref-syntax.js';
 import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
@@ -6093,6 +6093,11 @@ export class KarmaxApi {
   private async legacyMayConfirm(token: string, caller: ScopedToken, task: TaskRecord, signal: ConfirmationSignal): Promise<boolean> {
     if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
     const userId = caller.humanSubject?.userId;
+    // A token standing for the person (#1816): only the Review of a task it created, where its person is asked, never by rank.
+    if (caller.kind === 'human' && !tokenDecides(caller))
+      return !!userId && await confirmsOwnTask(this.deps.store, await this.authz.principalOf(caller, token),
+        { kind: 'decide-request', type: 'confirmation', signal, request: { taskId: task.id } })
+        && (await this.deps.store.humanAudience(task.id)).includes(userId);
     const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
     if (!userId && !delegatedReviewer) return false;
     const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
@@ -14018,7 +14023,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // A reviewer's vote is theirs, from their browser: never a token standing for them nor an agent acting for
       // them, whose token names them as its subject too (#1816).
       if (!tokenDecides(caller)) throw new CapabilityError(caller.kind === 'human' ? DECIDE_IN_BROWSER_TEXT
-        : 'only its reviewers vote, from tavya in their browser; an agent acting for one cannot', { code: DECIDE_IN_BROWSER });
+        : 'only its reviewers vote, from tavya in their browser: an agent can’t vote for them, so ask them (escalate_to_human)', { code: DECIDE_IN_BROWSER });
       // Named reviewers are who is asked; a maintainer of the project (a person,
       // never an agent: review:approve from their own session) may confirm in
       // their place, recorded as an override of the policy (#1704).

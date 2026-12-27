@@ -18,6 +18,7 @@
  */
 import { refused, step, type Decision } from './decision.js';
 import type { AnyPrincipal } from './principal.js';
+import type { Store } from '../../store/db.js';
 
 /** The engine's actions that decide for someone (rules/requests.ts, rules/personal.ts). */
 export const DECIDING_ACTIONS: ReadonlySet<string> = new Set(['decide-request', 'decide-personal']);
@@ -28,9 +29,49 @@ export const DECIDE_IN_BROWSER = 'decide_in_browser';
 /** What a token is told when it asks to decide. */
 export const DECIDE_IN_BROWSER_TEXT = 'Only you decide this, from tavya in your browser: a token (the CLI, an app, or one an agent made) can’t';
 
+/**
+ * The refusal as an agent reads it (#1816): a browser link is no use to it, so it says what it can do instead.
+ * `holder`: a token an agent made for its person (`mintedBy`: the agent), an MCP client, or an agent's own token.
+ */
+export function decideAsAgentText(url: string | undefined, holder: { mintedBy?: string; mcp?: boolean; own?: boolean }, reason?: string): string {
+  // A handler's own refusal (a loosening of the person's settings: "Only you can link a password manager…") is
+  // already specific: it stays, followed by what the agent can do about it.
+  const specific = reason?.replace(/[.\s]+$/, '');
+  if (specific && !specific.endsWith(DECIDE_IN_BROWSER_TEXT)) {
+    return `${specific}. Ask them (escalate_to_human) to do it${url ? ` at ${url}` : ' in tavya in their browser'}.`;
+  }
+  const who = holder.own ? 'You are an agent: you decide nothing in a person’s place.'
+    : holder.mintedBy ? `This token stands for a person but an agent made it (${holder.mintedBy}), so it decides nothing for them.`
+    : 'This is an MCP client’s token: it stands for a person but decides nothing for them.';
+  return `${who} To confirm a task’s Review, confirm it with the token that created that task, or with your own agent token `
+    + 'holding review:approve (ask for it with request_permission). Anything else is theirs to decide: ask them (escalate_to_human)'
+    + `${url ? ` to decide it at ${url}` : ', in tavya in their browser'}.`;
+}
+
 /** Whether `principal` is a person's token that may not decide for them (a token, not their browser). */
 export function undecidingPerson(principal: AnyPrincipal): boolean {
   return principal.kind === 'person' && !principal.decides;
+}
+
+/**
+ * Whoever asked for a task checks its work (#1816): a task created through an app grant (`TaskRecord.createdVia`:
+ * a CLI sign-in, an MCP client, a personal token — an automation the person or an agent set up) has its Review
+ * confirmed (Confirm, Open PR) through that same grant, as an agent reviews the sub-tasks it created. Nothing
+ * else: not a task someone created elsewhere, not a question its agent asks, not a Review routed to others
+ * (a `confirmer` naming maintainers, a team or a person), not any other request.
+ */
+export async function confirmsOwnTask(store: Pick<Store, 'getTask'>, principal: AnyPrincipal,
+  action: { kind: string; type?: string; signal?: string; request?: { taskId?: string; waitingFor?: { audience?: string[] } } }): Promise<boolean> {
+  if (principal.kind !== 'person' || action.kind !== 'decide-request' || action.type !== 'confirmation') return false;
+  if ((action.signal ?? 'confirm') === 'answer' || !action.request?.taskId) return false;
+  const grantId = principal.token.identitySessionId;
+  if (!grantId?.startsWith('grant_')) return false;
+  const task = await store.getTask(action.request.taskId).catch(() => undefined);
+  const via = task?.createdVia;
+  if (!task || !via || !('grantId' in via) || via.grantId !== grantId || task.createdBy?.kind !== 'user' || task.createdBy.userId !== principal.person) return false;
+  // Its Review as it was asked for (its creator's); one routed to others (`confirmer`: maintainers, a team, a person) is theirs.
+  const audience = (action.request.waitingFor ?? task.lastView?.waitingFor)?.audience;
+  return !audience?.length || audience.includes('@creator');
 }
 
 /** The engine's answer to such a token: refused, and who decides (the person, in their browser). */

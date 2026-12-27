@@ -21,7 +21,7 @@ import { CapabilityError } from '../errors.js';
 import type { FenceCause, ScopedToken, TokenAuthority } from '../tokens.js';
 import { allowed, refused, step, type Decision } from './decision.js';
 import { isPublicPrincipal, resolvePrincipal, type AnyPrincipal, type Principal } from './principal.js';
-import { DECIDE_IN_BROWSER, DECIDING_ACTIONS, presenceRefusal, refusedForPresence, undecidingPerson } from './presence.js';
+import { DECIDE_IN_BROWSER, DECIDING_ACTIONS, confirmsOwnTask, presenceRefusal, refusedForPresence, undecidingPerson } from './presence.js';
 import { PUBLIC_READ, publicReadRule } from './rules/public.js';
 import { recordShadow, type ShadowOutcome } from './shadow.js';
 
@@ -98,7 +98,9 @@ export class AuthorizationEngine {
         { text: 'a sign-in' });
       if (typeof action === 'string') return await this.capability(resolved, action, scope);
       // What only a person decides, a token standing for them never does: only their browser (presence.ts, #1816).
-      if (DECIDING_ACTIONS.has(action.kind) && undecidingPerson(resolved)) return presenceRefusal(resolved);
+      // Save a Review its own credential asked for: whoever created a task confirms it (confirmsOwnTask).
+      if (DECIDING_ACTIONS.has(action.kind) && undecidingPerson(resolved)
+        && !(this.store && await confirmsOwnTask(this.store, resolved, action as never))) return presenceRefusal(resolved);
       const rule = this.rules.get(action.kind);
       if (!rule) throw new Error(`no authorization rule for ${action.kind}`);
       return await rule(this, resolved, action, { scope });
