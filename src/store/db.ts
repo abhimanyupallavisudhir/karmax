@@ -36,7 +36,7 @@ import { alerts, askFirstLine, askReachNoticeKey, askRingKey, missedAlertKey, mi
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitLive, accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
 import { activeHold, AUTHORIZER_HOLD_MS, heldForAuthorizer, holdRelease, readRequestHold, requestHoldKey, requestHoldPrefix, type HoldRelease } from '../domain/authorizer-hold.js';
-import { humanAudience, reviewAudience, runAudience, runAudienceAsync } from './task-audience.js';
+import { humanAudience, reviewAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
 import { assertAccountNameAllowed, canonicalAccountName } from '../domain/account-names.js';
 import { validGitBranch } from '../util/git-ref.js';
@@ -50,7 +50,6 @@ import { pinTarget, workingFolder, worldCheckoutNames } from '../domain/world-lo
 import { ensureUndispatchedEventsIndex } from './project-events-index.js';
 import { CHECKED_JSON_COLUMNS, isPostgresTarget, jsonText, openSqlDatabase, storableJsonText, type SqlDatabase } from './sql.js';
 import { watchAuthorityWrites } from './authorization-epoch.js';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { importSqliteDatabase, type SqliteImportResult } from './postgres-migration.js';
 import { passEntryMetadata } from '../autonomy/pass-path.js';
 import { COMMON_SETTINGS_WORKFLOW, SETTINGS_OWNED_PROJECT_CONFIG, SHARED_SETTING_NAMES, effectiveSettingsOwnedValue, isWorkflowSettings, settingsOwnedConfigValue,
