@@ -101,8 +101,11 @@ it('shows Memory, its skills and facts, and an agent\'s working memory, in light
 
       // The task's Working memory card.
       await page.goto(`${running.url}/personal/firm/tasks/${task.num}`);
-      // On a phone the rail is folded away: its Details button opens it.
-      if (mode === 'mobile') await page.locator('#tp-rail-toggle').click();
+      // On a phone the rail is folded away: Details in the toolbar's ⋯ opens it.
+      if (mode === 'mobile') {
+        await page.locator('#task-tools-more').click();
+        await page.getByRole('menuitem', { name: 'Details' }).click();
+      }
       const card = page.locator('#agent-notes');
       await card.locator('.notes-body', { hasText: '#12 metrics: waits on CI' }).waitFor();
       expect(await card.innerText()).toContain('Working memory');

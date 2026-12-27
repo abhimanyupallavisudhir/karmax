@@ -1,3 +1,5 @@
+import type { WorldHttpResponse } from './types.js';
+
 const DEFAULT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 /** Buffer a provider preview response with a hard ceiling. A task-controlled
@@ -31,4 +33,15 @@ export async function boundedResponseBody(
 function positiveBytes(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+/** A provider's fetched preview response as a {@link WorldHttpResponse}. Each
+ * `Set-Cookie` stays its own value: joined with commas, as `Headers` joins
+ * every other repeated header, one cookie's `Expires=Thu, 01 Jan …` could not
+ * be told from the next cookie. */
+export async function worldHttpResponse(response: Response): Promise<WorldHttpResponse> {
+  const headers: Record<string, string> = {};
+  response.headers.forEach((value, key) => { if (key !== 'set-cookie') headers[key] = value; });
+  const setCookies = response.headers.getSetCookie();
+  return { status: response.status, headers, ...(setCookies.length ? { setCookies } : {}), body: await boundedResponseBody(response) };
 }

@@ -77,6 +77,33 @@ const PAGES: Record<string, string> = {
   'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
+  // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true.
+  'whoami.example/': `<!doctype html><title>Who am I</title><p id="seen"></p>
+    <script>seen.textContent = 'webdriver: ' + navigator.webdriver;</script>`,
+  // tavya-error 1e384b0e56bc63fa: a checkout whose payment form is another site's frame (its own process), which opens
+  // its card check in a popup window: Google's "Complete your purchase" and "Verify it's you", reduced.
+  'shop.example/checkout': `<!doctype html><title>Developer Agreement</title><h1>Pay the registration fee</h1>
+    <iframe title="Complete your purchase" src="http://pay.example:PORT/form" width="500" height="260" style="margin:60px 0 0 90px;border:7px solid #ccc"></iframe>
+    <iframe title="Partner" src="http://blocked.example:PORT/widget" width="300" height="80"></iframe>
+    <p id="status">Please switch to the popup window</p>`,
+  'pay.example/form': `<!doctype html><title>Pay</title><p>Order total: $5.00</p>
+    <label>Name on card <input id="name" oninput="echo.textContent = 'Card holder: ' + this.value"></label>
+    <button onclick="window.open('/verify', 'verify', 'popup,width=420,height=520'); state.textContent = 'Payment pending'">Buy</button>
+    <p id="echo"></p><p id="state"></p>`,
+  'pay.example/verify': `<!doctype html><title>Verify it's you</title><h1>Verify it's you</h1>
+    <button onclick="document.title = 'Verified'">Confirm with your bank</button>`,
+  // tavya-error 1b1cbdb9d4a01193: the Chrome Web Store's "Add new item" shows only a "Select file" button that clicks a
+  // display:none <input type=file> (no accessibility node, so no uid), and a drop zone. Reduced, with the same in
+  // another site's frame (its own process) and a button that opens no file chooser.
+  'shop.example/upload': `<!doctype html><title>Add new item</title><h1>Add new item</h1>
+    <input type="file" id="picker" accept=".zip" style="display:none">
+    <button onclick="picker.click()">Select file</button> <button onclick="document.title = 'Next pressed'">Next</button>
+    <iframe title="Icon" src="http://pay.example:PORT/icon" width="400" height="120"></iframe>
+    <script>picker.addEventListener('change', async () => { const f = picker.files[0]; document.title = 'Got ' + f.name + ' (' + f.type + '): ' + await f.text(); });</script>`,
+  'pay.example/icon': `<!doctype html><title>Icon</title><label style="display:none">Icon <input type="file" id="icon"></label>
+    <span role="button" tabindex="0" onclick="setTimeout(() => icon.click(), 150)">Select icon</span><p id="seen"></p>
+    <script>icon.addEventListener('change', async () => { seen.textContent = 'Icon ' + icon.files[0].name + ': ' + await icon.files[0].text(); });</script>`,
+  'blocked.example/widget': '<!doctype html><title>Widget</title><p>blocked-widget-text</p><button>Widget button</button>',
 };
 const SECURE: Record<string, string> = {
   'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
@@ -215,7 +242,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       const host = String(req.headers.host ?? '').replace(/:\d+$/, '');
       const body = PAGES[`${host}${req.url}`];
       res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
-      res.end(body ?? 'not found');
+      res.end((body ?? 'not found').replaceAll('PORT', String(sitePort)));
     });
     await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
     sitePort = (site.address() as { port: number }).port;
@@ -288,6 +315,8 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(connection).toMatchObject({ userId: ABHI, kind: 'computer', device: { version: expect.stringMatching(/^\d+\.\d+\.\d+/) } });
     expect(connection.device.browser).toMatch(/^(Chrome|Chromium) \d+ on Linux$/);
     expect(connection.credentials).toBeTruthy();
+    // Its hello says sites see an ordinary Chrome (no navigator.webdriver): tavya then tells an agent Google refused for another reason.
+    expect(connection.ordinary).toBe(true);
     // The extension's place is untouched: an unnamed call still means the person's own browser.
     expect(hub().online(ABHI)).toEqual([]);
     expect(fs.existsSync(path.join(config, 'browser'))).toBe(true);
@@ -307,7 +336,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
         const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
         await context.addCookies(cookie.split('; ').map((pair) => { const [name, ...rest] = pair.split('='); return { name: name!, value: rest.join('='), url: server.url }; }));
         const page = await context.newPage();
-        await page.goto(`${server.url}/profile`);
+        await page.goto(`${server.url}/profile#browser`);
         const box = page.locator('[data-personal="browser"]');
         await box.scrollIntoViewIfNeeded();
         await box.locator('.personal-row').first().waitFor();
@@ -334,6 +363,19 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     try {
       await until(() => listening([control.pid!, ...descendants(control.pid!)]).length > 0, 15_000, 'the control’s port');
     } finally { control.kill('SIGKILL'); }
+  });
+
+  // tavya-error 4bfde3fb1a535f1c: `--remote-debugging-pipe` alone turns on Blink's AutomationControlled, as
+  // `--enable-automation` does, and Google's sign-in then answers /v3/signin/rejected ("This browser or app may not be
+  // secure") whoever types: the agent or the person in that window. A site must see an ordinary browser.
+  it('a site sees an ordinary browser: navigator.webdriver is false in its pages (Google’s sign-in refuses true)', async () => {
+    const own = await task(ABHI);
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://whoami.example:${sitePort}/` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: opened.data?.page_id ?? opened.page_id });
+    const text = snapshot.data?.snapshot ?? snapshot.snapshot ?? JSON.stringify(snapshot);
+    expect(text).toContain('webdriver: false');
   });
 
   it('an agent drives it: opens a page, clicks, types, takes a snapshot and a screenshot; the Autonomy table asks for a purchase', async () => {
@@ -376,6 +418,113 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(relayOutput).not.toContain('gift wrap');
   });
 
+  // tavya-error 1e384b0e56bc63fa (#1519): Google's payment form is a frame of another site, so a process of its own that
+  // the page's session neither read nor heard. The agent reached its Buy button only by Tab and Enter, and the
+  // "Verify it's you" window it opened was not in list_pages: the page said "Please switch to the popup window".
+  it('the window another site’s frame opens (a payment’s card check) is the task’s next page, and the answer says so', async () => {
+    const own = await task(ABHI, 'Register as a developer');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/checkout` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const pageId = opened.page_id;
+    // As #1519 did it: Tab into the frame (its name field, then Buy) and Enter, declared a purchase; Abhimanyu allows it.
+    for (const key of ['Tab', 'Tab']) expect(await personBrowser(token, { action: 'type_text', key, page_id: pageId })).toMatchObject({ status: 'done' });
+    const pressing = personBrowser(token, { action: 'type_text', key: 'Enter', consequence: 'purchase', page_id: pageId });
+    await elicitations().answer(own.id, (await openCard(own.id)).id, ABHI, 'accept');
+    const pressed = await pressing;
+    expect(pressed, JSON.stringify(pressed)).toMatchObject({ status: 'done' });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes("Verify it's you"), 5_000, 'the card check in list_pages');
+    const pages = await personBrowser(token, { action: 'list_pages' });
+    const verify = pages.pages.find((page: any) => /Verify it's you/.test(page.title ?? ''));
+    // Its own page, not the current one: the agent picks it by page_id, as the answer said.
+    expect(verify, JSON.stringify(pages)).toMatchObject({ page_id: pageId + 1, selected: false });
+    expect(JSON.stringify(pressed.notes ?? [])).toContain(`page ${verify.page_id} of this task`);
+    const popup = await personBrowser(token, { action: 'take_snapshot', page_id: verify.page_id });
+    expect(await personBrowser(token, { action: 'click', uid: uidOf(popup.snapshot, /button "Confirm with your bank"/), page_id: verify.page_id }))
+      .toMatchObject({ status: 'done', title: 'Verified' });
+  });
+
+  it('another site’s frame is read and driven like the page: snapshot, fill, click, wait_for, the key it gets; a blocked site’s frame is left out', async () => {
+    const own = await task(ABHI, 'Register as a developer');
+    const token = await agentToken(own.id, ABHI);
+    // The person blocked a site for agents (its own sites allowed, so no site card comes in between).
+    for (const [key, access] of [['blocked.example', 'blocked'], ['shop.example', 'allowed'], ['pay.example', 'allowed']])
+      await (gateway as any).personBrowser.setSite(ABHI, key, { access }, `user:${ABHI}`);
+    // The browser holds them before the first action (a command right behind a change is asked as stale).
+    await personBrowser(token, { action: 'list_pages' });
+    await until(() => computers(ABHI)[0].policy.acked >= computers(ABHI)[0].policy.version, 5_000, 'the browser to hold the new settings');
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/checkout` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const pageId = opened.page_id;
+    let snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(snapshot.status, JSON.stringify(snapshot)).toBe('done');
+    expect(snapshot.snapshot).toMatch(/Iframe "Complete your purchase"/i);
+    expect(snapshot.snapshot).toContain('Order total: $5.00');
+    expect(snapshot.snapshot).toMatch(/button "Buy"/);
+    // A site the person blocked for agents stays out of reach inside another page too.
+    expect(snapshot.snapshot).toMatch(/blocked\.example:\d+: not open to agents; left out/);
+    expect(snapshot.snapshot).not.toContain('blocked-widget-text');
+    expect(snapshot.snapshot).not.toContain('Widget button');
+    // Typed into a field of that frame.
+    expect(await personBrowser(token, { action: 'fill', uid: uidOf(snapshot.snapshot, /textbox "Name on card"/), value: 'Ada Lovelace', page_id: pageId }))
+      .toMatchObject({ status: 'done' });
+    snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(snapshot.snapshot).toContain('Card holder: Ada Lovelace');
+    // Buy is a purchase: Abhimanyu is asked, then the click lands in the frame (its border and margin taken into account).
+    const buying = personBrowser(token, { action: 'click', uid: uidOf(snapshot.snapshot, /button "Buy"/), page_id: pageId });
+    const card = await openCard(own.id);
+    expect(card.request.message).toMatch(/Buy/);
+    await elicitations().answer(own.id, card.id, ABHI, 'accept');
+    const bought = await buying;
+    expect(bought, JSON.stringify(bought)).toMatchObject({ status: 'done' });
+    expect(JSON.stringify(bought.notes ?? [])).toMatch(/It opened a new tab or window.*page \d+ of this task/);
+    // wait_for reads the frames too.
+    expect(await personBrowser(token, { action: 'wait_for', text: 'Payment pending', page_id: pageId })).toMatchObject({ status: 'done' });
+    // Tab moves focus into the frame and Enter presses Buy there: what is pressed is Buy (not its <iframe>).
+    await personBrowser(token, { action: 'navigate_page', type: 'reload', page_id: pageId });
+    for (const key of ['Tab', 'Tab']) await personBrowser(token, { action: 'type_text', key, page_id: pageId });
+    const pressing = personBrowser(token, { action: 'type_text', key: 'Enter', page_id: pageId });
+    // Before, Enter there was judged on the <iframe>: no purchase, nobody asked unless the agent said so.
+    const asked = await openCard(own.id);
+    expect(asked.request.message).toMatch(/Buy/);
+    expect(asked.request.message).not.toMatch(/Complete your purchase/);
+    await elicitations().answer(own.id, asked.id, ABHI, 'decline');
+    expect(await pressing).toMatchObject({ status: 'refused', code: 'declined' });
+    if (SHOTS) shot('computer-browser-payment-frame', (await personBrowser(token, { action: 'take_screenshot', page_id: pageId })).png);
+  });
+
+  it('upload_file reaches a file input with no uid (display:none) through the button that opens it, in another site’s frame too', async () => {
+    const own = await task(ABHI, 'Publish the extension');
+    const token = await agentToken(own.id, ABHI);
+    for (const key of ['shop.example', 'pay.example']) await (gateway as any).personBrowser.setSite(ABHI, key, { access: 'allowed' }, `user:${ABHI}`);
+    await personBrowser(token, { action: 'list_pages' });
+    await until(() => computers(ABHI)[0].policy.acked >= computers(ABHI)[0].policy.version, 5_000, 'the browser to hold the new settings');
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/upload` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const pageId = opened.page_id;
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(snapshot.status, JSON.stringify(snapshot)).toBe('done');
+    // The input itself has no uid: only the button that opens it.
+    expect(snapshot.snapshot).not.toMatch(/Choose File|No file chosen/);
+    const data = (text: string) => Buffer.from(text).toString('base64');
+    const uploaded = await personBrowser(token, { action: 'upload_file', uid: uidOf(snapshot.snapshot, /button "Select file"/), page_id: pageId,
+      name: 'tavya.zip', mime: 'application/zip', data: data('PK-zip-bytes') });
+    expect(uploaded, JSON.stringify(uploaded)).toMatchObject({ status: 'done', uploaded: 'tavya.zip' });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Got tavya.zip (application/zip): PK-zip-bytes'), 5_000, 'the page to read the file');
+    // No chooser was left dismissed behind it.
+    expect(JSON.stringify(uploaded.notes ?? [])).not.toMatch(/file chooser/);
+    // In another site's frame, opened a moment after the click.
+    const icon = await personBrowser(token, { action: 'upload_file', uid: uidOf(snapshot.snapshot, /button "Select icon"/), page_id: pageId,
+      name: 'icon.png', mime: 'image/png', data: data('png-bytes') });
+    expect(icon, JSON.stringify(icon)).toMatchObject({ status: 'done', uploaded: 'icon.png' });
+    expect(await personBrowser(token, { action: 'wait_for', text: 'Icon icon.png: png-bytes', page_id: pageId })).toMatchObject({ status: 'done' });
+    // A button that opens no file chooser: said so (it was clicked), nothing uploaded.
+    const next = await personBrowser(token, { action: 'upload_file', uid: uidOf(snapshot.snapshot, /button "Next"/), page_id: pageId,
+      name: 'x.txt', data: data('x') });
+    expect(next, JSON.stringify(next)).toMatchObject({ status: 'refused', code: 'bad_request' });
+    expect(String(next.reason ?? next.message ?? JSON.stringify(next))).toMatch(/opened no file chooser/);
+  });
+
   // Live (the real Chrome Web Store): what no extension may script, tavya's browser drives. Its developer console
   // sends a signed-out person to Google's sign-in, a sensitive site: the person's card asks before the agent goes on.
   (LIVE ? it : it.skip)('the Chrome Web Store and its developer console: drivable, the sign-in asking the person first', async () => {
@@ -412,7 +561,19 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(signIn.snapshot).toMatch(/Sign in|Email or phone/);
     const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
     shot('webstore-devconsole-sign-in', picture.png);
-  }, 120_000);
+    // Google lets this browser sign in: past the address, never /v3/signin/rejected ("This browser or app may not be
+    // secure", tavya-error 4bfde3fb1a535f1c). An address no account has: Google then says it cannot find it.
+    const email = uidOf(signIn.snapshot, /textbox "Email or phone"/);
+    expect(await allowing(personBrowser(token, { action: 'fill', uid: email, value: `tavya-live-${Date.now().toString(36)}@gmail.com`, page_id: pageId })))
+      .toMatchObject({ status: 'done' });
+    const next = await allowing(personBrowser(token, { action: 'click', uid: uidOf(signIn.snapshot, /button "Next"/), page_id: pageId }));
+    expect(next).toMatchObject({ status: 'done' });
+    await new Promise((r) => setTimeout(r, 4000));
+    const after = await allowing(personBrowser(token, { action: 'take_snapshot', page_id: pageId }));
+    shot('google-sign-in-after-next', (await personBrowser(token, { action: 'take_screenshot', page_id: pageId })).png);
+    expect(after.url, after.snapshot).not.toMatch(/\/signin\/rejected/);
+    expect(after.snapshot).not.toMatch(/may not be secure/);
+  }, 180_000);
 
   it('types a vault login blind: the value reaches the page, never the agent', async () => {
     const own = await task(ABHI, 'Sign in to Acme');

@@ -43,12 +43,13 @@ import { trackProcess } from '../util/processes.js';
 import { activityDetail, claudeToolActivity, toolActivityDetail } from './activity.js';
 import { forWorld } from './desktop-tool.js';
 import { isToolOutput, mcpContent, messagesToolResultContent, type ToolHandlers } from './tool-output.js';
-import { hasClaudeNativeCredential, platformMcpSpec } from '../autonomy/config-homes.js';
+import { claudeAccessToken, hasClaudeNativeCredential, platformMcpSpec } from '../autonomy/config-homes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome, spawnRemoteAgentProcess, type RemoteSpawnedProcess,
   syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { recoverClaudeToolInputs } from './claude-history.js';
 import { ensureClaudeAccessTokenFresh, refreshClaudeAccessToken } from './usage.js';
+import { modelLoginsFor } from '../autonomy/model-logins.js';
 import { boundedStartupProbe, startupStderrSummary } from './startup-diagnostics.js';
 import { BRAND } from '../domain/brand.js';
 import { claudeCodeExecutableOption } from './provider-cli.js';
@@ -77,6 +78,16 @@ function envMs(name: string, fallback: number): number {
 /** The API refused a thinking block of a resumed session (#1220's 400): the
  * loop drops them all and asks once more (messages-session.ts). */
 class ThinkingRefused extends Error {}
+
+/** A turn's state across its bounded credential recovery: how many messages its
+ * session has consumed, and the access token projected into the sandbox. */
+interface ClaudeRecovery { deliveredMessages: number; projected?: string }
+
+/** The canonical login's access token now (a managed login's cache synced from the vault first). */
+async function currentClaudeAccessToken(configHome: string): Promise<string | undefined> {
+  await modelLoginsFor(configHome)?.sync(configHome).catch(() => undefined);
+  return claudeAccessToken(configHome);
+}
 
 export class ClaudeAdapter implements AgentAdapter {
   readonly provider = 'claude' as const;
@@ -371,7 +382,7 @@ export class ClaudeAdapter implements AgentAdapter {
       }
     }
     if (!hasClaudeNativeCredential(configHome)) return this.runAgentSdkAttempt(input, ctx, meter);
-    const recovery = { deliveredMessages: input.deliveredMessages ?? 0 };
+    const recovery: ClaudeRecovery = { deliveredMessages: input.deliveredMessages ?? 0 };
     const messages = [...input.messages];
     let latestSession = input.session;
     let fork = input.fork;
@@ -388,32 +399,48 @@ export class ClaudeAdapter implements AgentAdapter {
       return await this.runAgentSdkAttempt(input, retryCtx, meter, recovery);
     } catch (error) {
       // Native local refresh normally handles expiry; remote projections have
-      // no refresh authority. Recover a terminal expiry once, before the
-      // activity quarantines a refreshable login as a hard credential failure.
-      if (ctx.signal?.aborted || !(error instanceof ProviderFailure)
-        || error.metadata.kind !== 'credential'
-        || !/\b(?:oauth|access) token\b.*\bexpired\b|\bexpired\b.*\b(?:oauth|access) token\b/i.test(error.message)) throw error;
-      ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'started',
-        title: 'Refreshing Claude access token' });
-      try {
-        await refreshClaudeAccessToken({ configHome });
-      } catch (refreshError) {
-        ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'failed',
-          title: 'Could not refresh Claude access token',
-          detail: activityDetail(refreshError instanceof Error ? refreshError.message : refreshError) });
-        // A signed-out login is the more precise diagnosis than the expiry.
-        throw refreshError instanceof ProviderFailure ? refreshError : error;
+      // no refresh authority. Recover once, before the activity quarantines a
+      // refreshable login as a hard credential failure, when the sandbox's copy
+      // of the token is merely out of date:
+      // - it expired: refresh the canonical login, then project it again;
+      // - the canonical login changed since it was projected (another turn's
+      //   preflight rotated it, or a person signed in again): Anthropic revokes
+      //   the previous access token on rotation, so every turn still holding it
+      //   fails with "OAuth token revoked" while the login is fine. Project the
+      //   current one; no refresh is spent.
+      // A revocation of the token the host still holds is a real sign-out: it
+      // stays a credential failure (confirmSandboxFailure judges it).
+      if (ctx.signal?.aborted || !(error instanceof ProviderFailure) || error.metadata.kind !== 'credential') throw error;
+      const expired = /\b(?:oauth|access) token\b.*\bexpired\b|\bexpired\b.*\b(?:oauth|access) token\b/i.test(error.message);
+      const superseded = recovery.projected !== undefined && await currentClaudeAccessToken(configHome) !== recovery.projected;
+      if (!expired && !superseded) throw error;
+      if (superseded) {
+        if (ctx.signal?.aborted) throw error;
+        ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'completed',
+          title: 'Claude login was renewed during the turn; resuming with the new token' });
+      } else {
+        ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'started',
+          title: 'Refreshing Claude access token' });
+        try {
+          await refreshClaudeAccessToken({ configHome });
+        } catch (refreshError) {
+          ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'failed',
+            title: 'Could not refresh Claude access token',
+            detail: activityDetail(refreshError instanceof Error ? refreshError.message : refreshError) });
+          // A signed-out login is the more precise diagnosis than the expiry.
+          throw refreshError instanceof ProviderFailure ? refreshError : error;
+        }
+        if (ctx.signal?.aborted) throw error;
+        ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'completed',
+          title: 'Refreshed Claude access token; resuming turn' });
       }
-      if (ctx.signal?.aborted) throw error;
-      ctx.emitActivity({ id: 'claude-credential-recovery', kind: 'status', phase: 'completed',
-        title: 'Refreshed Claude access token; resuming turn' });
       return this.runAgentSdkAttempt({ ...input, messages, deliveredMessages: recovery.deliveredMessages,
         ...(latestSession ? { session: latestSession, fork } : {}) }, retryCtx, meter, recovery);
     }
   }
 
   private async runAgentSdkAttempt(input: TurnInput, ctx: PlatformToolContext, meter: ClaudeStreamUsage,
-    recovery?: { deliveredMessages: number }): Promise<AdapterTurn> {
+    recovery?: ClaudeRecovery): Promise<AdapterTurn> {
     // A login of a task without a computer has no shell to give an environment to.
     const work = platformOnlyHarness(input) ? { settings: undefined, update: async () => {}, cleanup: async () => {} }
       : await claudeWorkEnvironment(input, !!ctx.onSecretEnvChange);
@@ -427,7 +454,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
   private async runAgentSdkProcess(input: TurnInput, ctx: PlatformToolContext,
     workSettings: Awaited<ReturnType<typeof claudeWorkEnvironment>>['settings'], meter: ClaudeStreamUsage,
-    recovery?: { deliveredMessages: number }): Promise<AdapterTurn> {
+    recovery?: ClaudeRecovery): Promise<AdapterTurn> {
     // A task without a computer runs its login's CLI in a machine of its own
     // (`harnessWorld`), offered only tavya's platform tools (claudeToolSurface).
     const runtimeWorld = input.harnessWorld ?? input.world.withoutProjectEnvironment?.() ?? input.world;
@@ -467,8 +494,8 @@ export class ClaudeAdapter implements AgentAdapter {
     await startupActivity('started', 'prepare-auth');
     const configHome = input.resolvedAuth?.configHome;
     const remoteNativeLogin = !!(remote && configHome && hasClaudeNativeCredential(configHome));
-    // Rotate the canonical host credential before projecting it. Mid-turn
-    // expiry is handled by the bounded refresh-and-resume wrapper above.
+    // Rotate the canonical host credential before projecting it. A token that
+    // expires or is rotated away mid-turn is handled by the bounded resume above.
     if (remoteNativeLogin) {
       let preflightStarted = false;
       try {
@@ -495,6 +522,8 @@ export class ClaudeAdapter implements AgentAdapter {
         });
         throw error;
       }
+      // What this attempt's sandbox holds, so a revocation can tell a rotation from a sign-out.
+      if (recovery) recovery.projected = claudeAccessToken(configHome);
     }
     await startupActivity('updated', 'prepare-environment');
     const remoteHome = remote
@@ -1387,8 +1416,18 @@ export function jsonSchemaToZodShape(zod: any, schema: any): Record<string, any>
  * message, with our uuid, as the harness consumes it. A message sent while the agent
  * works joins the running model turn and is never named in an assistant frame's
  * `user_message_uuids`; without this receipt the turn waited out the whole settle
- * grace after the agent had finished (#438). */
-export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-messages': null };
+ * grace after the agent had finished (#438).
+ *
+ * `allow-account-switch`: the login that runs a turn is tavya's choice (the
+ * scheduler's; `carryClaudeSession` brings the session to it), so Claude Code
+ * is told to resume a session another account started instead of refusing it
+ * ("This session was started with another account…"). On 2026-12-22 `claude -p`
+ * refused such a session on 2.1.348 and 2.1.354 alike, a rollout on Anthropic's
+ * side, while the SDK's entrypoint still resumed it; without the flag that
+ * rollout reaching the SDK would stop every carried turn. tavya never runs
+ * Claude Code on a Console API key (the login rail empties `ANTHROPIC_API_KEY`),
+ * the other switch the flag lets through. */
+export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-messages': null, 'allow-account-switch': null };
 
 /** How the SDK hands Claude Code the MCP servers. By default (`argv`) a host that
  * spawns Claude Code itself, as karmax does, puts them on its command line, where

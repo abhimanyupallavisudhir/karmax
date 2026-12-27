@@ -539,8 +539,8 @@ function idMessage(projectId: string, place: string, filesPath: string, body: st
 function gone(): FileNotFoundError { return new FileNotFoundError('That version is no longer kept.'); }
 
 function refusal(info: PlaceInfo, what: string): FileAccessError {
-  return new FileAccessError(info.kind === 'data' ? `${what} needs permission to change the project’s data (project:settings:write).`
-    : `${what} needs permission to land work on ${info.branch} (merge-into:${info.branch}).`);
+  return new FileAccessError(info.kind === 'data' ? `${what} needs permission to change the project’s data.`
+    : `${what} needs permission to land work on ${info.branch}.`);
 }
 
 /** A restore's failure in the Files API's words (404 gone, 409 conflict, 403 refused). */

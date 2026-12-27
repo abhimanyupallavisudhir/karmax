@@ -15,8 +15,8 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
-  | 'attachments'>
+  | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision' | 'shortcuts' | 'noAuthorizer'
+  | 'attachments' | 'fill' | 'fillRoute'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
@@ -34,7 +34,7 @@ export function messageOrigin(m: Pick<Message, 'role' | 'author' | 'id' | 'text'
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^collab-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -469,6 +469,8 @@ export interface RequestRecord {
   /** What it asks of people, as the item's title: "Allow github:actions:write", "Sign in again to Gmail". */
   title: string;
   why?: string;
+  /** One short line under its title wherever it shows (For you, the Status card): what a reported payment's agent said. */
+  line?: string;
   state: 'open' | 'done' | 'closed';
   decidedBy?: string;
   decidedAt?: number;
@@ -489,6 +491,9 @@ export interface RequestRecord {
   /** A card decide() asked: its person's “Always ▾” and that no Authorizer was there (wiki features/autonomy § Cards). */
   shortcuts?: AskShortcut[];
   noAuthorizer?: boolean;
+  /** A credential request for an item the vault lacks: its card's fields, and where they save, when the reader may approve it. */
+  fill?: import('./credential-fill.js').CredentialFill;
+  fillRoute?: TodoRoute;
   /** The Authorizer called in to decide it (src/platform/avatar-decisions.ts). */
   avatarDecision?: import('./avatar-decision.js').AvatarDecision;
   /** A step its person takes, not a decision (turning their computer's relay on): it reads as a step. */
@@ -510,7 +515,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
     if (off) return {
       id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
-      ...(request.why ? { body: request.why } : {}),
+      ...(request.why ? { body: request.why } : {}), ...(request.line ? { line: request.line } : {}),
       done: false, dismissed: { by: off.by, at: off.at }, createdAt: request.createdAt,
       ...(request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
       ...(request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
@@ -519,6 +524,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       id: `${request.kind}:${request.id}`, kind: request.kind, requestId: request.id,
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
       ...(request.why || request.declined ? { body: [request.declined ? '**Declined.**' : '', request.why ?? ''].filter(Boolean).join('\n\n') } : {}),
+      ...(open && request.line ? { line: request.line } : {}),
       done: !open, ...(request.decidedBy ? { doneBy: request.decidedBy } : {}),
       ...(request.decidedAt ? { doneAt: request.decidedAt } : {}), createdAt: request.createdAt,
       ...(open && request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),
@@ -528,6 +534,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       ...(open && request.mayDecide && request.actions?.length ? { actions: request.actions } : {}),
       ...(!open && request.afterActions?.length ? { actions: request.afterActions } : {}),
       ...(open && request.mayDecide && request.shortcuts?.length ? { shortcuts: request.shortcuts } : {}),
+      ...(open && request.mayDecide && request.fill && request.fillRoute ? { fill: request.fill, fillRoute: request.fillRoute } : {}),
       ...(open && request.noAuthorizer ? { noAuthorizer: true } : {}),
       ...(request.avatarDecision ? { avatarDecision: request.avatarDecision } : {}),
     };

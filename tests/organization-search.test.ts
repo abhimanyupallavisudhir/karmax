@@ -235,7 +235,7 @@ describe('organization task list', () => {
       expect(compact.tasks.map((task) => task.projectId)).toEqual([f.app.id, f.app.id]);
       // A token of another organization reads nothing here.
       const { token: foreign } = await f.tokens.mintPrincipal('user:owner', ['project:read', 'task:read'], f.elsewhere.id, undefined, f.other.id);
-      await expect(f.call({ user: 'agent', apiToken: foreign }, f.org.id, 'q=')).rejects.toThrow(/denied: task:read/);
+      await expect(f.call({ user: 'agent', apiToken: foreign }, f.org.id, 'q=')).rejects.toMatchObject({ missing: 'task:read' });
     } finally { await f.store.close(); }
   });
 

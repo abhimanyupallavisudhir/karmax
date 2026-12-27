@@ -35,6 +35,10 @@ describe('what a notification says (alert-text.ts)', () => {
     expect(alertText({ kind: 'escalated', task, event: { type: 'task.escalated', payload: { detail: 'Please open https://x.example/verify?code=123' } } }))
       .toEqual({ title: 'Reply to #12', body: 'Publish the browser extension' });
     expect(alertText({ kind: 'review-requested', task }).title).toBe('Review #12');
+    // A payment its agent reported failed asks whether the card was charged, never for an approval.
+    expect(alertText({ kind: 'approval-requested', task, event: { type: 'spend.approval-requested', payload: { requestId: 'r1', fillReport: '3-D Secure failed' } } }).title)
+      .toBe('Was a payment for #12 charged?');
+    expect(alertText({ kind: 'approval-requested', task, event: { type: 'spend.approval-requested', payload: { requestId: 'r1' } } }).title).toBe('Approve a payment for #12');
   });
 
   it('uses an agent\'s headline only once scrubbed, and falls back to "Reply to #N" when nothing is left', () => {

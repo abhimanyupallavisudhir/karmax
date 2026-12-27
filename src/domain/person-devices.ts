@@ -51,7 +51,7 @@ export interface DeviceSeen {
   version: string;
   /** "Chrome on macOS", the computer's name. */
   label?: string;
-  /** A computer's relay: the tavya CLI's or the desktop app's (their versions do not compare). */
+  /** A computer's relay, or tavya's browser on it: the tavya CLI's or the desktop app's (their versions do not compare). */
   app?: RelayApp;
 }
 
@@ -202,6 +202,10 @@ export function accountSelector(self: AccountUser, linked: readonly AccountUser[
 export const RELAY_ACCOUNT_FROM = '1.5.0';
 /** The first tavya CLI whose `tavya relay` opens tavya's browser on the computer (older ones need the update first). */
 export const COMPUTER_BROWSER_FROM = '1.9.0';
+/** The first desktop app that opens tavya's browser (its menu's "Open tavya's browser"; older ones update first). */
+export const DESKTOP_BROWSER_FROM = '1.2.0';
+/** The desktop app's menu item that opens tavya's browser (desktop/src/plugins/tavya-browser.cjs ITEM). */
+export const DESKTOP_BROWSER_ITEM = 'Open tavya’s browser';
 /** How a person updates an npm install of the tavya CLI. */
 export const CLI_UPDATE = 'npm install -g @tavya/cli@latest';
 
@@ -236,7 +240,9 @@ export interface DeviceStepText {
  * several accounts, so they sign in as the right one.
  */
 export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; name?: string; email?: string; selector: string;
-  cliVersion?: string; version?: string; minVersion?: string; severalAccounts?: boolean }): DeviceStepText {
+  cliVersion?: string; version?: string; minVersion?: string; severalAccounts?: boolean;
+  /** tavya's browser: the program the person opens it with (unknown: either is offered); the desktop app's version. */
+  app?: RelayApp; appVersion?: string }): DeviceStepText {
   const who = args.name ? `**${args.name}**${args.severalAccounts && args.email ? ` (${args.email})` : ''}` : 'your tavya account';
   if (args.kind === 'browser') {
     if (args.cause === 'never') return { title: 'Install the tavya extension',
@@ -247,11 +253,19 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
     return { title: 'Open Chrome', how: `Open Chrome (the browser with the tavya extension, signed in as ${who}) on a computer that is online. It reconnects by itself.` };
   }
   if (args.kind === 'computer-browser') {
-    // `tavya relay` opens it (a Chrome window of its own for agents); a CLI older than COMPUTER_BROWSER_FROM is updated first.
+    // `tavya relay` or the desktop app opens it (a Chrome window of its own for agents): the step names the one the person
+    // uses, either when that is not known yet. A CLI older than COMPUTER_BROWSER_FROM (an app older than
+    // DESKTOP_BROWSER_FROM) is updated first.
+    const title = 'Open tavya’s browser on your computer';
+    const what = 'It opens a Chrome window of its own for your agents (sign in to sites there as you would). Closing it stops it.';
+    const update = args.appVersion !== undefined && !versionAtLeast(args.appVersion, DESKTOP_BROWSER_FROM)
+      ? 'update it first (its menu → **Check for updates…**), then ' : '';
+    const inApp = `In the tavya app, signed in as ${who}, ${update}tick **${DESKTOP_BROWSER_ITEM}** in its menu (the tavya icon in the menu bar or system tray).`;
+    if (args.app === 'desktop') return { title, how: `${inApp}\n\n${what}` };
     const command = relayCommand({ selector: args.selector, from: COMPUTER_BROWSER_FROM, ...(args.cliVersion ? { cliVersion: args.cliVersion } : {}) });
-    return { title: 'Open tavya’s browser on your computer', command,
-      how: `In a terminal on your computer, signed in as ${who}:\n\n\`\`\`\n${command}\n\`\`\`\n\n`
-        + 'It opens a Chrome window of its own for your agents (sign in to sites there as you would). Closing it stops it.' };
+    const terminal = `\`\`\`\n${command}\n\`\`\``;
+    if (args.app === 'cli') return { title, command, how: `In a terminal on your computer, signed in as ${who}:\n\n${terminal}\n\n${what}` };
+    return { title, command, how: `${inApp} Or in a terminal:\n\n${terminal}\n\n${what}` };
   }
   const command = relayCommand({ selector: args.selector, ...(args.cliVersion ? { cliVersion: args.cliVersion } : {}) });
   const install = relayCommand({ selector: args.selector, cliVersion: RELAY_ACCOUNT_FROM, install: true });

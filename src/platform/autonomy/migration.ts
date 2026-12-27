@@ -1,6 +1,6 @@
 /**
  * Phase 1 migration of Autonomy (wiki features/autonomy § Migration; the
- * CEO's never-widen rule, planned/autonomy § Decisions): each person who used
+ * CEO's never-widen rule, features/autonomy § Decisions): each person who used
  * their browser with tavya gets a table no looser anywhere than what they had.
  *
  * - The nearest preset rounded stricter, with cells kept where they were
@@ -33,7 +33,7 @@ import {
 import { tableKey, type AutonomyTables } from './tables.js';
 
 export const AUTONOMY_MIGRATION_KEY = 'migration:autonomy:phase1:v1';
-/** tavya.io's owner: Balanced (planned/autonomy § Migration). */
+/** tavya.io's owner: Balanced (features/autonomy § Migration). */
 export const OWNER_BALANCED = ['rnw6LK4lWEoSSMKl2PLMqw4MadjJSzBz'];
 const SETTINGS = 'person-browser:settings:';
 const siteOf = (host: string) => getDomain(host, { allowPrivateDomains: true }) ?? host;

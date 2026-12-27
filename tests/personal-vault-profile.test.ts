@@ -4,7 +4,7 @@ import path from 'node:path';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 
 /**
- * Profile → Personal through the gateway with real sessions (wiki
+ * Profile → Vault & payments through the gateway with real sessions (wiki
  * features/personal-items): a person manages their own vault and chooses the
  * Authorizer deciding for it; an agent acting for them may add a private item or
  * narrow one, never widen, reveal or choose; nobody else sees it.

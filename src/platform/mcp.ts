@@ -12,7 +12,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS, CREDENTIAL_ITEM_NOTE, CREDENTIAL_ITEM_PARAMETER_DESCRIPTION, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -162,7 +162,7 @@ export interface PlatformOps {
   computerRoute(projectId: string, computer?: Record<string, unknown>): Promise<unknown>;
   connectWorldProvider(a: { organizationId: string; provider: CloudWorldProvider; apiKey?: string;
     name?: string; template?: string; snapshot?: string; image?: string; desktopTemplate?: string;
-    desktopSnapshot?: string; desktopImage?: string; apiUrl?: string; target?: string; region?: string; organization?: string }): Promise<unknown>;
+    desktopSnapshot?: string; desktopImage?: string; apiUrl?: string; target?: string; region?: string; organization?: string; alwaysFirst?: boolean }): Promise<unknown>;
   testWorldProvider(organizationId: string, provider: CloudWorldProvider): Promise<unknown>;
   disconnectWorldProvider(organizationId: string, provider: CloudWorldProvider): Promise<unknown>;
   getExecutionPolicy(organizationId: string, projectId?: string): Promise<unknown>;
@@ -176,7 +176,8 @@ export interface PlatformOps {
  * error can say *why* (403 escalate, 404 retry with another id, 5xx back off).
  */
 export class PlatformHttpError extends Error {
-  constructor(public status: number, message: string) {
+  /** A 403's refused capability (the gateway's `missing`), as the caller asks for it. */
+  constructor(public status: number, message: string, readonly missing?: string) {
     super(message);
     this.name = 'PlatformHttpError';
   }
@@ -267,6 +268,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
       config: { template: a.template, snapshot: a.snapshot, image: a.image,
         desktopTemplate: a.desktopTemplate, desktopSnapshot: a.desktopSnapshot, desktopImage: a.desktopImage,
         apiUrl: a.apiUrl, target: a.target, region: a.region, organization: a.organization },
+      ...(typeof a.alwaysFirst === 'boolean' ? { alwaysFirst: a.alwaysFirst } : {}),
     }))),
     testWorldProvider: (organizationId, provider) => api.testWorldProviderConnection(getToken(), organizationId, provider),
     disconnectWorldProvider: async (organizationId, provider) => Promise.resolve((await api.deleteWorldProviderConnection(getToken(), organizationId, provider))),
@@ -310,7 +312,11 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     // capability) from 404 (wrong id — retry with a different one) from 5xx
     // (transient — back off). Flattening everything to the message alone made
     // every failure look the same.
-    if (!res.ok) throw new PlatformHttpError(res.status, (body as any)?.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const answer = (body && typeof body === 'object' ? body : {}) as { error?: unknown; missing?: unknown };
+      throw new PlatformHttpError(res.status, typeof answer.error === 'string' && answer.error ? answer.error : `HTTP ${res.status}`,
+        typeof answer.missing === 'string' ? answer.missing : undefined);
+    }
     return body;
   };
   return {
@@ -415,7 +421,8 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       method: 'PUT', body: JSON.stringify({ apiKey: a.apiKey, name: a.name,
         config: { template: a.template, snapshot: a.snapshot, image: a.image,
           desktopTemplate: a.desktopTemplate, desktopSnapshot: a.desktopSnapshot, desktopImage: a.desktopImage,
-          apiUrl: a.apiUrl, target: a.target } }),
+          apiUrl: a.apiUrl, target: a.target },
+        ...(typeof a.alwaysFirst === 'boolean' ? { alwaysFirst: a.alwaysFirst } : {}) }),
     }),
     testWorldProvider: (organizationId, provider) => req(`/api/organizations/${organizationId}/world-providers/${provider}/test`, { method: 'POST', body: '{}' }),
     disconnectWorldProvider: (organizationId, provider) => req(`/api/organizations/${organizationId}/world-providers/${provider}`, { method: 'DELETE' }),
@@ -476,8 +483,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         : typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
       // In plain words: never a failed command line nor one of the server's folders.
       const said = publicErrorMessage(String((e as Error)?.message ?? e), [paths().home, paths().content, os.tmpdir(), process.cwd()]);
+      // An MCP caller is a model (an agent, or a person's AI client): it is told the capability to ask for,
+      // never more of the place than the words already say.
+      const refused = e instanceof CapabilityError || e instanceof PlatformHttpError ? e.missing : undefined;
+      const missing = refused && !said.includes(refused) ? ` (needs ${refused})` : '';
       const msg = e instanceof CapabilityError || status === 403
-        ? `permission denied: ${said}`
+        ? `permission denied: ${said}${missing}`
         : `error${status ? ` (HTTP ${status})` : ''}: ${said}`;
       return { content: [{ type: 'text' as const, text: msg }], isError: true };
     }
@@ -551,6 +562,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         apiUrl: z.string().url().optional(), target: z.string().optional(),
         region: z.string().optional().describe('Fly.io region (fra) or Hetzner location (fsn1).'),
         organization: z.string().optional().describe('Fly.io organization slug (default personal).'),
+        alwaysFirst: z.boolean().optional().describe('Always use first: provider "Any" tries this account before cheaper computers. Off (a new connection\'s default), it competes on price.'),
       },
     },
     async (a) => wrap(async () => (await ops.connectWorldProvider(a))),
@@ -562,7 +574,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
   );
   server.registerTool(
     'disconnect_world_provider',
-    { description: 'Remove an organization cloud provider credential after all worlds using it are gone.', inputSchema: { organizationId: z.string(), provider: z.enum(CLOUD_WORLD_PROVIDERS) } },
+    { description: 'Disconnect an organization cloud provider: at once with no task computer on it; otherwise it takes no new computers and is removed by itself once the last is gone.', inputSchema: { organizationId: z.string(), provider: z.enum(CLOUD_WORLD_PROVIDERS) } },
     async (a) => wrap(async () => (await ops.disconnectWorldProvider(a.organizationId, a.provider))),
   );
   server.registerTool(
@@ -1075,8 +1087,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'request_credential',
     {
       description:
-        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
-      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(), urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
+        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + CREDENTIAL_ITEM_NOTE.replace('env_var', 'envVar').replace('env_names', 'envNames') + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
+      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(),
+        item: z.object({ type: z.enum(['login', 'api-key', 'env', 'ssh-key']), label: z.string().optional(), envVar: z.string().optional(), envNames: z.array(z.string()).optional() })
+          .optional().describe(CREDENTIAL_ITEM_PARAMETER_DESCRIPTION.replace('env_var', 'envVar').replace('env_names', 'envNames')),
+        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/requests', a))),
   );
@@ -1140,14 +1155,14 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'generate',
     {
       description:
-        `Use any model OpenRouter serves, paid from your ${BRAND} organization's credit with no account at the lab: text (GPT, Gemini, DeepSeek, …), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…) or speech (ElevenLabs…). What it can cost at most is worked out from the model's price list first and held on the credit; it is refused when the credit cannot cover that (Out of credits, with the Plan & billing link where credits are added), or above maxCostUsd. Text, images and speech come back in this reply. A video returns a jobId: call again with jobId until it is completed, then download it from the URL given (with your ${BRAND} token). Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech.`,
+        `Use any model OpenRouter serves, paid from your ${BRAND} organization's credit with no account at the lab: text (GPT, Gemini, DeepSeek, …), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…), speech (ElevenLabs…) or music (Lyria: a whole song, sung or instrumental). What it can cost at most is worked out from the model's price list first and held on the credit; it is refused when the credit cannot cover that (Out of credits, with the Plan & billing link where credits are added), or above maxCostUsd. Text, images, speech and music come back in this reply. A video returns a jobId: call again with jobId until it is completed, then download it from the URL given (with your ${BRAND} token). Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech|music.`,
       inputSchema: {
         organizationId: z.string(),
-        kind: z.enum(['text', 'image', 'video', 'speech']).optional(),
+        kind: z.enum(['text', 'image', 'video', 'speech', 'music']).optional(),
         provider: z.enum(['openrouter', 'fal', 'unifically']).optional().describe('Default openrouter; fal (music, sound effects, 3D, upscaling, lip-sync…) and unifically (Suno…) where the operator turned them on: pass model and input.'),
         input: z.record(z.string(), z.unknown()).optional().describe('fal/unifically: the model\'s own input object.'),
         prompt: z.string().optional().describe('The question or what to make; for speech, the text to say.'),
-        model: z.string().optional(), maxCostUsd: z.number().optional(),
+        model: z.string().optional(), maxCostUsd: z.number().optional().describe('Refuse unless it can cost at most this much (USD). Only a limit: what is charged is what it actually cost.'),
         system: z.string().optional(), maxTokens: z.number().int().optional(), effort: z.enum(['minimal', 'low', 'medium', 'high']).optional(),
         aspectRatio: z.string().optional(), resolution: z.string().optional(),
         count: z.number().int().min(1).max(10).optional(), duration: z.number().optional(), audio: z.boolean().optional(),

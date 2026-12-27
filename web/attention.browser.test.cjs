@@ -116,10 +116,10 @@ const data = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '..
     const stalled = await page.evaluate((att) => attentionHtml(att), { ...data.attention,
       judge: { okAt: Date.UTC(2026, 11, 15), failedAt: Date.UTC(2026, 11, 19), error: 'openrouter explanation API 402: Insufficient credits', gaveUp: 0 } });
     assert.match(stalled, /<span class="att-stalled" title="The model could not judge them: openrouter explanation API 402: Insufficient credits[^"]*">not judged 4% ⚠<\/span>/);
-    // An organization with no Explain key at all is told so, calmly: nothing is failing.
+    // An organization with nothing to pay the model with is told why, calmly: nothing is failing.
     const keyless = await page.evaluate((att) => attentionHtml(att), { ...data.attention,
-      judge: { failedAt: Date.UTC(2026, 11, 19), error: 'The organization has no API key for its Explain model', noKey: true, gaveUp: 0 } });
-    assert.match(keyless, /<span class="att-nokey" title="Add an OpenRouter API key in Settings → Agents to judge them">not judged: no Explain key<\/span>/);
+      judge: { failedAt: Date.UTC(2026, 11, 19), error: 'Judging needs an OpenRouter API key: add one in Settings → Agents', noKey: true, gaveUp: 0 } });
+    assert.match(keyless, /<span class="att-nokey" title="Judging needs an OpenRouter API key: add one in Settings → Agents">not judged \d+%<\/span>/);
     assert.doesNotMatch(keyless, /att-stalled/);
     // Explanations live in tooltips, tap-able on phones (info-dot).
     assert.match(await page.locator('.att-title .info-dot').getAttribute('title'), /Counted since Nov 4/);

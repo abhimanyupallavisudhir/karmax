@@ -61,6 +61,13 @@ export const TURN_CREDENTIALS = 'A credential given in your environment (an .env
   + 'is written only when a turn starts: granted says `available` — this_turn (it is set now) or next_turn (end this turn with pause(1); your next turn has it) — and `next`. '
   + 'Allowed once, it covers one turn: the first of yours to start after the approval; a later turn asks again.';
 
+/** request_credential's `item` (both tool surfaces): what a person's card asks for when the vault lacks it (src/domain/credential-fill.ts). */
+export const CREDENTIAL_ITEM_NOTE = 'When the item may not be in the vault, pass item {type: login | api-key | env | ssh-key, label, env_var (api-key/ssh-key), env_names (env: the variable names)}: '
+  + 'the person\'s card then asks for exactly those fields, and saving it creates the item and grants it to this task in one step. '
+  + 'Never ask in a message to "add it to the vault as type X with these lines": the card is where they fill it in.';
+export const CREDENTIAL_ITEM_PARAMETER_DESCRIPTION = 'What you need if no vault item matches: the card asks for these fields. '
+  + 'type: login (username + password), api-key (one secret; env_var: the variable it is given under), env (an .env bag; env_names: each variable), ssh-key (a private key). label: its name in the vault.';
+
 /** queue_task (both tool surfaces): start a draft. */
 export const QUEUE_TASK_DESCRIPTION = 'Start a draft task (one saved with create_task or create_sub_task `draft: true`). '
   + 'A draft sub-task of yours starts when your current turn ends, branching off your work as it is then; '

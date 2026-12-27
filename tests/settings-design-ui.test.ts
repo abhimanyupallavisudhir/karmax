@@ -13,7 +13,7 @@ async function open(path: string, api: ApiHandler = () => undefined, ready = '#r
 
 describe('settings, one row per setting', () => {
   it('chooses the theme from three visible options instead of cycling a toggle', async () => {
-    const ui = await open('/profile', () => undefined, '#profile-theme');
+    const ui = await open('/profile#preferences', () => undefined, '#profile-theme');
     const choice = (label: string) => ui.page.locator('#profile-theme').getByRole('button', { name: label });
     expect(await ui.page.locator('#profile-theme button').allInnerTexts()).toEqual(['System', 'Light', 'Dark']);
     expect(await choice('System').getAttribute('aria-pressed')).toBe('true');

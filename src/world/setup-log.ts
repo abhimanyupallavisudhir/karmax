@@ -110,9 +110,11 @@ export function failureDetail(failure: SetupFailure): string {
 /** A run that stopped to wait for room (a full provider, tavya's machines
  * all in use) and is carried on by the next attempt: its group and its open
  * phase go on, rather than a new group per attempt for every hour it waits. */
-export interface SetupSuspended { run?: SetupRun; turnId: string; count: number; current?: Phase; failures?: Array<{ title: string; cause: string }>; at: number;
+export interface SetupSuspended { run?: SetupRun; turnId: string; count: number; current?: Phase; failures?: Array<SetupPhaseFailure>; at: number;
   /** When the run began, and the time of each phase that ended so far: the run's timing goes on with it. */
   startedAt?: number; phaseMs?: Record<string, number> }
+/** A phase that failed: its key (`checkout`, `data`, `command`, …), title and cause. */
+export interface SetupPhaseFailure { key?: string; title: string; cause: string }
 /** A suspended run older than this is not carried on: its attempt is long gone. */
 const RESUME_WITHIN_MS = 24 * 3_600_000;
 
@@ -125,7 +127,9 @@ export class SetupLog {
   private begun = false;
   private finished = false;
   /** The phases that failed, in order: the run's end names the last. */
-  private failures: Array<{ title: string; cause: string }> = [];
+  private failures: Array<SetupPhaseFailure> = [];
+  /** What the run failed with, once it ended failed (`failed`). */
+  private endedWith?: SetupPhaseFailure;
   private writes: Promise<unknown> = Promise.resolve();
   private hidden = new Set<string>();
   /** When the run began, and ms per phase key (a key seen twice — each setup command — adds up). */
@@ -263,7 +267,7 @@ export class SetupLog {
     const open = this.current;
     if (!open) return;
     // A refusal the run waits out (a full provider) is not what the run is remembered for.
-    if (options.counted !== false) this.failures.push({ title: open.title, cause: failure.cause });
+    if (options.counted !== false) this.failures.push({ key: open.key, title: open.title, cause: failure.cause });
     await this.close('failed', failureDetail({ cause: failure.cause, ...(failure.output ? { output: failure.output } : {}) }));
   }
 
@@ -293,6 +297,7 @@ export class SetupLog {
       // why (a machine refused, then no other), that is what the run names.
       if (this.current) await this.failPhase(errorFailure(error));
       const last = this.failures.at(-1);
+      this.endedWith = last ?? { title: SETUP_TITLES[this.run], cause: errorFailure(error).cause };
       this.finished = true;
       await this.write({ id: SETUP_STEP_ID, kind: 'setup', phase: 'failed', title: SETUP_TITLES[this.run],
         detail: last ? `${last.title} — ${last.cause}` : errorFailure(error).cause });
@@ -320,6 +325,9 @@ export class SetupLog {
       await this.deps.ended({ run: this.run, turnId: this.turnId, outcome, startedAt, endedAt, ms, machineMs: setupMachineMs(ms, phases), phases });
     } catch { /* never fails what it records */ }
   }
+
+  /** What the run failed with (the phase it names and why), once it ended failed; else undefined. */
+  get failed(): SetupPhaseFailure | undefined { return this.endedWith; }
 
   /** The phase under way, by its key. */
   get phaseKey(): string | undefined { return this.current?.key; }

@@ -139,6 +139,65 @@ describe('AgentMailPuller', () => {
     expect(await puller.poll()).toBe(1);
     expect((await mail.recent('org_a'))).toHaveLength(2);
   });
+
+  // tavya-error 4e7de1aa6db8ae4c: hello@tavya.io forwards (ImprovMX) into the
+  // AgentMail inbox, and forwarded mail keeps its original To header. Every
+  // message of the inbox is the inbox's, whatever its headers say.
+  function inbox(messages: any[], calls: string[] = []): any {
+    return async (url: string) => {
+      calls.push(url);
+      if (/\/messages\?/.test(url)) return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ messages }) };
+      return { ok: true, status: 404, headers: { get: () => 'application/json' }, json: async () => ({}) };
+    };
+  }
+  it('files mail forwarded into the inbox under another To address, keeping that address and its arrival time', async () => {
+    const s = store();
+    const mail = new AgentMail(s as any, 'agentmail.to', undefined, config.agentmailAddress);
+    await mail.address('org_a');
+    const fetchFn = inbox([
+      { message_id: 'g1', timestamp: '2026-12-27T06:21:00.000Z', from: 'Chrome Web Store <chromewebstore-noreply@google.com>', to: ['hello@tavya.io'],
+        subject: 'Confirm your contact email address', text: 'Confirm: https://chrome.google.com/webstore/devconsole/verify?token=abc' },
+      { message_id: 'g2', timestamp: '2026-12-27T06:30:00.000Z', from: 'x@y.com', to: ['Someone <someone@else.com>'], cc: ['Inbox+shop@agentmail.to'], subject: 'cc', text: 'hi' },
+    ]);
+    const puller = new AgentMailPuller(config, { store: s, organizationId: 'org_a', resolveSecret: () => 'am-key', ingest: (m) => mail.ingest(m, 'org_a'), fetchFn });
+    expect(await puller.poll()).toBe(2);
+    const [cc, forwarded] = await mail.recent('org_a', { since: Date.parse('2026-12-27T06:00:00Z') });
+    expect(forwarded).toMatchObject({ to: 'hello@tavya.io', from: 'chromewebstore-noreply@google.com', subject: 'Confirm your contact email address', receivedAt: Date.parse('2026-12-27T06:21:00.000Z') });
+    expect(forwarded!.link).toContain('verify?token=abc');
+    // The inbox's own address among the recipients is the one shown, +tag kept.
+    expect(cc!.to).toBe('inbox+shop@agentmail.to');
+    expect(await mail.recent('org_a', { match: 'Confirm your contact' })).toHaveLength(1);
+  });
+  it('once, replays the last 30 days a header-routed poller had already passed, filing only what it dropped', async () => {
+    const s = store();
+    const mail = new AgentMail(s as any, 'agentmail.to', undefined, config.agentmailAddress);
+    const addr = await mail.address('org_a');
+    const day = 86_400_000;
+    const cursor = '2026-12-27T06:30:00.000Z';
+    s.kv.set(`agent-mail:am-cursor:${addr}`, cursor);
+    // Filed before by the old poller (same source id, so the replay dedupes it).
+    await mail.ingest({ sourceId: `agentmail:${addr}:kept`, to: addr, from: 'a@b.c', subject: 'kept', text: 'kept', receivedAt: Date.parse(cursor) - 2 * day });
+    const calls: string[] = [];
+    const fetchFn = inbox([
+      { message_id: 'kept', timestamp: new Date(Date.parse(cursor) - 2 * day).toISOString(), from: 'a@b.c', to: [addr], subject: 'kept', text: 'kept' },
+      { message_id: 'lost', timestamp: new Date(Date.parse(cursor) - day).toISOString(), from: 'services@formations.example', to: ['hello@tavya.io'], subject: 'Order Fulfilment', text: 'done' },
+    ], calls);
+    const puller = new AgentMailPuller(config, { store: s, organizationId: 'org_a', resolveSecret: () => 'am-key', ingest: (m) => mail.ingest(m, 'org_a'), fetchFn });
+    expect(await puller.poll()).toBe(1);
+    expect(calls[0]).toContain(`after=${encodeURIComponent(new Date(Date.parse(cursor) - 30 * day).toISOString())}`);
+    // Filed in its place by arrival time, not as the newest message.
+    expect((await mail.recent('org_a')).map((m) => m.subject)).toEqual(['Order Fulfilment', 'kept']);
+    calls.length = 0;
+    await puller.poll();
+    expect(calls[0]).toContain(`after=${encodeURIComponent(new Date(Date.parse(cursor) - day).toISOString())}`);
+    // A fresh connection has nothing to replay.
+    const fresh = store();
+    const freshMail = new AgentMail(fresh as any, 'agentmail.to', undefined, config.agentmailAddress);
+    await freshMail.address('org_a');
+    const freshCalls: string[] = [];
+    await new AgentMailPuller(config, { store: fresh, organizationId: 'org_a', resolveSecret: () => 'am-key', ingest: (m) => freshMail.ingest(m, 'org_a'), fetchFn: inbox([], freshCalls) }).poll();
+    expect(freshCalls[0]).not.toContain('after=');
+  });
 });
 
 describe('MailPoller loop', () => {

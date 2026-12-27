@@ -12,7 +12,7 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { MANAGED_COMPUTE, WorldProviderConnectionService } from '../src/world/connections.js';
 import { waiters } from '../src/world/compute-queue.js';
-import { ComputeRouter, FULL_MEMORY_MS, computeNeeds, rankComputeOptions, type ComputeOption } from '../src/world/compute-router.js';
+import { ALWAYS_FIRST_REASON, ComputeRouter, FULL_MEMORY_MS, computeNeeds, customerCost, rankComputeOptions, routeReason, type ComputeOption } from '../src/world/compute-router.js';
 import { ComputeCreditExhausted, ManagedComputeBusy } from '../src/world/managed-compute.js';
 import { ProviderCapacityFull, ProviderOutage } from '../src/agent/limits.js';
 import { ANY_PROVIDER, assertInFlightComputerEdit, normalizeComputer } from '../src/domain/computer.js';
@@ -120,13 +120,14 @@ describe('the rule', () => {
       .map((candidate) => candidate.provider)).toEqual(['daytona']);
   });
 
-  it('tries the organization\'s own accounts first, then managed compute by price for the size', () => {
+  it('tries an own account set to "Always use first" first, then managed compute by price for the size', () => {
     expect(listPriceMicrosPerHour('hetzner', {})).toBeLessThan(listPriceMicrosPerHour('gcp', {})!);
     expect(listPriceMicrosPerHour('gcp', {})).toBeLessThan(listPriceMicrosPerHour('aws', {})!);
     const route = rankComputeOptions({ cpu: 2, memoryMb: 4096 },
-      [option('aws', 'managed'), option('gcp', 'managed'), option('e2b', 'own'), option('hetzner', 'managed')]);
+      [option('aws', 'managed'), option('gcp', 'managed'), option('e2b', 'own', { first: true }), option('hetzner', 'managed')]);
     expect(route.candidates.map((candidate) => `${candidate.provider}:${candidate.funding}`))
       .toEqual(['e2b:own', 'hetzner:managed', 'gcp:managed', 'aws:managed']);
+    expect(route.candidates[0]!.first).toBe(true);
     expect(route.candidates[1]!.priceMicrosPerHour).toBe(listPriceMicrosPerHour('hetzner', { cpu: 2, memoryMb: 4096 }));
     // Agent37 is the cheapest managed machine up to 4 CPU / 32 GB (prices 2026-11-18,
     // Hetzner at the CPX types fsn1 actually sells); at 8 CPU it sells only 8/64,
@@ -140,6 +141,79 @@ describe('the rule', () => {
     // Two of the organization's own: the cheaper first.
     expect(rankComputeOptions({}, [option('e2b', 'own'), option('hetzner', 'own')]).candidates.map((candidate) => candidate.provider))
       .toEqual(['hetzner', 'e2b']);
+  });
+
+  // #1778 (owner, 2026-12-27): "make the compute router try the cheapest
+  // computer first, counting an organization's own provider accounts at what
+  // their provider really charges". 2 CPU / 4 GB: an own E2B bills ~$0.166/h,
+  // tavya's Agent37 takes ~$0.036/h of credit; the old rule chose the E2B.
+  describe('the cheapest for the organization', () => {
+    const pricing = { multiplier: 2, metered: true };
+    const order = (route: ReturnType<typeof rankComputeOptions>) => route.candidates.map((candidate) => `${candidate.provider}:${candidate.funding}`);
+
+    it('prefers tavya\'s computer when its price is below what the organization\'s own account bills', () => {
+      for (const size of [{ cpu: 2, memoryMb: 4096 }, { cpu: 4, memoryMb: 8192 }]) {
+        const route = rankComputeOptions(size, [option('e2b', 'own'), option('agent37', 'managed'), option('aws', 'managed')], undefined, pricing);
+        expect(order(route)).toEqual(['agent37:managed', 'e2b:own', 'aws:managed']);
+        const [agent37, e2b] = route.candidates;
+        // What each costs the organization: its own E2B's bill (nothing from credit) vs tavya's price from credit.
+        expect(e2b!.chargeMicrosPerHour).toBe(0);
+        expect(customerCost(agent37!, pricing)).toBe(2 * agent37!.priceMicrosPerHour!);
+        expect(customerCost(e2b!, pricing)).toBe(e2b!.priceMicrosPerHour);
+        expect(customerCost(agent37!, pricing)! * 4).toBeLessThan(customerCost(e2b!, pricing)!);
+        expect(routeReason(route, agent37!, [])).toBe('cheapest that fits');
+      }
+      // Without pricing (no organization to ask), tavya's at its default multiplier: the same order.
+      expect(order(rankComputeOptions({ cpu: 2, memoryMb: 4096 }, [option('e2b', 'own'), option('agent37', 'managed')])))
+        .toEqual(['agent37:managed', 'e2b:own']);
+    });
+
+    it('prefers the organization\'s own account when it bills less than tavya\'s price', () => {
+      // 8 CPU / 16 GB: its own Hetzner (~$0.16/h) under tavya's Google Cloud at 2× (~$0.58/h).
+      const route = rankComputeOptions({ cpu: 8, memoryMb: 16_384 }, [option('gcp', 'managed'), option('hetzner', 'own')], undefined, pricing);
+      expect(order(route)).toEqual(['hetzner:own', 'gcp:managed']);
+      expect(routeReason(route, route.candidates[0]!, [])).toBe('cheapest that fits');
+      // Where the credit is unmetered the installation pays the provider: tavya's at its list price.
+      expect(customerCost({ funding: 'managed', priceMicrosPerHour: 290_000 }, { multiplier: 2, metered: false })).toBe(290_000);
+      expect(customerCost({ funding: 'managed', priceMicrosPerHour: 290_000 }, { multiplier: 1.5, metered: true })).toBe(435_000);
+      expect(customerCost({ funding: 'own', priceMicrosPerHour: 290_000 }, pricing)).toBe(290_000);
+    });
+
+    it('tries an own account set to "Always use first" before cheaper ones, and says so', () => {
+      const route = rankComputeOptions({ cpu: 2, memoryMb: 4096 },
+        [option('agent37', 'managed'), option('e2b', 'own', { first: true }), option('hetzner', 'own')], undefined, pricing);
+      expect(order(route)).toEqual(['e2b:own', 'agent37:managed', 'hetzner:own']);
+      expect(routeReason(route, route.candidates[0]!, [])).toBe(ALWAYS_FIRST_REASON);
+      // Full, it gives way to the cheapest of the rest, which says so.
+      expect(routeReason(route, route.candidates[1]!, [{ candidate: route.candidates[0]! }])).toBe('cheapest that fits; E2B was full');
+      // Only an organization's own account can be: tavya's never is.
+      expect(rankComputeOptions({}, [option('agent37', 'managed', { first: true })]).candidates[0]!.first).toBeUndefined();
+      // Every other rule still holds over it: refused for room a few minutes ago, it goes last;
+      // a world's own provider in a quote goes first; one that cannot take the task is rejected.
+      const doubted = rankComputeOptions({ cpu: 2, memoryMb: 4096 },
+        [option('agent37', 'managed'), option('e2b', 'own', { first: true, doubt: 'full a few minutes ago' })], undefined, pricing);
+      expect(order(doubted)).toEqual(['agent37:managed', 'e2b:own']);
+      const quoted = rankComputeOptions({ cpu: 2, memoryMb: 4096 }, [option('agent37', 'managed'), option('e2b', 'own', { first: true })], 'agent37', pricing);
+      expect(order(quoted)).toEqual(['agent37:managed', 'e2b:own']);
+      expect(routeReason(quoted, quoted.candidates[0]!, [])).toBe('where it ran before');
+      const desktop = rankComputeOptions({ desktop: true }, [option('e2b', 'managed'), option('fly', 'own', { first: true, region: 'eu' })], undefined, pricing);
+      expect(order(desktop)).toEqual(['e2b:managed']);
+      expect(desktop.rejected).toEqual([expect.objectContaining({ provider: 'fly', reason: 'no desktop' })]);
+    });
+
+    it('keeps a provider the task\'s Computer names, whatever is cheaper', async () => {
+      const store = await Store.create(':memory:', { hosted: true });
+      cleanups.push(() => store.close());
+      const organization = await store.createOrganization({ name: 'Pinned', ownerUserId: 'owner' });
+      await store.setOrganizationPlan(organization.id, 'team');
+      const view = (provider: string, managed: boolean) => ({ provider, enabled: true, credentialConfigured: true, status: 'ready',
+        ...(managed ? { managed: true } : { alwaysFirst: false }), limits: { cpu: 16, memoryMb: 65_536, diskGb: 200 }, features: providerFeatures(provider), config: {} });
+      const router = new ComputeRouter(store, { list: async () => [view('e2b', false), view('agent37', true)], managedConnections: async () => [] });
+      expect(await router.preview(organization.id, { worldProvider: 'any', resources: { cpu: 2, memoryMb: 4096 } }))
+        .toMatchObject({ provider: 'agent37', funding: 'managed', reason: 'cheapest that fits', next: [expect.objectContaining({ provider: 'e2b', funding: 'own' })] });
+      expect(await router.preview(organization.id, { worldProvider: 'e2b', resources: { cpu: 2, memoryMb: 4096 } }))
+        .toMatchObject({ provider: 'e2b', funding: 'own', reason: 'the provider its Computer names', next: [] });
+    });
   });
 
   it('ranks Fly.io at the performance machine it really runs, not at shared CPUs', () => {
@@ -269,8 +343,8 @@ describe('the accounts Any can reach', () => {
     await f.store.setWorldProviderConnectionStatus(f.organization.id, 'e2b', 'error', 'bad key');
     let options = await f.router.options(f.organization.id);
     expect(options.find((value) => value.provider === 'gcp')).toMatchObject({ busy: 'out of credits this month',
-      outOfCredit: expect.stringMatching(/^Out of credits: tavya's computers come with a paid plan/) });
-    expect(options.find((value) => value.provider === 'e2b')).toMatchObject({ doubt: 'its last connection test failed' });
+      outOfCredit: expect.stringMatching(/^Out of credits: tavya's computers come with a paid plan or a \$10 pack\. Choose one/) });
+    expect(options.find((value) => value.provider === 'e2b')).toMatchObject({ doubt: 'its key failed when last checked' });
 
     await f.store.setOrganizationPlan(f.organization.id, 'team');
     await f.router.noteFull(f.organization.id, { provider: 'gcp', funding: 'managed' }, 'quota');
@@ -279,6 +353,70 @@ describe('the accounts Any can reach', () => {
     expect(options.find((value) => value.provider === 'gcp')?.busy).toBeUndefined();
     f.advance(FULL_MEMORY_MS + 1);
     expect((await f.router.options(f.organization.id)).find((value) => value.provider === 'gcp')?.doubt).toBeUndefined();
+  });
+
+  // tavya.io, 2026-12-15 11:49: Agent37's workspace refused an 8 CPU / 64 GB
+  // machine for its memory, and for 10 minutes every task, 2 CPU / 4 GB ones
+  // too, was sent past it — to Hetzner, Google Cloud or E2B at 2–8× its price,
+  // although 48 GB were free. A refusal says only that a machine that big did
+  // not fit: a smaller one is still tried at its price.
+  it('remembers a refusal for the machine refused, not for every machine of that provider', async () => {
+    const f = await fixture({ plan: 'team' });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'agent37', apiKey: 'managed', config: { region: 'eu' } });
+    const doubt = async (needs: Parameters<ComputeRouter['options']>[1]) =>
+      (await f.router.options(f.organization.id, needs)).find((value) => value.provider === 'agent37')?.doubt;
+    const big = { cpu: 8, memoryMb: 65_536, auto: ['cpu', 'memoryMb', 'diskGb'] as const } as const;
+    const routed = rankComputeOptions({ cpu: 32, memoryMb: 32_768, auto: ['cpu', 'memoryMb', 'diskGb'] },
+      await f.router.options(f.organization.id, { cpu: 32, memoryMb: 32_768, auto: ['cpu', 'memoryMb', 'diskGb'] }));
+    await f.router.run(f.organization.id, routed, async (candidate) => {
+      if (candidate.provider === 'agent37') throw new ProviderCapacityFull('Your workspace can run 200 GB of memory at once and has 152 GB running');
+      return 'never';
+    }, async () => {}).catch(() => undefined);
+    // Auto's 32 / 32 is Agent37's 8 / 64: that size, or a larger disk of it, waits behind others for 10 minutes…
+    expect(await doubt({ ...big, auto: [...big.auto] })).toBe('full a few minutes ago');
+    expect(await doubt({ cpu: 8, memoryMb: 65_536, diskGb: 80 })).toBe('full a few minutes ago');
+    // …but a 2 CPU / 4 GB or a 4 CPU / 16 GB machine is still tried first, at its price.
+    expect(await doubt({ cpu: 2, memoryMb: 4096 })).toBeUndefined();
+    expect(await doubt({ cpu: 4, memoryMb: 16_384 })).toBeUndefined();
+    const small = rankComputeOptions({ cpu: 2, memoryMb: 4096 }, await f.router.options(f.organization.id, { cpu: 2, memoryMb: 4096 }));
+    expect(small.candidates[0]!.provider).toBe('agent37');
+
+    // A smaller machine refused too: from then on that size and larger wait.
+    await f.router.noteFull(f.organization.id, { provider: 'agent37', funding: 'managed' }, 'full', { cpu: 4, memoryMb: 16_384, diskGb: 20 });
+    expect(await doubt({ cpu: 4, memoryMb: 16_384 })).toBe('full a few minutes ago');
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBe('full a few minutes ago');
+    expect(await doubt({ cpu: 2, memoryMb: 4096 })).toBeUndefined();
+    // A machine made there shows every refusal of its size or smaller is over; a larger one's stands.
+    await f.router.noteRoom(f.organization.id, { provider: 'agent37', funding: 'managed' }, { cpu: 4, memoryMb: 16_384, diskGb: 20 });
+    expect(await doubt({ cpu: 4, memoryMb: 16_384 })).toBeUndefined();
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBe('full a few minutes ago');
+    await f.router.noteRoom(f.organization.id, { provider: 'agent37', funding: 'managed' }, { cpu: 8, memoryMb: 65_536, diskGb: 20 });
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBeUndefined();
+    expect(await f.store.kvGet(`compute-full:${MANAGED_COMPUTE}:agent37`)).toBeUndefined();
+
+    // A refusal for the number of machines (or one that names no size) holds for every size, as before.
+    await f.router.noteFull(f.organization.id, { provider: 'agent37', funding: 'managed' }, 'all instances in use');
+    expect(await doubt({ cpu: 2, memoryMb: 4096 })).toBe('full a few minutes ago');
+    await f.router.noteRoom(f.organization.id, { provider: 'agent37', funding: 'managed' }, { cpu: 2, memoryMb: 4096, diskGb: 20 });
+    await f.router.run(f.organization.id, small, async (candidate) => {
+      if (candidate.provider === 'agent37') throw new ProviderCapacityFull('instance limit', { limit: 'machines' });
+      return 'made';
+    }, async () => {}).catch(() => undefined);
+    const refused = JSON.parse((await f.store.kvGet(`compute-full:${MANAGED_COMPUTE}:agent37`))!);
+    expect(refused.refused).toEqual([{ at: expect.any(Number) }]);
+    // (The learned machine ceiling also holds it back: account-room.ts noteCeiling.)
+    expect((await f.router.options(f.organization.id, { cpu: 2, memoryMb: 4096 })).find((value) => value.provider === 'agent37'))
+      .toMatchObject({ busy: expect.stringMatching(/in use/) });
+    f.advance(FULL_MEMORY_MS + 1);
+    expect(await doubt({ cpu: 8, memoryMb: 65_536 })).toBeUndefined();
+  });
+
+  it('reads a refusal remembered before sizes were (no machine) as one for every size', async () => {
+    const f = await fixture({ plan: 'team' });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'agent37', apiKey: 'managed', config: { region: 'eu' } });
+    await f.store.kvSet(`compute-full:${MANAGED_COMPUTE}:agent37`, JSON.stringify({ at: Date.now(), reason: 'old' }));
+    expect((await f.router.options(f.organization.id, { cpu: 2, memoryMb: 4096 })).find((value) => value.provider === 'agent37')?.doubt)
+      .toBe('full a few minutes ago');
   });
 });
 
@@ -726,8 +864,9 @@ describe.each(storeBackends)('Auto sizes within the account a task runs on ($nam
     const connections = new WorldProviderConnectionService(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), probes);
     const organization = await store.createOrganization({ name: 'Rehearsal', ownerUserId: 'owner' });
     await store.setOrganizationPlan(organization.id, 'team');
-    // Its own E2B account, as PUT /api/organizations/:id/world-providers/e2b makes it.
-    await connections.save({ organizationId: organization.id, provider: 'e2b', apiKey: 'e2b_own' });
+    // Its own E2B account, as PUT /api/organizations/:id/world-providers/e2b makes it,
+    // set to "Always use first" (as every connection made before 2026-12-27 is).
+    await connections.save({ organizationId: organization.id, provider: 'e2b', apiKey: 'e2b_own', alwaysFirst: true });
     if (options.hetzner)
       await connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: { limits: { cpu: 4, memoryMb: 8192, diskGb: 200 } } });
     const project = await store.createProject('Seed', { worldProvider: 'any' }, organization.id);

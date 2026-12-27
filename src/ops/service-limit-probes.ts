@@ -6,6 +6,7 @@
 import type { GitConnection } from '../domain/types.js';
 import type { WorkerHeap } from '../temporal/worker-process.js';
 import { formatBytes, type StorageReconciliation } from '../store/object-reconciliation.js';
+import { balanceExhausted } from '../agent/generation-providers.js';
 
 export interface ProbeReading {
   used: number;
@@ -32,8 +33,11 @@ export class NotNeeded extends Error {
 /** The provider was slow, down or unreachable, even when asked again:
  * usually passes by itself. */
 export class ProbeUnavailable extends Error {}
-/** The provider refused the credential: someone has to replace it. */
-export class ProbeRefused extends Error {}
+/** The provider refused the credential: someone has to replace it. `fix`,
+ * when the probe knows better than "replace it", says what to save instead. */
+export class ProbeRefused extends Error {
+  constructor(message: string, readonly fix?: string) { super(message); }
+}
 
 const GIB = 1024 ** 3;
 
@@ -192,6 +196,78 @@ export async function openRouterUsage(input: { fetch: typeof fetch; apiKey: stri
   return { readings: { 'openrouter.credits': { used: spent, limit: bought, detail: `$${Math.max(0, bought - spent).toFixed(2)} left` } } };
 }
 
+// ─── Prepaid generation providers: the balance left against recent spend ──────
+
+/**
+ * A prepaid account that reports only what is left (fal.ai, Unifically) is
+ * read as what tavya spent there in the last 30 days against that plus the
+ * balance: the alerts at 80% and 95% then fire when the balance lasts about a
+ * week, and about a day and a half, at that rate. An empty balance is always
+ * full, even when tavya spent nothing there (an account never funded).
+ */
+export function prepaidBalanceReading(balance: number, spent: number): ProbeReading {
+  const left = Math.max(0, balance);
+  const used = left > 0 ? spent : Math.max(spent, 0.01);
+  return { used, limit: used + left, detail: left > 0 ? `$${left.toFixed(2)} left` : 'balance empty' };
+}
+
+/** What a provider's refusal says: fal's Platform APIs answer
+ * `{error: {type, message}}`, its model APIs `{detail}`. */
+function refusalMessage(text: string): string {
+  try {
+    const body = JSON.parse(text) as { error?: { message?: unknown } | string; detail?: unknown; message?: unknown };
+    const said = typeof body.error === 'object' ? body.error?.message : body.error ?? body.detail ?? body.message;
+    if (typeof said === 'string' && said.trim()) return said.trim();
+  } catch { /* plain text */ }
+  return text.trim();
+}
+
+/** The answer's body, or `empty` when the provider refused because the
+ * account has no money left (fal.ai locks the key with a 403). `scope`, when
+ * given, is what a 403 that is not about money means: the key works, but may
+ * not read this (fal: a key made for generation, without billing access). */
+async function balanceAnswer(response: Response, provider: string, scope?: { message: string; fix: string }): Promise<any> {
+  if (!response.ok && response.status < 500 && response.status !== 429) {
+    const text = await response.clone().text().catch(() => '');
+    if (balanceExhausted(response.status, text)) return { empty: true };
+    if (response.status === 403 && scope) {
+      const said = refusalMessage(text).slice(0, 120);
+      throw new ProbeRefused(`${scope.message} (403${said ? ` ${said}` : ''})`, scope.fix);
+    }
+  }
+  return json(response, provider);
+}
+
+/** fal.ai's balance (GET /v1/account/billing?expand=credits) needs a key with
+ * the permission `billing:usage:read` (presets BILLING, READONLY, FULL); the
+ * key tavya generates with usually has the API preset, which lacks it, and
+ * fal answers 403 `{"error":{"type":"authorization_error","message":"Access
+ * denied"}}`. A wrong or revoked key is a 401. An empty balance locks the key:
+ * 403 "User is locked. Reason: Exhausted balance". */
+export const FAL_BILLING_SCOPE = {
+  message: 'fal.ai’s key can generate but may not read the balance',
+  fix: 'Save a fal.ai key that may also read billing (fal’s FULL preset, or a custom key that adds billing:usage:read) '
+    + 'under Installation → Managed compute → Generation.',
+};
+
+export async function falUsage(input: { fetch: typeof fetch; apiKey: string; spent: number; base?: string }): Promise<ProbeResult> {
+  const base = (input.base ?? 'https://api.fal.ai/v1').replace(/\/$/, '');
+  const body = await balanceAnswer(await input.fetch(`${base}/account/billing?expand=credits`,
+    { headers: { authorization: `Key ${input.apiKey}` } }), 'fal.ai', FAL_BILLING_SCOPE);
+  const balance = body?.empty ? 0 : Number(body?.credits?.current_balance);
+  if (!Number.isFinite(balance)) throw new Error('fal.ai sent no balance');
+  return { readings: { 'fal.balance': prepaidBalanceReading(balance, input.spent) } };
+}
+
+export async function unificallyUsage(input: { fetch: typeof fetch; apiKey: string; spent: number; base?: string }): Promise<ProbeResult> {
+  const base = (input.base ?? 'https://api.unifically.com').replace(/\/$/, '');
+  const body = await balanceAnswer(await input.fetch(`${base}/v1/account`,
+    { headers: { authorization: `Bearer ${input.apiKey}` } }), 'Unifically');
+  const balance = body?.empty ? 0 : Number(body?.data?.balance_usd);
+  if (!Number.isFinite(balance)) throw new Error('Unifically sent no balance');
+  return { readings: { 'unifically.balance': prepaidBalanceReading(balance, input.spent) } };
+}
+
 // ─── E2B: running sandboxes on the account; hours are metered by tavya ────────
 
 export async function e2bUsage(input: { fetch: typeof fetch; apiKey: string; hours: number; base?: string }): Promise<ProbeResult> {
@@ -347,4 +423,111 @@ export function hostUsage(input: {
   if (input.heap?.workflows) readings['host.workflow-heap'] = { used: input.heap.workflows.usedBytes, limit: input.heap.workflows.limitBytes };
   if (input.database) readings['host.database'] = { used: input.database.used, limit: input.database.max };
   return { readings };
+}
+
+// ─── Sign-in apps: does the provider still accept tavya's OAuth client? ──────
+//
+// A sign-in app has no usage to read; what can go wrong is that the provider
+// stops accepting it: its project was shut down (Google's `deleted_client`,
+// tavya.io 2026-12, #1752), the client was disabled, the secret rotated, or the
+// redirect address dropped. Each check asks the provider the two questions a
+// real sign-in asks, without anyone signing in and without starting a sign-in
+// here (so it leaves no pending sign-in behind):
+//   1. the authorization request a browser would be sent to, answered by
+//      where the provider redirects it (Google names its error there);
+//   2. the code exchange with a code that is not one: a client and secret it
+//      accepts are told the code is bad (`invalid_grant`,
+//      `bad_verification_code`); a client or secret it refuses is told so.
+
+/** A sign-in app's OAuth client, as this installation uses it. */
+export interface SignInClient { clientId: string; clientSecret?: string; redirectUri?: string }
+
+/** The code sent where a real sign-in sends the provider's code: never valid. */
+const PROBE_CODE = 'tavya-sign-in-check';
+const GOOGLE_AUTHORIZE = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
+const GITHUB_TOKEN = 'https://github.com/login/oauth/access_token';
+
+/**
+ * Google's sign-in error page carries the error in `authError`: a base64url
+ * protocol buffer whose field 1 is the code (`deleted_client`), field 2 the
+ * message and field 4 the HTTP status the page shows ("Error 401").
+ */
+export function googleAuthError(location: string): { code: string; message?: string; status?: number } | undefined {
+  let url: URL;
+  try { url = new URL(location, GOOGLE_AUTHORIZE); } catch { return undefined; }
+  const encoded = url.searchParams.get('authError');
+  if (!url.pathname.includes('/error') && !encoded) return undefined;
+  if (!encoded) return { code: 'error' };
+  const bytes = Buffer.from(encoded, 'base64url');
+  const fields: Record<number, string | number> = {};
+  for (let at = 0; at < bytes.length;) {
+    let key = 0, shift = 0, byte: number;
+    do { byte = bytes[at++] ?? 0; key |= (byte & 0x7f) << shift; shift += 7; } while (byte & 0x80 && at < bytes.length);
+    const field = key >>> 3, type = key & 7;
+    if (type === 0) {
+      let value = 0; shift = 0;
+      do { byte = bytes[at++] ?? 0; value += (byte & 0x7f) * 2 ** shift; shift += 7; } while (byte & 0x80 && at < bytes.length);
+      fields[field] ??= value;
+    } else if (type === 2) {
+      let length = 0; shift = 0;
+      do { byte = bytes[at++] ?? 0; length |= (byte & 0x7f) << shift; shift += 7; } while (byte & 0x80 && at < bytes.length);
+      fields[field] ??= bytes.subarray(at, at + length).toString('utf8');
+      at += length;
+    } else break; // a wire type the page has never used: keep what was read
+  }
+  const code = typeof fields[1] === 'string' && /^[a-z_]{1,64}$/.test(fields[1]) ? fields[1] : 'error';
+  const message = typeof fields[2] === 'string' ? fields[2].split('\n')[0]!.trim().slice(0, 160) : undefined;
+  return { code, ...(message ? { message } : {}), ...(typeof fields[4] === 'number' ? { status: fields[4] } : {}) };
+}
+
+/** A token endpoint's JSON error, or what it answered instead. */
+async function tokenError(response: Response, provider: string): Promise<{ error?: string; description?: string }> {
+  if (response.status === 429 || response.status >= 500) throw new ProbeUnavailable(`${provider} answered ${response.status}`);
+  const text = await response.text();
+  if (response.status === 404) return { error: 'not_found' };
+  try {
+    const body = JSON.parse(text);
+    return { error: typeof body?.error === 'string' ? body.error : undefined,
+      description: typeof body?.error_description === 'string' ? body.error_description.slice(0, 160) : undefined };
+  } catch { return { error: `HTTP ${response.status}` }; }
+}
+
+/** Sign in with Google, or a Google app agents sign in through: is the client
+ *  alive, is the redirect address registered, and is the secret right? */
+export async function googleSignInCheck(input: { fetch: typeof fetch; client: SignInClient; fix: string }): Promise<ProbeResult> {
+  const { client } = input;
+  if (client.redirectUri) {
+    const url = new URL(GOOGLE_AUTHORIZE);
+    url.search = new URLSearchParams({ client_id: client.clientId, redirect_uri: client.redirectUri, response_type: 'code',
+      scope: 'openid', state: PROBE_CODE }).toString();
+    const response = await input.fetch(url, { redirect: 'manual' });
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 429 || response.status >= 500) throw new ProbeUnavailable(`Google answered ${response.status}`);
+    const location = response.headers.get('location');
+    if (!location) throw new Error(`Google answered ${response.status} without sending the browser on`);
+    const refused = googleAuthError(location);
+    if (refused) throw new ProbeRefused(`Google refuses it: Error${refused.status ? ` ${refused.status}` : ''}: ${refused.code}${refused.message ? ` (${refused.message})` : ''}`, input.fix);
+  }
+  if (client.clientSecret) {
+    const answer = await tokenError(await input.fetch(GOOGLE_TOKEN, { method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: PROBE_CODE, client_id: client.clientId,
+        client_secret: client.clientSecret, ...(client.redirectUri ? { redirect_uri: client.redirectUri } : {}) }) }), 'Google');
+    // Accepted client and secret; only the code is wrong, as it should be.
+    if (answer.error !== 'invalid_grant')
+      throw new ProbeRefused(`Google refuses its client ID or secret: ${answer.error ?? 'no error named'}${answer.description ? ` (${answer.description})` : ''}`, input.fix);
+  }
+  return { readings: {} };
+}
+
+/** Sign in with GitHub: does GitHub still accept the app's client ID and secret? */
+export async function githubSignInCheck(input: { fetch: typeof fetch; client: SignInClient; fix: string }): Promise<ProbeResult> {
+  if (!input.client.clientSecret) throw new NotConnected();
+  const answer = await tokenError(await input.fetch(GITHUB_TOKEN, { method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body: new URLSearchParams({ client_id: input.client.clientId, client_secret: input.client.clientSecret, code: PROBE_CODE }) }), 'GitHub');
+  if (answer.error === 'bad_verification_code') return { readings: {} };
+  if (answer.error === 'not_found') throw new ProbeRefused('GitHub knows no app with its client ID', input.fix);
+  throw new ProbeRefused(`GitHub refuses it: ${answer.error ?? 'no error named'}${answer.description ? ` (${answer.description})` : ''}`, input.fix);
 }

@@ -6,7 +6,7 @@ import { Store } from '../src/store/db.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { makeCoreActivities } from '../src/activities/core.js';
-import { conversationPage, conversationPublisher, type PublishedView } from '../src/domain/view-publication.js';
+import { applyConversationPatch, conversationPage, conversationPublisher, type PublishedView, type ViewConversation } from '../src/domain/view-publication.js';
 import type { Message, TaskView } from '../src/domain/types.js';
 import { reconcilePullRequestView } from '../src/integrations/github-pr.js';
 
@@ -664,6 +664,52 @@ describe('durable conversation publication', () => {
     fail = false;
     await publish(view);
     expect(publications.every((v) => v.messages !== undefined)).toBe(true);
+  });
+
+  // tavya-error afc5c00300b75c52: a follow-up that reaches a run mid-turn is
+  // in its conversation, and nothing publishes until the turn ends. A live
+  // read then got no reference at all, and every lifecycle move of the task
+  // (escalate, a stage move, request_permission) failed until the turn ended.
+  it('tells a live read how to rebuild a conversation it has not published yet', async () => {
+    const stored = new Map<string, ViewConversation>();
+    let hold: Promise<void> | undefined;
+    const publish = conversationPublisher('run', async (view, reference) => {
+      await hold;
+      stored.set(reference, view.conversationPatch
+        ? applyConversationPatch(stored.get(view.conversationPatch.base)!, view.conversationPatch)
+        : { messages: view.messages!, transcripts: view.transcripts });
+    }, { patches: () => true });
+    const messages: Message[] = [{ id: 'm0', role: 'user', text: 'Start', ts: 0 }, { id: 'a1', role: 'agent', text: 'On it.', ts: 1 }];
+    const confirm: Message[] = [{ id: 'c0', role: 'user', text: 'Review', ts: 0 }];
+    const conversation = () => ({ messages, transcripts: [{ role: 'do', label: 'Do', messages },
+      { role: 'confirm', label: 'Confirm', messages: confirm }] });
+    const view = () => ({ taskId: 't', title: 'T', workflow: 'software-dev', stage: 'do', status: 'active',
+      ...conversation(), actions: [], state: {}, updatedAt: 1 }) as unknown as TaskView;
+    const rebuilt = (reading: ReturnType<typeof publish.reading>) => {
+      const base = stored.get(reading!.conversationRef ?? reading!.conversationPatch!.base)!;
+      return reading!.conversationPatch ? applyConversationPatch(base, reading!.conversationPatch) : base;
+    };
+    // Nothing published yet: nothing to rebuild it from.
+    expect(publish.reading(conversation())).toBeUndefined();
+    await publish(view());
+    expect(publish.reading(conversation())).toEqual({ conversationRef: 'run:0' });
+    // A follow-up mid-turn: in the conversation, published by no one.
+    messages.push({ id: 'f1', role: 'user', text: 'Please also check the key.', ts: 2 });
+    const reading = publish.reading(conversation());
+    expect(reading?.conversationRef).toBeUndefined();
+    expect(reading?.conversationPatch).toMatchObject({ base: 'run:0', messages: { keep: 2, append: [messages[2]] } });
+    expect(rebuilt(reading)).toEqual(conversation());
+    // A publication in flight is not acknowledged yet: reads build on the last one that is.
+    let release!: () => void;
+    hold = new Promise<void>((resolve) => { release = resolve; });
+    const inFlight = publish(view());
+    messages.push({ id: 'f2', role: 'user', text: 'And the bucket.', ts: 3 });
+    expect(publish.reading(conversation())?.conversationPatch).toMatchObject({ base: 'run:0', messages: { keep: 2 } });
+    expect(rebuilt(publish.reading(conversation()))).toEqual(conversation());
+    release();
+    await inFlight;
+    expect(publish.reading(conversation())?.conversationPatch).toMatchObject({ base: 'run:1', messages: { keep: 3 } });
+    expect(rebuilt(publish.reading(conversation()))).toEqual(conversation());
   });
 
   it.each(['project', 'organization'])('removes conversation snapshots on %s deletion', async (scope) => {

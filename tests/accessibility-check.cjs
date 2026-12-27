@@ -49,6 +49,12 @@ const LOOKS = [
         await page.locator('#main').waitFor();
         await page.waitForTimeout(1200);
         await check(page, look, name);
+        // The account page's other panes, already painted: one click each.
+        if (name === 'profile') for (const pane of await page.locator('.settings-nav > a').evaluateAll((links) => links.slice(1).map((link) => link.getAttribute('href')))) {
+          await page.locator(`.settings-nav > a[href="${pane}"]`).click();
+          await page.locator('.settings-pane.active').evaluate((shown) => Promise.all(shown.getAnimations().map((fade) => fade.finished)));
+          await check(page, look, `${name}${pane}`);
+        }
       }
       await context.close();
       if (look.lists) continue;

@@ -13,12 +13,19 @@
  */
 import { openRouterApiBase } from './included-model.js';
 
-export type QuoteKind = 'text' | 'image' | 'video' | 'speech';
+export type QuoteKind = 'text' | 'image' | 'video' | 'speech' | 'music';
 
 export interface Quote {
+  /** The most it may cost: what is held on the credit and checked against maxCostUsd. Never booked as such. */
   usd: number;
   /** price-list: from the model's published prices; ceiling: none could be read. */
   basis: 'price-list' | 'ceiling';
+  /** What the provider itself says this very request will be billed (fal's
+   * estimate from the input, a unit price × a quantity the input states,
+   * Unifically's dry run), where it says. A job whose provider reports no
+   * cost afterwards is booked at this; without it nothing is booked on a
+   * guess (wiki features/generate § Settle). */
+  expectedUsd?: number;
 }
 
 export interface QuoteRequest {
@@ -35,7 +42,7 @@ export interface QuoteRequest {
 }
 
 /** When a model's price list cannot be read: the most one generation may hold. */
-export const QUOTE_CEILING_USD: Readonly<Record<QuoteKind, number>> = { text: 1, image: 1, speech: 1, video: 10 };
+export const QUOTE_CEILING_USD: Readonly<Record<QuoteKind, number>> = { text: 1, image: 1, speech: 1, music: 1, video: 10 };
 /** Text: the reply is bounded by this many tokens unless the request says otherwise. */
 export const TEXT_MAX_TOKENS_DEFAULT = 8192;
 /** About how many tokens a character of prompt is, at most (most tokenizers: ~4 characters a token). */
@@ -82,7 +89,7 @@ export function quoteText(model: { pricing?: Record<string, unknown>; top_provid
   if (!pricing) return { usd: QUOTE_CEILING_USD.text, basis: 'ceiling' };
   const priced = [pricing, ...(Array.isArray(pricing.overrides) ? pricing.overrides as Record<string, unknown>[] : [])];
   const highest = (field: string) => Math.max(0, ...priced.map((entry) => num(entry[field]) ?? 0));
-  const prompt = highest('prompt'), completion = Math.max(highest('completion'), highest('internal_reasoning'));
+  const prompt = highest('prompt'), completion = Math.max(highest('completion'), highest('internal_reasoning'), highest('audio_output'));
   if (num(pricing.prompt) === undefined || num(pricing.completion) === undefined) return { usd: QUOTE_CEILING_USD.text, basis: 'ceiling' };
   const promptTokens = Math.ceil((request.prompt.length + (request.system?.length ?? 0)) * TOKENS_PER_CHAR) + (request.references ?? 0) * TOKENS_PER_IMAGE;
   const cap = num(model?.top_provider?.max_completion_tokens);
@@ -194,6 +201,11 @@ export function resetQuoteCache(): void { cache.clear(); }
 export async function quote(kind: QuoteKind, model: string, request: QuoteRequest): Promise<Quote> {
   if (kind === 'text') return quoteText((await cached('/models', byId))?.get(model), request);
   if (kind === 'speech') return quoteSpeech((await cached('/models?output_modalities=speech', byId))?.get(model), request);
+  // A chat model answering in audio: priced as text is (Lyria: per request; GPT Audio: per token, audio output dearer).
+  if (kind === 'music') {
+    const priced = quoteText((await cached('/models?output_modalities=audio', byId))?.get(model), request);
+    return priced.basis === 'ceiling' ? { usd: QUOTE_CEILING_USD.music, basis: 'ceiling' } : priced;
+  }
   if (kind === 'video') return quoteVideo((await cached('/videos/models', byId))?.get(model), request);
   const endpoints = await cached(`/images/models/${model.split('/').map(encodeURIComponent).join('/')}/endpoints`,
     (body) => (body?.data?.endpoints ?? body?.endpoints ?? []) as Parameters<typeof quoteImage>[0]);

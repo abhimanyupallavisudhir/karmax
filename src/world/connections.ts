@@ -62,7 +62,16 @@ export type WorldProviderConnectionView = Omit<WorldProviderConnection, 'measure
   & { credentialConfigured: boolean; limits: EffectiveComputerLimits; features: ComputerFeatures;
     /** Managed compute: the installation's account, offered to an organization
      * without its own (never editable from the organization). */
-    managed?: boolean };
+    managed?: boolean;
+    /** An organization's own account: "Always use first" (config.alwaysFirst,
+     * absent = on). Never on managed compute. */
+    alwaysFirst?: boolean;
+    /** Its Disconnect waits for the computers still on it (config.disconnecting). */
+    disconnecting?: boolean };
+
+/** What Disconnect did: deleted the connection, or — computers still running
+ * on it — turned it off for new ones and left the rest to the lifecycle sweep. */
+export interface DisconnectResult { deleted: boolean; disconnecting?: boolean; worlds?: number }
 
 /** How a connection reaches its provider; tests replace these. */
 export interface ProviderProbes {
@@ -90,8 +99,11 @@ export class WorldProviderConnectionService {
 
   private async view(value: WorldProviderConnection): Promise<WorldProviderConnectionView> {
     const { measuredLimits, ...rest } = value;
+    const own = value.organizationId !== MANAGED_COMPUTE;
     return { ...rest, credentialConfigured: await this.broker.hasHandle(value.credentialHandle),
-      limits: computerLimits(value.provider, measuredLimits, value.config.limits), features: accountFeatures(value.provider, measuredLimits) };
+      limits: computerLimits(value.provider, measuredLimits, value.config.limits), features: accountFeatures(value.provider, measuredLimits),
+      ...(own ? { alwaysFirst: value.config.alwaysFirst !== false } : {}),
+      ...(own && value.config.disconnecting != null ? { disconnecting: true } : {}) };
   }
 
   /** Every connection, with its limits. One never asked is asked now (briefly
@@ -213,13 +225,23 @@ export class WorldProviderConnectionService {
     name?: string;
     config?: WorldProviderConnection['config'];
     enabled?: boolean;
+    /** "Always use first" (an organization's own account): a new connection
+     * stores false unless asked; left out, an existing one keeps its value. */
+    alwaysFirst?: boolean;
   }): Promise<WorldProviderConnectionView> {
     if (!(CLOUD_WORLD_PROVIDERS as readonly string[]).includes(input.provider)) throw new Error(`unsupported world provider: ${input.provider}`);
     const existing = (await this.store.getWorldProviderConnection(input.organizationId, input.provider));
     const handle = existing?.credentialHandle ?? worldProviderCredentialHandle(input.organizationId, input.provider);
+    // Only their own fields say these: a config sent back whole carries the stored ones.
+    const { alwaysFirst: _first, disconnecting: _leaving, ...sent } = input.config ?? {};
+    const own = input.organizationId !== MANAGED_COMPUTE;
+    const first = !own ? undefined : input.alwaysFirst ?? (existing ? existing.config.alwaysFirst : false);
     // Validate every non-secret field before rotating the vault handle. A bad
     // endpoint must leave the previous working credential/config untouched.
-    const config = cleanConfig({ ...(existing?.config ?? {}), ...(input.config ?? {}) }, this.store.hosted);
+    // Saving one whose Disconnect was waiting keeps it: it is wanted after all.
+    const { disconnecting: _was, ...kept } = existing?.config ?? {};
+    const config = cleanConfig({ ...kept, ...sent, ...(first !== undefined ? { alwaysFirst: first } : {}) }, this.store.hosted);
+    const enabled = input.enabled ?? (existing?.config.disconnecting != null ? true : undefined);
     const key = input.apiKey?.trim();
     // A key in the wrong form is refused here, not at the first machine.
     if (key && input.provider === 'aws') (await import('./aws.js')).awsCredentials(key);
@@ -233,7 +255,7 @@ export class WorldProviderConnectionService {
       name: input.name,
       credentialHandle: handle,
       config,
-      enabled: input.enabled,
+      enabled,
     }));
     // Another key may be another account: what was learned about the old one goes.
     if (key) {
@@ -310,6 +332,48 @@ export class WorldProviderConnectionService {
     // A working key whose limits could not be read keeps the ones known before.
     (await this.probeLimits(organizationId, provider).catch(() => undefined));
     return (await this.get(organizationId, provider))!;
+  }
+
+  /** Change an own connection's settings that need no key and no new test:
+   * "Always use first". The router reads it at the next routing. */
+  async update(organizationId: string, provider: string, input: { alwaysFirst?: boolean }): Promise<WorldProviderConnectionView> {
+    if (organizationId === MANAGED_COMPUTE) throw new Error('managed compute has no such setting');
+    const value = await this.store.updateWorldProviderConnectionSettings(organizationId, provider,
+      { config: { ...(input.alwaysFirst !== undefined ? { alwaysFirst: input.alwaysFirst === true } : {}) } });
+    if (!value) throw Object.assign(new Error(`${providerName(provider)} is not connected for this organization`), { status: 404 });
+    return this.view(value);
+  }
+
+  /**
+   * Disconnect an own account without stranding work: with no computer on it
+   * (`worlds`, Store.worldsOnOwnConnection: running or parked, not
+   * hibernated), it is deleted with its key; otherwise it takes no new
+   * computers from now on (enabled false: new ones go to the next cheapest)
+   * and keeps its key for the ones still there, which run, park and wake as
+   * before. The lifecycle sweep deletes it once the last one is gone
+   * (finishDisconnects). Until 2026-12-27 such a Disconnect was refused.
+   */
+  async disconnect(organizationId: string, provider: string, worlds: number): Promise<DisconnectResult> {
+    if (!worlds) return { deleted: Boolean(await this.delete(organizationId, provider)) };
+    const value = await this.store.getWorldProviderConnection(organizationId, provider);
+    if (!value) return { deleted: false };
+    await this.store.updateWorldProviderConnectionSettings(organizationId, provider,
+      { enabled: false, config: { disconnecting: value.config.disconnecting ?? Date.now() } });
+    return { deleted: false, disconnecting: true, worlds };
+  }
+
+  /** Delete every connection whose Disconnect waited, once no computer runs
+   * on it (`worlds`: Store.worldsOnOwnConnection's count). Returns how many. */
+  async finishDisconnects(worlds: (organizationId: string, provider: string) => Promise<number>): Promise<number> {
+    let done = 0;
+    for (const value of await this.store.disconnectingWorldProviderConnections()) {
+      if (await worlds(value.organizationId, value.provider)) continue;
+      // Saved again meanwhile (wanted after all): not ours to delete.
+      const now = await this.store.getWorldProviderConnection(value.organizationId, value.provider);
+      if (!now || now.enabled || now.config.disconnecting == null) continue;
+      if (await this.delete(value.organizationId, value.provider)) done++;
+    }
+    return done;
   }
 
   async delete(organizationId: string, provider: string): Promise<WorldProviderConnection | undefined> {
@@ -509,6 +573,8 @@ function cleanConfig(value: WorldProviderConnection['config'], hosted = false): 
     ...(slug(value.organization, 'organization') ? { organization: slug(value.organization, 'organization') } : {}),
     ...(limits ? { limits } : {}),
     ...(share(value.share) ? { share: share(value.share) } : {}),
+    ...(typeof value.alwaysFirst === 'boolean' ? { alwaysFirst: value.alwaysFirst } : {}),
+    ...(Number.isSafeInteger(value.disconnecting) ? { disconnecting: value.disconnecting } : {}),
   };
 }
 

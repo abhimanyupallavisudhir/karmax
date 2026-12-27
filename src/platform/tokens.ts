@@ -116,11 +116,49 @@ export function connectLiveAuthority(tokens: TokenAuthority, authorization: Auth
     !projectId || (await authorization.capabilities(`user:${userId}`, projectId)).length > 0);
   tokens.connectPersonCapabilities((userId, projectId, organizationId) =>
     authorization.capabilities(`user:${userId}`, projectId, organizationId));
+  connectPersonSessions(tokens, authorization);
   // What was approved for a task holds while its approver could give it again (approvals.ts).
   const store = tokens.store;
   if (store) connectApprovalBound(store, async (approval, place) =>
     (await import('./task-authority.js')).approverHoldsNow(store, authorization, approval, place));
 }
+
+/**
+ * A person's own session token — their browser session, or an app grant (CLI,
+ * MCP client, personal token) acting as them — never an agent's or a
+ * delegation's: whose user it is, else undefined.
+ */
+export function personSessionUser(record: ScopedToken): string | undefined {
+  // A session: a sign-in or an app grant. A person's token minted without one (a kept message continued as its
+  // sender, "Approve all I hold") holds only what it was minted with, wherever it acts.
+  if (!record.identitySessionId) return undefined;
+  if (record.kind !== 'human' || record.taskId !== '*' || record.delegationId || record.personBound) return undefined;
+  const userId = record.humanSubject?.presence === 'interactive' ? record.humanSubject.userId : undefined;
+  if (!userId || record.actor?.kind !== 'interactive-human' || record.actor.userId !== userId || record.principal !== `user:${userId}`) return undefined;
+  return userId;
+}
+
+/**
+ * A person's capabilities in a scope as one of their sessions may use them
+ * (`sessionCapabilities`: their grants there, limited by the app grant the
+ * session stands for). What `TokenAuthority.check` judges a person's session
+ * by in a project of its organization other than the one it was minted for.
+ */
+export function connectPersonSessions(tokens: TokenAuthority, authorization: AuthorizationService): void {
+  tokens.connectPersonSessions(async (userId, sessionId, scope) => {
+    const { AppGrants, sessionCapabilities } = await import('../auth/app-grants.js');
+    const grant = sessionId?.startsWith('grant_') && tokens.store ? await new AppGrants(tokens.store).get(sessionId) : undefined;
+    // An app grant that is gone, or someone else's, carries nothing (never "no limit").
+    if (sessionId?.startsWith('grant_') && (!grant || grant.userId !== userId)) return [];
+    return sessionCapabilities(authorization, userId, grant?.ceiling, scope);
+  });
+}
+
+/** Why a token's fence refused, for wording a refusal to its reader: the place
+ * is in another organization, elsewhere than the token reaches (another
+ * project, selected projects), being moved, or a task from before a move; or
+ * the token is no longer valid. */
+export type FenceCause = 'other-organization' | 'elsewhere' | 'moving' | 'history' | 'signed-out';
 
 export interface HumanDelegationArgs {
   taskId: string;
@@ -260,6 +298,13 @@ export class TokenAuthority {
   private personCapabilities?: (userId: string, projectId: string | undefined, organizationId: string | undefined) => Promise<Capability[]>;
   connectPersonCapabilities(read: (userId: string, projectId: string | undefined, organizationId: string | undefined) => Promise<Capability[]>): void {
     this.personCapabilities = read;
+  }
+  /** A person's session capabilities in a scope (`connectPersonSessions`). */
+  private personSessionCapabilities?: (userId: string, sessionId: string | undefined,
+    scope: { projectId: string; organizationId: string }) => Promise<Capability[]>;
+  connectPersonSessions(read: (userId: string, sessionId: string | undefined,
+    scope: { projectId: string; organizationId: string }) => Promise<Capability[]>): void {
+    this.personSessionCapabilities = read;
   }
   connectPersonAuthority(check: PersonAuthorityCheck): void {
     this.personAuthority = check;
@@ -813,14 +858,16 @@ export class TokenAuthority {
 
   /** Verify the token and check it allows the requested capability. */
   async check(token: string, capability: Capability, scope?: { projectId?: string; taskId?: string; organizationId?: string;
-    audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number }): Promise<{ ok: boolean; record?: ScopedToken; reason?: string; missing?: Capability }> {
+    audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number }): Promise<{ ok: boolean; record?: ScopedToken; reason?: string; missing?: Capability; fence?: FenceCause }> {
     const record = (await this.verify(token));
-    if (!record) return { ok: false, reason: 'invalid or expired token' };
-    if (!allows(record.caps, capability) && !(OWN_TASK_CAPABILITIES.has(capability)
-      && allows(record.caps, 'task:manage-own') && scope?.taskId && await this.ownsTask(record, scope.taskId)))
-      return { ok: false, record, missing: capability, reason: `missing capability ${capability} ${(await this.describeScope(record, scope))}` };
-    const fence = await this.fence(record, capability, scope);
-    if (fence.reason) return { ok: false, record, reason: fence.reason };
+    if (!record) return { ok: false, reason: 'invalid or expired token', fence: 'signed-out' };
+    // A person acting in another project of the organization their session was minted for is judged there.
+    const judged = (await this.personElsewhere(record, scope)) ?? record;
+    if (!allows(judged.caps, capability) && !(OWN_TASK_CAPABILITIES.has(capability)
+      && allows(judged.caps, 'task:manage-own') && scope?.taskId && await this.ownsTask(judged, scope.taskId)))
+      return { ok: false, record, missing: capability, reason: `missing capability ${capability} ${(await this.describeScope(judged, scope))}` };
+    const fence = await this.fence(judged, capability, scope);
+    if (fence.reason) return { ok: false, record, reason: fence.reason, ...(fence.cause ? { fence: fence.cause } : {}) };
     const projectId = fence.projectId;
     // A turn acting for a person holds what came from them only while they still do.
     const boundWhere = record.personBound && this.personCapabilities && !allows(record.personBound.beyond, capability)
@@ -870,28 +917,28 @@ export class TokenAuthority {
 
   /** `scopeRefusal`, with the project the scope resolved to (a task's own). */
   private async fence(record: ScopedToken, capability: Capability, scope?: { projectId?: string; taskId?: string; organizationId?: string;
-    audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number }): Promise<{ reason?: string; projectId?: string }> {
+    audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number }): Promise<{ reason?: string; projectId?: string; cause?: FenceCause }> {
     // Resolve the tenant from durable ownership, including callers that pass
     // only a project/task ID. A transfer must immediately fence old org tokens.
     // A task decides its own project: a scope that pairs it with another one
     // would otherwise be checked against the project the caller named.
     const taskProjectId = scope?.taskId ? (await this.store?.taskProjectIdAsync(scope.taskId)) : undefined;
     if (taskProjectId && scope?.projectId && taskProjectId !== scope.projectId)
-      return { reason: 'task belongs to another project' };
+      return { reason: 'task belongs to another project', cause: 'elsewhere' };
     const projectId = scope?.projectId ?? taskProjectId;
     const projectOrganization = projectId ? await this.store?.projectOrganizationAsync(projectId) : undefined;
     if (projectOrganization && record.organizationId && projectOrganization !== record.organizationId)
-      return { reason: 'project belongs to another organization' };
+      return { reason: 'project belongs to another organization', cause: 'other-organization' };
     if (projectId && !capability.endsWith(':read') && !capability.startsWith('project:transfer-')) {
       const lock = await this.store?.kvGet(`project-transfer-lock:${projectId}`);
       if (lock && JSON.parse(lock).expiresAt > Date.now()
         && !(JSON.parse(lock).kind === 'delete' && capability === 'project:delete'))
-        return { reason: 'project move in progress; retry when it finishes' };
+        return { reason: 'project move in progress; retry when it finishes', cause: 'moving' };
     }
     if (scope?.taskId && await this.store?.kvGet(`project-transfer-history:${scope.taskId}`)
       && ['task:signal', 'task:create', 'task:edit', 'task:conversation:message', 'task:review:execute', 'task:git:publish',
         'resolve-decision', 'confirm-decision', 'review:approve'].includes(capability))
-      return { reason: 'This task is history from before the project moved. Start a new task to continue work.' };
+      return { reason: 'This task is history from before the project moved. Start a new task to continue work.', cause: 'history' };
 
     // Historical records predate the audience field and are platform-only by
     // construction. Treat them as this audience during their bounded TTL.
@@ -902,12 +949,39 @@ export class TokenAuthority {
     if (scope?.worldGeneration != null && record.worldGeneration != null && scope.worldGeneration !== record.worldGeneration)
       return { reason: 'token world generation mismatch' };
     if (record.projectId && projectId && record.projectId !== projectId)
-      return { reason: `token is scoped to project ${record.projectId}` };
+      return { reason: `token is scoped to project ${record.projectId}`, cause: 'elsewhere' };
     if (record.projectIds?.length && projectId && !record.projectIds.includes(projectId))
-      return { reason: `token is scoped to selected projects ${record.projectIds.join(', ')}` };
+      return { reason: `token is scoped to selected projects ${record.projectIds.join(', ')}`, cause: 'elsewhere' };
     if (record.organizationId && scope?.organizationId && record.organizationId !== scope.organizationId)
-      return { reason: `token is scoped to organization ${record.organizationId}` };
+      return { reason: `token is scoped to organization ${record.organizationId}`, cause: 'other-organization' };
     return { projectId };
+  }
+
+  /**
+   * A person's session as if minted for the project a check names, when that
+   * is another project of the same organization (wiki
+   * features/permission-engine § A person is judged where they act). The
+   * console and app grants mint a person's token for the project the request's
+   * address names, so an action that reaches another project of the
+   * organization — a store task installed in its CEO project, a conversation
+   * forked from another project, a dependency on another project's task — was
+   * refused as "token is scoped to project …" although the person holds the
+   * right there. A person is judged by their own current grants there, limited
+   * by their app grant (`connectPersonSessions`), exactly as a request
+   * addressed to that project would be. Undefined for everything else: agents,
+   * delegations and every other bearer stay inside their token, and no
+   * session leaves its organization (whose sign-in rules admitted it).
+   */
+  private async personElsewhere(record: ScopedToken, scope?: { projectId?: string; taskId?: string; organizationId?: string }): Promise<ScopedToken | undefined> {
+    const userId = this.personSessionCapabilities && record.organizationId ? personSessionUser(record) : undefined;
+    if (!userId) return undefined;
+    const projectId = scope?.projectId ?? (scope?.taskId ? await this.store?.taskProjectIdAsync(scope.taskId) : undefined);
+    if (!projectId || projectId === record.projectId) return undefined;
+    if (scope?.organizationId && scope.organizationId !== record.organizationId) return undefined;
+    if ((await this.store?.projectOrganizationAsync(projectId)) !== record.organizationId) return undefined;
+    const caps = await this.personSessionCapabilities!(userId, record.identitySessionId, { projectId, organizationId: record.organizationId! })
+      .catch(() => [] as Capability[]);
+    return { ...record, projectId, projectIds: undefined, caps };
   }
 
   /** Whether `userId` created `taskId` or one of its ancestors (their own work, which `task:manage-own` covers). */

@@ -63,8 +63,31 @@ const GLOBAL_LOCK_KEY = 1262572115;
 export const NUL_STANDIN = '\u2400';
 const withoutNul = (value: unknown): unknown => typeof value === 'string' ? (value.includes('\u0000') ? value.replaceAll('\u0000', NUL_STANDIN) : value)
   : Array.isArray(value) ? value.map(withoutNul) : value;
-export function bound<T>(params: T[]): T[] {
+export function bound<T>(params: T[], sql?: string): T[] {
+  params.forEach((value, index) => refuseNonFinite(value, index, sql));
   return params.some((value) => typeof value === 'string' ? value.includes('\u0000') : Array.isArray(value)) ? params.map(withoutNul) as T[] : params;
+}
+
+/**
+ * A number that is not finite (NaN, ±Infinity) bound into a statement. It is
+ * never a value anyone meant to store or compare: it is a number that reached
+ * SQL unchecked (`Number("2026-12-25")` from a query string, a sum over a
+ * missing field). PostgreSQL refuses it for every integer column ("invalid
+ * input syntax for type bigint: \"NaN\"", tavya-error 581dfbd8dc215930) while
+ * SQLite binds NaN as NULL, so `seq > NaN` matched nothing and a write lost
+ * its value: the same bug failed only in production. `bound` refuses it on
+ * both, naming the statement and parameter. It is tavya's bug (a 500): input
+ * a caller sent is checked where it is read (src/gateway/query-params.ts).
+ */
+export class NonFiniteParameterError extends Error {
+  constructor(readonly value: number, readonly position: number, sql?: string) {
+    super(`parameter ${position} is ${value} in ${sql ? `"${sql.replace(/\s+/g, ' ').trim().slice(0, 160)}"` : 'a statement'}: a number bound into SQL must be finite`);
+    this.name = 'NonFiniteParameterError';
+  }
+}
+function refuseNonFinite(value: unknown, index: number, sql?: string): void {
+  if (typeof value === 'number' && !Number.isFinite(value)) throw new NonFiniteParameterError(value, index + 1, sql);
+  if (Array.isArray(value)) for (const item of value) refuseNonFinite(item, index, sql);
 }
 /** JSON text for a column PostgreSQL reads as jsonb (tasks.params and
  * "lastView", events.payload): a NUL as ␀, as in text columns, and half of a
@@ -139,7 +162,7 @@ class AsyncDatabase implements SqlDatabase {
     return this.enqueue(operation);
   }
   async result(sql: string, raw: unknown[]) {
-    const params = bound(raw);
+    const params = bound(raw, sql);
     return this.access(async () => {
       if (this.postgres) {
         const result = await this.postgres.result(sql, params);
@@ -153,13 +176,13 @@ class AsyncDatabase implements SqlDatabase {
   prepare(sql: string): SqlStatement {
     return {
       run: (...raw) => this.access(async () => {
-        const params = bound(raw);
+        const params = bound(raw, sql);
         if (!this.postgres) return this.native!.prepare(sql).run(...params);
         const result = await this.postgres.result(sql, params);
         return { changes: result.rowCount ?? 0, lastInsertRowid: Number(result.rows[0]?.seq ?? 0) };
       }),
-      get: (...raw) => this.access(async () => { const params = bound(raw); return this.postgres ? (await this.postgres.query(sql, params))[0] : this.native!.prepare(sql).get(...params); }),
-      all: (...raw) => this.access(async () => { const params = bound(raw); return this.postgres ? this.postgres.query(sql, params) : this.native!.prepare(sql).all(...params); }),
+      get: (...raw) => this.access(async () => { const params = bound(raw, sql); return this.postgres ? (await this.postgres.query(sql, params))[0] : this.native!.prepare(sql).get(...params); }),
+      all: (...raw) => this.access(async () => { const params = bound(raw, sql); return this.postgres ? this.postgres.query(sql, params) : this.native!.prepare(sql).all(...params); }),
     };
   }
   async exec(sql: string): Promise<void> {

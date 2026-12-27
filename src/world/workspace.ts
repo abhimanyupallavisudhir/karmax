@@ -3,6 +3,7 @@ import type { Store } from '../store/db.js';
 import type { ResourceAttachment, WorldLocation } from '../domain/types.js';
 import { credentialResource, snapshotResource } from '../domain/resource-drivers.js';
 import { filesTopLevelData } from './data-disk.js';
+import { messageAttachmentsData } from '../domain/message-attachments.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
 import type { ProjectResourceService } from './resources.js';
 import type { WorldHandoffService } from './handoff.js';
@@ -45,7 +46,8 @@ export interface WorkspaceManifest {
 export class WorkspaceService {
   constructor(private store: Store, private resources?: ProjectResourceService, private handoffs?: WorldHandoffService) {}
 
-  async project(projectId: string): Promise<WorkspaceManifest> {
+  /** `files`: as Files shows it, with the project's message Attachments too (data tasks are not given, so a clone leaves it out). */
+  async project(projectId: string, options: { files?: boolean } = {}): Promise<WorkspaceManifest> {
     const project = await this.store.getProject(projectId);
     if (!project?.organizationId) throw new Error('project not found');
     const linked = await this.store.listProjectRepositories(project.id);
@@ -54,7 +56,7 @@ export class WorkspaceService {
       branch: baseBranch ?? repository.defaultBranch, ...(targetBranch ? { target: targetBranch } : {}) }));
     const wiki = (await this.store.projectWiki(project.id))?.repository;
     if (wiki && repositories.length) repositories.push({ name: wiki.name, role: 'project-wiki', sshUrl: wiki.sshUrl, branch: wiki.defaultBranch });
-    return this.assemble(project.id, slug(project.name), uniqueRepositoryNames(repositories));
+    return this.assemble(project.id, slug(project.name), uniqueRepositoryNames(repositories), undefined, options.files);
   }
 
   async task(taskId: string): Promise<WorkspaceManifest> {
@@ -81,7 +83,7 @@ export class WorkspaceService {
   }
 
   private async assemble(projectId: string, directory: string, repositories: WorkspaceManifest['repositories'],
-    task?: WorkspaceManifest['task']): Promise<WorkspaceManifest> {
+    task?: WorkspaceManifest['task'], files = false): Promise<WorkspaceManifest> {
     const project = (await this.store.getProject(projectId))!;
     const organization = await this.store.getOrganization(project.organizationId!);
     const development = repositories.filter((repository) => repository.role === 'development');
@@ -89,7 +91,9 @@ export class WorkspaceService {
     const place = (location: WorldLocation) => join(location.repository ?? workdir, location.path);
     const resources: WorkspaceManifest['resources'] = [];
     const secrets: WorkspaceManifest['secrets'] = [];
-    for (const attachment of await this.store.listResourceAttachments(projectId)) {
+    const attachments = (await this.store.listResourceAttachments(projectId, files)).filter((attachment) => attachment.enabled
+      || (files && messageAttachmentsData(attachment)));
+    for (const attachment of attachments) {
       if (attachment.source.candidate === true && attachment.enabled === false) continue;
       if (credentialResource(attachment)) {
         secrets.push({ id: attachment.id, name: attachment.name, configured: Boolean(attachment.credentialHandles[0]),
@@ -102,8 +106,8 @@ export class WorkspaceService {
       const revisionId = await this.revisionFor(attachment, task?.id);
       const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
       resources.push({ id: attachment.id, name: attachment.name, driver: attachment.driver,
-        // Files' top-level data is the workspace's root, whatever the working folder (wiki features/project-files).
-        path: filesTopLevelData(attachment) ? '.' : place(attachment.target), shape: attachment.source.shape === 'file' ? 'file' : 'directory',
+        // Files' top-level data is the workspace's root, whatever the working folder (wiki features/project-files); message attachments a folder there.
+        path: filesTopLevelData(attachment) ? '.' : messageAttachmentsData(attachment) ? attachment.target.path : place(attachment.target), shape: attachment.source.shape === 'file' ? 'file' : 'directory',
         access: attachment.access === 'write' ? 'write' : 'read',
         ...(revision ? { revisionId: revision.id, bytes: revision.bytes, files: revision.files, modifiedAt: revision.createdAt } : {}),
         transferable: !revision || revision.engine === RESTIC_ENGINE });

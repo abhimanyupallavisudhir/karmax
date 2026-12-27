@@ -10,9 +10,10 @@
  * held on the credit first, so parallel phrases cannot together pass it; what
  * the key spent is booked and the hold released once the words are back.
  *
- * The audio is never stored: it lives in this request's memory, goes to
- * OpenRouter and its provider with zero data retention asked for, and is
- * dropped. Nothing of it is logged, written to the store or the object store.
+ * The audio is never stored by tavya: it lives in this request's memory,
+ * goes to OpenRouter and its provider with the organization's routing
+ * (openRouterProvider: on tavya's key no provider that trains on it; with Zero
+ * data retention on, only providers that keep nothing), and is dropped. Nothing of it is logged, written to the store or the object store.
  */
 import type { Store } from '../store/db.js';
 import { BRAND } from '../domain/brand.js';
@@ -20,6 +21,7 @@ import { computeChargeMicros } from '../domain/entitlements.js';
 import { ComputeCreditExhausted, computeCredit, holdGeneration } from '../world/managed-compute.js';
 import { GenerationRequestError, GenerationUnavailable, generationKey, openRouterFailure, settleGeneration, type GenerationDeps } from './generation.js';
 import { openRouterApiBase, openRouterMultiplier } from './included-model.js';
+import { dataPolicyRefusalMessage, isDataPolicyRefusal, openRouterProvider } from './openrouter-routing.js';
 
 /** Chosen by measurement (scripts/speech-eval, 2026-11-28; wiki
  * features/push-and-voice § Which model): of 14 OpenRouter transcription models
@@ -188,11 +190,13 @@ export async function transcribe(deps: GenerationDeps, organizationId: string, r
     await holdGeneration(deps.store, { id: holdId, organizationId, costMicros: await phraseQuoteMicros(), until: Date.now() + HOLD_MS, what: 'this dictation' });
   const audio = request.audio.toString('base64');
   const terms = await keyterms(deps.store, organizationId);
+  // The organization's routing: on tavya's key no provider that trains on the
+  // audio; with Zero data retention on, only providers that keep none.
+  const provider = await openRouterProvider(deps.store, organizationId, funding);
   const call = (model: string) => fetch(`${openRouterApiBase()}/audio/transcriptions`, { method: 'POST',
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model, input_audio: { data: audio, format }, ...(language ? { language } : {}), keyterms: terms,
-      // Retained nowhere: only providers that keep no audio and train on none.
-      provider: { zdr: true, data_collection: 'deny' } }),
+      ...(Object.keys(provider).length ? { provider } : {}) }),
     signal: AbortSignal.timeout(TIMEOUT_MS) });
   try {
     let model = TRANSCRIPTION_MODEL;
@@ -203,7 +207,11 @@ export async function transcribe(deps: GenerationDeps, organizationId: string, r
       model = TRANSCRIPTION_FALLBACK_MODEL;
       response = await call(model);
     }
-    if (!response.ok) throw await openRouterFailure(deps, organizationId, funding, response);
+    if (!response.ok) {
+      const error = await openRouterFailure(deps, organizationId, funding, response);
+      throw error instanceof GenerationRequestError && isDataPolicyRefusal(error.upstreamStatus ?? 0, error.message)
+        ? new GenerationRequestError(dataPolicyRefusalMessage(model, provider), 400, 404) : error;
+    }
     const data = (await response.json()) as { text?: unknown; usage?: { cost?: unknown; seconds?: unknown } };
     const cost = Number(data.usage?.cost), seconds = Number(data.usage?.seconds);
     return { text: typeof data.text === 'string' ? withBrandCase(data.text.trim()) : '', model, funding,

@@ -9,7 +9,7 @@ import type { ExecOptions, ExecResult, ProviderSandboxRef, World, WorldHandle, W
   WorldDiagnosis, WorldLifecycleState, WorldProcess, WorldProcessSpec, WorldProvider, WorldPty, WorldPtySpec, WorldPtyTermination, WorldSpec } from './types.js';
 import { worldRelativePath, worldWorkingDirectory, WorldCheckoutSpec } from './types.js';
 import { addCheckoutViaExec } from './checkout.js';
-import { boundedResponseBody } from './http.js';
+import { worldHttpResponse } from './http.js';
 import { serviceHomeLabel } from './services.js';
 import { connectionScope, fundingRef, type ResolvedWorldProviderConnection } from './connections.js';
 import { provisionGitCredentials, provisionGitRepos, runOrThrow as provisionRun, type ProvisionTarget } from './provision-git.js';
@@ -613,9 +613,7 @@ class DaytonaWorld implements World {
     const method = request.method.toUpperCase();
     const response = await fetch(base, { method, headers: request.headers,
       ...(!['GET', 'HEAD'].includes(method) && request.body?.length ? { body: request.body } : {}), redirect: 'manual' });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => { headers[key] = value; });
-    return { status: response.status, headers, body: await boundedResponseBody(response) };
+    return worldHttpResponse(response);
   }
 
   async previewSocketTarget(port: number, requestPath: string) {

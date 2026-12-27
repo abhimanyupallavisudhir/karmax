@@ -77,7 +77,7 @@ async function agent(taskId: string, userId: string, principal = `user:${userId}
   return (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal, projectId: shop.id,
     organizationId: org, ceiling: caps, grantorCaps: caps })).token;
 }
-/** Register a card as its owner does on Profile → Personal (tests/personal-cards-profile.test.ts covers the route). */
+/** Register a card as its owner does on Profile → Vault & payments (tests/personal-cards-profile.test.ts covers the route). */
 const register = (userId: string, label: string, extra: Record<string, unknown> = {}) =>
   new PersonalCards(store, registry).register(userId, { label, cap: 5_000, details: TEST_CARD, ...extra });
 async function call(token: string, method: string, target: string, body?: unknown) {

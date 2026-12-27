@@ -46,9 +46,8 @@
   // The landing (web/app.js renderLanding; src/gateway/public-pages.ts says the same for readers that run no script).
   const landing = {
     lede: 'Run Claude Code, Codex, and open models together. Give them your files, logins, and a budget — not your keys.',
-    // The hero's second button: [label, where]. When the live showcase opens, this one line becomes
-    // ['Explore a live project', '/tavya-demo/showcase'].
-    explore: ['See what’s built with it', '#built-with-tavya'],
+    // The hero's second button and the closing one: [label, where] — the public, read-only showcase project.
+    explore: ['Explore a live project', '/tavya-demo/showcase'],
     // What has been built with tavya (the launch film's closing gallery):
     // [picture (web/media/landing/built-<name>.webp), title, line, link or '', the picture's description].
     built: ['Built with tavya.io', [
@@ -266,8 +265,8 @@
     ]],
     ['Who decides', [
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
-      ['autonomy', 'Autonomy', 'How much agents do as you without asking: Do, your Authorizer decides, or Ask me, for each kind of action. A task can be stricter, never looser.', 'params.autonomy, /api/user/autonomy, preset, exception, Always ▾'],
-      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
+      ['autonomy', 'Autonomy', 'How much agents do without asking, per kind of action: Do, an Authorizer decides, or Ask. Yours; a task’s, only stricter; an organization’s for its things.', 'params.autonomy, /api/user/autonomy, /api/organizations/:id/autonomy, preset, Preset for new members, exception, Always ▾'],
+      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Lending: Do (Approve all I hold before)'],
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks for something it wasn’t given: access, a vault item, an app or money. Each says who decides it, and why.', 'approval, Access request, permission request, authorization request'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],

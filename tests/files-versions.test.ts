@@ -243,7 +243,7 @@ describe.each(databases)('Versions and Trash through Files ($name)', ({ url }) =
     expect((await f.call('POST', '/files/trash/restore', repositoryOnly, { ids: [pages.id] })).body.failed).toEqual([{ id: pages.id, error: 'Not in Trash.' }]);
     const viewer = await f.trash(f.viewer);
     expect(viewer.body.items.map((item: any) => item.mayChange)).toEqual([false, false]);
-    expect((await f.call('POST', '/files/trash/restore', f.viewer, { ids: [pages.id] })).body.failed[0].error).toMatch(/project:settings:write/);
+    expect((await f.call('POST', '/files/trash/restore', f.viewer, { ids: [pages.id] })).body.failed[0].error).toMatch(/needs permission to change the project’s data/);
 
     // Restore the folder: back where it was, whole, in one new version; out of Trash.
     const restored = await f.call('POST', '/files/trash/restore', f.maintainer, { ids: [pages.id] });

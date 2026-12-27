@@ -276,7 +276,7 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
     const { account, api } = entry;
     const who = { account: { id: account.id, name: account.name ?? null } };
     const browser = new LocalBrowser({
-      server, chrome, profile: profileDir(store.dir, server, account.id), version: VERSION,
+      server, chrome, profile: profileDir(store.dir, server, account.id), version: VERSION, app: 'cli',
       title: `tavya — ${accountName(account, store.accounts(server))}`,
       token: async ({ renew = false } = {}) => {
         try { return renew ? await api.renewToken() : await api.token(); } catch (error) {
@@ -296,6 +296,10 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
           offline: `tavya’s browser: offline (${event.detail ?? 'reconnecting'}).`,
           closed: event.detail ?? 'tavya’s browser closed.',
           ended: event.detail ?? 'tavya’s browser stopped.',
+          // The desktop app (or another relay) has it open: agents use that one; this relay opens it once that one stops.
+          elsewhere: `tavya’s browser${several() ? ` for ${accountName(account, store.accounts(server))}` : ''} is ${event.detail ?? 'open elsewhere'}: `
+            + ((event.detail ?? '').startsWith('closed') ? 'open it there again for your agents.' : 'your agents use that one. It opens here if that one stops.'),
+          unavailable: `tavya’s browser: not opened: ${event.detail ?? ''}`,
         };
         // Said once per change (it reconnects quietly after a drop that heals).
         if (event.status === 'offline' && entry.browserSaid === 'offline') return;

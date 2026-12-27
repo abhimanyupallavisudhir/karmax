@@ -24,6 +24,7 @@ const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
     const errors = [];
     const signals = [];
     const uploads = [];
+    const kept = {}; // resumable uploads into data, by id
     // Uploads wait at this gate while it is closed, so a chip's progress can be seen.
     let gate = null;
     const hold = () => { let open; gate = new Promise((resolve) => { open = resolve; }); return () => { gate = null; open(); }; };
@@ -57,6 +58,24 @@ const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
               ? { id: `file-${bytes}`, name: decodeURIComponent(request.headers()['x-file-name']), mediaType, bytes }
               : { id: `image-${bytes}`, mediaType, bytes };
             return route.fulfill({ json: data }).catch(() => {});
+          }
+          // A large file: a resumable upload into the project's Attachments, then its reference (wiki features/message-attachments).
+          if (request.method() === 'POST' && p === '/api/projects/p1/attachments/uploads') {
+            const id = `up${Object.keys(kept).length + 1}`;
+            kept[id] = { size: Number(request.headers()['upload-length']), offset: 0, name: Buffer.from(request.headers()['upload-metadata'].split(',')[0].split(' ')[1], 'base64').toString() };
+            uploads.push({ kind: 'data', projectId: 'p1', bytes: kept[id].size });
+            return route.fulfill({ status: 201, headers: { location: `/api/projects/p1/files/uploads/${id}`, 'upload-offset': '0', 'tus-resumable': '1.0.0' }, body: '' });
+          }
+          const part = p.match(/^\/api\/projects\/p1\/files\/uploads\/(up\d+)$/);
+          if (part && request.method() === 'PATCH') {
+            kept[part[1]].offset += request.postDataBuffer()?.length ?? 0;
+            return route.fulfill({ status: 204, headers: { 'upload-offset': String(kept[part[1]].offset), 'tus-resumable': '1.0.0' }, body: '' });
+          }
+          if (request.method() === 'POST' && p === '/api/projects/p1/attachments') {
+            const upload = kept[JSON.parse(request.postData()).upload];
+            const filePath = `Attachments/2026-12-23/${upload.name}`;
+            return route.fulfill({ json: { id: `data-${upload.size}`, name: upload.name, mediaType: 'application/octet-stream', bytes: upload.offset,
+              data: { projectId: 'p1', path: filePath, place: 'r1', version: 'v1' } } });
           }
           if (p.startsWith('/api/attachments/')) return route.fulfill({ body: PIXEL, contentType: 'image/png' });
           if (p === '/api/tasks/t1') data = view();
@@ -137,7 +156,7 @@ const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
     const field = box.locator('textarea');
     const clip = box.locator('.status-reply-attach');
     assert.equal(await clip.getAttribute('aria-label'), 'Attach files');
-    assert.match(await clip.getAttribute('title'), /^Attach files, or drop or paste them here \(25 MB each, 50 MB per message\)$/);
+    assert.match(await clip.getAttribute('title'), /^Attach files of any size, or drop or paste them here$/);
     assert.equal(await box.locator('button').count(), 2, 'Send and ✕ stay the only buttons');
     assert.equal(await box.locator('input[type=file][multiple]').count(), 1);
     const row = async () => Promise.all(['textarea', '.status-reply-attach', '.status-reply-send', '.status-reply-close']
@@ -168,12 +187,14 @@ const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
     assert.ok(oneRow(await row()), 'the chips go under the text: the row stays as it was');
     const chipsBox = await box.locator('.composer-chips').boundingBox();
     assert.ok(chipsBox.y >= (await field.boundingBox()).y + (await field.boundingBox()).height - 1, 'chips below the text');
-    // The same limits and words as the message box.
-    const uploadsBefore = uploads.length;
+    // No size limit: a file over 25 MB goes into the project's Files, as from the message box, its chip opening it there.
     await box.locator('input[type=file]').setInputFiles({ name: 'huge.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(26 * 1024 * 1024) });
-    await page.locator('.toast.err', { hasText: 'huge.bin is larger than the 25 MB file limit' }).waitFor();
-    assert.equal(uploads.length, uploadsBefore, 'refused before uploading');
-    assert.equal(await box.locator('.file-chip', { hasText: 'huge.bin' }).count(), 0);
+    const huge = box.locator('.file-chip:not([data-upload])', { hasText: 'huge.bin' });
+    await huge.waitFor();
+    assert.equal(uploads.at(-1).kind, 'data');
+    assert.equal(await huge.locator('a.file-chip-name').getAttribute('href'), '/personal/tavya/files/Attachments/2026-12-23/huge.bin');
+    await huge.locator('.file-chip-x').click();
+    await huge.waitFor({ state: 'detached' });
     // ✕ takes one off.
     await box.locator('.file-chip', { hasText: 'plan.md' }).locator('.file-chip-x').click();
     await box.locator('.file-chip', { hasText: 'plan.md' }).waitFor({ state: 'detached' });

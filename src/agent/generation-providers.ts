@@ -7,12 +7,13 @@
  * switches it on; organizations use it on their compute credit, and agents
  * never see the key: the control plane submits, polls and downloads.
  *
- * Every provider gives a price before the request (fal: its pricing API;
- * Unifically: a dry run), so the quote → hold → settle of generation.ts
- * carries over. What a job actually cost is read back after it ends (fal:
- * billing events; Unifically: the task's cost) and booked as managed
- * `agent.cost` under the provider's id; when a provider will not say, the
- * quote is booked.
+ * Every provider gives a price before the request (fal: its estimate of the
+ * input, else its unit price; Unifically: a dry run), so the quote → hold →
+ * settle of generation.ts carries over. What a job actually cost is read back
+ * after it ends (fal: billing events; Unifically: the task's cost) and booked
+ * as managed `agent.cost` under the provider's id; when a provider will not
+ * say, what it priced this request at beforehand (`Quote.expectedUsd`) is
+ * booked, never the hold or the agent's maxCostUsd.
  *
  * Unifically is off until the operator switches it on: its Suno models show
  * every sign of driving Suno's consumer web app, which Suno's terms forbid
@@ -22,6 +23,7 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
 import type { Store } from '../store/db.js';
 import { QUOTE_CEILING_USD, type Quote } from './generation-price.js';
+import { classifyLimitError } from './limits.js';
 
 export const TASK_PROVIDERS = ['fal', 'unifically'] as const;
 export type TaskProviderId = typeof TASK_PROVIDERS[number];
@@ -77,6 +79,11 @@ export async function removeTaskProvider(store: Store, broker: CredentialBroker,
   await store.kvSet(CONFIG_KEY, JSON.stringify({ ...settings, [id]: { enabled: false } }));
 }
 
+/** Whether the operator has switched the provider on. */
+export async function taskProviderEnabled(store: Store, id: TaskProviderId): Promise<boolean> {
+  return (await readSettings(store))[id]?.enabled ?? false;
+}
+
 /** The provider's key when it is on, else why it cannot be used. */
 export async function taskProviderKey(store: Store, broker: CredentialBroker | undefined, id: TaskProviderId): Promise<string> {
   const name = TASK_PROVIDER_INFO[id].name;
@@ -89,7 +96,7 @@ export async function taskProviderKey(store: Store, broker: CredentialBroker | u
 export class TaskProviderUnavailable extends Error {
   constructor(message: string) { super(message); this.name = 'TaskProviderUnavailable'; }
 }
-/** The provider refused the request as given (status 400/404) or for money (402: the operator's balance). */
+/** The provider refused the request as given (status 400/404) or for money (402: the operator's balance, however the provider said it). */
 export class TaskProviderError extends Error {
   constructor(message: string, readonly status: number) { super(message); this.name = 'TaskProviderError'; }
 }
@@ -102,8 +109,17 @@ export interface TaskProvider {
   quote(key: string, model: string, input: Record<string, unknown>): Promise<Quote>;
   submit(key: string, model: string, input: Record<string, unknown>): Promise<Submitted>;
   poll(key: string, model: string, job: Submitted): Promise<Polled>;
-  /** What the job cost, USD, when the provider says. */
-  cost(key: string, model: string, job: Submitted): Promise<number | undefined>;
+  /** What the job cost, USD, when the provider says (`since`: when it was submitted). */
+  cost(key: string, model: string, job: Submitted, since?: number): Promise<number | undefined>;
+}
+
+/** The provider refused because the operator's account has no money left:
+ * a 402, or any refusal that says so (fal.ai answers 403 "User is locked.
+ * Reason: Exhausted balance"). Not a bad credential, not the request's fault. */
+export function balanceExhausted(status: number, message: string): boolean {
+  if (status === 402) return true;
+  const verdict = classifyLimitError(message, { providerOrigin: true });
+  return verdict.limited && verdict.hard === true && verdict.kind === 'quota';
 }
 
 const base = (env: string, fallback: string) => (process.env[env] ?? fallback).replace(/\/$/, '');
@@ -116,7 +132,7 @@ async function request(url: string, init: RequestInit & { timeoutMs?: number }, 
     const status = response.ok ? Number(body?.code) || 400 : response.status;
     const detail = body?.data?.message ?? body?.error?.message ?? body?.detail ?? body?.message ?? response.statusText;
     const message = `${provider}: ${typeof detail === 'string' ? detail : JSON.stringify(detail).slice(0, 300)}`;
-    if (status === 402) throw new TaskProviderError(message, 402);
+    if (status < 500 && balanceExhausted(status, message)) throw new TaskProviderError(message, 402);
     if (status >= 400 && status < 500) throw new TaskProviderError(message, status === 404 ? 404 : 400);
     throw new Error(`${message} (${status})`);
   }
@@ -130,29 +146,93 @@ const falHeaders = (key: string) => ({ authorization: `Key ${key}`, 'content-typ
 const falStatus = (value: unknown): JobStatus => value === 'COMPLETED' ? 'completed' : value === 'IN_PROGRESS' ? 'in_progress' : value === 'FAILED' || value === 'ERROR' ? 'failed' : 'pending';
 const number = (value: unknown) => { const n = parseFloat(String(value ?? '')); return Number.isFinite(n) && n > 0 ? n : undefined; };
 
-/** fal's price per unit × how many units this input asks for; a unit it
- * cannot count from the input (GPU seconds, megapixels) is quoted at the
- * ceiling. */
+/** fal's image-size presets (its text-to-image models' `image_size`). */
+const FAL_IMAGE_SIZES: Record<string, [number, number]> = {
+  square_hd: [1024, 1024], square: [512, 512], portrait_4_3: [768, 1024], portrait_16_9: [576, 1024],
+  landscape_4_3: [1024, 768], landscape_16_9: [1024, 576],
+};
+/** fal's megapixel: 1024 × 1024 is one (square_hd bills one). */
+const FAL_MEGAPIXEL = 1024 * 1024;
+const amount = (value: unknown) => { const n = parseFloat(String(value ?? '')); return Number.isFinite(n) && n >= 0 ? n : undefined; };
+
+/** The image size an input states (a preset, `{width, height}`, or `width`/`height`), if it states one. */
+function falImageSize(input: Record<string, unknown>): [number, number] | undefined {
+  const size = input.image_size;
+  if (typeof size === 'string') return FAL_IMAGE_SIZES[size];
+  if (size && typeof size === 'object') {
+    const { width, height } = size as Record<string, unknown>;
+    if (number(width) && number(height)) return [number(width)!, number(height)!];
+  }
+  return number(input.width) && number(input.height) ? [number(input.width)!, number(input.height)!] : undefined;
+}
+
+/** fal's price per unit × how many units this input asks for. Where the input
+ * states the quantity (or the unit is per call) that is what fal will bill
+ * (`expectedUsd`); where it is left out the quote takes a generous default (30
+ * s of audio, fal's default 1024×768 image), good for a hold but not for a
+ * bill; a unit it cannot count from the input (GPU seconds) is quoted at
+ * the ceiling. */
 export function falQuote(prices: Array<{ unit_price?: unknown; unit?: unknown }> | undefined, input: Record<string, unknown>): Quote {
-  const price = prices?.find((entry) => number(entry.unit_price) !== undefined);
+  const price = prices?.find((entry) => amount(entry.unit_price) !== undefined);
   if (!price) return { usd: QUOTE_CEILING_USD.video, basis: 'ceiling' };
   const unit = String(price.unit ?? '').toLowerCase().replace(/s$/, '');
   const ms = number(input.music_length_ms);
-  const seconds = number(input.duration) ?? number(input.duration_seconds) ?? number(input.seconds) ?? (ms !== undefined ? ms / 1000 : undefined);
-  const quantity = /^(image|output_image)$/.test(unit) ? (number(input.num_images) ?? number(input.n) ?? 1)
-    : /^(second|video_second|audio_second)$/.test(unit) ? seconds ?? 30
-      : /^minute$/.test(unit) ? (seconds ?? 300) / 60
-        : /^(video|request|call|generation|unit|clip|song|model)$/.test(unit) ? 1
-          : undefined;
-  if (quantity === undefined) return { usd: QUOTE_CEILING_USD.video, basis: 'ceiling' };
-  return { usd: number(price.unit_price)! * quantity, basis: 'price-list' };
+  const seconds = number(input.duration) ?? number(input.duration_seconds) ?? number(input.seconds) ?? number(input.seconds_total)
+    ?? (ms !== undefined ? ms / 1000 : undefined);
+  const images = number(input.num_images) ?? number(input.n);
+  const size = falImageSize(input);
+  const counted: { quantity: number; stated: boolean } | undefined = /^(image|output_image)$/.test(unit) ? { quantity: images ?? 1, stated: true }
+    // fal rounds each image up to whole megapixels (512² bills one).
+    : /^(megapixel|mp)$/.test(unit) ? { quantity: Math.max(1, Math.ceil((size ?? FAL_IMAGE_SIZES.landscape_4_3!).reduce((w, h) => w * h) / FAL_MEGAPIXEL)) * (images ?? 1),
+      stated: size !== undefined }
+      : /^(second|video_second|audio_second)$/.test(unit) ? { quantity: seconds ?? 30, stated: seconds !== undefined }
+        : /^minute$/.test(unit) ? { quantity: (seconds ?? 300) / 60, stated: seconds !== undefined }
+          : /^(video|request|call|generation|unit|clip|song|model)$/.test(unit) ? { quantity: 1, stated: true }
+            : undefined;
+  if (!counted) return { usd: QUOTE_CEILING_USD.video, basis: 'ceiling' };
+  const usd = amount(price.unit_price)! * counted.quantity;
+  return { usd, basis: 'price-list', ...(counted.stated ? { expectedUsd: usd } : {}) };
 }
 
+/** fal's own estimate of one request (POST /v1/models/pricing/estimate at
+ * tavya's account prices): the endpoint reads the input as it will bill it
+ * (megapixels rounded up, characters, seconds…). `exact`: the input decides
+ * the price, so it is both the hold and the expected bill; `approximate`: the
+ * run may bill differently, so the hold is fal's stated maximum, else twice
+ * the estimate. Undefined when fal cannot estimate this endpoint or input. */
+export function falEstimate(body: any): Quote | undefined {
+  const item = body?.items?.[0];
+  if (!item || item.status !== 'complete') return undefined;
+  const total = amount(item.cost_total) ?? amount(item.cost_subtotal);
+  if (total === undefined) return undefined;
+  const exact = (item.per_request?.confidence ?? body.confidence) === 'exact';
+  const maximum = amount(item.per_request?.maximum);
+  return { usd: exact ? total : Math.max(total, maximum ?? total * 2), basis: 'price-list', expectedUsd: total };
+}
+
+/** fal's unit prices change rarely: read once per endpoint every six hours. */
+const FAL_PRICE_TTL_MS = 6 * 60 * 60_000;
+const falPrices = new Map<string, { at: number; prices: Array<{ unit_price?: unknown; unit?: unknown }> }>();
+/** Tests: forget cached fal prices. */
+export function resetFalPriceCache(): void { falPrices.clear(); }
+const keepBalance = (error: unknown) => { if (error instanceof TaskProviderError && error.status === 402) throw error; return undefined; };
+let billingRefusalWarned = false;
+
 export const fal: TaskProvider = {
+  // fal's own estimate of this input first; else its unit price (cached) × the input's quantity; else the ceiling.
   async quote(key, model, input) {
-    const body = await request(`${falApi()}/models/pricing?endpoint_id=${encodeURIComponent(model)}`, { headers: falHeaders(key) }, 'fal.ai')
-      .catch((error) => { if (error instanceof TaskProviderError && error.status === 402) throw error; return undefined; });
-    return falQuote(body?.prices, input);
+    const estimate = await request(`${falApi()}/models/pricing/estimate?expand=account_pricing`, { method: 'POST', headers: falHeaders(key),
+      body: JSON.stringify({ items: [{ endpoint_id: model, input }] }), timeoutMs: 15_000 }, 'fal.ai').catch(keepBalance);
+    const estimated = falEstimate(estimate);
+    if (estimated) return estimated;
+    let cached = falPrices.get(model);
+    if (!cached || Date.now() - cached.at > FAL_PRICE_TTL_MS) {
+      const body = await request(`${falApi()}/models/pricing?endpoint_id=${encodeURIComponent(model)}`, { headers: falHeaders(key), timeoutMs: 15_000 }, 'fal.ai')
+        .catch(keepBalance);
+      cached = Array.isArray(body?.prices) ? { at: Date.now(), prices: body.prices } : undefined;
+      if (cached) falPrices.set(model, cached);
+    }
+    return falQuote(cached?.prices, input);
   },
   async submit(key, model, input) {
     const body = await request(`${falQueue()}/${model}`, { method: 'POST', headers: { ...falHeaders(key), 'x-fal-store-io': '0' }, body: JSON.stringify(input) }, 'fal.ai');
@@ -168,16 +248,28 @@ export const fal: TaskProvider = {
     try { return { status, output: await request(job.urls!.response, { headers: falHeaders(key) }, 'fal.ai') }; }
     catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
   },
-  async cost(key, _model, job) {
-    const body = await request(`${falApi()}/models/billing-events?request_id=${encodeURIComponent(job.ref)}`, { headers: falHeaders(key) }, 'fal.ai').catch(() => undefined);
-    const events: any[] = body?.billing_events ?? body?.events ?? body?.items ?? (Array.isArray(body) ? body : []);
+  // What fal billed (its billing events, by request id). The key needs fal's
+  // billing:usage:read, auth:keys:read and account:users:read; without them fal
+  // answers 403 and the job is booked at fal's estimate instead.
+  async cost(key, _model, job, since) {
+    const start = new Date((since ?? Date.now()) - 60 * 60_000).toISOString();
+    const body = await request(`${falApi()}/models/billing-events?request_id=${encodeURIComponent(job.ref)}&start=${encodeURIComponent(start)}`,
+      { headers: falHeaders(key), timeoutMs: 15_000 }, 'fal.ai').catch((error) => {
+      if (error instanceof TaskProviderError && error.status !== 404 && !billingRefusalWarned) {
+        billingRefusalWarned = true;
+        console.warn(`[karmax] fal.ai billing events refused (${error.message}): jobs are booked at fal's estimate. Give tavya's fal key `
+          + 'billing:usage:read, auth:keys:read and account:users:read (fal\'s BILLING permissions) to book what fal billed.');
+      }
+      return undefined;
+    });
+    const events: any[] = (body?.billing_events ?? body?.events ?? body?.items ?? (Array.isArray(body) ? body : []))
+      .filter((event: any) => !event?.request_id || event.request_id === job.ref);
     if (!events.length) return undefined;
     const eventCost = (event: any) => {
-      const nano = number(event.cost_estimate_nano_usd);
-      return number(event.cost_total) ?? (nano !== undefined ? nano / 1e9 : (number(event.quantity) ?? 0) * (number(event.unit_price) ?? 0));
+      const nano = amount(event.cost_estimate_nano_usd);
+      return amount(event.cost_total) ?? (nano !== undefined ? nano / 1e9 : (amount(event.quantity) ?? 0) * (amount(event.unit_price) ?? 0));
     };
-    const total = events.reduce((sum, event) => sum + eventCost(event), 0);
-    return total > 0 ? total : undefined;
+    return events.reduce((sum, event) => sum + eventCost(event), 0);
   },
 };
 
@@ -192,8 +284,8 @@ export const unifically: TaskProvider = {
       body: JSON.stringify({ model, input, dry_run: true }) }, 'Unifically');
     const cost = Number(body?.data?.cost);
     if (!Number.isFinite(cost)) return { usd: QUOTE_CEILING_USD.video, basis: 'ceiling' };
-    // A usage-priced model's dry run is an estimate: hold twice it.
-    return { usd: body?.data?.estimated ? cost * 2 : cost, basis: 'price-list' };
+    // A usage-priced model's dry run is an estimate: hold twice it, expect it.
+    return { usd: body?.data?.estimated ? cost * 2 : cost, basis: 'price-list', expectedUsd: cost };
   },
   async submit(key, model, input) {
     const body = await request(`${unificallyApi()}/v1/tasks`, { method: 'POST', headers: unificallyHeaders(key), body: JSON.stringify({ model, input }) }, 'Unifically');

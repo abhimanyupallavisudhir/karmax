@@ -44,12 +44,12 @@ A payment larger than what is left of the card's limit waits too. A site outside
 
 To pay, an agent often has to sign in. Add the login under **Vault** in the same settings, then pick it with **Vault** in the task form. Each login has two settings:
 
-- **Blind use** (**Automatic** or **Ask**): the agent types the password into the sign-in form without seeing it.
+- **Blind use** (**Automatic** or **Ask**): tavya types the password into the site's sign-in form for the agent, without showing it the password.
 - **Agent sees** (**Ask**, **Automatic** or **Never**): the password is handed to the agent, so it travels to the model provider.
 
 ## Cautions
 
-- An agent can leak any password it may see or use, even with **Blind use**, for example by entering it on a malicious site.
+- **Blind use** types a password only on its own site, but into a page the agent drives: an agent gone wrong could still copy it from there and send it elsewhere.
 - After a fill, the checkout page holds the card, in a browser the agent controls.
 - Set the card's limit to an amount you can afford to lose.
 

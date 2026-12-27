@@ -1072,15 +1072,25 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     expect((await store.listTasks(p.id))[0]!.num).toBe(first.num); // logical # is stable
     expect((await store.getTaskByNum(p.id, first.num!))!.id).toBe(second.id); // permalink follows principal
     expect((await store.attemptGroup(second.id))!.confirmer).toEqual({ mode: 'agent' });
-    await (async () => (await store.setIntentConfirmer(first.intentId!, 'confirm', { mode: 'agent' })))();
-    // The task FORM can't tell whether a live attempt's gate has already played, so it
-    // still refuses to diverge the shared route once an attempt is queued...
-    await expect((async () => (await store.setIntentConfirmer(first.intentId!, 'confirm', { mode: 'human' })))()).rejects.toThrow(/shared/);
+    // An attempt without a route of its own plays the one its task was created with.
+    expect(await store.attemptConfirmer(second.id, 'confirm')).toEqual({ mode: 'agent' });
+    // The task FORM can't tell whether a started attempt's gate has already played:
+    // re-sending its route is harmless, changing it is refused...
+    await (async () => (await store.setAttemptConfirmer(first.id, 'confirm', { mode: 'agent' })))();
+    await expect((async () => (await store.setAttemptConfirmer(first.id, 'confirm', { mode: 'human' })))()).rejects.toThrow(/started/);
     // ...but the route is `untilUsed`, not `queue`: KarmaxApi.updateParams passes
     // `inFlight` once the live workflow itself has accepted the re-route (SPEC §4.5/§5.5).
-    (await store.setIntentConfirmer(first.intentId!, 'confirm', { mode: 'human' }, { inFlight: true }));
-    expect((await store.attemptGroup(second.id))!.confirmer).toEqual({ mode: 'human' });
-    expect((await store.getTask(second.id))!.params.confirm).toEqual({ mode: 'human' }); // mirrored onto every attempt
+    (await store.setAttemptConfirmer(first.id, 'confirm', { mode: 'human' }, { inFlight: true }));
+    expect(await store.attemptConfirmer(first.id, 'confirm')).toEqual({ mode: 'human' });
+    // xatra #17 (2026-12-23): the route is that attempt's own. Its other attempts keep theirs.
+    expect(await store.attemptConfirmer(second.id, 'confirm')).toEqual({ mode: 'agent' });
+    expect((await store.getTask(second.id))!.params.confirm).toBeUndefined();
+    // A draft attempt changes its own route from its form while another runs.
+    (await store.setAttemptConfirmer(second.id, 'confirm', { layers: [] }));
+    expect(await store.attemptConfirmer(second.id, 'confirm')).toEqual({ layers: [] });
+    expect(await store.attemptConfirmer(first.id, 'confirm')).toEqual({ mode: 'human' });
+    // The task's own snapshot follows only a task's only attempt.
+    expect((await store.attemptGroup(first.id))!.confirmer).toEqual({ mode: 'agent' });
   });
 
   // #965/#976, 2026-11-17: who reviews the error fixer's runs could not be
@@ -1094,13 +1104,13 @@ describe.each(storeBackends)('Store ($name)', ({ name, open }) => {
     const armed = (await make({ triggerState: 'armed', triggers: [{ kind: 'schedule', at: '2027-01-01T00:00:00Z' }] }));
     const agent = { layers: [{ kind: 'agent', maxRevisions: 3 }] };
     for (const task of [series, armed]) {
-      (await store.setIntentConfirmer(task.intentId!, 'confirm', agent));
+      (await store.setAttemptConfirmer(task.id, 'confirm', agent));
       expect((await store.attemptGroup(task.id))!.confirmer).toEqual(agent);
       expect((await store.getTask(task.id))!.params.confirm).toEqual(agent);
     }
     // Once it has fired it runs, and its gate may have played: the form may not re-route it.
     (await store.updateTaskParams(armed.id, { ...(await store.getTask(armed.id))!.params, triggerState: 'fired' }));
-    await expect((async () => (await store.setIntentConfirmer(armed.intentId!, 'confirm', { layers: [] })))()).rejects.toThrow(/shared/);
+    await expect((async () => (await store.setAttemptConfirmer(armed.id, 'confirm', { layers: [] })))()).rejects.toThrow(/started/);
   });
 
   it.skipIf(name !== 'SQLite')('does not turn persisted attempts into top-level tasks on restart', async () => {

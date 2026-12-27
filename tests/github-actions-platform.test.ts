@@ -117,6 +117,7 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
   async function firm() {
     const store = await open();
     const tokens = new TokenAuthority(store);
+    tokens.connectIdentitySessions(async () => true); // every test sign-in is live
     const organization = await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' });
     const rival = await store.createOrganization({ name: 'Rival', ownerUserId: 'rival' });
     const ceo = await store.createProject('Office', {}, organization.id);
@@ -170,7 +171,8 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
     const api = new KarmaxApi({ store: f.store, client: {} as any, taskQueue: 'test', tokens: f.tokens,
       githubApp: { actions: f.actionsFor } as any,
       authorization: { capabilitiesAsync: async (_person: string, projectId?: string) => grants[projectId ?? ''] ?? [] } as any });
-    const token = (await f.tokens.mintPrincipal('user:ada', ['github:actions:*', 'project:read'], f.ceo.id, undefined, f.organization.id)).token;
+    // A browser sign-in (session-ada): judged by Ada's own grants in each project of the organization.
+    const token = (await f.tokens.mintPrincipal('user:ada', ['github:actions:*', 'project:read'], f.ceo.id, undefined, f.organization.id, 'session-ada')).token;
     return (repository: string) => api.dispatchGithubActionsWorkflow(token, { taskId: f.task.id, repository, ...promote });
   };
 
@@ -179,8 +181,10 @@ describe.each(storeBackends)('task-scoped GitHub Actions authority ($name)', ({ 
     const person = await personWith(f, { [f.app.id]: ['project:read', 'github:actions:read'] });
     const refused = person('acme/app');
     await expect(refused).rejects.toMatchObject({ status: 403, code: 'capability_denied' });
-    await expect(refused).rejects.toThrow(
-      `github:actions:write on acme/app is refused in its project "App" (${f.app.id}): missing capability github:actions:write in project "App" (${f.app.id}).`);
+    // A person reads it in plain words naming the project they may see; the precise reason is kept for the audit.
+    await expect(refused).rejects.toThrow('You can’t run GitHub Actions in project App. Ask an administrator of this organization for access.');
+    await expect(refused).rejects.toMatchObject({
+      detail: expect.stringContaining(`github:actions:write on acme/app is refused in its project "App" (${f.app.id}): missing capability github:actions:write in project "App" (${f.app.id})`) });
     // A task reads the whole organization, but the project is being moved.
     await f.store.kvSet(`project-transfer-lock:${f.app.id}`, JSON.stringify({ expiresAt: Date.now() + 60_000 }));
     const ceo = await f.mint(['github:actions:*', 'project:read'], { organizationId: f.organization.id });

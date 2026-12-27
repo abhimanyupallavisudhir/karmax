@@ -291,6 +291,15 @@ function conversationSupersedes(stored: string, reference: string): boolean {
 const LIFECYCLE_CONVERSATION = 'lifecycle-';
 const isLifecycleConversation = (reference: string) => reference.startsWith(LIFECYCLE_CONVERSATION);
 
+/** Whether an attempt merged any of its pull requests or landing participants
+ * (a cancel after a partial landing keeps what landed). */
+function landedAnything(view: TaskView | undefined): boolean {
+  if (!view) return false;
+  if (view.pr?.merged || view.prs?.some((pr) => pr?.merged)) return true;
+  const participants = (view as { landing?: { participants?: Record<string, { state?: string }> } }).landing?.participants;
+  return Object.values(participants ?? {}).some((participant) => participant?.state === 'merged');
+}
+
 /** A task's accepted publication position plus the runs it has moved past. */
 interface ViewOrderState { runId: string; seq: number; revision: number; retired: string[] }
 /** Runs a task replaces are few; remember enough to outlast a straggler. */
@@ -561,6 +570,7 @@ export class Store {
   private closeListeners = new Set<() => Promise<unknown> | unknown>();
   private recordedEventListeners = new Set<(event: KarmaxEvent & { seq: number }) => unknown>();
   private accessListeners = new Set<(scopeKey: string) => unknown>();
+  private memberJoinedListeners = new Set<(organizationId: string, userId: string) => unknown>();
 
   constructor(private readonly dbPath = ':memory:', options: { hosted?: boolean } = {}) {
   }
@@ -1751,6 +1761,25 @@ export class Store {
         before TEXT, after TEXT NOT NULL, by TEXT NOT NULL, via TEXT NOT NULL, at INTEGER NOT NULL,
         PRIMARY KEY (scope_kind, scope_id, version)
       );
+      -- What agents did as you (wiki features/autonomy § What agents did as you): every action decide()
+      -- allowed without asking that reaches outside (any row but Read), and every change an agent made to
+      -- the person's settings. Kept 90 days (ACTIONS_KEPT_MS). \`undo\`: how to reverse it (JSON: a settings
+      -- version, or an app's inverse named by its surface); \`fresh\`: recipients new to the person's agents
+      -- (the burst brake counts them). agent_recipients: everyone the person's agents wrote to, last when.
+      CREATE TABLE IF NOT EXISTS agent_actions (
+        id TEXT PRIMARY KEY, person_id TEXT NOT NULL, at INTEGER NOT NULL, task_id TEXT, root_id TEXT, organization_id TEXT,
+        surface TEXT NOT NULL, action_row TEXT, place TEXT, what TEXT NOT NULL, amount INTEGER, currency TEXT,
+        recipients TEXT, fresh INTEGER NOT NULL DEFAULT 0, via TEXT NOT NULL, by TEXT,
+        undo TEXT, undone_at INTEGER, undone_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_person_at ON agent_actions(person_id, at);
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_root_at ON agent_actions(root_id, at);
+      CREATE INDEX IF NOT EXISTS idx_agent_actions_at ON agent_actions(at);
+      CREATE TABLE IF NOT EXISTS agent_recipients (
+        person_id TEXT NOT NULL, recipient TEXT NOT NULL, last_at INTEGER NOT NULL,
+        PRIMARY KEY (person_id, recipient)
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_recipients_last_at ON agent_recipients(last_at);
       CREATE TABLE IF NOT EXISTS saved_views (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL,
         query TEXT NOT NULL, icon TEXT, ord INTEGER NOT NULL, createdAt INTEGER NOT NULL
@@ -1967,6 +1996,10 @@ export class Store {
     if (!(await this.kvGet('migration:auto-computer-size'))) {
       await this.autoSizeStoredDefaults();
       await this.kvSet('migration:auto-computer-size', '1');
+    }
+    if (!(await this.kvGet('migration:inherited-e2b-default'))) {
+      await this.releaseInheritedE2bDefaults();
+      await this.kvSet('migration:inherited-e2b-default', '1');
     }
     // A task's searchable history (wiki features/history-search): derived, indexed on demand.
     for (const sql of taskHistoryTables(this.db.dialect)) await (this.db.dialect === 'postgres' ? this.db.exec(sql) : this.db.prepare(sql).run());
@@ -2734,6 +2767,35 @@ export class Store {
     }
   }
 
+  /**
+   * E2B was every hosted organization's default until Any (tavya.io,
+   * 2026-10-29), and saving any Computer default stored it, so organizations
+   * that saved one still named E2B. While the organization had its own E2B
+   * account that was harmless; once it moved to tavya's computers it put every
+   * new task on tavya's E2B, the dearest of them (xatra #15, 2026-12-22). Such
+   * a stored E2B, in an organization with no E2B of its own turned on, follows
+   * the default again (Any); each one released is in the audit log. Stated
+   * trade-off: an organization that chose tavya's E2B on purpose must choose
+   * it again. Returns the organizations released.
+   */
+  private async releaseInheritedE2bDefaults(): Promise<string[]> {
+    if (this.defaultOrganizationExecutionPolicy().worldProvider !== ANY_PROVIDER) return [];
+    const released: string[] = [];
+    for (const { key, value } of await this.kvEntries('organization-execution:')) {
+      let saved: OrganizationExecutionPolicy;
+      try { saved = JSON.parse(value) as OrganizationExecutionPolicy; } catch { continue; }
+      if (saved.worldProvider !== 'e2b') continue;
+      const organizationId = key.slice('organization-execution:'.length);
+      if ((await this.getWorldProviderConnection(organizationId, 'e2b'))?.enabled) continue;
+      const { worldProvider: _e2b, ...rest } = saved;
+      await this.kvSet(key, JSON.stringify(rest));
+      await this.appendAudit({ principalId: 'system:migration', action: 'organization.computer-default.released', scopeKey: `organization:${organizationId}`,
+        detail: { from: 'e2b', to: ANY_PROVIDER, reason: 'stored while E2B was the default; no E2B of its own' } });
+      released.push(organizationId);
+    }
+    return released;
+  }
+
   async getOrganizationExecutionPolicy(organizationId: string): Promise<OrganizationExecutionPolicy> {
     if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
     const fallback = this.defaultOrganizationExecutionPolicy();
@@ -2755,8 +2817,16 @@ export class Store {
 
     if (!(await this.getOrganization(organizationId))) throw new Error(`no organization ${organizationId}`);
     const current = (await this.getOrganizationExecutionPolicy(organizationId));
+    // The provider is stored only when someone names one: an organization that
+    // names none follows the installation's default as it changes. Storing the
+    // default of the day with any other edit kept organizations on E2B after
+    // the default became Any (xatra #15, 2026-12-22; wiki features/compute-routing).
+    const raw = await this.kvGet(`organization-execution:${organizationId}`);
+    const named = 'worldProvider' in policy ? policy.worldProvider || undefined
+      : raw ? (JSON.parse(raw) as OrganizationExecutionPolicy).worldProvider : undefined;
     const next: OrganizationExecutionPolicy = {
       ...current, ...policy,
+      worldProvider: named ?? this.defaultOrganizationExecutionPolicy().worldProvider,
       resources: policy.resources ? { ...current.resources, ...policy.resources } : current.resources,
       network: policy.network ? { ...policy.network } : current.network,
       environment: policy.environment ? { ...current.environment, ...policy.environment } : current.environment,
@@ -2777,7 +2847,8 @@ export class Store {
           throw new Error(`project "${project.name}" would inherit an incompatible runner pool`);
       }
     }
-    (await this.kvSet(`organization-execution:${organizationId}`, JSON.stringify(next)));
+    const { worldProvider: _default, ...unnamed } = next;
+    (await this.kvSet(`organization-execution:${organizationId}`, JSON.stringify(named ? next : unnamed)));
     return (await this.getOrganizationExecutionPolicy(organizationId));
   
     });
@@ -3160,6 +3231,12 @@ export class Store {
    * repositories). Things kept in step with tavya's access outside it, such as
    * GitHub collaborators on a project's repositories, follow this.
    */
+  /** Observe a person joining an organization (committed; not a role change): its preset for new members applies (wiki features/autonomy). */
+  onOrganizationMemberJoined(listener: (organizationId: string, userId: string) => unknown): () => void {
+    this.memberJoinedListeners.add(listener);
+    return () => this.memberJoinedListeners.delete(listener);
+  }
+
   onAccessChanged(listener: (scopeKey: string) => unknown): () => void {
     this.accessListeners.add(listener);
     return () => this.accessListeners.delete(listener);
@@ -4375,6 +4452,8 @@ export class Store {
     if (!existing) {
       (await this.reconcileHostedUsageCapacity(organizationId));
       this.notifyOrganizationEntitlementsChanged(organizationId);
+      for (const listener of this.memberJoinedListeners)
+        this.db.afterCommit(() => Promise.resolve(listener(organizationId, userId)).catch((error) => console.warn('[store] a member-joined listener failed:', error instanceof Error ? error.message : String(error))));
     }
     return { organizationId, userId, role, joinedAt };
   
@@ -5685,7 +5764,7 @@ export class Store {
     (await this.lockIntent(t.intentId));
     (await this.db.exec('BEGIN IMMEDIATE'));
     try {
-      let group = (await this.attemptGroup(t.intentId))!;
+      let group = (await this.releaseCancelledCommitment(t.intentId))!;
       if (!group.committedAttemptId) {
         const choice = (await this.kvGet(`attempt-choice:${taskId}`)) ?? (await this.otherAttemptsDefault(taskId));
         const policy = choice === 'cancel' ? 'cancel' : 'keep';
@@ -5708,6 +5787,25 @@ export class Store {
     });
   }
 
+  /**
+   * The Merge commitment belongs to an attempt that may still land. One cancelled
+   * before it landed anything holds it for nothing: under Cancel every other
+   * attempt was refused for good, and no attempt could be added (SPEC §13.1). So
+   * it is released, with its Keep/Cancel choice, and the next attempt to reach
+   * Merge commits. A failed attempt keeps it: Retry may still land it.
+   * Call under the intent's lock; returns the group as it now is.
+   */
+  private async releaseCancelledCommitment(intentId: string) {
+    const group = (await this.attemptGroup(intentId));
+    const committed = group?.committedAttemptId ? group.attempts.find((a) => a.id === group.committedAttemptId) : undefined;
+    if (!group?.committedAttemptId || (committed && (committed.lastView?.status !== 'cancelled' || landedAnything(committed.lastView))))
+      return group;
+    (await this.db.prepare('UPDATE task_intents SET committedAttemptId=NULL WHERE id=? AND committedAttemptId=?')
+      .run(intentId, group.committedAttemptId));
+    (await this.kvDelete(`attempt-policy:${intentId}`));
+    return (await this.attemptGroup(intentId));
+  }
+
   async markDraftSuperseded(taskId: string, winnerId: string) {
     return this.db.transaction(async () => {
 
@@ -5722,6 +5820,29 @@ export class Store {
     // A draft never ran: closing it is bookkeeping, not a lifecycle to report.
     (await this.saveView(taskId, view, undefined, undefined, undefined, { lifecycleEvent: false }));
   
+    });
+  }
+
+  /**
+   * Close a task waiting for a trigger that can never fire (an attempt it was
+   * pinned to cannot land, SPEC §3.3): cancelled without having started, its
+   * one line saying why. Its triggers stay, as the record of what it waited
+   * for. False when it no longer waits (it fired, or was disarmed).
+   */
+  async cancelArmedTask(taskId: string, reason: string): Promise<boolean> {
+    return this.db.transaction(async () => {
+      (await this.lockTask(taskId));
+      const t = (await this.taskMetadata(taskId));
+      if (!t || t.params?.triggerState !== 'armed') return false;
+      const { triggerState: _s, triggerPending: _p, triggerLastFiredAt: _f, ...params } = t.params as Record<string, unknown>;
+      (await this.updateTaskParams(taskId, params as TaskRecord['params']));
+      const now = Date.now();
+      (await this.saveView(taskId, {
+        taskId, title: t.title, workflow: t.workflow, stage: 'cancelled', status: 'cancelled',
+        messages: [{ id: 'n-not-started', role: 'system', text: reason, ts: now }], actions: [],
+        state: { notStarted: reason }, updatedAt: now,
+      }));
+      return true;
     });
   }
 
@@ -5748,7 +5869,7 @@ export class Store {
     return this.db.transaction(async () => {
     (await this.lockIntent(intentId));
 
-    const g = (await this.attemptGroup(intentId));
+    const g = (await this.releaseCancelledCommitment(intentId));
     if (!g || (g.committedAttemptId && g.otherAttempts !== 'keep')) return;
     // Preserve manual selection while healthy. Kept alternatives may also take
     // over from a failed/cancelled principal after admission, without changing policy.
@@ -5761,32 +5882,51 @@ export class Store {
   }
 
   /**
-   * Write the shared Review route of a logical task. It is shared across attempts
-   * (activities/core.ts) — never per-attempt — so this is the only writer.
-   *
-   * The unstarted-only guard exists because the *task form* has no idea whether a live
-   * attempt's gate has already played; one that has not started (a draft, a task
-   * waiting for its trigger, a series, whose runs each copy the route) has none. `inFlight` is the caller (KarmaxApi.updateParams)
-   * saying the live workflow itself accepted the edit, which means it authoritatively
-   * had not consumed the route yet: the route is `untilUsed`, not `queue` (SPEC §4.5/§5.5).
+   * The Review route an attempt plays: its own (`params[field]`), else the
+   * route its task was created with (`task_intents.confirmer`) — SPEC §13.1.
    */
-  async setIntentConfirmer(intentId: string, field: string, confirmer: unknown, opts?: { inFlight?: boolean }) {
-    return this.db.transaction(async () => {
-    // Whether every attempt is still unstarted is decided under their rows.
-    if (this.db.dialect === 'postgres') (await this.db.prepare('SELECT id FROM tasks WHERE intentId = ? ORDER BY id FOR UPDATE').all(intentId));
-    (await this.lockIntent(intentId));
+  async attemptConfirmer(taskId: string, field: string): Promise<unknown> {
+    const task = (await this.getTask(taskId));
+    if (task && task.params?.[field] !== undefined) return task.params[field];
+    return (await this.attemptGroup(taskId))?.confirmer;
+  }
 
-    const attempts = (await this.attemptsOf(intentId));
+  /**
+   * Write ONE attempt's Review route; the only writer. A route is a decision
+   * about the attempt it is set on (SPEC §13.1): removing the steps of attempt 2
+   * must land attempt 2 and nothing else. It was shared and pushed into every
+   * live attempt, so attempt 1, waiting at its Review gate, found no step left,
+   * auto-confirmed and took the task's Merge commitment (xatra #17, 2026-12-23).
+   * A new attempt copies the route of the attempt it is made from; the task's
+   * snapshot (`task_intents.confirmer`) follows its only attempt and is what an
+   * attempt without a route of its own plays.
+   *
+   * The unstarted-only guard exists because the *task form* has no idea whether
+   * this attempt's gate has already played; one that has not started (a draft, a
+   * task waiting for its trigger, a series, whose runs each copy the route) has
+   * none. `inFlight` is the caller (KarmaxApi.updateParams) saying the attempt's
+   * live workflow itself accepted the edit, which means it authoritatively had
+   * not consumed the route yet: the route is `untilUsed`, not `queue` (SPEC §4.5/§5.5).
+   */
+  async setAttemptConfirmer(taskId: string, field: string, confirmer: unknown, opts?: { inFlight?: boolean }) {
+    return this.db.transaction(async () => {
+    const found = (await this.getTask(taskId));
+    if (!found) throw new Error(`no task ${taskId}`);
+    (await this.lockTask(taskId));
+    const intentId = found.intentId ?? found.id;
+    (await this.lockIntent(intentId));
+    const task = (await this.getTask(taskId))!;
     const group = (await this.attemptGroup(intentId));
-    if (!opts?.inFlight && attempts.some((a) => !taskUnstarted(a.params))) {
+    if (!opts?.inFlight && !taskUnstarted(task.params)) {
       // Full-form replacement includes disabled controls too. Re-sending the
-      // existing shared value is harmless; only an actual divergence is locked.
-      if (JSON.stringify(group?.confirmer) === JSON.stringify(confirmer)) return;
-      throw new Error('the confirmer is shared; edit it on the task page while its Review gate is still open');
+      // route it already has is harmless; only an actual change is locked.
+      const current = task.params?.[field] !== undefined ? task.params[field] : group?.confirmer;
+      if (JSON.stringify(current) === JSON.stringify(confirmer)) return;
+      throw new Error('this attempt has started: change its Review route on its page while its Review is still open');
     }
-    (await this.db.prepare('UPDATE task_intents SET confirmer=? WHERE id=?').run(JSON.stringify(confirmer), intentId));
-    for (const a of attempts) (await this.patchTaskParams(a.id, { [field]: confirmer }));
-  
+    (await this.patchTaskParams(taskId, { [field]: confirmer }));
+    if (!group || group.attempts.every((attempt) => attempt.id === taskId))
+      (await this.db.prepare('UPDATE task_intents SET confirmer=? WHERE id=?').run(JSON.stringify(confirmer), intentId));
     });
   }
 
@@ -9976,6 +10116,8 @@ export class Store {
       for (const value of [`session:${taskId}:`, `sessionmeta:${taskId}:`, `turnsession:${taskId}#`, `turnsession:${taskId}:`, `turnresult:${taskId}:`, `task-create:${taskId}:`,
         `turnend:${taskId}:`, `view-conversation:${taskId}:`, `view-publication-fence:${taskId}:`, `resource-checkpoint:${taskId}:`, `resource-stamp:${taskId}:`, `resource-part-stamps:${taskId}:`, `resource-changes:${taskId}:`,
         `secretref:${taskId}:`,
+        // A person's item in its environment, logged once (vault-items.ts kvUsedLogged).
+        `vault:used-logged:${taskId}:`,
         // An Authorizer called in to decide its requests (src/platform/avatar-decisions.ts), and the holds while it does.
         `avatar-decision:${taskId}:`, requestHoldPrefix(taskId)]) await this.kvDeletePrefix(value);
     }
@@ -12350,6 +12492,31 @@ export class Store {
       .run(limits ? JSON.stringify(limits) : null, organizationId, provider));
   }
 
+  /** Change a connection's settings (config fields merged, `undefined`
+   * removes one; enabled) without touching its key or its tested status. */
+  async updateWorldProviderConnectionSettings(organizationId: string, provider: string,
+    input: { config?: Partial<WorldProviderConnection['config']>; enabled?: boolean }): Promise<WorldProviderConnection | undefined> {
+    return this.db.transaction(async () => {
+
+    const value = (await this.getWorldProviderConnection(organizationId, provider));
+    if (!value) return undefined;
+    const config = { ...value.config, ...input.config };
+    for (const key of Object.keys(config) as Array<keyof typeof config>) if (config[key] === undefined) delete config[key];
+    (await this.db.prepare('UPDATE world_provider_connections SET config=?, enabled=?, updatedAt=? WHERE organizationId=? AND provider=?')
+      .run(JSON.stringify(config), (input.enabled ?? value.enabled) ? 1 : 0, Date.now(), organizationId, provider));
+    return this.getWorldProviderConnection(organizationId, provider);
+
+    });
+  }
+
+  /** Own connections whose Disconnect waits for their last computer
+   * (config.disconnecting): the lifecycle sweep finishes them. Only disabled
+   * ones can be, so the scan reads those alone. */
+  async disconnectingWorldProviderConnections(): Promise<WorldProviderConnection[]> {
+    return ((await this.db.prepare("SELECT * FROM world_provider_connections WHERE enabled=0 AND organizationId<>'installation'")
+      .all()) as any[]).map(rowToWorldProviderConnection).filter((value) => value.config.disconnecting != null);
+  }
+
   async deleteWorldProviderConnection(organizationId: string, provider: string): Promise<WorldProviderConnection | undefined> {
     return this.db.transaction(async () => {
 
@@ -14158,6 +14325,10 @@ export class Store {
   async listUserCards(userId: string): Promise<any[]> {
     return ((await this.db.prepare(`SELECT * FROM cards WHERE scope='user' AND scopeId=? ORDER BY createdAt, id`).all(userId)) as unknown[]).map(cardRow);
   }
+  /** Everyone who has a card of their own (any status): the Autonomy phase 2 migration's people. */
+  async listCardOwners(): Promise<string[]> {
+    return ((await this.db.prepare(`SELECT DISTINCT scopeId FROM cards WHERE scope='user'`).all()) as Array<{ scopeId: string }>).map((row) => String(row.scopeId));
+  }
   /** The active cards of these people (an organization's members), in one read. */
   async listPersonalCards(userIds: string[]): Promise<any[]> {
     if (!userIds.length) return [];
@@ -15561,6 +15732,110 @@ export class Store {
       by: String(row.by), via: String(row.via), at: Number(row.at) }));
   }
 
+  /** Append rows of "What agents did as you" (one transaction), and remember their recipients as known to the person's agents. */
+  async appendAgentActions(rows: AgentActionRow[]): Promise<void> {
+    if (!rows.length) return;
+    // Multi-row statements: one round trip per 100 rows (Postgres: a 500-row batch took 1.8 s row by row).
+    const CHUNK = 100;
+    const recipients = new Map<string, { personId: string; recipient: string; at: number }>();
+    for (const row of rows) for (const recipient of row.recipients ?? []) {
+      const key = `${row.personId}\u0000${recipient}`;
+      const seen = recipients.get(key);
+      // One row per key per statement (Postgres refuses to update a row twice in one INSERT … ON CONFLICT).
+      if (!seen || seen.at < row.at) recipients.set(key, { personId: row.personId, recipient, at: row.at });
+    }
+    const known = [...recipients.values()];
+    await this.db.transaction(async () => {
+      for (let start = 0; start < rows.length; start += CHUNK) {
+        const chunk = rows.slice(start, start + CHUNK);
+        await this.db.prepare(`INSERT INTO agent_actions (id, person_id, at, task_id, root_id, organization_id, surface, action_row, place, what, amount, currency,
+          recipients, fresh, via, by, undo) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')} ON CONFLICT(id) DO NOTHING`)
+          .run(...chunk.flatMap((row) => [row.id, row.personId, row.at, row.taskId ?? null, row.rootId ?? null, row.organizationId ?? null, row.surface, row.row ?? null, row.place ?? null,
+            row.what, row.amount?.minor ?? null, row.amount?.currency ?? null, row.recipients?.length ? JSON.stringify(row.recipients) : null, row.fresh ?? 0,
+            row.via, row.by ?? null, row.undo ? JSON.stringify(row.undo) : null]));
+      }
+      for (let start = 0; start < known.length; start += CHUNK) {
+        const chunk = known.slice(start, start + CHUNK);
+        await this.db.prepare(`INSERT INTO agent_recipients (person_id, recipient, last_at) VALUES ${chunk.map(() => '(?, ?, ?)').join(', ')}
+          ON CONFLICT(person_id, recipient) DO UPDATE SET last_at = CASE WHEN excluded.last_at > agent_recipients.last_at THEN excluded.last_at ELSE agent_recipients.last_at END`)
+          .run(...chunk.flatMap((r) => [r.personId, r.recipient, r.at]));
+      }
+    });
+  }
+
+  /**
+   * A person's agent actions, newest first, filtered and paged: `before` is the last row of the previous page
+   * (at, id), so rows of the same millisecond are neither lost nor repeated. Served by (person_id, at).
+   */
+  async agentActions(personId: string, filter: { taskId?: string; organizationId?: string; surface?: string; row?: string; since?: number; before?: { at: number; id: string }; limit?: number } = {}): Promise<AgentActionRow[]> {
+    const where = ['person_id = ?'];
+    const args: unknown[] = [personId];
+    if (filter.taskId) { where.push('task_id = ?'); args.push(filter.taskId); }
+    if (filter.organizationId) { where.push('organization_id = ?'); args.push(filter.organizationId); }
+    if (filter.surface) { where.push('surface = ?'); args.push(filter.surface); }
+    if (filter.row) { where.push('action_row = ?'); args.push(filter.row); }
+    if (filter.since !== undefined) { where.push('at >= ?'); args.push(filter.since); }
+    if (filter.before) { where.push('(at < ? OR (at = ? AND id < ?))'); args.push(filter.before.at, filter.before.at, filter.before.id); }
+    const limit = Math.max(1, Math.min(filter.limit ?? 50, 500));
+    const rows = await this.db.prepare(`SELECT * FROM agent_actions WHERE ${where.join(' AND ')} ORDER BY at DESC, id DESC LIMIT ?`).all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map(agentActionOf);
+  }
+
+  async agentAction(personId: string, id: string): Promise<AgentActionRow | undefined> {
+    const row = await this.db.prepare('SELECT * FROM agent_actions WHERE person_id = ? AND id = ?').get(personId, id) as Record<string, unknown> | undefined;
+    return row ? agentActionOf(row) : undefined;
+  }
+
+  /**
+   * A task tree's newest outward actions for `personId` since `since` (at most `limit`, counted after every filter;
+   * oldest first), for the burst brake. `root_id = ?` with a range on `at` and an ORDER BY at: only (root_id, at)
+   * serves it (a planner without statistics once chose (person_id, at) and read every row of a busy person's window).
+   */
+  async agentActionsWindow(personId: string, root: string, since: number, limit = 200): Promise<Array<{ id: string; at: number; fresh: number; recipients?: string[] }>> {
+    const rows = (await this.db.prepare(`SELECT id, at, fresh, recipients FROM agent_actions
+      WHERE root_id = ? AND at >= ? AND person_id = ? AND surface <> 'settings' ORDER BY at DESC LIMIT ?`)
+      .all(root, since, personId, limit) as Array<Record<string, unknown>>).reverse();
+    return rows.map((row) => ({ id: String(row.id), at: Number(row.at), fresh: Number(row.fresh) || 0, ...(row.recipients ? { recipients: JSON.parse(String(row.recipients)) as string[] } : {}) }));
+  }
+
+  /** A person's account is erased: what their agents did as them, and everyone those agents wrote to. */
+  async deleteAgentActionData(personId: string): Promise<void> {
+    await this.db.prepare('DELETE FROM agent_actions WHERE person_id = ?').run(personId);
+    await this.db.prepare('DELETE FROM agent_recipients WHERE person_id = ?').run(personId);
+  }
+
+  /** Which of `recipients` the person's agents already wrote to. */
+  async knownAgentRecipients(personId: string, recipients: string[]): Promise<string[]> {
+    if (!recipients.length) return [];
+    const rows = await this.db.prepare(`SELECT recipient FROM agent_recipients WHERE person_id = ? AND recipient IN (${recipients.map(() => '?').join(', ')})`)
+      .all(personId, ...recipients) as Array<Record<string, unknown>>;
+    return rows.map((row) => String(row.recipient));
+  }
+
+  /** Name how an action is undone (its surface knows only after it ran). */
+  async setAgentActionUndo(id: string, undo: unknown): Promise<boolean> {
+    const result = await this.db.prepare('UPDATE agent_actions SET undo = ? WHERE id = ? AND undone_at IS NULL').run(JSON.stringify(undo), id);
+    return Number(result.changes) === 1;
+  }
+
+  /** Mark an action undone, once: false when it already was (two clicks, two tabs). */
+  async markAgentActionUndone(personId: string, id: string, by: string, at: number): Promise<boolean> {
+    const result = await this.db.prepare('UPDATE agent_actions SET undone_at = ?, undone_by = ? WHERE person_id = ? AND id = ? AND undone_at IS NULL').run(at, by, personId, id);
+    return Number(result.changes) === 1;
+  }
+
+  /** Give back a claim that did not undo anything (its executor failed). */
+  async clearAgentActionUndone(personId: string, id: string): Promise<void> {
+    await this.db.prepare('UPDATE agent_actions SET undone_at = NULL, undone_by = NULL WHERE person_id = ? AND id = ?').run(personId, id);
+  }
+
+  /** Retention: agent actions and recipients last seen before `before` go. Returns how many actions. */
+  async pruneAgentActions(before: number): Promise<number> {
+    const result = await this.db.prepare('DELETE FROM agent_actions WHERE at < ?').run(before);
+    await this.db.prepare('DELETE FROM agent_recipients WHERE last_at < ?').run(before);
+    return Number(result.changes) || 0;
+  }
+
   async kvHas(k: string): Promise<boolean> { return !!(await this.db.prepare('SELECT 1 FROM kv WHERE k=?').get(k)); }
 
   async kvGet(k: string): Promise<string | undefined> {
@@ -16479,6 +16754,25 @@ function taskFollowFromRow(row: any): EventFollow {
   const filter = JSON.parse(String(row.filter)) as Omit<EventFollow, 'id' | 'taskId' | 'projectId' | 'once' | 'createdAt'>;
   return { id: String(row.id), taskId: String(row.taskId), projectId: String(row.projectId), ...filter,
     ...(Number(row.once) ? { once: true } : {}), createdAt: Number(row.createdAt) };
+}
+
+/** One row of "What agents did as you" (agent_actions). */
+export interface AgentActionRow {
+  id: string; personId: string; at: number; taskId?: string; rootId?: string; organizationId?: string;
+  surface: string; row?: string; place?: string; what: string; amount?: { minor: number; currency: string }; recipients?: string[]; fresh?: number;
+  via: string; by?: string; undo?: Record<string, unknown>; undone?: { by: string; at: number };
+}
+
+function agentActionOf(row: Record<string, unknown>): AgentActionRow {
+  const text = (value: unknown) => value === null || value === undefined ? undefined : String(value);
+  const json = (value: unknown) => { try { return value ? JSON.parse(String(value)) : undefined; } catch { return undefined; } };
+  return { id: String(row.id), personId: String(row.person_id), at: Number(row.at),
+    ...(text(row.task_id) ? { taskId: text(row.task_id) } : {}), ...(text(row.root_id) ? { rootId: text(row.root_id) } : {}), ...(text(row.organization_id) ? { organizationId: text(row.organization_id) } : {}),
+    surface: String(row.surface), ...(text(row.action_row) ? { row: text(row.action_row) } : {}), ...(text(row.place) ? { place: text(row.place) } : {}),
+    what: String(row.what), ...(row.amount !== null && row.amount !== undefined ? { amount: { minor: Number(row.amount), currency: String(row.currency ?? '') } } : {}),
+    ...(json(row.recipients) ? { recipients: json(row.recipients) } : {}), ...(Number(row.fresh) ? { fresh: Number(row.fresh) } : {}),
+    via: String(row.via), ...(text(row.by) ? { by: text(row.by) } : {}), ...(json(row.undo) ? { undo: json(row.undo) } : {}),
+    ...(row.undone_at !== null && row.undone_at !== undefined ? { undone: { by: String(row.undone_by ?? ''), at: Number(row.undone_at) } } : {}) };
 }
 
 /** A login's provider account and signer (model_login_accounts). */

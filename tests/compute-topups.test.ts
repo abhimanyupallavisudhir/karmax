@@ -8,17 +8,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import { PaddleSubscriptionProvider, type PaddleRuntimeConfig } from '../src/billing/paddle.js';
-import { SubscriptionBillingService } from '../src/billing/subscriptions.js';
+import { STORAGE_PACKS_NEED_A_PLAN, SubscriptionBillingService } from '../src/billing/subscriptions.js';
 import { COMPUTE_TOP_UP, ComputeTopUps } from '../src/billing/compute-topups.js';
 import { closeComputeMonths, computeCredit, prepaidCredit, prepaidExpiry } from '../src/world/managed-compute.js';
 import { storeBackends } from './helpers/store-backends.js';
+import { WorldProviderConnectionService } from '../src/world/connections.js';
+import { FREE_COMPUTER } from '../src/domain/entitlements.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { vi.useRealTimers(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const config: PaddleRuntimeConfig = { environment: 'sandbox', apiKey: 'pdl_sdbx_apikey_test', webhookSecret: 'pdl_ntfset_test',
   clientToken: 'test_token', individualPriceId: 'pri_individual', teamBasePriceId: 'pri_team', teamSeatPriceId: 'pri_seat',
-  computePackPriceId: 'pri_compute', computePackProductId: 'pro_compute' };
+  computePackPriceId: 'pri_compute', computePackProductId: 'pro_compute', storagePackPriceId: 'pri_storage' };
 const item = (price: string, quantity: number) => ({ price: { id: price, product_id: 'pro_plan' }, quantity });
 const signed = (value: unknown) => {
   const raw = Buffer.from(JSON.stringify(value));
@@ -288,9 +290,70 @@ describe.each(storeBackends)('prepaid credit ($name)', ({ open }) => {
       expect(third.id).not.toBe(fourth.id);
     });
 
-    it('needs a plan and the terms that offer it', async () => {
-      const none = await fixture({ plan: 'none' });
-      await expect(none.topUps.buy(none.organization.id, { packs: 1 }, 'owner', 'no-plan-pack', 'https://tavya.test/s')).rejects.toThrow(/need a plan/);
+    // Owner's decision, 2026-12-21/22: a Free organization may buy credit
+    // packs; storage packs stay with a plan (SPEC §16.2).
+    it('sells a Free organization packs at a checkout of their own — no subscription, same price and expiry — credited once paid', async () => {
+      const f = await fixture({ plan: 'none' });
+      expect((await f.store.getOrganization(f.organization.id))?.plan).toBe('free');
+      const connections = new WorldProviderConnectionService(f.store, undefined as any);
+      expect(await connections.freeCap(f.organization.id)).toEqual(FREE_COMPUTER);
+      expect(await f.topUps.purchaseStatus(f.organization.id)).toMatchObject({ method: 'checkout', pack: { priceCents: 1_000, creditMicros: 10_000_000 } });
+      expect(await f.topUps.preview(f.organization.id, 3)).toEqual({ method: 'checkout', packs: 3, creditMicros: 30_000_000, subtotalCents: 3_000 });
+      const purchase = await f.topUps.buy(f.organization.id, { packs: 3 }, 'owner', 'free-checkout', 'https://tavya.test/settings?billing=credit');
+      expect(purchase).toMatchObject({ state: 'pending', method: 'checkout', packs: 3, amountCents: 3_000, creditMicros: 30_000_000,
+        checkoutUrl: expect.stringMatching(/_ptxn=txn_credit1$/) });
+      // A transaction of its own, for the pack product at the pack price; Paddle
+      // finds or makes the customer at its checkout (none is known yet).
+      expect(f.api.checkouts[0].body).toMatchObject({ collection_mode: 'automatic', custom_data: { karmax_topup: purchase.id },
+        items: [{ quantity: 3, price: { product_id: 'pro_compute', tax_mode: 'external', unit_price: { amount: '1000', currency_code: 'USD' } } }] });
+      expect(f.api.checkouts[0].body).not.toHaveProperty('customer_id');
+      expect(f.api.charges).toHaveLength(0);
+      // Paid at the checkout: the settle loop reads Paddle's transaction and credits it once.
+      f.api.checkouts[0].status = 'completed';
+      const paidAt = Date.now();
+      await f.topUps.run(paidAt);
+      await f.topUps.run(paidAt + 60_000);
+      const [row] = await f.store.computeTopUps(f.organization.id);
+      expect(row).toMatchObject({ state: 'paid', kind: 'manual', method: 'checkout', transactionId: 'txn_credit1', taxCents: 540, totalCents: 3_540,
+        expiresAt: prepaidExpiry(row!.settledAt!) });
+      expect(row!.subscriptionId).toBeUndefined();
+      expect(await computeCredit(f.store, f.organization.id)).toMatchObject({ creditMicros: 0, topUpMicros: 30_000_000, availableMicros: 30_000_000 });
+      expect((await prepaidCredit(f.store, f.organization.id, 0)).grants).toMatchObject([{ id: purchase.id, kind: 'manual', packs: 3,
+        creditMicros: 30_000_000, leftMicros: 30_000_000, expiresAt: row!.expiresAt }]);
+      // Still Free, with no subscription; paid credit lifts the small-computer cap.
+      expect(await f.billing.current(f.organization.id)).toMatchObject({ plan: 'free', billedPlan: 'free', status: 'none' });
+      expect(await f.store.db.prepare('SELECT organizationId FROM subscription_billing_accounts WHERE organizationId=?').get(f.organization.id)).toBeUndefined();
+      expect((await f.store.getOrganization(f.organization.id))?.plan).toBe('free');
+      expect(await connections.freeCap(f.organization.id)).toBeUndefined();
+      // Auto top-up charges a saved card, which Free has none of.
+      expect(await f.topUps.status(f.organization.id)).toMatchObject({ offered: false, reason: 'auto top-up needs an active paid subscription' });
+      // A month's use draws on the packs.
+      await f.use('free-use', 4_000_000);
+      expect((await computeCredit(f.store, f.organization.id)).availableMicros).toBe(26_000_000);
+      // Storage packs stay with a plan, credit bought or not.
+      await expect(f.billing.storagePacks(f.organization.id, 1, 'free-storage')).rejects.toThrow(STORAGE_PACKS_NEED_A_PLAN);
+      await expect(f.billing.checkoutPacks(f.organization.id, { storagePacks: 1 }, { success: 'https://tavya.test/s', cancel: 'https://tavya.test/c' },
+        'free-storage-checkout')).rejects.toThrow(STORAGE_PACKS_NEED_A_PLAN);
+    });
+
+    it('sells a Free organization whose plan ended packs at a checkout too, never charging the ended subscription', async () => {
+      const f = await fixture();
+      const ended = signed({ event_id: 'evt_canceled', event_type: 'subscription.canceled', occurred_at: new Date(Date.now() + 1_000).toISOString(),
+        data: { id: 'sub_1', customer_id: 'ctm_1', status: 'canceled', items: [item('pri_individual', 1)], scheduled_change: null } });
+      await f.billing.handleWebhook(ended.raw, ended.signature);
+      expect((await f.store.getOrganization(f.organization.id))?.plan).toBe('free');
+      expect(await f.topUps.purchaseStatus(f.organization.id)).toMatchObject({ method: 'checkout' });
+      const purchase = await f.topUps.buy(f.organization.id, { packs: 1 }, 'owner', 'free-again', 'https://tavya.test/s');
+      // As at every Paddle checkout (plans too), Paddle's own checkout finds
+      // the returning customer: tavya keeps no Paddle customer id.
+      expect(f.api.checkouts[0].body).toMatchObject({ custom_data: { karmax_topup: purchase.id } });
+      expect(f.api.charges).toHaveLength(0);
+      f.api.checkouts[0].status = 'completed';
+      await f.topUps.run();
+      expect((await computeCredit(f.store, f.organization.id)).topUpMicros).toBe(10_000_000);
+    });
+
+    it('needs the terms that offer it', async () => {
       const unoffered = await fixture({ offered: false });
       await expect(unoffered.topUps.buy(unoffered.organization.id, { packs: 1 }, 'owner', 'unoffered-pack', 'https://tavya.test/s')).rejects.toThrow(/not offered/);
     });

@@ -71,7 +71,7 @@ it('connects a drive: the address, an app password shown once, mounted, then rev
   await page.keyboard.press('Escape');
 
   // Profile: recognisable as an App password, and revoked there.
-  await page.goto(`${f.server.url}/profile`);
+  await page.goto(`${f.server.url}/profile#access`);
   const row = page.locator('.app-grant-row', { hasText: 'Drive ·' });
   await row.waitFor();
   expect(await row.locator('.chip').first().innerText()).toBe('App password');

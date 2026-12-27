@@ -334,6 +334,8 @@ export interface ComputeNotice {
   computers?: number;
   /** Only free-trial credit, which does not renew. */
   trial?: boolean;
+  /** No monthly credit (Free): only packs bought, which do not renew, and no auto top-up. */
+  prepaidOnly?: boolean;
 }
 
 /** A login only a person can restore: its sign-in lapses soon, or already did. */
@@ -591,6 +593,16 @@ export interface WorldProviderConnection {
     /** Managed compute: the most of the account's budget one organization may
      * hold while another waits for room, in percent (default 50). */
     share?: number;
+    /** An organization's own account: "Always use first" (Settings →
+     * Computers) — Any tries it before cheaper computers. Off, it competes on
+     * price (wiki features/compute-routing). Absent means on: connections made
+     * before 2026-12-27 kept the rule they had (own accounts first); every
+     * connection made since stores it, off unless asked. */
+    alwaysFirst?: boolean;
+    /** Disconnect asked while computers still ran on it (epoch ms): it takes
+     * no new ones (enabled false) and is deleted once the last one is gone
+     * (WorldProviderConnectionService.finishDisconnects). */
+    disconnecting?: number;
   };
   /** What the provider account itself said it allows, from a probe or a
    * refused build (src/world/provider-limits.ts). */
@@ -1730,12 +1742,18 @@ export interface ImageRef {
  * humans while the hash keeps storage deduplicated and immutable.
  */
 export interface FileRef {
-  /** Content hash (sha256, hex) — also the storage filename stem. */
+  /** Content hash (sha256, hex) — also the storage filename stem. A file kept in Files (`data`): a hash of where it is. */
   id: string;
   /** Sanitized basename supplied by the uploader. */
   name: string;
   mediaType: string;
   bytes: number;
+  /**
+   * A file too big to travel with a message, kept in the project's Files instead
+   * (src/domain/message-attachments.ts): where it is. Its bytes are never copied
+   * into a world by themselves; the agent fetches it with `tavya-data get <path>`.
+   */
+  data?: import('./message-attachments.js').DataFileLocation;
 }
 
 export interface Message {
@@ -2302,7 +2320,8 @@ export interface TaskView {
   taskId: string;
   /** Only on a `view` query asked without its conversation: the stored
    * conversation publication (`view-conversation:<task>:<ref>`) that holds
-   * exactly this run's conversation. Absent while a newer one is still saving. */
+   * exactly this run's conversation. Absent when the conversation has changed
+   * since (live-view.ts `LiveView.conversationPatch` then says how). */
   conversationRef?: string;
   /**
    * Human-facing sequential id (SPEC §10.6), mirrored onto the view from the task
@@ -2515,7 +2534,9 @@ export interface TaskView {
    * (POST /api/tasks/:id/release-computer); added by the API. */
   heldComputer?: { provider: string; state: 'ready' | 'parked' | 'degraded';
     /** Its machine is stopped because its last save failed (world/save-failure.ts): why and when. */
-    saveFailed?: { error: string; at: number } };
+    saveFailed?: { error: string; at: number };
+    /** When someone asked to free it: it is being freed, in the background (world/release-request.ts). */
+    freeing?: number };
   /** Where the task's computer is (its current cloud world): the provider,
    * whether it is the installation's managed account, the machine's size, and
    * why provider "Any" chose it (wiki features/compute-routing); added by the API. */
@@ -2674,7 +2695,8 @@ export interface TaskRecoveryCheckpoint {
   pausedForHuman?: boolean;
   /** Exact routing and question for a cross-cutting human hold. This belongs to
    * the checkpoint because the replacement workflow republishes its own view. */
-  humanWait?: { audience: string[]; detail: string };
+  /** `reason: 'request'`: it waits on a request listed as itself (a permission), so its question is not listed again. */
+  humanWait?: { audience: string[]; detail: string; reason?: 'request' };
   /** The human already approved the Review represented by this checkpoint.
    * The replacement must still verify that the reopened PR heads match. */
   reviewConfirmed?: boolean;
@@ -2729,6 +2751,9 @@ export interface TaskContinuation {
   /** v1.30, a pull request: the commit its agent opened it at again that its
    * worktree has not moved to yet (the move happens in the next run). */
   pullRequest?: { pendingHead?: string };
+  /** The Do turn's wait for room or credit this run continued from: when it
+   * began (its day is wall-clock time) and how many rounds it has waited. */
+  capacityWait?: { since: number; rounds: number };
   collaborations: { pending: string[]; settled: string[] };
   consumed: string[];
   checkoutHeads: Record<string, string>;

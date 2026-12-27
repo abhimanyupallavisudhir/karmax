@@ -101,3 +101,32 @@ export function previewShareOrigin(env: NodeJS.ProcessEnv = process.env): string
   url.hostname = `share.${url.hostname}`;
   return url.origin;
 }
+
+/** A cookie of tavya's own: a lease's capability (kmx_preview_…), the
+ * console's sign-in and settings (krmax_…, better-auth.…), with or without a
+ * `__Secure-`/`__Host-` prefix. An application on a preview host never sees
+ * one, nor sets one. */
+export function isTavyaCookie(name: string): boolean {
+  const bare = name.trim().replace(/^__(?:Secure|Host)-/i, '').toLowerCase();
+  return bare.startsWith('kmx_') || bare.startsWith('krmax_') || bare.startsWith('better-auth.');
+}
+
+/** The `Cookie` header an application on its own preview host receives: the
+ * browser's cookies for that host, less tavya's own. */
+export function previewAppCookie(header: string | string[] | undefined): string | undefined {
+  const pairs = (Array.isArray(header) ? header.join('; ') : header ?? '').split(';').map((part) => part.trim())
+    .filter((part) => part && !isTavyaCookie(part.split('=', 1)[0]!));
+  return pairs.length ? pairs.join('; ') : undefined;
+}
+
+/** A `Set-Cookie` from an application, as its preview host passes it on:
+ * host-only (any `Domain` dropped, so a preview never plants cookies on the
+ * other previews under the same base, or on the console), and never one of
+ * tavya's own names. Undefined: not passed on. */
+export function previewAppSetCookie(value: string): string | undefined {
+  const [pair, ...attributes] = value.split(';');
+  const name = pair?.split('=', 1)[0]?.trim() ?? '';
+  if (!name || !pair!.includes('=') || isTavyaCookie(name)) return undefined;
+  return [pair!.trim(), ...attributes.map((attribute) => attribute.trim())
+    .filter((attribute) => attribute && !/^domain\s*(=|$)/i.test(attribute))].join('; ');
+}

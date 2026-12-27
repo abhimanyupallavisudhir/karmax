@@ -398,6 +398,80 @@ it('frees a task\'s computer on request, unless the task is working', async () =
   finally { release(); }
 });
 
+// tavya-error 9b2585d1a9b1b931 (2026-12-23): Free computer of a running
+// Agent37 world that took 88 minutes to save was done inside the request: it
+// was refused as busy while the task's own park held the world, and timed out
+// at the gateway otherwise, so the machine was never freed. It is a standing
+// request now, carried out in the background until the computer is freed.
+it('frees a computer whose save outlasts the request, in the background', async () => {
+  const f = await endedFixture('waiting', 'ready');
+  let saved!: () => void;
+  f.checkpointWorld.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => { saved = resolve; });
+    return { id: 'checkpoint-1', worldId: f.handle.id, generation: 1, projectId: f.handle.meta?.projectId ?? '',
+      runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now() } as any;
+  });
+  expect(await f.lifecycle.requestRelease(f.task.id, { answerWithinMs: 20 })).toEqual({ state: 'freeing' });
+  expect(await f.store.kvGet('world-release:' + f.task.id)).toBeTruthy();
+  expect(await f.store.eventsOfType(f.task.id, 'world.release-requested')).toHaveLength(1);
+  // Asked again while it saves: the same request, no second save.
+  expect(await f.lifecycle.requestRelease(f.task.id, { answerWithinMs: 20 })).toEqual({ state: 'freeing' });
+  expect(f.checkpointWorld).toHaveBeenCalledOnce();
+  saved();
+  await f.lifecycle.releasesSettled();
+  expect(f.destroy).toHaveBeenCalledOnce();
+  expect(await f.store.worldState(f.task.id)).toBe('hibernated');
+  expect(await f.store.kvGet('world-release:' + f.task.id)).toBeFalsy();
+});
+
+it('frees a computer another operation held, once it lets go', async () => {
+  const f = await endedFixture('waiting', 'parked');
+  const { WorldBusy } = await import('../src/world/shared-coordination.js');
+  // The task's own park saving it (another process) holds the world for the whole wait.
+  const operation = vi.spyOn((f.lifecycle as any).worlds, 'withOperation').mockRejectedValueOnce(new WorldBusy(30_000));
+  expect(await f.lifecycle.requestRelease(f.task.id)).toEqual({ state: 'freeing' });
+  expect(f.destroy).not.toHaveBeenCalled();
+  operation.mockRestore();
+  await f.lifecycle.sweep(Date.now());
+  await f.lifecycle.releasesSettled();
+  expect(f.destroy).toHaveBeenCalledOnce();
+  expect(await f.store.worldState(f.task.id)).toBe('hibernated');
+  expect(await f.store.kvGet('world-release:' + f.task.id)).toBeFalsy();
+});
+
+it('frees a computer something used, once that ends', async () => {
+  const f = await endedFixture('waiting', 'parked');
+  const done = await (f.lifecycle as any).worlds.holdAccess(f.task.id);
+  expect(await f.lifecycle.requestRelease(f.task.id)).toEqual({ state: 'freeing' });
+  await f.lifecycle.sweep(Date.now());
+  await f.lifecycle.releasesSettled();
+  expect(f.destroy).not.toHaveBeenCalled();
+  done();
+  await f.lifecycle.sweep(Date.now());
+  await f.lifecycle.releasesSettled();
+  expect(f.destroy).toHaveBeenCalledOnce();
+});
+
+it('lets a standing Free computer lapse when its task works again, and refuses one that fails for good', async () => {
+  const f = await endedFixture('waiting', 'parked');
+  const done = await (f.lifecycle as any).worlds.holdAccess(f.task.id);
+  expect(await f.lifecycle.requestRelease(f.task.id)).toEqual({ state: 'freeing' });
+  done();
+  await f.store.saveView(f.task.id, { taskId: f.task.id, title: 't', workflow: 'software-dev', stage: 'do',
+    status: 'active', messages: [], actions: [] } as any);
+  await f.lifecycle.sweep(Date.now());
+  await f.lifecycle.releasesSettled();
+  expect(f.destroy).not.toHaveBeenCalled();
+  expect(await f.store.kvGet('world-release:' + f.task.id)).toBeFalsy();
+  expect((await f.store.eventsOfType(f.task.id, 'world.release-lapsed'))[0]?.payload).toMatchObject({ why: expect.stringMatching(/working/) });
+
+  const failing = await endedFixture('waiting', 'ready');
+  failing.checkpointWorld.mockRejectedValueOnce(new Error('the files changed under every read'));
+  await expect(failing.lifecycle.requestRelease(failing.task.id)).rejects.toThrow(/could not free it: the files changed/);
+  expect(await failing.store.kvGet('world-release:' + failing.task.id)).toBeFalsy();
+  expect(await failing.store.eventsOfType(failing.task.id, 'world.release-failed')).toHaveLength(1);
+});
+
 // Production, 2026-10-31: a managed AWS world's machine was started an hour
 // after its task parked it, and ran ten hours more with the world recorded as
 // parked: no lease, no turn, no compute hold, nothing to stop it again.

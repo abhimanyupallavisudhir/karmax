@@ -58,6 +58,7 @@ import { accountKey, dequeue, enqueue, wakeFullKey } from '../world/compute-queu
 import { forgetCeiling, noteCeiling } from '../world/account-room.js';
 import { MachineQueued, leaseWaitDeadline } from '../world/machine-wait.js';
 import { SetupClock } from '../world/setup-clock.js';
+import { SAME_SETUP_FAILURE_LIMIT, SETUP_REPEATED, clearSetupFailures, countsAsRepeatable, noteSetupFailure, repeatedSetupLine } from '../world/setup-repeats.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
 import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
@@ -74,7 +75,8 @@ import { ProcessAnchorUnavailable, thisProcessOwner } from '../util/process-live
 import { World, WorldHandle, WorldKind, WorldSpec, type WorldRepo, worldWorkingDirectory, type WorldDiagnosis } from '../world/types.js';
 import { finalizeMerge, MergeResult } from '../world/merge.js';
 import { applyAgentSpec, defaultModel, ProfileResolver } from '../agent/profiles.js';
-import { INCLUDED_MODEL_MIN_MICROS, INCLUDED_MODEL_OPTIONS, includedModelKey, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
+import { ZERO_DATA_RETENTION_WHERE, zeroDataRetention } from '../agent/openrouter-routing.js';
+import { INCLUDED_MODEL_MIN_MICROS, includedModelKey, includedModelOptions, includedModelOutOfCredit, offeredIncludedModelName, syncIncludedModelUsage } from '../agent/included-model.js';
 import { creditRail, issueGatewayToken, openRouterTurnAuth, proxyRoot, proxyTurnAuth, revokeGatewayToken, type CreditRail } from '../agent/model-gateways.js';
 import {
   apiKeyEnv,
@@ -128,7 +130,7 @@ import { projectRepositoryCredential } from '../world/project-files.js';
 import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
 import { turnIsolation } from '../world/turn-isolation.js';
 import { makeAgentCheckoutActivities } from './agent-checkouts.js';
-import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts } from '../world/pr-view.js';
+import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts, viewHandle } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
   isBranchContentRejection, isGithubWriteRefusal, isNonFastForwardPush, type GitBrokerAuth } from '../world/git-broker.js';
@@ -988,6 +990,15 @@ export function prCheckoutPhrase(handle: WorldHandle, pr: Pick<TaskPullRequest, 
  * tavya#1599 such a park gave up at once and silently, and nothing parked the
  * world later. */
 export const PARK_IN_USE_WAIT = { ms: 60_000, roundMs: 1_000 };
+/** A waiting world's park (parkWaitingWorld) heartbeats while it makes
+ * progress: each check of its save (every file or chunk read, every step) is
+ * progress. With none for this long it stops heartbeating, and Temporal ends
+ * the attempt as hung. Its wall-clock bound is only a backstop
+ * (src/workflows/view-publication.ts): a save takes as long as the world's
+ * files take to read, and a fixed 30 minutes killed every save of a world
+ * holding 9.2 GB, so it never parked and kept running for hours, its Free
+ * computer refused as busy (tavya-error 9b2585d1a9b1b931). */
+export const PARK_STALL_MS = 15 * 60_000;
 
 /** A park the lifecycle sweep started for a wait whose own park missed it
  * (tavya#1599): run by the `parkWaitingTaskWorld` workflow, not the task's. */
@@ -1103,6 +1114,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   const endHandovers = async (taskId: string) => {
     try { await taskHandovers().taskEnded(taskId); }
     catch (error) { console.warn(`[handover] ${taskId}: sign-ins not deleted at task end:`, error instanceof Error ? error.message : error); }
+    // A person's browser lent to it (Autonomy's Lending) is forgotten with it: continued later, it is decided and logged again.
+    try { await (await import('../platform/person-browser.js')).forgetTaskLending(store, taskId); }
+    catch (error) { console.warn(`[browser] ${taskId}: lending not forgotten at task end:`, error instanceof Error ? error.message : error); }
   };
   const activeGithubAccountId = async (userId: string) => typeof deps.githubApp?.activeUserAccountId === 'function'
     ? (await deps.githubApp.activeUserAccountId(userId)) : undefined;
@@ -2158,7 +2172,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const ctx = activityContext.current();
     let acquired: { leaseId: string; runnerPoolId: string };
     try {
-      acquired = await timed('world.runner.wait', async () => deps.runners!.acquire({ project, taskId, worldId: handle.id, provider: handle.kind,
+      acquired = await timed('world.runner.wait', async () => deps.runners!.acquire({ project, taskId, worldId: handle.id, provider: handle.kind, world: handle,
         priority: (await store.taskPriority(taskId)), signal: ctx.cancellationSignal, waitUntil: leaseWaitDeadline(ctx.info),
         heartbeat: () => ctx.heartbeat({ waitingFor: 'world-capacity' }) }));
     } catch (error) {
@@ -2615,21 +2629,32 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     return Boolean(runId) && (!pinned || pinned === runId);
   }
 
-  /** The task's world, as the handle its workflow holds names it. A workflow
+  /** The world a task acts on, from the handle its workflow holds. A workflow
    * keeps the handle it created, while a restore (a move to another provider, a
-   * resize, a recovery) registers a newer generation within the same run; that
-   * run may act on it, as destroyWorld does. Anything else gets the handle back
-   * unchanged, for the caller's own checks to refuse. */
-  async function ownWorld(handle: WorldHandle): Promise<WorldHandle> {
+   * resize, a recovery) registers a newer generation within the same run. The
+   * current generation is the caller's when this run owns `taskId`, the task
+   * whose handle it is: the world's own task (as destroyWorld does), or a pull
+   * request that waits in its task's world (SPEC §11.1), which gets its view
+   * laid over the current generation. Or when `fenced`: the lifecycle sweep's
+   * park runs in a workflow of its own, and the fence it checks before acting
+   * (the task's last publication) is what says the wait is the task's latest.
+   * Anything else gets the handle back unchanged, for the caller's own checks
+   * to refuse. Before, only the world's own task's run was given the current
+   * generation: a pull request's park and the sweep's took the handle as
+   * recorded, failed their generation check and returned without a word, so a
+   * world restored even once was never parked by them (DharmaArtha, 2026-12:
+   * a managed Fly machine ran 168 hours through a 7-day timer). */
+  async function ownWorld(handle: WorldHandle, taskId = handle.id, fenced = false): Promise<WorldHandle> {
     const current = (await store.currentWorld(handle.id)) as WorldHandle | undefined;
     if (!current || (current.generation ?? 1) <= (handle.generation ?? 1)) return handle;
-    return (await runOwnsTask(handle.id)) ? current : handle;
+    if (!fenced && !(await runOwnsTask(taskId))) return handle;
+    return isPullRequestView(handle) ? viewHandle(current, handle) : current;
   }
 
   async function maintainWaitingWorld(taskId: string, view: LifecyclePublication, fence: string, retryFailure = true,
-    swept?: SweptPark): Promise<void> {
+    swept?: SweptPark, progress?: () => void): Promise<void> {
     const recorded = (view.world ?? view.state.recoveryWorld) as WorldHandle | undefined;
-    const waitingWorld = recorded && await ownWorld(recorded);
+    const waitingWorld = recorded && await ownWorld(recorded, taskId, !!swept);
     // A job wait needs the world running: parking would freeze the job.
     if (!leavesWorldIdle(view) || !waitingWorld || !worlds.get(waitingWorld.kind).parkable) return;
     // A branch's pull request (SPEC §11.1) waits in its task's world, where the
@@ -2655,6 +2680,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     let accessWait: { waitedMs: number; holders: string[] } | undefined;
     const valid = async () => {
       inUse = false;
+      progress?.();
       ctx?.cancellationSignal.throwIfAborted();
       const superseding = Number.isSafeInteger(publicationSeq)
         ? (await store.eventsSince(taskId, publicationSeq, undefined, true)).find(event =>
@@ -3429,15 +3455,20 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // The project's ready image (wiki features/ready-images): what this
         // world will look like is the plan of the next one; whether it may
         // start from the current one, or why not, is recorded either way.
-        const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
-          [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
-          ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
-        if (remote && projectId && deps.readyImages && !forkSource && !childStack)
-          await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
-        const readyChoice = remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
-          organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
-          environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
-          .catch(() => undefined) : undefined;
+        // Asked under the task's operation, as all that follows the lease: a
+        // lease admitted to no world and no operation is a setup cut short,
+        // which the lifecycle sweep gives back (runners.ts, pramana #316).
+        const chooseReady = async () => {
+          const readyPlan = { sources: worldSources, bases: Object.fromEntries(worldSources.map((source) =>
+            [source, repositoryBranches[source]?.base ?? args.base])), ...(nested ? { nested: true } : {}),
+            ...(wikiCheckedOut && remote ? { wiki: worldSources[worldSources.length - 1] } : {}) };
+          if (remote && projectId && deps.readyImages && !forkSource && !childStack)
+            await deps.readyImages.recordPlan({ projectId, organizationId, provider: kind, plan: readyPlan }).catch(() => undefined);
+          return remote && projectId && project && deps.readyImages ? await deps.readyImages.choose({ projectId,
+            organizationId, provider: kind, shape: machineShape(sized), flavor: executionConfig?.environment?.flavor,
+            environment: environmentSelection.spec ?? undefined, plan: readyPlan, fork: Boolean(forkSource) })
+            .catch(() => undefined) : undefined;
+        };
         // Keep provisioning and durable registration in the same transition as
         // allocation. The orphan reaper must not mistake an in-flight replacement
         // for a duplicate of the previously registered sandbox. With a ready
@@ -3599,8 +3630,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           stopCancellationHeartbeat();
           return world.handle;
         };
+        /** Whether the task's operation was entered: until then, the lease is all this attempt holds. */
+        let entered = false;
         /** From the ready image if it may; anything that goes wrong there makes the world as always. */
         const provisionReady = async (): Promise<WorldHandle> => {
+          entered = true;
+          const readyChoice = await chooseReady();
           const image = readyChoice?.image;
           if (!image) {
             if (readyChoice?.reason) (await record(args.taskId, 'world.ready-image', { used: false, reason: readyChoice.reason }));
@@ -3622,6 +3657,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         };
         try {
           return await (worlds.withOperation ? worlds.withOperation(args.taskId, provisionReady) : provisionReady());
+        } catch (error) {
+          // Never in the operation (busy past its wait, cancelled waiting): the lease ran nothing.
+          if (acquired && !entered) await deps.runners?.release(acquired.leaseId, kind).catch(() => undefined);
+          throw error;
         } finally { stopCancellationHeartbeat(); }
       };
       if (!routed) {
@@ -3670,6 +3709,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       }))));
       await finishSetupLog(store, args.taskId, setup);
+      await clearSetupFailures(store, args.taskId).catch(() => undefined);
       return made;
       } catch (error) {
         // Waiting for room (a full provider, every machine in use): the next
@@ -3677,6 +3717,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // it stopped; anything else, running out of time too, failed.
         await finishSetupLog(store, args.taskId, setup, { error, waits: waitsForRoom(error), room: capacityCause(error)?.message,
           stopped: Boolean(ctx?.cancellationSignal?.aborted) && !clock.expired });
+        // The same failure of setup's own work again, on a fresh computer: it
+        // will fail the same way every time, so the task stops for a person now
+        // with one plain line, not after 18 attempts (setup-repeats.ts, pramana #316).
+        const failed = setup.failed;
+        if (countsAsRepeatable(failed) && !unfitFailure(error)) {
+          const times = await noteSetupFailure(store, args.taskId, failed).catch(() => 0);
+          if (times >= SAME_SETUP_FAILURE_LIMIT)
+            throw ApplicationFailure.create({ message: repeatedSetupLine(failed, times), type: SETUP_REPEATED, nonRetryable: true });
+        }
         const expired = clock.expired;
         if (expired) throw ApplicationFailure.create({ message: expired.message, type: 'world-infra', nonRetryable: false, cause: expired });
         // A computer that can never hold the project's data (the router found
@@ -4250,6 +4299,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ? await creditRail(store, deps.broker, profile) : undefined;
       // A task without a computer runs no CLI, so only the included model's key serves it (computerlessApiKey).
       const rail = computerless && offered?.kind !== 'included' ? undefined : offered;
+      // Claude Code and Codex send OpenRouter (or a gateway) no routing of ours, so
+      // where the organization asked for zero data retention they do not run on the
+      // credit: nothing would keep their prompts to providers that retain none.
+      if ((rail?.kind === 'openrouter' || rail?.kind === 'gateway') && await zeroDataRetention(store, organizationId))
+        throw ApplicationFailure.create({ nonRetryable: true, type: 'agent-error',
+          message: `${profile.provider === 'claude' ? 'Claude Code' : 'Codex'} on ${BRAND}'s credit can't be limited to providers that keep no data, which this organization requires (${ZERO_DATA_RETENTION_WHERE}): `
+            + `choose an OpenRouter model (OpenCode), connect a ${profile.provider === 'claude' ? 'Claude' : 'ChatGPT'} login or API key of your own in Settings → Agents, or turn the setting off.` });
       // Spend read back from the organization's OpenRouter key (included model, OpenRouter rail).
       const included = rail?.kind === 'included' || rail?.kind === 'openrouter';
       // A token for tavya's proxy in front of an operator gateway, good for this turn.
@@ -4257,7 +4313,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const gatewayHome = (provider: Provider) => (deps.configHomes ?? new ConfigHomeManager()).gatewayHome(provider as 'claude' | 'codex', organizationId);
       try {
         if (rail?.kind === 'included')
-          resolvedAuth = { apiKey: await includedModelKey(store, deps.broker!, organizationId), modelOptions: INCLUDED_MODEL_OPTIONS };
+          resolvedAuth = { apiKey: await includedModelKey(store, deps.broker!, organizationId), modelOptions: await includedModelOptions(store, organizationId) };
         else if (rail?.kind === 'openrouter')
           resolvedAuth = { configHome: gatewayHome(profile.provider), gateway: openRouterTurnAuth(profile.provider as 'claude' | 'codex', rail.model,
             await includedModelKey(store, deps.broker!, organizationId)) };
@@ -4862,8 +4918,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             + (args.role === 'responder' ? ` Here you are not that agent: you are the RESPONDER of task #${preparationTask?.num ?? args.taskId}. Answer the question you are asked by your reply; it goes straight back to the agent that asked.` : '')
           : '\n\nYour earlier conversation was imported from outside this task; that work did not happen in this world. Check the files, branches and processes it mentions before relying on them.';
       const attemptGroup = (await store.attemptSummary(args.taskId));
+      // A Reviewer decides one attempt (SPEC §13.1): the one this turn reviews, named.
+      const reviewedAttempt = attemptGroup && attemptGroup.attempts > 1 && args.role === 'confirm'
+        ? `You are reviewing attempt ${preparationTask?.attemptNumber ?? 1} (${args.taskId}): your decision lands or returns this attempt only; each other attempt is decided at its own Review. `
+        : '';
       const attemptContext = attemptGroup && attemptGroup.attempts > 1
-        ? `\n\nThis task has ${attemptGroup.attempts} attempts. Other attempts: ${attemptGroup.otherAttempts ?? (await store.otherAttemptsDefault(args.taskId))}. `
+        ? `\n\nThis task has ${attemptGroup.attempts} attempts. Other attempts: ${attemptGroup.otherAttempts ?? (await store.otherAttemptsDefault(args.taskId))}. ${reviewedAttempt}`
           + (args.role === 'confirm' && !attemptGroup.committedAttemptId
             ? 'When accepting, set otherAttempts in confirm_decision to keep or cancel. Keep allows complementary proposals to continue and merge; cancel stops the alternatives. Follow an explicit project default; otherwise decide based on the value of the alternatives.'
               + (sharedConversation ? await siblingAttemptsContext(args.taskId) : '')
@@ -5050,6 +5110,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const releaseConfirm = args.role === 'confirm'
         ? await acquireConfirmLock(sharedConversation ? (args.task.intentId ?? args.taskId) : conversationTaskId, signal) : () => {};
       let confirmTranscript: Message[] | undefined;
+      // The transcript holds every attempt's reviews: with several, each entry says which attempt
+      // it is about, on its own line, so the request itself reads as it was written.
+      const reviewedAttemptLabel = args.role === 'confirm' && !sharedConversation && (attemptGroup?.attempts ?? 1) > 1
+        ? `[Attempt ${preparationTask?.attemptNumber ?? 1}]` : '';
       if (args.role === 'confirm' && !sharedConversation) {
         let shared: Message[];
         try { shared = JSON.parse((await store.kvGet(`confirm-transcript:${conversationTaskId}`)) ?? '[]'); }
@@ -5058,7 +5122,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const request = [...args.messages].reverse().find((m) => m.role === 'user');
         if (request) {
           const id = `${args.taskId}:${request.id}`;
-          if (!shared.some((m) => m.id === id)) shared.push({ ...request, id, ts: request.ts || Date.now() });
+          if (!shared.some((m) => m.id === id)) shared.push({ ...request, id, text: reviewedAttemptLabel ? `${reviewedAttemptLabel}\n${request.text}` : request.text, ts: request.ts || Date.now() });
         }
         // Sibling task attempts deliberately start a fresh provider session and replay
         // the intent-wide transcript. A retry of THIS SAME Temporal activity is
@@ -5853,7 +5917,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (result.confirmDecision) {
             const d = result.confirmDecision;
             const decisionId = timingTurnId ? `${timingTurnId}:decision` : `${args.taskId}:decision:${confirmTranscript.length}`;
-            if (!confirmTranscript.some(m => m.id === decisionId)) confirmTranscript.push({ id: decisionId, role: 'system', text: `confirm_decision: ${d.action}${d.otherAttempts ? `; other attempts: ${d.otherAttempts}` : ''}${d.text ? ` — ${d.text}` : ''}`, ts: Date.now() });
+            if (!confirmTranscript.some(m => m.id === decisionId)) confirmTranscript.push({ id: decisionId, role: 'system', text: `${reviewedAttemptLabel ? `${reviewedAttemptLabel} ` : ''}confirm_decision: ${d.action}${d.otherAttempts ? `; other attempts: ${d.otherAttempts}` : ''}${d.text ? ` — ${d.text}` : ''}`, ts: Date.now() });
           }
           (await store.kvSet(`confirm-transcript:${conversationTaskId}`, JSON.stringify(confirmTranscript)));
         }
@@ -7607,8 +7671,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // automation is for). Never someone who has left the organization: their
       // GitHub account no longer merges for it.
       const taskFor = (await store.taskCreatorUserId(handle.id));
-      const forLeft = !!taskFor && !(await store.organizationMembership(
-        (await store.getProject(task.projectId))?.organizationId ?? 'org_personal', taskFor));
+      const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+      const forLeft = !!taskFor && !(await store.organizationMembership(organizationId, taskFor));
       const creator = forLeft ? undefined : taskFor;
       const events = await store.eventsOfTypes(handle.id, [
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
@@ -7723,10 +7787,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (!(error instanceof GitHubUnreachableError)) throw error;
           return couldNotCheck(error);
         }
+        // For nobody here, it may still act for someone outside the organization
+        // (indike-org #77: an operator who is no member started the attempt its
+        // chain came from, so no creator was recorded): name them, so the wait
+        // says why nobody here asked for it.
+        const actsFor = taskFor ? undefined : (await store.taskPersonUserId(handle.id));
+        const outsider = actsFor && !(await store.organizationMembership(organizationId, actsFor)) ? actsFor : undefined;
         (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
-          ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}) }));
+          ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}), ...(outsider ? { outsider } : {}) }));
         // Why nobody it acts for lands it, naming only someone who exists.
-        const why = !taskFor ? 'This task is for nobody who can merge these pull requests.'
+        const why = !taskFor
+          ? outsider
+            ? `${await requesterName(outsider, task.projectId)}, who started this work, is not a member of this organization, so this task is for nobody here.`
+            : 'This task is for nobody who can merge these pull requests.'
           : forLeft ? `${await requesterName(taskFor, task.projectId)}, who this task is for, has left the organization.`
             : sponsor ? `${await requesterName(taskFor, task.projectId)}, who this task is for, cannot merge these pull requests on GitHub.`
               : 'The reviewed pull request changed since it was confirmed.';
@@ -9772,8 +9845,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let ctx: ReturnType<typeof activityContext.current> | undefined;
       try { ctx = activityContext.current(); } catch { /* direct tests */ }
       ctx?.heartbeat({ phase: 'waiting-world' });
-      const timer = ctx ? setInterval(() => ctx!.heartbeat({ phase: 'waiting-world' }), 5_000) : undefined;
-      try { await maintainWaitingWorld(taskId, view, fence, true, swept); }
+      // Alive while it makes progress, however long its save takes (PARK_STALL_MS).
+      let progressAt = Date.now();
+      const timer = ctx ? setInterval(() => {
+        if (Date.now() - progressAt < PARK_STALL_MS) ctx!.heartbeat({ phase: 'waiting-world' });
+      }, 5_000) : undefined;
+      try { await maintainWaitingWorld(taskId, view, fence, true, swept, () => { progressAt = Date.now(); }); }
       finally { if (timer) clearInterval(timer); }
     },
 

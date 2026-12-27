@@ -169,7 +169,16 @@ describe('compute credit', () => {
 
   it('says that Free has no managed compute, and leaves private installations unmetered', async () => {
     const f = await fixture();
-    await expect(assertComputeCredit(f.store, f.organization.id, 'e2b')).rejects.toThrow(/^Out of credits: tavya's computers come with a paid plan\. Choose one in Plan & billing \(\S+\/settings#settings-plan\)/);
+    await expect(assertComputeCredit(f.store, f.organization.id, 'e2b')).rejects.toThrow(/^Out of credits: tavya's computers come with a paid plan or a \$10 pack\. Choose one in Plan & billing \(\S+\/settings#settings-plan\)/);
+    // Free with packs bought and spent: more packs, nothing about auto top-up
+    // (it needs a subscription) or a monthly renewal (Free has none).
+    await f.store.createComputeTopUp({ id: 'topup_free', organizationId: f.organization.id, creditMicros: 10_000_000, amountCents: 1_000,
+      requestedAt: Date.now() - 120_000, kind: 'manual', packs: 1, method: 'checkout' });
+    await f.store.updateComputeTopUp('topup_free', { state: 'paid', settledAt: Date.now() - 120_000, expiresAt: Date.now() + 300 * 24 * 60 * 60_000 });
+    await expect(assertComputeCredit(f.store, f.organization.id, 'e2b')).resolves.toBeUndefined();
+    await f.usage('free-spent', 5_000_000);
+    const spent = await assertComputeCredit(f.store, f.organization.id, 'e2b').catch((error) => error);
+    expect(spent.message).toMatch(/^Out of credits: this month's \$10\.00 of tavya credits is used up\. Add credits in Plan & billing \(\S+\/settings#settings-plan\), or connect your own E2B account in Settings → Computers\.$/);
     const p = await fixture({ hosted: false });
     await p.usage('a', 50_000_000);
     await expect(assertComputeCredit(p.store, p.organization.id, 'e2b')).resolves.toBeUndefined();
@@ -410,6 +419,32 @@ describe('managed compute usage', () => {
     expect(await f.store.usageSummary(f.organization.id)).toMatchObject({ costMicros: 3 * 133_200,
       byFundingSource: { managed: 133_200, byok: 2 * 133_200 } });
     expect((await computeCredit(f.store, f.organization.id, Date.UTC(2026, 9, 15))).usedMicros).toBe(266_400);
+  });
+  it('books a running machine\'s slices, but not those of a run an earlier release booked whole', async () => {
+    // tavya-error 832ea345d0b219f9: Fly now reports runs in slices as they
+    // accrue (`<machine>:<start>:<n>`); a run that ended before that release
+    // is already one row, `<machine>:<start>`, which each slice names as
+    // `partOf`. The next full scan reads those runs again: they must stay booked once.
+    const f = await fixture();
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'fly', apiKey: 'operator-key' });
+    const task = await f.task();
+    const hour = (n: number) => Date.UTC(2026, 9, 1, n);
+    await f.store.recordUsage({ id: 'usage:fly:m_1:' + hour(8), organizationId: f.organization.id, projectId: f.project.id, taskId: task.id,
+      worldId: task.id, provider: 'fly', kind: 'world.active', quantity: 3600, unit: 'second', costMicros: 100_000,
+      startedAt: hour(8), endedAt: hour(9), fundingSource: 'managed' });
+    const slice = (start: number, index: number) => ({ id: `m_1:${start}:${index}`, partOf: `m_1:${start}`, sandboxId: 'app', taskId: task.id,
+      organizationId: f.organization.id, startedAt: start + index * 1_800_000, endedAt: start + (index + 1) * 1_800_000,
+      activeMs: 1_800_000, cpu: 4, memoryMb: 8192, costMicros: 50_000 });
+    // The old run again, in slices; and a machine running since 10:00.
+    const events = [slice(hour(8), 0), slice(hour(8), 1), slice(hour(10), 0), slice(hour(10), 1)];
+    const worlds = new WorldRegistry();
+    worlds.register({ kind: 'fly', parkable: true, listUsageEvents: async () => ({ events }) } as any);
+    const sweeper = new WorldLifecycleManager(f.store, worlds, {} as any);
+    await sweeper.sweep(hour(12));
+    expect((await f.store.usageSummary(f.organization.id)).costMicros).toBe(200_000);
+    // Read again, nothing is booked twice.
+    await sweeper.sweep(hour(13));
+    expect((await f.store.usageSummary(f.organization.id)).costMicros).toBe(200_000);
   });
 });
 

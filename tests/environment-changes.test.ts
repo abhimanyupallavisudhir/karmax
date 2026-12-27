@@ -355,8 +355,14 @@ describe.each(storeBackends)('proposing an environment change ($name)', ({ open 
     // Withdrawn by the asking task: closed everywhere.
     await f.api.proposeEnvironmentChange(await f.agent(), { setup: ['echo base-setup', 'echo y'], now: true });
     const pending = (await taskEnvironmentChanges(f.store, f.task.id)).at(-1)!;
-    await f.api.withdrawAsk(await f.agent(), `environment:${pending.id}`, { reason: 'Not needed after all' });
+    const answer = await f.api.withdrawAsk(await f.agent(), `environment:${pending.id}`, { reason: 'Not needed after all' });
     expect((await taskEnvironmentChanges(f.store, f.task.id)).at(-1)).toMatchObject({ status: 'withdrawn' });
+    // The answer says so: a withdrawn request is no longer listed, and the answer once fell back to the item as read
+    // before withdrawing it, still open (tavya-error 4bfde3fb1a535f1c: withdraw_ask on a credential request said open: true).
+    expect(answer).toMatchObject({ id: `environment:${pending.id}`, open: false, withdrawn: { reason: 'Not needed after all' } });
+    expect(answer).not.toHaveProperty('mayDecide');
+    // Withdrawing it again answers the same, changing nothing.
+    expect(await f.api.withdrawAsk(await f.agent(), `environment:${pending.id}`)).toMatchObject({ open: false });
   });
 
   it('a cancelled task\'s change is never applied', async () => {

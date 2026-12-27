@@ -10,8 +10,8 @@ import { INSTALLATION_SCOPE } from '../src/autonomy/vault-keys.js';
 import { AuthorizationService } from '../src/platform/authorization.js';
 import { Store } from '../src/store/db.js';
 import {
-  agentMailUsage, openRouterUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage, hostUsage, NotConnected,
-  ProbeUnavailable, retryingFetch,
+  agentMailUsage, openRouterUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, falUsage, githubUsage, hostUsage, NotConnected,
+  prepaidBalanceReading, ProbeRefused, ProbeUnavailable, retryingFetch, unificallyUsage,
 } from '../src/ops/service-limit-probes.js';
 import { installationOperators, serviceLimitEmail, serviceLimitNotifier } from '../src/ops/service-limit-notices.js';
 import {
@@ -19,6 +19,7 @@ import {
   probeError, ServiceLimitsInputError, ServiceLimitsService, type AlertInput, type ServiceLimitAlert,
 } from '../src/ops/service-limits.js';
 import { RECONCILIATION_REPORT_KEY } from '../src/store/object-reconciliation.js';
+import { saveTaskProvider } from '../src/agent/generation-providers.js';
 
 const NOW = Date.parse('2026-10-08T12:00:00Z');
 const DAY = 86_400_000;
@@ -131,6 +132,15 @@ describe('alerts at 80% and 95%', () => {
       + "You'll get a note when it reads again; if none comes within a day, check its credential under Service limits.");
     expect(serviceLimitEmail([failed({ failure: 'refused', error: 'Cloudflare refused the credential (403)' })], 'tavya').text)
       .toContain('Its credential was refused: replace it under Service limits (✎ on Cloudflare Workers).');
+    // Where the credential is saved, when that is not Service limits.
+    expect(serviceLimitEmail([failed({ serviceName: 'fal.ai', failure: 'refused', error: 'fal.ai refused the credential (401)',
+      connect: 'Save the fal.ai key under Installation → Managed compute → Generation.' })], 'tavya').text)
+      .toContain('Its credential was refused: replace it. Save the fal.ai key under Installation → Managed compute → Generation.');
+    // A probe that knows what is wrong says that instead.
+    const scope = serviceLimitEmail([failed({ serviceName: 'fal.ai', failure: 'refused', error: 'fal.ai’s key can generate but may not read the balance (403 Access denied)',
+      fix: 'Save a fal.ai key that may also read billing.' })], 'tavya').text;
+    expect(scope).toBe("Can't read fal.ai usage: fal.ai’s key can generate but may not read the balance (403 Access denied). "
+      + 'Its last reading and alerts stand meanwhile. Save a fal.ai key that may also read billing.');
     const back = serviceLimitEmail([failed({ level: 'recovered', since: Date.parse('2026-12-01T13:48:00Z'), at: Date.parse('2026-12-01T14:18:00Z') })], 'tavya');
     expect(back).toEqual({ subject: 'tavya: Cloudflare Workers usage is read again',
       text: 'Cloudflare Workers usage is read again, after 30 min (unreadable from 13:48 UTC). Nothing to do.' });
@@ -259,6 +269,65 @@ describe('probes against provider responses', () => {
     const alert: ServiceLimitAlert = { serviceId: 'openrouter', serviceName: 'OpenRouter', meterId: 'openrouter.credits', label: 'Credits spent',
       unit: 'usd', used: 15_800, limit: 16_575, level: 95, period: '2026-11-16', fresh: true, link: 'https://openrouter.ai/settings/credits' } as ServiceLimitAlert;
     expect(serviceLimitEmail([alert], 'tavya').text).toContain('Credits spent $15,800.00 of $16,575.00 (95%). Upgrade: https://openrouter.ai/settings/credits');
+  });
+
+  // tavya-error b47d56be20546126: fal.ai and Unifically ran dry with no
+  // warning, and a customer's agent was the first to find out.
+  it('a prepaid balance: tavya\'s 30-day spend of that plus what is left, so 80% is about a week left and empty is 100%', () => {
+    expect(prepaidBalanceReading(40, 160)).toEqual({ used: 160, limit: 200, detail: '$40.00 left' });
+    expect(prepaidBalanceReading(30, 160).used / prepaidBalanceReading(30, 160).limit!).toBeGreaterThanOrEqual(0.8);
+    expect(prepaidBalanceReading(25, 0)).toEqual({ used: 0, limit: 25, detail: '$25.00 left' });
+    // Empty is full even when tavya never spent there (an account never funded).
+    for (const [balance, spent] of [[0, 0], [-1.5, 0], [0, 12]] as const) {
+      const reading = prepaidBalanceReading(balance, spent);
+      expect(reading.used).toBe(reading.limit);
+      expect(reading.used).toBeGreaterThan(0);
+      expect(reading.detail).toBe('balance empty');
+    }
+  });
+
+  it('fal.ai: the balance from its billing API; a key locked for an empty balance reads as empty, a refused key fails', async () => {
+    const stub = stubFetch(() => reply({ username: 'tavya', credits: { current_balance: 4.5, currency: 'USD' } }));
+    expect((await falUsage({ fetch: stub.fetch, apiKey: 'fal-key', spent: 30 })).readings)
+      .toEqual({ 'fal.balance': { used: 30, limit: 34.5, detail: '$4.50 left' } });
+    expect(stub.calls[0]!.url).toBe('https://api.fal.ai/v1/account/billing?expand=credits');
+    expect(header(stub.calls[0]!, 'authorization')).toBe('Key fal-key');
+    // An empty balance locks the key: fal's model APIs say so as {detail}, its Platform APIs as {error: {type, message}}.
+    for (const body of [{ detail: 'User is locked. Reason: Exhausted balance. Top up your balance at fal.ai/dashboard/billing.' },
+      { error: { type: 'authorization_error', message: 'User is locked. Reason: Exhausted balance' } }]) {
+      const locked = stubFetch(() => reply(body, 403));
+      expect((await falUsage({ fetch: locked.fetch, apiKey: 'fal-key', spent: 0 })).readings['fal.balance'])
+        .toMatchObject({ detail: 'balance empty', used: 0.01, limit: 0.01 });
+    }
+    // A key that may generate but not read billing (fal's API preset lacks billing:usage:read): fal's
+    // documented 403 for this endpoint. Not "refused": it says what key to save instead.
+    const scoped = await falUsage({ fetch: stubFetch(() => reply({ error: { type: 'authorization_error', message: 'Access denied' } }, 403)).fetch,
+      apiKey: 'fal-key', spent: 0 }).catch((error: unknown) => error);
+    expect(scoped).toBeInstanceOf(ProbeRefused);
+    expect((scoped as ProbeRefused).message).toBe('fal.ai’s key can generate but may not read the balance (403 Access denied)');
+    expect((scoped as ProbeRefused).fix).toMatch(/FULL preset, or a custom key that adds billing:usage:read\) under Installation → Managed compute → Generation/);
+    // A wrong or revoked key: what api.fal.ai answered on 2026-12-23 (401s, recorded).
+    for (const body of [{ error: { type: 'authorization_error', message: 'Invalid API key' } },
+      { error: { type: 'authorization_error', message: 'Invalid API key or malformed Authorization header' } }]) {
+      const refused = await falUsage({ fetch: stubFetch(() => reply(body, 401)).fetch, apiKey: 'x', spent: 0 }).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(ProbeRefused);
+      expect(refused).toMatchObject({ message: 'fal.ai refused the credential (401)', fix: undefined });
+    }
+    await expect(falUsage({ fetch: stubFetch(() => reply({ username: 'tavya' })).fetch, apiKey: 'x', spent: 0 })).rejects.toThrow('no balance');
+  });
+
+  it('Unifically: balance_usd from its account API', async () => {
+    const stub = stubFetch(() => reply({ success: true, code: 200, data: { user_id: 'u1', balance_usd: 0, email: 'ops@example.com' } }));
+    const reading = (await unificallyUsage({ fetch: stub.fetch, apiKey: 'uni-key', spent: 0.06 })).readings['unifically.balance']!;
+    expect(reading).toEqual({ used: 0.06, limit: 0.06, detail: 'balance empty' });
+    expect(stub.calls[0]!.url).toBe('https://api.unifically.com/v1/account');
+    expect(header(stub.calls[0]!, 'authorization')).toBe('Bearer uni-key');
+  });
+
+  it('a prepaid balance alert says what is left', () => {
+    const alert = { serviceId: 'fal', serviceName: 'fal.ai', meterId: 'fal.balance', label: 'Spent, 30 days', unit: 'usd', used: 0.01, limit: 0.01,
+      detail: 'balance empty', level: 95, period: '2026-12-23', fresh: true, link: 'https://fal.ai/dashboard/billing' } as ServiceLimitAlert;
+    expect(serviceLimitEmail([alert], 'tavya').text).toContain('fal.ai: Spent, 30 days $0.01 of $0.01 (100%, balance empty). Upgrade: https://fal.ai/dashboard/billing');
   });
 
   it('E2B: running sandboxes from X-Total-Running, else by paging', async () => {
@@ -461,6 +530,43 @@ for (const backend of ['sqlite', ...(postgresUrl ? ['postgres'] : [])]) describe
     expect(raised.cloudflare).toEqual({ accountId: ACCOUNT, tokenConfigured: true });
     await service.configure({ cloudflare: { apiToken: null } });
     expect(await broker.hasHandle(CLOUDFLARE_TOKEN_HANDLE)).toBe(false);
+  });
+
+  it('watches the fal.ai and Unifically balances generation pays from, and checks at once when one runs out', async () => {
+    let balance = 0;
+    const stub = stubFetch((url) => url.hostname === 'fal.test' ? reply({ credits: { current_balance: balance, currency: 'USD' } })
+      : url.hostname === 'unifically.test' ? reply({ success: true, code: 200, data: { balance_usd: 12 } }) : reply({}, 404));
+    const { store, broker, service, notices, setNow } = await fixture({ fetch: stub.fetch,
+      env: { KARMAX_FAL_API_URL: 'https://fal.test/v1', KARMAX_UNIFICALLY_API_URL: 'https://unifically.test' } });
+    const row = (view: Awaited<ReturnType<typeof service.run>>, id: string) => view.services.find((s) => s.id === id)!;
+    let view = await service.run();
+    expect(row(view, 'fal')).toMatchObject({ status: 'not-connected', connect: expect.stringContaining('Generation') });
+    // A key that is switched off pays for nothing.
+    await saveTaskProvider(store, broker, 'unifically', { apiKey: 'uni-key' });
+    view = await service.run();
+    expect(row(view, 'unifically')).toMatchObject({ status: 'not-needed' });
+    await saveTaskProvider(store, broker, 'unifically', { enabled: true });
+    await saveTaskProvider(store, broker, 'fal', { apiKey: 'fal-key' });
+    setNow(NOW + 120_000);
+    view = await service.run();
+    expect(row(view, 'unifically').meters[0]).toMatchObject({ id: 'unifically.balance', used: 0, limit: 12, level: 0, detail: '$12.00 left' });
+    expect(row(view, 'fal').meters[0]).toMatchObject({ id: 'fal.balance', level: 95, detail: 'balance empty', unit: 'usd' });
+    expect(notices.at(-1)!.map((a) => [a.key, a.level, a.fresh, a.detail])).toEqual([['fal.balance', 95, true, 'balance empty']]);
+    expect(JSON.stringify(view) + (await store.kvGet(SERVICE_LIMIT_STATE_KEY))).not.toMatch(/fal-key|uni-key/);
+
+    // Topped up: the alert clears.
+    balance = 50; setNow(NOW + 240_000);
+    await service.checkSoon();
+    expect(notices.at(-1)).toEqual([]);
+    // A refusal checks at once, at most once a minute.
+    const runs = () => stub.calls.filter((call) => call.url.startsWith('https://fal.test/')).length;
+    const before = runs();
+    await service.checkSoon();
+    expect(runs()).toBe(before);
+    balance = 0; setNow(NOW + 310_000);
+    await service.checkSoon();
+    expect(runs()).toBe(before + 1);
+    expect(notices.at(-1)!.map((a) => [a.key, a.level])).toEqual([['fal.balance', 95]]);
   });
 
   it('counts tavya’s own sends, calls and certificates', async () => {

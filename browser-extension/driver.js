@@ -10,14 +10,82 @@ let debuggerApi;
 export function useDebugger(api) { debuggerApi = api; }
 const debuggerOf = () => debuggerApi ?? chrome.debugger;
 
-export const send = (tabId, method, params = {}) => debuggerOf().sendCommand({ tabId }, method, params);
+/** A command to the tab, or with `session` to one of its frames another site's process runs (§ Other sites' frames). */
+export const send = (tabId, method, params = {}, session) => debuggerOf().sendCommand(session ? { tabId, sessionId: session } : { tabId }, method, params);
 
-/** Per tab, in memory (a restarted service worker rebuilds it on the next command): frames, uids, console, waiters. */
+/** Per tab, in memory (a restarted service worker rebuilds it on the next command): uids, other sites' frames, console, waiters. */
 export const tabs = new Map();
 export function state(tabId) {
   let entry = tabs.get(tabId);
-  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), frames: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
   return entry;
+}
+
+// ── other sites' frames ───────────────────────────────────────────────────
+// With Site Isolation, a frame of another site (a payment form, a sign-in widget) runs in a process of its own: a
+// CDP target of its own, which the tab's session neither reads (its accessibility tree, its DOM) nor hears (the
+// popups it opens: Page.windowOpen comes on its own session). So every frame target is attached too, flat (its
+// commands go to `send(…, session)`, its events come with that session), and so are its own other-site frames.
+// Not paused at start (waitForDebuggerOnStart false): a frame is never held up by tavya; what it does before its
+// session is ready is not heard. tavya-error 1e384b0e56bc63fa: Google's payment frame's "Verify it's you" popup.
+//
+// A node of a snapshot is a ref, `{node, frame?, session?}`: its backend id (unique per process only), its frame
+// (absent: the page's main frame) and the session of the process its document is in (absent: the tab's own). A bare
+// backend id is a node of the tab's own process.
+const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
+const refOf = (ref) => (typeof ref === 'object' && ref !== null ? ref : { node: ref });
+const keyOf = (ref) => `${ref.session ?? ''}:${ref.node}`;
+/** At most this many frames are read (pages full of ads have dozens). */
+const MAX_FRAMES = 30;
+
+/** A frame target attached (Target.attachedToTarget, heard on `parent`: a session, absent for the tab's own). Anything
+ *  else auto-attached (a worker) is let go. */
+export function frameAttached(tabId, { sessionId, targetInfo } = {}, parent) {
+  const entry = state(tabId);
+  if (!sessionId) return;
+  if (targetInfo?.type !== 'iframe') { void send(tabId, 'Target.detachFromTarget', { sessionId }, parent).catch(() => {}); return; }
+  const frame = { id: targetInfo.targetId, session: sessionId, parent };
+  frame.ready = (async () => {
+    // Page: what it opens, downloads and file choosers; DOM: its nodes; its own other-site frames too.
+    for (const [method, params] of [['Page.enable', {}], ['DOM.enable', {}], ['Page.setInterceptFileChooserDialog', { enabled: true }], ['Target.setAutoAttach', AUTO_ATTACH]])
+      await send(tabId, method, params, sessionId).catch(() => {});
+  })();
+  entry.children.set(frame.id, frame);
+}
+
+/** A frame target's session ended (Target.detachedFromTarget): it and the frames attached under it are gone. */
+export function frameDetached(tabId, sessionId) {
+  const entry = tabs.get(tabId);
+  if (!entry || !sessionId) return;
+  const gone = new Set([sessionId]);
+  for (let more = true; more;) {
+    more = false;
+    for (const [id, frame] of entry.children) if (gone.has(frame.session) || gone.has(frame.parent)) { gone.add(frame.session); entry.children.delete(id); more = true; }
+  }
+}
+
+/** The other-site frame whose session this is. */
+const frameOfSession = (entry, session) => [...entry.children.values()].find((frame) => frame.session === session);
+
+/**
+ * Every document of the page, main first: the frames of its own process, then each other site's frame and the frames
+ * of that one's process. Each `{id, url, session, root, host}`: `root` a document its session runs at the top, `host`
+ * the session whose document holds its <iframe> (DOM.getFrameOwner there).
+ */
+export async function documents(tabId) {
+  const entry = state(tabId);
+  await Promise.all([...entry.children.values()].map((frame) => frame.ready));
+  const out = [];
+  const walk = (tree, session, host, root) => {
+    out.push({ id: tree.frame.id, parentId: tree.frame.parentId, url: `${tree.frame.url ?? ''}${tree.frame.urlFragment ?? ''}`, session, root, host });
+    for (const child of tree.childFrames ?? []) walk(child, session, session, false);
+  };
+  walk((await send(tabId, 'Page.getFrameTree')).frameTree, undefined, undefined, true);
+  for (const frame of entry.children.values()) {
+    const tree = await send(tabId, 'Page.getFrameTree', {}, frame.session).catch(() => undefined);
+    if (tree) walk(tree.frameTree, frame.session, frame.parent, true);
+  }
+  return out.slice(0, MAX_FRAMES);
 }
 
 // ── secrets typed into the page (fill_credential) ─────────────────────────
@@ -28,11 +96,11 @@ export function state(tabId) {
 const digest = async (text) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))]
   .map((byte) => byte.toString(16).padStart(2, '0')).join('');
 
-/** A value written into `backendNodeId`: masked from now on, until the page navigates. */
-export async function remember(tabId, backendNodeId, value) {
+/** A value written into the node `ref`: masked from now on, until the page navigates. */
+export async function remember(tabId, ref, value) {
   const entry = state(tabId);
   entry.secrets ??= { nodes: new Set(), hashes: new Set(), lengths: new Set() };
-  entry.secrets.nodes.add(backendNodeId);
+  entry.secrets.nodes.add(keyOf(refOf(ref)));
   if (value.length >= 4) { entry.secrets.hashes.add(await digest(value)); entry.secrets.lengths.add(value.length); }
 }
 
@@ -71,12 +139,15 @@ export async function attach(tabId) {
   // Every document request of the page pauses here first, so a blocked site never loads in it.
   await send(tabId, 'Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] });
   entry.mainFrameId = (await send(tabId, 'Page.getFrameTree')).frameTree.frame.id;
+  // Other sites' frames (§ Other sites' frames): those already there are attached before this answers.
+  entry.children = new Map();
+  await send(tabId, 'Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
   return entry;
 }
 
 export async function detach(tabId) {
   const entry = tabs.get(tabId);
-  if (entry) { entry.attached = false; entry.secrets = undefined; for (const waiter of entry.waiters.splice(0)) waiter(); }
+  if (entry) { entry.attached = false; entry.secrets = undefined; entry.children = new Map(); for (const waiter of entry.waiters.splice(0)) waiter(); }
   await debuggerOf().detach({ tabId }).catch(() => {});
 }
 
@@ -98,36 +169,86 @@ export async function settle(tabId, ms = 15_000) {
   });
 }
 
-/** An isolated world (its own JavaScript, the page's DOM) in a frame (default the page's): page scripts cannot change what tavya reads there. */
-async function isolated(tabId, frameId) {
+/** An isolated world (its own JavaScript, the page's DOM) in a frame (default the page's) of a process (default the tab's
+ *  own): page scripts cannot change what tavya reads there. */
+async function isolated(tabId, frameId, session) {
   const entry = state(tabId);
-  return (await send(tabId, 'Page.createIsolatedWorld', { frameId: frameId ?? entry.mainFrameId, worldName: 'tavya', grantUniveralAccess: false })).executionContextId;
+  return (await send(tabId, 'Page.createIsolatedWorld', { frameId: frameId ?? entry.mainFrameId, worldName: 'tavya', grantUniveralAccess: false }, session)).executionContextId;
 }
 
-/** Call `fn` on a DOM node (by backend id) in the isolated world of its own frame (as the last snapshot found it); its result by value. */
-export async function callOn(tabId, backendNodeId, fn, args = []) {
-  const contextId = await isolated(tabId, state(tabId).frames.get(backendNodeId));
-  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId, executionContextId: contextId });
+/** Call `fn` on a node (a ref of the last snapshot, or a backend id of the tab's own process) in the isolated world of
+ *  its own frame; its result by value. */
+export async function callOn(tabId, ref, fn, args = []) {
+  const { node, frame, session } = refOf(ref);
+  const contextId = await isolated(tabId, frame, session);
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: node, executionContextId: contextId }, session);
   const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: fn.toString(),
-    arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true });
+    arguments: args.map((value) => ({ value })), returnByValue: true, awaitPromise: true }, session);
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'the page refused');
   return result.result.value;
 }
 
-/** Evaluate an expression in the isolated world. */
-export async function evaluate(tabId, expression) {
-  const contextId = await isolated(tabId);
-  const result = await send(tabId, 'Runtime.evaluate', { expression, contextId, returnByValue: true, awaitPromise: true });
+/** Evaluate an expression in the isolated world of a frame (`where`: {frame, session}; default the page's own). */
+export async function evaluate(tabId, expression, where = {}) {
+  const contextId = await isolated(tabId, where.frame, where.session);
+  const result = await send(tabId, 'Runtime.evaluate', { expression, contextId, returnByValue: true, awaitPromise: true }, where.session);
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'the page refused');
   return result.result.value;
 }
 
-/** The focused element's backend node id, or undefined. */
-export async function activeNode(tabId) {
-  const contextId = await isolated(tabId);
-  const result = await send(tabId, 'Runtime.evaluate', { expression: 'document.activeElement', contextId });
-  if (!result.result?.objectId) return undefined;
-  return (await send(tabId, 'DOM.describeNode', { objectId: result.result.objectId })).node.backendNodeId;
+/**
+ * The focused element as a ref, or undefined: inside the frame that has focus (Tab can move it into another site's
+ * frame, and keys go there). `judge(url)`: may agents use a frame there (false: its <iframe> is what is focused).
+ */
+export async function activeNode(tabId, judge) {
+  const entry = state(tabId);
+  let where = {};
+  let docs;
+  for (let depth = 0; depth < 10; depth++) {
+    const contextId = await isolated(tabId, where.frame, where.session);
+    const result = await send(tabId, 'Runtime.evaluate', { expression: 'document.activeElement', contextId }, where.session);
+    if (!result.result?.objectId) return undefined;
+    const { node } = await send(tabId, 'DOM.describeNode', { objectId: result.result.objectId }, where.session);
+    const ref = { node: node.backendNodeId, ...(where.frame ? { frame: where.frame } : {}), ...(where.session ? { session: where.session } : {}) };
+    const inner = /^i?frame$/i.test(node.nodeName ?? '') ? node.frameId : undefined;
+    if (!inner) return ref;
+    if (judge) {
+      docs ??= await documents(tabId);
+      const url = docs.find((doc) => doc.id === inner)?.url;
+      if (!url || !(await judge(url))) return ref;
+    }
+    const child = entry.children.get(inner);
+    where = { frame: inner, ...(child ? { session: child.session } : where.session ? { session: where.session } : {}) };
+  }
+  return undefined;
+}
+
+/**
+ * The frames of `docs` agents may not use: those `judge(url)` refuses, and every frame inside one. The page itself
+ * (the first) is not judged here: every command checks it first.
+ */
+export async function leftOut(docs, judge) {
+  const out = new Set();
+  if (!judge) return out;
+  for (const doc of docs.slice(1)) if (!(await judge(doc.url))) out.add(doc.id);
+  for (let more = true; more;) {
+    more = false;
+    for (const doc of docs) if (!out.has(doc.id) && doc.parentId && out.has(doc.parentId)) { out.add(doc.id); more = true; }
+  }
+  return out;
+}
+
+/** The text of every document of the page, its frames too (but those `judge(url)` leaves out). */
+export async function texts(tabId, judge) {
+  const docs = await documents(tabId);
+  const left = await leftOut(docs, judge);
+  const out = [];
+  for (const [index, doc] of docs.entries()) {
+    if (left.has(doc.id)) continue;
+    const text = await evaluate(tabId, `document.body?.innerText ?? ''`, index ? { frame: doc.id, session: doc.session } : {}).catch(() => '');
+    if (text) out.push(String(text));
+  }
+  return out;
 }
 
 /**
@@ -203,37 +324,37 @@ export function PAGE_TOTAL() {
   return totals;
 }
 
-/** The accessibility tree as text: one line per node, with the uids actions take. Passwords, card numbers and filled vault values never appear.
- * Frames in the page's own process (its own site's) are read too, under their iframe; another site's frame is a separate
- * process the tab's debugger does not reach, so it shows as an iframe with nothing in it. */
-export async function snapshot(tabId) {
+/**
+ * The accessibility tree as text: one line per node, with the uids actions take. Passwords, card numbers and filled
+ * vault values never appear. Every frame is read under its iframe: those of the page's own process (its own site's)
+ * and those another site's process runs (§ Other sites' frames: a payment form, a sign-in widget), each through its
+ * own session. A frame `judge(url)` refuses (a site the person blocked for agents) is left out, with a line saying so.
+ */
+export async function snapshot(tabId, judge) {
   const entry = state(tabId);
-  const { frameTree } = await send(tabId, 'Page.getFrameTree');
-  // Each frame's own tree: the page's, then its frames' (an unreachable one is left out).
+  const docs = await documents(tabId);
+  const left = await leftOut(docs, judge);
+  // Each frame's own tree, by its <iframe> (`<host session>|<backend id>`: backend ids are unique per process only).
   const trees = new Map();
-  const read = async (frame) => {
-    const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', frame.parentId ? { frameId: frame.id } : {});
-    return nodes;
-  };
-  const main = await read(frameTree.frame);
-  const children = [];
-  const collect = (tree) => { for (const child of tree.childFrames ?? []) { children.push(child.frame); collect(child); } };
-  collect(frameTree);
-  for (const frame of children.slice(0, 20)) {
+  const main = (await send(tabId, 'Accessibility.getFullAXTree')).nodes;
+  for (const doc of docs.slice(1)) {
     try {
-      const nodes = await read(frame);
-      const owner = (await send(tabId, 'DOM.getFrameOwner', { frameId: frame.id })).backendNodeId;
-      if (nodes?.length && owner) trees.set(owner, { frameId: frame.id, nodes });
-    } catch { /* another site's frame (its own process), or gone */ }
+      const owner = (await send(tabId, 'DOM.getFrameOwner', { frameId: doc.id }, doc.host)).backendNodeId;
+      if (!owner) continue;
+      const key = `${doc.host ?? ''}|${owner}`;
+      if (left.has(doc.id)) { if (!left.has(doc.parentId)) trees.set(key, { refused: doc.url }); continue; }
+      const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', doc.root ? {} : { frameId: doc.id }, doc.session);
+      if (nodes?.length) trees.set(key, { frameId: doc.id, session: doc.session, nodes });
+    } catch { /* gone meanwhile */ }
   }
-  const masked = async (nodes) => {
+  const masked = async (nodes, session) => {
     // Masked fields: what the person's password manager or they typed stays theirs, and what tavya filled from the vault.
     const out = new Set();
     for (const node of nodes) {
       if (node.ignored || !node.backendDOMNodeId) continue;
-      if (entry.secrets?.nodes.has(node.backendDOMNodeId)) { out.add(node.nodeId); continue; }
+      if (entry.secrets?.nodes.has(keyOf({ node: node.backendDOMNodeId, session }))) { out.add(node.nodeId); continue; }
       if (!node.value?.value || !['textbox', 'searchbox', 'combobox'].includes(node.role?.value)) continue;
-      const described = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }).catch(() => undefined);
+      const described = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }, session).catch(() => undefined);
       const attributes = described?.node?.attributes ?? [];
       const attr = (name) => { const i = attributes.indexOf(name); return i >= 0 ? attributes[i + 1] : undefined; };
       if (attr('type') === 'password' || /^cc-(number|csc|exp)/.test(attr('autocomplete') ?? '')) out.add(node.nodeId);
@@ -241,29 +362,26 @@ export async function snapshot(tabId) {
     return out;
   };
   entry.uids = new Map();
-  entry.frames = new Map();
   const lines = [];
   const clip = (text) => { const value = String(text).replace(/\s+/g, ' ').trim(); return value.length > 160 ? `${value.slice(0, 159)}…` : value; };
   let next = 0;
-  const walkTree = async (nodes, frameId, depth) => {
+  const walkTree = async (nodes, frameId, session, depth) => {
     const byId = new Map(nodes.map((node) => [node.nodeId, node]));
     const root = nodes.find((node) => !node.parentId) ?? nodes[0];
-    const hidden = await masked(nodes);
+    const hidden = await masked(nodes, session);
     const walk = async (node, depth, parentName) => {
       if (!node || lines.length > 4000) return;
       const role = node.role?.value ?? '';
       let name = node.name?.value ?? '';
       const kids = (node.childIds ?? []).map((id) => byId.get(id));
-      const frame = node.backendDOMNodeId ? trees.get(node.backendDOMNodeId) : undefined;
+      const key = node.backendDOMNodeId ? `${session ?? ''}|${node.backendDOMNodeId}` : undefined;
+      const frame = key ? trees.get(key) : undefined;
       const flat = !frame && (node.ignored || role === 'InlineTextBox' || ((role === 'generic' || role === 'none' || role === 'LineBreak') && !name)
         || (role === 'StaticText' && clip(name) === clip(parentName ?? '')));
       if (flat) { if (role !== 'InlineTextBox') for (const child of kids) await walk(child, depth, parentName); return; }
       if (name) name = await shown(tabId, name);
       const uid = String(++next);
-      if (node.backendDOMNodeId) {
-        entry.uids.set(uid, node.backendDOMNodeId);
-        if (frameId) entry.frames.set(node.backendDOMNodeId, frameId);
-      }
+      if (node.backendDOMNodeId) entry.uids.set(uid, { node: node.backendDOMNodeId, ...(frameId ? { frame: frameId } : {}), ...(session ? { session } : {}) });
       const props = [];
       if (node.value?.value) props.push(`value="${hidden.has(node.nodeId) ? '••••' : clip(await shown(tabId, node.value.value))}"`);
       for (const property of node.properties ?? []) {
@@ -275,13 +393,16 @@ export async function snapshot(tabId) {
       lines.push(`${'  '.repeat(depth)}uid=${uid} ${role === 'StaticText' ? 'text' : role}${name ? ` "${clip(name)}"` : ''}${props.length ? ` ${props.join(' ')}` : ''}`);
       for (const child of kids) await walk(child, depth + 1, name);
       // The frame's own document, under its iframe.
-      if (frame) { trees.delete(node.backendDOMNodeId); await walkTree(frame.nodes, frame.frameId, depth + 1); }
+      if (frame?.refused) lines.push(`${'  '.repeat(depth + 1)}(${hostOfUrl(frame.refused)}: not open to agents; left out)`);
+      else if (frame) { trees.delete(key); await walkTree(frame.nodes, frame.frameId, frame.session, depth + 1); }
     };
     await walk(root, depth, '');
   };
-  await walkTree(main, undefined, 0);
+  await walkTree(main, undefined, undefined, 0);
   return lines.join('\n');
 }
+
+const hostOfUrl = (url) => { try { return new URL(url).host || url; } catch { return url; } };
 
 /**
  * Write a vault value into a text field, in its own frame's isolated world and one JavaScript task (`this` = the field):
@@ -316,19 +437,37 @@ export function WRITE_SECRET(domains, value, mask) {
   return { origin, password, ...(masked ? { masked: true } : {}) };
 }
 
-/** WRITE_SECRET on a node of the last snapshot (by backend id): its answer, or `page_changed` when the node or its frame is gone. */
-export async function writeSecret(tabId, backendNodeId, domains, value, mask) {
-  try { return await callOn(tabId, backendNodeId, WRITE_SECRET, [domains, value, mask]); }
+/** WRITE_SECRET on a node of the last snapshot (a ref): its answer, or `page_changed` when the node or its frame is gone. */
+export async function writeSecret(tabId, ref, domains, value, mask) {
+  try { return await callOn(tabId, ref, WRITE_SECRET, [domains, value, mask]); }
   catch { return { error: 'page_changed' }; }
 }
 
-/** A trusted click at the node's centre (scrolled into view first). */
-export async function click(tabId, backendNodeId, clickCount = 1) {
-  await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId }).catch(() => {});
-  const { quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId });
+/**
+ * A trusted click at the node's centre (scrolled into view first). Input goes to the page, which routes it to the frame
+ * under the point; a node in another site's frame has its points in that frame's own layout, so the content box of
+ * each <iframe> on the way up (in its parent's) is added.
+ */
+export async function click(tabId, ref, clickCount = 1) {
+  const entry = state(tabId);
+  const { node, session } = refOf(ref);
+  const owners = [];
+  for (let at = session; at;) {
+    const frame = frameOfSession(entry, at);
+    if (!frame) throw new Error('That element’s frame is gone: take_snapshot again');
+    owners.push({ node: (await send(tabId, 'DOM.getFrameOwner', { frameId: frame.id }, frame.parent)).backendNodeId, session: frame.parent });
+    at = frame.parent;
+  }
+  for (const owner of [...owners].reverse()) await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.node }, owner.session).catch(() => {});
+  await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node }, session).catch(() => {});
+  const { quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId: node }, session);
   if (!quads?.length) throw new Error('That element is not visible on the page');
   const q = quads[0];
-  const x = (q[0] + q[2] + q[4] + q[6]) / 4, y = (q[1] + q[3] + q[5] + q[7]) / 4;
+  let x = (q[0] + q[2] + q[4] + q[6]) / 4, y = (q[1] + q[3] + q[5] + q[7]) / 4;
+  for (const owner of owners) {
+    const { model } = await send(tabId, 'DOM.getBoxModel', { backendNodeId: owner.node }, owner.session);
+    x += model.content[0]; y += model.content[1];
+  }
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   for (let i = 1; i <= clickCount; i++) {
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: i });
@@ -366,9 +505,9 @@ export async function press(tabId, combo) {
   await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
 }
 
-/** Set a field: a select's option, a checkbox's state, else its text (selected and replaced, as typing does). */
-export async function fill(tabId, backendNodeId, value) {
-  const kind = await callOn(tabId, backendNodeId, function () {
+/** Set a field (a ref): a select's option, a checkbox's state, else its text (selected and replaced, as typing does). */
+export async function fill(tabId, ref, value) {
+  const kind = await callOn(tabId, ref, function () {
     // instanceof, not tagName/nodeType: a <form>'s fields can shadow those (DESCRIBE).
     const el = this instanceof Element ? this : this.parentElement;
     if (el instanceof HTMLSelectElement) return 'select';
@@ -376,7 +515,7 @@ export async function fill(tabId, backendNodeId, value) {
     return 'text';
   });
   if (kind === 'select') {
-    const ok = await callOn(tabId, backendNodeId, function (wanted) {
+    const ok = await callOn(tabId, ref, function (wanted) {
       const option = [...this.options].find((o) => o.value === wanted || o.label.trim() === wanted || o.text.trim() === wanted);
       if (!option) return false;
       this.value = option.value;
@@ -387,12 +526,12 @@ export async function fill(tabId, backendNodeId, value) {
     return;
   }
   if (kind === 'check') {
-    const checked = await callOn(tabId, backendNodeId, function () { return this.checked; });
-    if (checked !== /^(true|on|yes|1|checked)$/i.test(String(value))) await click(tabId, backendNodeId);
+    const checked = await callOn(tabId, ref, function () { return this.checked; });
+    if (checked !== /^(true|on|yes|1|checked)$/i.test(String(value))) await click(tabId, ref);
     return;
   }
-  await send(tabId, 'DOM.focus', { backendNodeId });
-  await callOn(tabId, backendNodeId, function () {
+  await send(tabId, 'DOM.focus', { backendNodeId: refOf(ref).node }, refOf(ref).session);
+  await callOn(tabId, ref, function () {
     const el = this instanceof Element ? this : this.parentElement;
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.select();
     else { const range = document.createRange(); range.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(range); }
@@ -401,10 +540,13 @@ export async function fill(tabId, backendNodeId, value) {
   else await send(tabId, 'Input.insertText', { text: String(value) });
 }
 
-/** Put a file into a file input (no dialog; the page sees an ordinary choice). */
-export async function upload(tabId, backendNodeId, name, type, base64) {
-  return callOn(tabId, backendNodeId, function (data, fileName, mime) {
-    if (!(this instanceof HTMLInputElement) || this.type !== 'file') throw new Error('That element is not a file input');
+/**
+ * Put a file into a file input (a ref; no dialog: the page sees an ordinary choice). The number of files it then holds,
+ * or `null` when the node is no file input (nothing set).
+ */
+export async function upload(tabId, ref, name, type, base64) {
+  return callOn(tabId, ref, function (data, fileName, mime) {
+    if (!(this instanceof HTMLInputElement) || Reflect.get(HTMLInputElement.prototype, 'type', this) !== 'file') return null;
     const binary = atob(data);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -415,6 +557,37 @@ export async function upload(tabId, backendNodeId, name, type, base64) {
     this.dispatchEvent(new Event('change', { bubbles: true }));
     return this.files.length;
   }, [base64, name, type]);
+}
+
+// ── file choosers ─────────────────────────────────────────────────────────
+// Every session intercepts file choosers (attach, frameAttached): none opens on the person's screen. Most sites hide
+// their <input type=file> (display:none, so no accessibility node and no uid) behind a button or a drop zone that
+// clicks it; the chooser it opens (Page.fileChooserOpened) names that input, on the session of the process its
+// document is in. tavya-error 1b1cbdb9d4a01193: the Chrome Web Store's "Add new item" dialog.
+
+/**
+ * The next file chooser the tab opens (in any of its frames), within `ms`: a ref of its input (`{node, frame, session}`),
+ * `{node: undefined}` for a chooser no input opened (showOpenFilePicker), or undefined when none opened. Armed before
+ * the click that opens it; while armed, the chooser is the waiter's, not a dismissed one (commands.js onEvent).
+ */
+export function nextFileChooser(tabId, ms) {
+  const entry = state(tabId);
+  return new Promise((resolve) => {
+    const waiter = (params, session) => {
+      clearTimeout(timer);
+      resolve({ node: params.backendNodeId, ...(params.frameId ? { frame: params.frameId } : {}), ...(session ? { session } : {}), mode: params.mode });
+    };
+    const timer = setTimeout(() => { entry.choosers = entry.choosers.filter((w) => w !== waiter); resolve(undefined); }, ms);
+    (entry.choosers ??= []).push(waiter);
+  });
+}
+
+/** A file chooser opened (Page.fileChooserOpened, heard on `session`): true when a waiter took it. */
+export function fileChooserOpened(tabId, params, session) {
+  const waiter = tabs.get(tabId)?.choosers?.shift();
+  if (!waiter) return false;
+  waiter(params, session);
+  return true;
 }
 
 export async function screenshot(tabId, fullPage) {

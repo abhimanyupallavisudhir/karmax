@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootHarness, type Harness } from './helpers/harness.js';
 import { organizationScope, projectScope } from '../src/platform/authorization.js';
 import { newId } from '../src/util/id.js';
+import { AppGrants } from '../src/auth/app-grants.js';
 
 /**
  * The organization's CEO makes a task in one of the organization's projects
@@ -71,10 +72,14 @@ describe('a CEO fork reviewing a task in another project (real Temporal + git, m
     await h.authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(work.id), profileId: 'maintainer' });
     const ceo = await ceoTask(ceoProject.id);
     const held = await h.authorization.capabilities('user:dev', work.id, 'org_personal');
-    const dev = (await h.tokens.mintPrincipal('user:dev', held, work.id, undefined, 'org_personal')).token;
+    // dev's own session (an app grant with no limit), as the console or CLI mints it.
+    const grants = new AppGrants(h.store);
+    h.tokens.connectIdentitySessions((sessionId, userId) => grants.live(sessionId, userId)); // the harness runs no identity service
+    const grant = await grants.create({ userId: 'dev', kind: 'cli', clientId: 'tavya-cli', name: 'laptop' });
+    const dev = (await h.tokens.mintPrincipal('user:dev', held, work.id, undefined, 'org_personal', grant.id)).token;
     await expect(h.api.createTask(dev, { projectId: work.id, title: 'Build it', prompt: 'Build it.',
       authorization: { level: 'maintainer', scope: 'projects', projectIds: [work.id] }, params: { confirm: review(ceo.id) } }))
-      .rejects.toThrow(/You can’t fork #\d+: its conversation is in project "CEO_[^"]+", which you can’t read/);
+      .rejects.toThrow(/^You can’t fork #\d+: you can’t read tasks’ conversations in a project you can’t see\./);
     expect(await h.store.listTasks(work.id)).toEqual([]);
   }, 60_000);
 });

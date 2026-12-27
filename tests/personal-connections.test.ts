@@ -17,6 +17,8 @@ import { ServiceConnections, type ConnectionBackend, type ServiceConnection } fr
 import { CONNECTION_PREFIX } from '../src/integrations/connection-requests.js';
 import { setPersonalAvatar } from '../src/platform/personal-owner.js';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
+import { autonomyFor } from '../src/platform/autonomy/index.js';
+import { AUTONOMY_PHASE2_KEY, migrateAutonomyPhase2 } from '../src/platform/autonomy/migration-phase2.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 
 /**
@@ -96,6 +98,8 @@ async function account(ownerId: string, extra: Partial<ServiceConnection> = {}, 
     status: 'active', accountId: `ca_${id}`, sessionId: `s_${id}`, createdAt: Date.now(), updatedAt: Date.now(), sharing: { ...DEFAULT_SHARING }, ...extra }));
   return id;
 }
+/** Accounts stored with old Sharing, as the phase 2 migration puts them on their owners' tables (wiki features/autonomy § Migration). */
+async function migrate() { await store.kvDelete(AUTONOMY_PHASE2_KEY); await migrateAutonomyPhase2(store, autonomyFor(store).deps.tables); }
 const ask = (token: string, body: Record<string, unknown> = { toolkit: 'gmail' }) => call(token, 'POST', '/api/connections/request', { why: 'Read the mail', ...body });
 const run = (token: string, id: string) => call(token, 'POST', `/api/connections/${id}/execute`, { tool: 'GMAIL_FETCH_EMAILS', arguments: {} });
 const sharing = async (id: string) => (JSON.parse((await store.kvGet(CONNECTION_PREFIX + id))!) as ServiceConnection).sharing;
@@ -109,6 +113,7 @@ describe('a person’s own app account', () => {
     expect(await sharing(request.id)).toEqual(DEFAULT_SHARING);
     // One from before: private, its owner's tasks ask, they decide.
     const legacy = await account('jane', { sharing: undefined });
+    await migrate();
     const mine = await agent(await task('jane'), 'jane');
     const asked = await ask(mine);
     expect(asked.body).toMatchObject({ status: 'needs_connection', connection: { offers: [legacy] } });
@@ -195,6 +200,7 @@ describe('a person’s own app account', () => {
 
   it('the Authorizer its owner chose decides when the account lets it, never the project’s or organization’s', async () => {
     const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
+    await migrate();
     const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     const called = vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
     // Not chosen yet: nobody is called, and its fork may not decide.
@@ -292,6 +298,7 @@ describe('review fixes', () => {
 
   it('the first account usable now wins over an earlier one that would ask: an older account of one’s own does not hide the project’s', async () => {
     const legacy = await account('abhi', { sharing: undefined, createdAt: 5 });
+    await migrate();
     await store.kvSet(CONNECTION_PREFIX + 'conn_project', JSON.stringify({ id: 'conn_project', organizationId: org, ownerProjectId: shop.id,
       toolkit: 'gmail', label: 'Shop mail', projectIds: [shop.id], status: 'active', accountId: 'ca_p', sessionId: 's_p', createdAt: 1, updatedAt: 1 }));
     expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id: 'conn_project' } });
@@ -335,6 +342,7 @@ describe('review fixes', () => {
 
   it('the owner’s Authorizer cannot allow an account its owner has since made Only my tasks', async () => {
     const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
+    await migrate();
     const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     await setPersonalAvatar(store, 'abhi', org, avatar);
     vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);

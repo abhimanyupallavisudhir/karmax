@@ -31,7 +31,7 @@ import { diagnoseMetrics } from './health.js';
 import { withTimeout } from '../util/timeout.js';
 import { ReadyImageUnusable, worldRelativePath, worldWorkingDirectory, WorldCheckoutSpec } from './types.js';
 import { addCheckoutViaExec } from './checkout.js';
-import { boundedResponseBody } from './http.js';
+import { worldHttpResponse } from './http.js';
 import { sliceStream } from './file-prefix.js';
 import { serviceHomeLabel } from './services.js';
 import { connectionScope, fundingRef, type ResolvedWorldProviderConnection } from './connections.js';
@@ -580,7 +580,16 @@ export class E2BWorldProvider implements WorldProvider {
       throw new Error(`multiple E2B sandboxes exist for task generation ${metadata.karmaxTaskId}/${metadata.karmaxGeneration}`);
     }
     const id = matches[0]!.sandboxId;
-    return (await resumeOrColdBoot(id, (onResume) => this.factory.connect(id, { ...options, ...(onResume ? { onResume } : {}) }))).sandbox;
+    try {
+      return (await resumeOrColdBoot(id, (onResume) => this.factory.connect(id, { ...options, ...(onResume ? { onResume } : {}) }))).sandbox;
+    } catch (error) {
+      // E2B's inventory lags a kill: a sandbox destroyed moments ago can still be
+      // listed, and connecting to it answers "not found" (Live e2b #51, 2026-12-23:
+      // a task's next world, opened right after its last was destroyed). Gone is
+      // nothing to adopt and nothing to leak, so the caller allocates a new one.
+      if (isMissingSandbox(error)) return undefined;
+      throw error;
+    }
   }
 
   private async connection(organizationId: string | undefined, options?: { new?: boolean }): Promise<ResolvedWorldProviderConnection | undefined> {
@@ -1016,9 +1025,7 @@ class E2BWorld implements World {
       ...(!['GET', 'HEAD'].includes(method) && request.body?.length ? { body: request.body } : {}),
       redirect: 'manual',
     });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => { headers[key] = value; });
-    return { status: response.status, headers, body: await boundedResponseBody(response) };
+    return worldHttpResponse(response);
   }
 
   async previewSocketTarget(port: number, requestPath: string) {

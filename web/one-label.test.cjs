@@ -24,6 +24,7 @@ function fn(name) {
 const constant = (name) => src.match(new RegExp(`const ${name} = [^\\n]*`))[0];
 
 const ctx = vm.createContext({
+  showTabHtml: () => '', // Show tab: web/show-tab.browser.test.cjs
   esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
   ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' }, S: { searchResult: { needs: {} } },
   setupFixHtml: () => '', setupFixes: () => [], fixesHtml: () => '', addLoginFix: () => ({}), conceptText: () => '',
@@ -157,7 +158,7 @@ test('opening a task shows the ask its conversation does not make', () => {
 test('every open request has exactly one place on the task page to decide it, and none is hidden', () => {
   // Which kinds' Needs-you items the server gives buttons of their own (KarmaxApi.decideTaskRequest's `actions`).
   const api = fs.readFileSync(`${__dirname}/../src/platform/api.ts`, 'utf8');
-  const start = api.indexOf('private async decideTaskRequest(');
+  const start = api.indexOf('private async decideTaskRequestOnly(');
   const body = api.slice(start, api.indexOf('\n  }\n', start));
   const itemButtons = new Set();
   const cases = body.split(/\n\s*case /).slice(1);
@@ -165,7 +166,7 @@ test('every open request has exactly one place on the task page to decide it, an
     const kinds = [...block.slice(0, block.indexOf('{')).matchAll(/'([a-z-]+)':/g)].map((m) => m[1]);
     if (/\bactions\b/.test(block)) for (const kind of kinds) itemButtons.add(kind);
   }
-  assert.deepEqual([...itemButtons].sort(), ['elicitation', 'environment', 'relay', 'spend'], 'the kinds decided on their item');
+  assert.deepEqual([...itemButtons].sort(), ['credential', 'elicitation', 'environment', 'relay', 'spend'], 'the kinds decided on their item');
   // The conversation's Requests card, with one open request of every kind it lists.
   const rows = (kind) => (list) => list.map((r) => `<div data-req="${kind}:${r.id}"></div>`).join('');
   Object.assign(ctx, { elicitationRows: rows('elicitation'), connectionRows: rows('connection'), permissionRequestRows: rows('permission'),
@@ -183,6 +184,14 @@ test('every open request has exactly one place on the task page to decide it, an
     const places = (itemButtons.has(kind) ? 1 : 0) + (card.includes(`data-req="${cardKind(kind)}:r1"`) ? 1 : 0);
     assert.equal(places, 1, `${kind}: one place to decide it`);
   }
+  // An ask card (Allow once · Deny · Always ▾) on any request's item takes it off the Requests card.
+  const asked = items.map((item) => ({ ...item, actions: [{ label: 'Allow once', route: { method: 'POST', path: '/x' } }] }));
+  const none = ctx.conversationApprovalRequests({ todos: { items: asked } });
+  for (const kind of REQUEST_KINDS.filter((k) => !['account', 'project-account', 'connection'].includes(k)))
+    assert.ok(!none.includes(`data-req="${cardKind(kind)}:r1"`), `${kind}: decided on its ask card only`);
+  // The one exception: a credential the vault lacks, filled in on its item, keeps its card too — its Vault picker is there.
+  const filled = items.map((item) => item.kind === 'credential' ? { ...item, fill: { type: 'env', label: 'Google', domains: [] } } : item);
+  assert.ok(ctx.conversationApprovalRequests({ todos: { items: filled } }).includes('data-req="credential:r1"'), 'a credential to fill in keeps its card');
   // An item without buttons of its own opens the card (Open → the Requests card), so none is hidden.
   assert.match(src, /item\.path \? `<a class="btn sm" data-spa href="\$\{esc\(item\.path\)\}" data-todo-go>Open<\/a>`/);
   assert.match(src, /data-todo-go'\)\) \{\n[^\n]*\n\s*setTimeout\(\(\) => document\.getElementById\('task-approval-requests'\)/);
@@ -200,8 +209,8 @@ test('a request put off (Ignore / Not now) folds but keeps its answers: still de
   assert.equal(ctx.askDecidable(putOff), true, 'and keeps its Approve');
   assert.equal(ctx.askDecidable({ ...putOff, mayDecide: false }), false);
   assert.equal(ctx.askDecidable({ ...open, done: true, actions: [] }), false, 'decided: nothing left to answer');
-  // A settled payment still offers its decider Not charged (wiki features/payments § Payments that didn't go through).
-  const notCharged = [{ label: 'Not charged', route: { method: 'POST', path: '/api/payments/requests/r1/release' } }];
+  // A settled payment still offers its decider No charge (wiki features/payments § Payments that didn't go through).
+  const notCharged = [{ label: 'No charge', route: { method: 'POST', path: '/api/payments/requests/r1/release' } }];
   assert.equal(ctx.askDecidable({ ...open, kind: 'spend', id: 'spend:r1', done: true, actions: notCharged }), true);
   // A question put aside is not reopened by this: it has no answers of its own.
   assert.equal(ctx.askDecidable({ id: 'question:m1', kind: 'question', done: false, dismissed: { by: 'user:owner', at: 1 } }), false);

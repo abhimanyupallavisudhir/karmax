@@ -69,9 +69,11 @@ export async function serveDemoFiles(context: BrowserContext, projectId: string)
 /** Two frames painted, then every finite animation and transition (dialogs' and forms' fade-in) finished. */
 export const paintedAndStill = (page: Page) => page.evaluate(async () => {
   await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-  type Running = { effect: { getComputedTiming(): { iterations?: number } } | null; finished: Promise<unknown> };
+  type Running = { effect: { getComputedTiming(): { iterations?: number } } | null; finished: Promise<unknown>; timeline: object | null };
   const animations: Running[] = (document as unknown as { getAnimations(): Running[] }).getAnimations();
-  const finite = animations.filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity);
+  // One driven by scrolling (a table's edge fade) never finishes: only time-driven ones end.
+  const finite = animations.filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity
+    && (!animation.timeline || animation.timeline.constructor.name === 'DocumentTimeline'));
   await Promise.all(finite.map((animation) => animation.finished.catch(() => undefined)));
 });
 

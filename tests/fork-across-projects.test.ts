@@ -35,7 +35,7 @@ async function fixture() {
   const routeToken = async (userId: string, projectId: string, grantId?: string) => {
     const grant = grantId ? (await new AppGrants(store).get(grantId)) : undefined;
     return (await tokens.mintPrincipal(`user:${userId}`, (await sessionCapabilities(authorization, userId, grant?.ceiling,
-      { projectId, organizationId: 'org_personal' })), projectId, undefined, 'org_personal', grantId)).token;
+      { projectId, organizationId: 'org_personal' })), projectId, undefined, 'org_personal', grantId ?? `session-${userId}`)).token;
   };
   const client = { workflow: { getHandle: () => ({ executeUpdate: async () => undefined }), start: async () => ({}) } } as any;
   const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization });
@@ -59,7 +59,8 @@ describe('forking an agent from another project', () => {
     const f = (await fixture());
     await expect(f.api.createTask((await f.routeToken('dev', f.target.id)), { projectId: f.target.id, draft: true,
       params: { prompt: 'continue here', 'agent:do': { resumeFrom: { taskId: f.task.id, role: 'do' } } } }))
-      .rejects.toThrow(/missing capability task:conversation:read in project "Pramana"/);
+      // dev holds nothing in Pramana, so it is not named.
+      .rejects.toThrow('You can’t fork #1: you can’t read tasks’ conversations in a project you can’t see. Ask an administrator of this organization for access.');
     (await f.store.close());
   });
 
@@ -70,10 +71,22 @@ describe('forking an agent from another project', () => {
       params: { prompt: 'continue here', 'agent:do': { resumeFrom: { taskId: f.task.id, role: 'do' } } } };
     const limited = (await grants.create({ userId: 'owner', kind: 'cli', clientId: 'tavya-cli', name: 'laptop',
       ceiling: { projectIds: [f.target.id] } }));
-    await expect(f.api.createTask((await f.routeToken('owner', f.target.id, limited.id)), fork))
-      .rejects.toThrow(/missing capability task:conversation:read in project "Pramana"/);
+    // The person may read Pramana; only the token is limited, and the precise reason is kept for the audit.
+    const refused = f.api.createTask((await f.routeToken('owner', f.target.id, limited.id)), fork);
+    await expect(refused).rejects.toThrow('You can’t fork #1: this app (laptop) can’t read tasks’ conversations in project Pramana: it was given less access than you have. Make one with that access in Apps and tokens.');
+    await expect(refused).rejects.toMatchObject({ detail: expect.stringMatching(/token is scoped to|missing capability task:conversation:read/) });
     const signedIn = (await grants.create({ userId: 'owner', kind: 'cli', clientId: 'tavya-cli', name: 'desktop' }));
     expect((await f.api.createTask((await f.routeToken('owner', f.target.id, signedIn.id)), fork)).projectId).toBe(f.target.id);
+    (await f.store.close());
+  });
+
+  it('keeps a person token minted without a session (a kept message, "Approve all I hold") to what it was minted with', async () => {
+    const f = (await fixture());
+    const minted = (await f.tokens.mintPrincipal('user:owner', await sessionCapabilities(f.authorization, 'owner', undefined,
+      { projectId: f.target.id, organizationId: 'org_personal' }), f.target.id, undefined, 'org_personal')).token;
+    await expect(f.api.createTask(minted, { projectId: f.target.id, draft: true,
+      params: { prompt: 'continue here', 'agent:do': { resumeFrom: { taskId: f.task.id, role: 'do' } } } }))
+      .rejects.toThrow(/token is scoped to project/);
     (await f.store.close());
   });
 
@@ -86,7 +99,8 @@ describe('forking an agent from another project', () => {
       createdBy: { kind: 'user', userId: 'owner' }, params: { prompt: 'foreign' } }));
     await expect(f.api.createTask((await f.routeToken('owner', f.target.id)), { projectId: f.target.id, draft: true,
       params: { prompt: 'continue here', 'agent:do': { resumeFrom: { taskId: foreign.id, role: 'do' } } } }))
-      .rejects.toThrow(/belongs to another organization|scoped to/);
+      // Another organization's project is never named to someone acting from this one.
+      .rejects.toThrow('You can’t fork #1: you can’t read tasks’ conversations there from here: it belongs to another organization. Switch to that organization and try again.');
     (await f.store.close());
   });
 
@@ -234,7 +248,8 @@ describe('a Reviewer that forks an agent of another project', () => {
     const f = (await fixture());
     const create = async () => f.api.createTask((await f.routeToken('dev', f.target.id)), { projectId: f.target.id,
       authorization: { level: 'developer', scope: 'projects', projectIds: [f.target.id] }, params: { prompt: 'work', confirm: review(f.task.id) } });
-    await expect(create()).rejects.toThrow('You can’t fork #1: its conversation is in project "Pramana", which you can’t read. An administrator of this organization can give you access to "Pramana"');
+    // dev holds nothing in Pramana, so it is not named.
+    await expect(create()).rejects.toThrow('You can’t fork #1: you can’t read tasks’ conversations in a project you can’t see. Ask an administrator of this organization for access.');
     expect((await f.store.listTasks(f.target.id))).toEqual([]);
     (await f.store.close());
   });

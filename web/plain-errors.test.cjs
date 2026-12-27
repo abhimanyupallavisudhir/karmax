@@ -53,6 +53,9 @@ eq(plainError('Workflow Update failed'), 'This task couldn’t take that change 
 const refused = 'missing capability task:create in project "Web" (proj_abc) of organization "Acme" (org_1). Your authorization there is Viewer; Developer and above have it. Ask for it with request_permission (capabilities: ["task:create"]).';
 eq(plainError(refused), 'You don’t have permission to start tasks here. Ask an admin to make you a Developer.', 'route refusal');
 eq(plainError({ message: 'denied: review:approve', code: 'capability_denied' }), 'You don’t have permission to approve work here. Ask an admin for access.', 'API refusal');
+const worded = 'You can’t start tasks in project Website: you’re a Viewer there, and it takes Developer or above. Ann can give you access.';
+eq(plainError({ message: worded, code: 'capability_denied' }), worded, 'a refusal the server worded for a person is shown as it is');
+eq(plainError({ message: 'token is scoped to project proj_mslcziw9448362c77d', code: 'capability_denied' }).includes('proj_'), false, 'token jargon never reaches a person');
 eq(plainError('missing capability organization:edit across the installation. Your authorization there is Developer; Administrator and above have it.'),
   'You don’t have permission to change this organization. Ask an admin to make you an Administrator.', 'article follows the role');
 

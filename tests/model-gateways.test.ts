@@ -14,6 +14,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { organizationScope } from '../src/autonomy/vault-keys.js';
 import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
 import { saveIncludedModel } from '../src/agent/included-model.js';
+import { setZeroDataRetention } from '../src/agent/openrouter-routing.js';
 import { resetModelPrices, catalogueModelId } from '../src/agent/model-prices.js';
 import {
   creditRail, deleteModelGateway, gatewayCostMicros, gatewayGrant, issueGatewayToken, modelGateways, modelGatewaysView,
@@ -384,6 +385,22 @@ describe('a Claude Code or Codex turn on the credit', () => {
     await f.run();
     expect(auth.gateway).toMatchObject({ baseUrl: process.env.KARMAX_OPENROUTER_API_URL!.replace(/\/v1$/, ''), apiKey: 'sk-or-hash1',
       model: 'anthropic/claude-opus-5.5', env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: '~anthropic/claude-haiku-latest' } });
+  });
+
+  // Claude Code and Codex send OpenRouter no provider routing, so nothing would
+  // keep them to providers that retain nothing (wiki features/model-gateways).
+  it('does not run where the organization requires zero data retention, and says what does', async () => {
+    let ran = 0;
+    const f = await turnFixture('claude', 'claude-opus-5-5', async () => { ran++; return { termination: { kind: 'success', status: 'end_turn' } }; }, { included: true });
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await expect(f.run()).rejects.toMatchObject({ nonRetryable: true, type: 'agent-error',
+      message: expect.stringMatching(/^Claude Code on tavya's credit can't be limited to providers that keep no data, which this organization requires \(Settings → Agents → Zero data retention\): choose an OpenRouter model \(OpenCode\), connect a Claude login or API key of your own in Settings → Agents, or turn the setting off\.$/) });
+    expect(ran).toBe(0);
+    const gateway = await turnFixture('codex', 'gpt-6.1-sol', async () => { ran++; return { termination: { kind: 'success', status: 'end_turn' } }; });
+    await saveModelGateway(gateway.store, gateway.broker, undefined, gatewayInput({ enabled: true }));
+    await setZeroDataRetention(gateway.store, gateway.organization.id, true);
+    await expect(gateway.run()).rejects.toThrow(/^Codex on tavya's credit can't be limited/);
+    expect(ran).toBe(0);
   });
 
   it('still says which login is missing when nothing serves it, and waits Out of compute without credit', async () => {

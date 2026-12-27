@@ -551,6 +551,59 @@ it('tells world setup each time a restore in a remote world moves', async () => 
   expect(moves).toBeGreaterThanOrEqual(4);
 }, REAL_RESTIC_MS);
 
+// tavya-error c0eed977e2a579f8 (pramana #316, 2026-12-23): a task chose all
+// of an on-demand resource (`data: {raw_data: "all"}`, 212 GB, 1.7M files).
+// Its parts were restored where on-demand resources are set up, outside the
+// restore setup's clock pauses for, so all of it counted against the 30
+// minutes for everything else: 16 attempts in 9 h, each "world setup took
+// longer than 30 minutes (not counting restoring the project's data)" while
+// it was restoring that data, then a person was asked. Every restore of the
+// project's data runs off setup's clock, as long as it keeps moving.
+it('restores all of an on-demand resource off setup\'s clock, for as long as it keeps moving', async () => {
+  const f = await fixture();
+  await f.store.updateResourceAttachment(f.attachment.id, { onDemand: true });
+  await f.resources.importFiles(f.attachment.id, [{ path: 'ocr/a.txt', data: Buffer.from('ocr') },
+    { path: 'mt/b.txt', data: Buffer.from('mt') }, { path: 'README', data: Buffer.from('top') }]);
+  const { task, world } = await f.sandbox('All of it');
+  await f.store.patchTaskParams(task.id, { data: { [f.attachment.id]: 'all' } });
+  // Each part's restore takes ~3 s and says so as it goes: longer, all
+  // together, than the budget for everything else.
+  shimResticRestore(world, `echo '${status(100)}'; sleep 1; echo '${status(400)}'; sleep 1; echo '${status(900)}'; sleep 1`);
+  const clock = new SetupClock({ budgetMs: 4_000, stallMs: 20_000, tickMs: 50 });
+  cleanups.push(() => clock.dispose());
+  let moves = 0;
+  const watched = { offClock: <T>(work: (progress: () => void) => Promise<T>) => clock.offClock((progress) => work(() => { moves++; progress(); })) };
+
+  world.handle = await f.resources.materialize(f.project.id, task.id, world, 1, {}, { signal: clock.signal, clock: watched });
+
+  expect(clock.expired).toBeUndefined();
+  for (const [file, data] of [['ocr/a.txt', 'ocr'], ['mt/b.txt', 'mt'], ['README', 'top']] as const)
+    expect(fs.readFileSync(path.join(world.handle.root, 'data', file), 'utf8')).toBe(data);
+  // Each part's start, and status lines that said it moved on.
+  expect(moves).toBeGreaterThanOrEqual(6);
+  const events = await f.store.eventsOfTypes(task.id, ['world.resource-restoring', 'world.resource-restored']);
+  expect(events.map((event) => event.type)).toEqual(['world.resource-restoring', 'world.resource-restored']);
+}, REAL_RESTIC_MS);
+
+it('stops a restore of an on-demand resource that stops moving', async () => {
+  const f = await fixture();
+  await f.store.updateResourceAttachment(f.attachment.id, { onDemand: true });
+  await f.resources.importFiles(f.attachment.id, [{ path: 'ocr/a.txt', data: Buffer.from('ocr') }]);
+  const { task, world } = await f.sandbox('Stuck part');
+  await f.store.patchTaskParams(task.id, { data: { [f.attachment.id]: 'all' } });
+  shimResticRestore(world, `echo '${status(100)}'; exec sleep 600`);
+  const clock = new SetupClock({ budgetMs: 600_000, stallMs: 4_000, tickMs: 50 });
+  cleanups.push(() => clock.dispose());
+
+  await expect(f.resources.materialize(f.project.id, task.id, world, 1, {}, { signal: clock.signal, clock }))
+    .rejects.toThrow(/aborted|made no progress/i);
+
+  // The same status line read again by every poll is no progress.
+  expect(clock.expired?.message).toMatch(/restoring the project's data made no progress/);
+  const jobs = fs.readdirSync(path.join(world.handle.root, SYSTEM_JOB_ROOT));
+  for (const status of await jobStatuses(world, jobs, { root: SYSTEM_JOB_ROOT })) expect(status.state).not.toBe('running');
+}, REAL_RESTIC_MS);
+
 it('stops a restore that stops moving, and fails its lease', async () => {
   const f = await fixture();
   const [file] = await singleFiles(f, 1);

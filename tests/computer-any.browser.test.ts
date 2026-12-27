@@ -30,11 +30,11 @@ it('offers Any first, with what it reaches, its largest sizes and a region', asy
   // …and None last: no computer (wiki features/computerless-tasks).
   expect(await block.locator('.cf-provider option').allTextContents()).toEqual(['Any', 'E2B', 'Hetzner', 'AWS', 'None']);
   expect(await block.locator('.cf-provider').inputValue()).toBe('any');
-  // What Any reaches is one hover away, the organization's own account first.
+  // What Any reaches is one hover away, the organization's own account listed first.
   const reach = block.locator('.cf-reach');
   expect(await reach.isVisible()).toBe(true);
   expect(await reach.locator('[title]').getAttribute('title'))
-    .toBe('Any: E2B (yours), Hetzner, AWS. Runs on the first that fits and has room: your own accounts first, then the cheapest. A full one gives way to the next.');
+    .toBe('Any: E2B (yours), Hetzner, AWS. Runs on the cheapest that fits and has room, counting what your own accounts bill you; one set to Always use first goes first. A full one gives way to the next.');
   // Sizes reach the largest any account allows, and say which.
   expect(await block.locator('.cf-cpu').getAttribute('max')).toBe('16');
   expect(await block.locator('.cf-disk').getAttribute('max')).toBe('2048');
@@ -99,6 +99,24 @@ it('says a switched-off own account leaves new computers to tavya\'s', async () 
   expect(row.chip).toBe('Off');
   expect(row.title).toMatch(/^New computers run on .*’s Hetzner account, charged to this organization’s monthly compute\. Ones already on yours stay there until their tasks end\.$/);
   expect(row.reach).toBe('Hetzner');
+  expect(ui.errors).toEqual([]);
+  await ui.close();
+});
+
+// tavya-error 832ea345d0b219f9: computers held in projects the viewer can't
+// open count toward the organization's compute, so the provider's row counts
+// them too, unnamed: a bill never shows a provider that seems unused.
+it('counts computers held in projects the viewer can\'t open', async () => {
+  const ui = await consolePage();
+  await ui.run(FIXTURE);
+  const row = await ui.run<{ chip: string; rows: string[] }>(`(() => {
+    fixture().innerHTML = computersMarkup([{ provider: 'fly', enabled: true, credentialConfigured: true, managed: true, limits: { source: {} } }],
+      [], [{ provider: 'fly', state: 'parked', count: 1 }, { provider: 'aws', state: 'ready', count: 2 }]);
+    const fly = document.querySelector('.computer-provider[data-provider="fly"]');
+    return { chip: fly.querySelector('.computer-held-toggle').textContent,
+      rows: [...document.querySelectorAll('.computer-held[data-held-provider="fly"] .computer-held-row')].map((el) => el.textContent.trim()) };
+  })()`);
+  expect(row).toEqual({ chip: '1 in use', rows: ['1 parked in other projects'] });
   expect(ui.errors).toEqual([]);
   await ui.close();
 });

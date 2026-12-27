@@ -21,6 +21,8 @@ import { accountKey, dequeue, enqueue } from './compute-queue.js';
  * installation's managed compute for that provider. Never both: an
  * organization's own account always wins for its provider, so a world is
  * never funded by an account other than the one the organization chose.
+ * Between providers, its own accounts compete on price with tavya's unless
+ * it set one to "Always use first".
  *
  * A candidate qualifies when its account allows a machine of the task's size,
  * offers what the task needs (a desktop, an outbound allowlist), runs in the
@@ -30,14 +32,23 @@ import { accountKey, dequeue, enqueue } from './compute-queue.js';
  *
  * The qualifying candidates are tried in this order:
  *   1. a restored world's previous provider (it comes back where it was);
- *   2. candidates not refused for capacity in the last 10 minutes, nor
- *      failing their last connection test, before those that were;
- *   3. the organization's own accounts before managed compute (it already
- *      pays for them);
- *   4. the lower list price per hour for this size (computer-limits.ts);
- *   5. the faster wake; then a fixed provider order.
+ *   2. candidates not refused for capacity in the last 10 minutes (for a
+ *      machine no larger than this one), nor failing their last connection
+ *      test, before those that were;
+ *   3. an own account set to "Always use first" (`alwaysFirst`, Settings →
+ *      Computers) before the rest;
+ *   4. the lower cost to the organization per hour for this size
+ *      (`customerCost`): an own account at its provider's list price (what
+ *      the organization's bill grows by), managed compute at what tavya
+ *      takes from the credit (the list price × its multiplier). Until
+ *      2026-12-27 every own account came before managed compute, as if it
+ *      were already paid for; E2B, Daytona and the VM providers bill by the
+ *      second, so an own E2B ran at ~9× tavya's Agent37 (#1778);
+ *   5. at the same cost the organization's own account; then the lower list
+ *      price (computer-limits.ts), the faster wake, a fixed provider order.
  * A candidate that refuses for capacity, or whose provider is down, gives
- * way to the next (a capacity refusal is remembered); only when every one
+ * way to the next (a capacity refusal is remembered, with the machine it
+ * refused); only when every one
  * refuses does the task wait for a machine.
  */
 
@@ -96,6 +107,8 @@ export interface ComputeOption {
   outOfCredit?: string;
   /** Why it is tried last: a recent capacity refusal or a failing connection. */
   doubt?: string;
+  /** An own account set to "Always use first": tried before cheaper ones. */
+  first?: boolean;
 }
 
 export interface ComputeCandidate {
@@ -116,6 +129,8 @@ export interface ComputeCandidate {
   machine?: Required<MachineShape>;
   /** The sizes Auto chose that this account gives less of: its most. */
   size?: MachineShape;
+  /** An own account set to "Always use first" (ComputeOption.first). */
+  first?: boolean;
 }
 
 export interface RejectedOption {
@@ -156,15 +171,28 @@ export const QUOTE_STEP_MICROS = 1000;
  * only), rounded up to QUOTE_STEP_MICROS. */
 export function chargeOf(needs: ComputeNeeds, option: Pick<ComputeOption, 'provider' | 'funding'>, pricing: Pick<ComputePricing, 'multiplier' | 'metered'>):
   { machine: Required<MachineShape>; costMicrosPerHour: number; chargeMicrosPerHour: number } {
-  const defaults = providerDefaults(option.provider) ?? { cpu: 2, memoryMb: 2048, diskGb: 20 };
-  const asked = { cpu: needs.cpu ?? defaults.cpu, memoryMb: needs.memoryMb ?? defaults.memoryMb,
-    diskGb: diskHolding(option.provider, needs.diskGb, needs.holdsData?.diskGb) ?? defaults.diskGb };
+  const asked = askedOf(needs, option.provider);
   const machine = { ...asked, ...machineSize(option.provider, asked) };
   const rate = listRate(option.provider, asked);
   const cost = rate.activeMicrosPerHour + rate.diskMicrosPerHour;
   const up = (micros: number) => Math.ceil(micros / QUOTE_STEP_MICROS) * QUOTE_STEP_MICROS;
   return { machine, costMicrosPerHour: cost,
     chargeMicrosPerHour: option.funding === 'managed' && pricing.metered ? up(computeChargeMicros(cost, pricing.multiplier)) : 0 };
+}
+
+/** The size asked of `provider` for `needs`: its defaults for what is not
+ * said, the disk enough for the project's data. */
+function askedOf(needs: ComputeNeeds, provider: string): Required<MachineShape> {
+  const defaults = providerDefaults(provider) ?? { cpu: 2, memoryMb: 2048, diskGb: 20 };
+  return { cpu: needs.cpu ?? defaults.cpu, memoryMb: needs.memoryMb ?? defaults.memoryMb,
+    diskGb: diskHolding(provider, needs.diskGb, needs.holdsData?.diskGb) ?? defaults.diskGb };
+}
+
+/** The machine `provider` would make for `needs` (a provider that sells fixed
+ * sizes rounds up): what a capacity refusal is remembered for. */
+export function machineOf(needs: ComputeNeeds, provider: string): Required<MachineShape> {
+  const asked = askedOf(needs, provider);
+  return { ...asked, ...machineSize(provider, asked) };
 }
 
 export interface ComputeRoute {
@@ -180,8 +208,19 @@ export interface ComputeRoute {
   ceiling?: number;
 }
 
-/** A provider refusal is remembered this long, during which it is tried last. */
+/** A provider refusal is remembered this long, during which a machine at
+ * least as large as the one refused is tried last there. */
 export const FULL_MEMORY_MS = 10 * 60_000;
+
+/** One remembered refusal: the machine refused, or none when it held for
+ * every size (a limit on the number of machines, or a refusal remembered
+ * before sizes were). */
+interface Refusal { at: number; machine?: Required<MachineShape> }
+
+/** Whether `machine` is at least `refused` in CPU, memory and disk: where the
+ * smaller did not fit, it will not either. */
+const covers = (machine: Required<MachineShape>, refused: Required<MachineShape>) =>
+  machine.cpu >= refused.cpu && machine.memoryMb >= refused.memoryMb && machine.diskGb >= refused.diskGb;
 
 const gb = (mb: number) => (Number.isInteger(mb / 1024) ? String(mb / 1024) : (mb / 1024).toFixed(1));
 const REGION_LABEL: Record<ComputeRegion, string> = { eu: 'the EU', us: 'the US' };
@@ -232,11 +271,14 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
     const size = fittedSize(needs, fitted);
     candidates.push({ provider: option.provider, funding: option.funding,
       ...(price != null ? { priceMicrosPerHour: price } : {}), ...(option.doubt ? { doubt: option.doubt } : {}), ...priced,
-      ...(size ? { size } : {}) });
+      ...(size ? { size } : {}), ...(option.first && option.funding === 'own' ? { first: true } : {}) });
   }
+  const cost = new Map(candidates.map((candidate) => [candidate, customerCost(candidate, pricing)]));
   const rank = (candidate: ComputeCandidate): number[] => [
     candidate.provider === prefer ? 0 : 1,
     candidate.doubt ? 1 : 0,
+    candidate.first ? 0 : 1,
+    cost.get(candidate) ?? Number.MAX_SAFE_INTEGER,
     candidate.funding === 'own' ? 0 : 1,
     candidate.priceMicrosPerHour ?? Number.MAX_SAFE_INTEGER,
     providerWakeSeconds(candidate.provider),
@@ -248,6 +290,20 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
     return 0;
   });
   return { needs, candidates, rejected, ...(prefer ? { prefer } : {}), ...(pricing?.ceiling != null ? { ceiling: pricing.ceiling } : {}) };
+}
+
+/** What an hour of a candidate costs the organization, in USD micros, for
+ * ranking: its list price (`priceMicrosPerHour`, the line every candidate is
+ * ranked by) on its own account — what its bill grows by — and on managed
+ * compute that price × tavya's multiplier, what the credit pays (the list
+ * price itself where credit is unmetered: the installation pays the
+ * provider). Without pricing, the default multiplier. One price line on both
+ * sides, so own and managed compare and managed ones keep their order. */
+export function customerCost(candidate: Pick<ComputeCandidate, 'funding' | 'priceMicrosPerHour'>,
+  pricing?: Pick<ComputePricing, 'multiplier' | 'metered'>): number | undefined {
+  if (candidate.priceMicrosPerHour == null) return undefined;
+  const { multiplier, metered } = pricing ?? { multiplier: COMPUTE_PRICE_MULTIPLIER, metered: true };
+  return candidate.funding === 'managed' && metered ? Math.round(candidate.priceMicrosPerHour * multiplier) : candidate.priceMicrosPerHour;
 }
 
 /** "Hetzner (yours)" / "AWS (included)". */
@@ -277,7 +333,7 @@ function outageCause(error: unknown): Error | undefined {
 /** What the connection service gives the router (WorldProviderConnectionService). */
 export interface RouterConnections {
   list(organizationId: string): Promise<Array<{ provider: string; enabled: boolean; credentialConfigured: boolean; status?: string;
-    managed?: boolean; limits: ComputerLimits; features: ComputerFeatures; config: { region?: string; target?: string } }>>;
+    managed?: boolean; alwaysFirst?: boolean; limits: ComputerLimits; features: ComputerFeatures; config: { region?: string; target?: string } }>>;
   managedConnections(): Promise<Array<{ provider: string; config: { share?: number }; limits: { pool?: AccountPool } }>>;
   /** What a computer on `provider` (or "Any") may be for this organization:
    * the caps a size is judged by (WorldProviderConnectionService.limits). */
@@ -320,7 +376,7 @@ export class ComputeRouter {
       const funding: ComputeFunding = view.managed ? 'managed' : 'own';
       const region = providerRegion(view.provider, view.config);
       const option: ComputeOption = { provider: view.provider, funding, limits: view.limits, features: view.features,
-        ...(region ? { region } : {}) };
+        ...(region ? { region } : {}), ...(funding === 'own' && view.alwaysFirst ? { first: true } : {}) };
       // An account that can't take this task is never waited for: asking it
       // for room would put the task in its queue, ahead of tasks it fits
       // (pramana #230 waited in Daytona's queue for a machine Daytona can't give).
@@ -342,7 +398,7 @@ export class ComputeRouter {
           organizationId, { ...size, ...look }, this.now());
         if (full) return { ...option, busy: full.reason };
       } else {
-        if (view.status === 'error') option.doubt = 'its last connection test failed';
+        if (view.status === 'error') option.doubt = 'its key failed when last checked';
         // An own account's budget (Google Cloud's quotas, Daytona's tier, or
         // entered) and its queue. Machines outside tavya on the same account
         // are not counted; the provider's own refusal still falls over.
@@ -350,7 +406,7 @@ export class ComputeRouter {
           { organizationId, ...size, ...look }, this.now());
         if (full) return { ...option, busy: full.reason };
       }
-      const full = await this.recentFull(funding === 'managed' ? MANAGED_COMPUTE : organizationId, view.provider);
+      const full = await this.recentFull(funding === 'managed' ? MANAGED_COMPUTE : organizationId, view.provider, machineOf(fitted, view.provider));
       if (full) option.doubt = full;
       return option;
     }));
@@ -439,26 +495,50 @@ export class ComputeRouter {
     return (await this.connections.list(organizationId)).find((view) => view.provider === provider && view.enabled && view.credentialConfigured)?.limits;
   }
 
-  /** Remember that an account refused for capacity, so the next routing tries it last. */
-  async noteFull(organizationId: string, candidate: ComputeCandidate, reason: string): Promise<void> {
-    const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
-    await this.store.kvSet(fullKey(scope, candidate.provider), JSON.stringify({ at: this.now(), reason: reason.slice(0, 300) }));
+  /** Remember that an account refused `machine` for capacity, so the next
+   * routing tries it last for a machine that large; without `machine`, for
+   * every machine (the refusal was for their number, or named no size). */
+  async noteFull(organizationId: string, candidate: Pick<ComputeCandidate, 'provider' | 'funding'>, reason: string,
+    machine?: Required<MachineShape>): Promise<void> {
+    const key = fullKey(candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId, candidate.provider);
+    const now = this.now();
+    // Each fresh one is kept: a machine made later of the smaller size says
+    // nothing about the larger.
+    const refused = [...await this.refusals(key), { at: now, ...(machine ? { machine } : {}) }].slice(-REFUSALS_KEPT);
+    await this.store.kvSet(key, JSON.stringify({ at: now, reason: reason.slice(0, 300), refused }));
   }
 
-  /** It took a machine: whatever refusal was remembered is over. */
-  async noteRoom(organizationId: string, candidate: ComputeCandidate): Promise<void> {
+  /** It took `machine`: a refusal of that size or smaller (or of every size) is over. */
+  async noteRoom(organizationId: string, candidate: Pick<ComputeCandidate, 'provider' | 'funding'>, machine?: Required<MachineShape>): Promise<void> {
     const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
-    if (await this.store.kvGet(fullKey(scope, candidate.provider))) await this.store.kvDelete(fullKey(scope, candidate.provider));
+    const key = fullKey(scope, candidate.provider);
+    if (await this.store.kvGet(key)) {
+      const left = machine ? (await this.refusals(key)).filter((refusal) => refusal.machine && !covers(machine, refusal.machine)) : [];
+      if (left.length) {
+        const value = JSON.parse((await this.store.kvGet(key))!) as { reason?: string };
+        await this.store.kvSet(key, JSON.stringify({ at: Math.max(...left.map((refusal) => refusal.at)), reason: value.reason, refused: left }));
+      } else await this.store.kvDelete(key);
+    }
     await forgetCeiling(this.store, scope, candidate.provider, this.now());
   }
 
-  private async recentFull(scope: string, provider: string): Promise<string | undefined> {
-    const raw = await this.store.kvGet(fullKey(scope, provider));
-    if (!raw) return undefined;
+  /** The refusals remembered for an account that are still fresh. */
+  private async refusals(key: string): Promise<Refusal[]> {
+    const raw = await this.store.kvGet(key);
+    if (!raw) return [];
     try {
-      const value = JSON.parse(raw) as { at: number; reason?: string };
-      return this.now() - value.at < FULL_MEMORY_MS ? 'full a few minutes ago' : undefined;
-    } catch { return undefined; }
+      const value = JSON.parse(raw) as { at: number; refused?: Refusal[] };
+      // Remembered before sizes were: one refusal, for every size.
+      const refused = Array.isArray(value.refused) ? value.refused : [{ at: value.at }];
+      return refused.filter((refusal) => typeof refusal.at === 'number' && this.now() - refusal.at < FULL_MEMORY_MS);
+    } catch { return []; }
+  }
+
+  /** Why `machine` is tried last on this account: refused there in the last
+   * minutes, as large or larger than a machine it refused. */
+  private async recentFull(scope: string, provider: string, machine: Required<MachineShape>): Promise<string | undefined> {
+    const refused = await this.refusals(fullKey(scope, provider));
+    return refused.some((refusal) => !refusal.machine || covers(machine, refusal.machine)) ? 'full a few minutes ago' : undefined;
   }
 
   /**
@@ -487,7 +567,7 @@ export class ComputeRouter {
     for (const candidate of route.candidates) {
       try {
         const value = await attempt(candidate, routeReason(route, candidate, full));
-        await this.noteRoom(organizationId, candidate).catch(() => undefined);
+        await this.noteRoom(organizationId, candidate, machineOf({ ...route.needs, ...candidate.size }, candidate.provider)).catch(() => undefined);
         if (route.taskId) await dequeue(this.store, route.taskId).catch(() => undefined);
         await record(decision(candidate)).catch(() => undefined);
         return { value, candidate };
@@ -500,9 +580,13 @@ export class ComputeRouter {
         // Spent credit and managed compute in use are counted, not discovered:
         // only a provider's own refusal is worth remembering.
         if (capacity?.name === 'ProviderCapacityFull') {
-          await this.noteFull(organizationId, candidate, cause.message).catch(() => undefined);
-          // The provider refused: the task waits its turn for this account too.
           const needs = { ...route.needs, ...candidate.size };
+          // A refusal for the number of machines holds for every size; any
+          // other, for machines as large as this one (a smaller one may fit).
+          const limit = (capacity as ProviderCapacityFull).limit;
+          await this.noteFull(organizationId, candidate, cause.message,
+            limit === 'machines' ? undefined : machineOf(needs, candidate.provider)).catch(() => undefined);
+          // The provider refused: the task waits its turn for this account too.
           const diskGb = diskHolding(candidate.provider, needs.diskGb, needs.holdsData?.diskGb);
           const scope = candidate.funding === 'managed' ? MANAGED_COMPUTE : organizationId;
           if (route.taskId) await enqueue(this.store, { taskId: route.taskId, organizationId,
@@ -510,7 +594,6 @@ export class ComputeRouter {
             ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
             ...(diskGb !== undefined ? { diskGb } : {}) }).catch(() => undefined);
           // What the account really holds, machines tavya does not run counted.
-          const limit = (capacity as ProviderCapacityFull).limit;
           if (limit) await noteCeiling(this.store, scope, candidate.provider, limit,
             { ...(route.taskId ? { taskId: route.taskId } : {}), ...(needs.cpu !== undefined ? { cpu: needs.cpu } : {}),
               ...(diskGb !== undefined ? { diskGb } : {}) }, this.now()).catch(() => undefined);
@@ -527,14 +610,21 @@ export class ComputeRouter {
   }
 }
 
+/** Why an own account set to "Always use first" was chosen (Settings → Computers). */
+export const ALWAYS_FIRST_REASON = 'Always use first';
+
 const fullKey = (scope: string, provider: string) => `compute-full:${scope}:${provider}`;
+/** The refusals of one account remembered at once (the latest). */
+const REFUSALS_KEPT = 8;
 
 /** Why the chosen candidate, in a few words. */
 export function routeReason(route: ComputeRoute, chosen: ComputeCandidate,
   tried: Array<{ candidate: ComputeCandidate; outage?: boolean }>): string {
   const why = chosen.provider === route.prefer ? 'where it ran before'
-    : chosen.funding === 'own' && route.candidates.some((candidate) => candidate.funding === 'managed') ? 'your own account'
-    : route.candidates.length + route.rejected.length > 1 ? 'cheapest that fits' : 'the only one';
+    : route.candidates.length + route.rejected.length <= 1 ? 'the only one'
+    // Tried first by the organization's choice, not its price (it may still be the cheapest).
+    : chosen.first && route.candidates.some((candidate) => !candidate.first) ? ALWAYS_FIRST_REASON
+    : 'cheapest that fits';
   const said = (entries: typeof tried, what: string) => {
     const names = entries.map((entry) => providerLabel(entry.candidate.provider));
     return names.length ? [`${names.join(' and ')} ${names.length > 1 ? 'were' : 'was'} ${what}`] : [];

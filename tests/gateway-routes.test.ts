@@ -94,7 +94,8 @@ describe('gateway route capability binding', () => {
   });
 
   it('binds installation surfaces to installation settings capabilities', () => {
-    expect(cap('GET', '/api/settings/installation')).toBe('settings:read');
+    // Any signed-in person: the handler answers {canManage:false} to someone without settings:read (the console's probe).
+    expect(cap('GET', '/api/settings/installation')).toBe('none');
     expect(cap('GET', '/api/settings/paid-launch')).toBe('settings:read');
     expect(cap('PUT', '/api/settings/paid-launch')).toBe('settings:write');
     expect(cap('PUT', '/api/organizations/o1/payments/stripe/platform')).toBe('settings:write');

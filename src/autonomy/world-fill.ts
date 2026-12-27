@@ -21,17 +21,22 @@ import { verifiedPage, type CdpSession } from './cdp.js';
  */
 const HELPER_SOURCE = fs.readFileSync(fileURLToPath(new URL('./cdp-fill.mjs', import.meta.url)), 'utf8');
 const HELPER_REL = '.karmax/cdp-fill.mjs';
+/** What a secret's fill tells the browser's tool launcher with (browser-secrets.mjs), beside the helper. */
+const BROWSER_SECRETS_SOURCE = fs.readFileSync(fileURLToPath(new URL('./browser-secrets.mjs', import.meta.url)), 'utf8');
+const BROWSER_SECRETS_REL = '.karmax/browser-secrets.mjs';
 
 export async function fillInWorld(world: World, args: {
   selector: string;
   expectDomains?: string[];
   cdpUrl: string;
+  /** The value is secret (not a username): no browser tool answer may carry it. */
+  secret?: boolean;
   /** Resolves the secret host-side; called once, its result goes only to stdin. */
   resolveText: () => string | Promise<string>;
   timeoutMs?: number;
 }): Promise<{ origin: string }> {
   if (!args.expectDomains?.length) throw new Error('browser fill requires credential domains');
-  await world.writeFile(HELPER_REL, HELPER_SOURCE);
+  await Promise.all([world.writeFile(HELPER_REL, HELPER_SOURCE), world.writeFile(BROWSER_SECRETS_REL, BROWSER_SECRETS_SOURCE)]);
   // writeFile is root-relative but exec defaults to the workdir, which a
   // single-repo world nests below the root — run from where the helper lives.
   const preflight = await world.exec('node', [HELPER_REL, args.selector, args.expectDomains.join(','), args.cdpUrl, '--check'], {
@@ -42,7 +47,7 @@ export async function fillInWorld(world: World, args: {
     try { error = JSON.parse(preflight.stdout).error || error; } catch {}
     throw new Error(error);
   }
-  const res = await world.exec('node', [HELPER_REL, args.selector, (args.expectDomains ?? []).join(','), args.cdpUrl], {
+  const res = await world.exec('node', [HELPER_REL, args.selector, (args.expectDomains ?? []).join(','), args.cdpUrl, ...(args.secret ? ['--secret'] : [])], {
     cwd: world.handle.root,
     input: (await args.resolveText()),
     timeoutMs: args.timeoutMs ?? 30_000,

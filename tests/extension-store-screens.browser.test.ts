@@ -280,10 +280,10 @@ it('shoots the store screenshots', async () => {
   await api('POST', `/api/tasks/${task.id}/elicitations/${orderCard.id}`, { action: 'accept' });
   await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
 
-  // 4. Profile → Personal → Browser: sites, what agents did, Stop.
+  // 4. Profile → Browser & computer: the browser, what agents did, Stop.
   page = await context.newPage();
   await page.setViewportSize(SIZE);
-  await page.goto(`${url}/profile`);
+  await page.goto(`${url}/profile#browser`);
   const log = page.locator('[data-personal="browser"] details.browser-log');
   await log.waitFor();
   await log.locator('summary').click();
@@ -345,7 +345,7 @@ it('shoots the store screenshots', async () => {
     .tile svg { width: 96px; height: 96px; flex: none; }
     b { display: block; font-size: 40px; font-weight: 700; letter-spacing: -.5px; }
     span { display: block; margin-top: 6px; font-size: 19px; line-height: 1.3; color: #d8c48a; }
-  </style></head><body><div class="tile">${icon}<div><b>tavya</b><span>Agents in your own browser, on the sites you allow</span></div></div></body></html>`);
+  </style></head><body><div class="tile">${icon}<div><b>tavya</b><span>Your agents, at work in your own browser</span></div></div></body></html>`);
   await page.waitForTimeout(300);
   if (OUT) { await page.screenshot({ path: path.join(OUT, 'promo-tile-440x280.png') }); }
   await page.close();

@@ -55,6 +55,12 @@ it('replays every decision of thesis #12, a run begun before explicit asks', asy
   await Worker.runReplayHistory({ workflowBundle }, historyFromJson(json), 'task_mx33epoj15fc85228a');
 }, 120_000);
 
+// Recorded at fc3e8552 (tests/github-pr-pipeline.test.ts and
+// tests/pipeline-recovery.test.ts, their rounds shortened to 300 ms), before
+// waits stopped recording the time passing (tavya-error 418ba394d9ba31f1): a
+// v1.30 task waiting for its pull request in Review, republishing every round,
+// and a v1.30 Do turn retried for credit 8 times, past the continue-as-new
+// threshold (80 events). Each is still waiting: replay decides as it did then.
 it('replays task histories recorded before history bounding', async () => {
   const workflowBundle = await bundleWorkflowCode({
     workflowsPath: fileURLToPath(new URL('../src/workflows/index.ts', import.meta.url)),
@@ -64,7 +70,8 @@ it('replays task histories recorded before history bounding', async () => {
     'history-landing-duplicate-v1_20-prechange', 'history-long-v1_23-prechange', 'history-merge-queue-prechange',
     'history-subtask-barrier-prechange', 'history-merge-failed-prechange', 'history-turn-failed-prechange',
     'history-infra-retry-prechange', 'history-resource-review-prechange', 'history-resource-review-justdo-prechange', 'history-landing-hold-prechange',
-    'history-responder-ask-prechange', 'history-reply-pause-prechange', 'history-coordinator-rest-prechange']) {
+    'history-responder-ask-prechange', 'history-reply-pause-prechange', 'history-coordinator-rest-prechange',
+    'history-pull-request-wait-prechange', 'history-capacity-wait-prechange']) {
     const file = new URL(`./fixtures/${name}.json`, import.meta.url);
     const json = JSON.parse(fs.existsSync(file) ? fs.readFileSync(file, 'utf8')
       : zlib.gunzipSync(fs.readFileSync(new URL(`${file.href}.gz`))).toString('utf8'));

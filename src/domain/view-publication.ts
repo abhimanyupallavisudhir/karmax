@@ -70,9 +70,18 @@ export type ConversationPublisher = ((view: TaskView) => Promise<void>) & {
   turnBase(messages: Message[], role: string, holder?: string): { base?: TurnConversationBase; messages: Message[] };
   /** The acknowledged snapshot's reference, if it is exactly this conversation. */
   acknowledges(view: ViewConversation): string | undefined;
+  /** How a live read rebuilds this conversation from the store: the
+   * acknowledged snapshot that is exactly it, else what it adds to that one.
+   * None before the first publication is acknowledged. */
+  reading(view: ViewConversation): LiveConversation | undefined;
   /** Adopt a snapshot acknowledged by an earlier run of the same task. */
   seed(reference: string, conversation: ViewConversation): void;
 };
+
+/** Where a run's live view says its conversation is: an acknowledged
+ * snapshot (`conversationRef`), or how it extends one (`conversationPatch`). */
+export type LiveConversation = { conversationRef: string; conversationPatch?: undefined }
+  | { conversationRef?: undefined; conversationPatch: ConversationPatch };
 
 /** The length of `json` and two independent 32-bit hashes of it (FNV-1a and a
  * Murmur-style mix). */
@@ -212,6 +221,16 @@ export function conversationPublisher(
     },
     acknowledges(conversation: ViewConversation) {
       return previous?.key === JSON.stringify(printOf(conversation)) ? previous.reference : undefined;
+    },
+    // A conversation changes between publications: a message that reaches a
+    // run mid-turn is published only when the turn ends (tavya-error
+    // afc5c00300b75c52). `previous` is the last write the store acknowledged,
+    // never one still in flight; a read that finds it already superseded asks again.
+    reading(conversation: ViewConversation) {
+      if (!previous) return undefined;
+      const print = printOf(conversation);
+      return previous.key === JSON.stringify(print) ? { conversationRef: previous.reference }
+        : { conversationPatch: diffPrinted(previous.print, print, conversation, previous.reference) };
     },
     seed(reference: string, conversation: ViewConversation) {
       const print = printOf(conversation);

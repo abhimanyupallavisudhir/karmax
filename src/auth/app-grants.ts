@@ -427,9 +427,13 @@ export function grantReaches(ceiling: AppGrantCeiling | undefined, scope: { proj
   if (!ceiling) return true;
   if (ceiling.organizationId && scope.organizationId && scope.organizationId !== ceiling.organizationId) return false;
   if (ceiling.projectIds?.length && scope.projectId && !ceiling.projectIds.includes(scope.projectId)) return false;
-  // A project-limited grant reaches an organization-level route only as far as
-  // the organization of its projects; it carries no organization authority.
-  if (ceiling.projectIds?.length && !scope.projectId && scope.organizationId) return false;
+  // A project-limited grant carries no organization authority, nor site-wide
+  // authority at a route naming no scope: a God's project-limited token read
+  // the personal organization's vault there (tavya.io, 2026-12-22).
+  if (ceiling.projectIds?.length && !scope.projectId) return false;
+  // Nor does an organization-limited grant carry site-wide authority: it acts
+  // in its organization (the gateway scopes such a request there).
+  if (ceiling.organizationId && !scope.organizationId && !scope.projectId) return false;
   return true;
 }
 

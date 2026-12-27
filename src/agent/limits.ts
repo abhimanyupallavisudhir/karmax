@@ -825,9 +825,12 @@ export function classifyLimitError(message: string, options: LimitClassifierOpti
   const hardCode = /insufficient_quota|exceeded your current quota|payment required|\b402\b/.test(lc);
   // A customer-set API spend limit (an API key's, project's or organization's)
   // ends only when a person raises it: Codex's CodexErrorInfo and message since
-  // 0.172.0 (#62329), and OpenAI's own codes. New histories only, like below.
+  // 0.172.0 (#62329), and OpenAI's own codes. Likewise a model gateway's spend
+  // limit (Codex 0.180.0, #66999: `gatewaySpendLimitExceeded`, whose message is
+  // the gateway's own guidance or Codex's "You've reached your spend limit.
+  // Contact your administrator…"). New histories only, like below.
   const spendLimit = !options.legacy
-    && /(?:api_?key|project|organization)_?spend_?limit_?exceeded|has reached its spend limit/.test(lc);
+    && /(?:api_?key|project|organization|gateway)_?spend_?limit_?exceeded|has reached its spend limit|reached your spend limit/.test(lc);
 
   // Stable human phrases retained for compatibility with old workflow histories and
   // with providers (notably subscription CLIs) that expose no machine error code.

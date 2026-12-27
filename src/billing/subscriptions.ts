@@ -335,6 +335,11 @@ export class StripeSubscriptionProvider implements SubscriptionProvider {
   }
 }
 
+/** Why a Free organization cannot buy storage packs: they come with a plan
+ * (SPEC §16.2). A $4 pack of 100 GB on Free would undercut Individual's $9
+ * for 50 GB. Credit packs, bought once, need no plan. */
+export const STORAGE_PACKS_NEED_A_PLAN = 'storage packs need a plan: choose Individual or Team first';
+
 export class SubscriptionBillingService {
   constructor(private store: Store, private providerSource: SubscriptionProvider | ((name?: string) => Promise<SubscriptionProvider>), private hosted: boolean,
     private pastDueGraceMs = PAST_DUE_GRACE_MS) {}
@@ -595,7 +600,8 @@ export class SubscriptionBillingService {
   /** Packs for an organization whose plan is gifted: a gift has no
    * subscription to carry them, so the first ones start a subscription of
    * packs alone, and later ones change it like a paid plan's. A Free
-   * organization chooses a plan instead. */
+   * organization chooses a plan instead (credit packs need none: they are
+   * bought once, POST …/subscription/credit). */
   async checkoutPacks(organizationId: string, order: { storagePacks?: unknown; computePacks?: unknown; seats?: unknown },
     urls: { success: string; cancel: string }, key: string): Promise<SubscriptionCheckoutResult> {
     const provider = await this.requireHosted(); this.requireKey(key);
@@ -615,7 +621,7 @@ export class SubscriptionBillingService {
     if (computePacks && !catalog?.computePackPriceId) throw new Error('compute packs are not available yet');
     await this.assertNoSubscription(organizationId, provider, 'add packs to the existing subscription');
     const gift = await this.currentGift(organizationId);
-    if (!gift) throw new Error('packs need a plan: choose Individual or Team first');
+    if (!gift) throw new Error(storagePacks ? STORAGE_PACKS_NEED_A_PLAN : 'seats are part of Team: choose Team first');
     if (seats && gift.plan !== 'team') throw new Error('seats are part of Team: upgrade to Team first');
     const activeUsers = (await this.store.listOrganizationMemberships(organizationId)).length;
     const seatPrice = HOSTED_PLANS.team.monthlyAdditionalActiveUserPriceCents;
@@ -780,7 +786,7 @@ export class SubscriptionBillingService {
     const account = await this.account(organizationId);
     const provider = await this.requireHosted(account?.provider);
     if (!account?.subscriptionId || !['active', 'trialing', 'past_due'].includes(account.status))
-      throw new Error(await this.currentGift(organizationId) ? 'buy the first storage packs at checkout' : 'storage packs need a paid plan');
+      throw new Error(await this.currentGift(organizationId) ? 'buy the first storage packs at checkout' : STORAGE_PACKS_NEED_A_PLAN);
     if (!(await provider.catalog())?.storagePackPriceId) throw new Error('storage packs are not available yet');
     if (packs > account.storagePacks && account.status === 'past_due')
       throw new Error('update the payment method before adding storage packs');
@@ -828,16 +834,17 @@ export class SubscriptionBillingService {
 
   /** How credit packs are bought for this organization (wiki
    * features/managed-compute § Prepaid credit): charged to the saved payment
-   * method of its active subscription; else (a gifted plan without one, a
-   * subscription past due, or `checkout` asked for) at a checkout of their
-   * own. Buying needs a plan, paid or gifted, like every pack. */
+   * method of its active subscription; else (Free, a gifted plan without one,
+   * a subscription past due, or `checkout` asked for) at a checkout of their
+   * own, which creates no subscription. Any plan may buy them, Free included
+   * (owner's decision, 2026-12-21/22; SPEC §16.2); storage packs stay with a
+   * plan (storagePacks, checkoutPacks). */
   async creditPurchaseTarget(organizationId: string, checkout = false): Promise<
     { method: 'saved'; subscriptionId: string; provider: SubscriptionProvider }
     | { method: 'checkout'; provider: SubscriptionProvider; customerId?: string; savedReason?: string } | { reason: string }> {
     if (!this.hosted) return { reason: 'self-hosted installations have no compute billing' };
     const organization = await this.store.getOrganization(organizationId);
     if (!organization) return { reason: 'organization not found' };
-    if (organization.plan === 'free') return { reason: 'credit packs need a plan: choose Individual or Team first' };
     const account = await this.account(organizationId);
     const provider = await this.provider(account?.provider);
     if (!(await provider.configured()) || !(await provider.catalog())?.computePackProductId)

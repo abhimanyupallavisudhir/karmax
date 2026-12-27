@@ -140,7 +140,7 @@ it('refuses what is not a file in a repository, and people who may not land on t
   expect((await (await f.get('', f.developer)).json()).writable).toBe(false);
   expect((await f.change(f.developer, [{ op: 'write', path: 'x.txt', text: 'x' }])).status).toBe(403);
   expect((await f.change(f.developer, [{ op: 'delete', path: 'site' }])).status).toBe(403);
-  expect((await f.change(f.developer, [{ op: 'write', path: 'site/data/raw/new.txt', text: 'x' }])).body.error).toMatch(/needs project settings access/);
+  expect((await f.change(f.developer, [{ op: 'write', path: 'site/data/raw/new.txt', text: 'x' }])).body.error).toMatch(/needs permission to change the project’s settings/);
   expect((await (await f.get('site/data/raw', f.developer)).json()).writable).toBe(false);
   expect((await f.change(f.developer, [{ op: 'write', path: 'site/.git/config', text: 'x' }])).status).toBe(403);
   expect((await f.change(f.developer, [{ op: 'delete', path: '../etc' }])).status).toBe(404);

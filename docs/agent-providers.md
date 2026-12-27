@@ -299,6 +299,251 @@ OpenCode. Profiles and task parameters do not have a second “Credential
 provider” setting.
 
 
+## December 27, 2026 Codex upgrade audit
+
+Codex is now **0.180.0** (from 0.177.3). The stable releases in between are
+0.177.4 (two commits: a TUI composer fix, #67501, and the version bump),
+0.178.0 and 0.179.0. 0.178.1 and 0.179.1 were never released. The watcher
+started this run as a routine catch-up (0.177.4 was 14 days old); 0.180.0 is
+the newest stable (0.181.0 is still in alpha). Read every release's notes and
+PR list. Diffed the generated app-server protocol (32 files added, 20 changed,
+none removed), `codex features list` and the model catalog compiled into both
+binaries. Ran every `-c` key tavya sends through both binaries.
+
+- **No new model and no new effort level.** Both binaries hold the same 15
+  slugs with the same priorities (GPT-6.3 Astra is still the default, 1) and
+  `minimal_client_version`s, and the same `"effort"` counts (`ultra` and
+  `persistent` are still left out).
+- **A model gateway's spend limit has its own code (0.180.0, #66999):**
+  `gatewaySpendLimitExceeded`. A gateway that answers HTTP 429 with
+  `error.type: "usage_limit_reached"` and `error.code: "spend_limit_reached"`
+  now fails the turn without retrying. The message is the gateway's own
+  guidance, or Codex's default "You've reached your spend limit. Contact your
+  administrator for more access." Before 0.180.0 the same answer was
+  `usageLimitExceeded`, which tavya read as a limit that resets. On 0.180.0,
+  with no change, its arbitrary wording would have matched none of
+  `classifyLimitError`'s phrases, so the failure would have gone to a Resolve
+  agent as an ordinary turn failure. tavya runs Codex through gateways (an
+  operator's LiteLLM or company proxy, OpenRouter: wiki
+  features/model-gateways), so it now reads the code as a **hard** quota, like
+  the API spend limits of 0.172.0. That covers the `error` notification, the
+  failed `turn/completed` and a rejected `turn/start`/`turn/steer`
+  (`PROVIDER_ACCOUNT_CODES`). It goes by the code, which tavya's text always
+  carries, and also by Codex's default message. New histories only.
+- **app-server now refuses an unknown `-c` key (#67348).** On 0.177.3 it
+  started anyway and sent a `configWarning` ("… `…` is ignored"). On 0.180.0
+  it prints "unknown configuration field `…` for -c/--config" and exits before
+  answering `initialize`, like every other command. So a key a later Codex
+  drops now fails **every** turn at start, where before it only stopped
+  working. Every key tavya sends is still accepted. `tests/codex-config-overrides.test.ts`
+  now also starts `app-server` with each set and waits for its `initialize`
+  answer: `features list` alone was not what tavya runs.
+- **Protocol: additions only, apart from the code above.** `CodexErrorInfo`
+  gained only `gatewaySpendLimitExceeded`. Added: the
+  `account/organizationMessages/dismiss` request, `itemsRevision` on
+  `thread/resume`'s response, `fileEnvironment` on agent messages, `kind` and
+  `isSteer` on function-call outputs, an `approvalId` for a sandbox retry's
+  command approval, turn-metadata records (file edits, MCP calls, tool cards,
+  generated images, agent activity), workspace announcements and
+  browser/site/automation types. No notification or server request was added
+  or removed. `DynamicToolFunctionSpec` is unchanged, so stored tools still
+  compare as before (`storedTools`). tavya reads none of the new fields.
+- **Approvals:** 0.180.0 makes eligible `workspace-write` sessions default to
+  automatic approval review (#68884). This does not affect tavya: its sandbox
+  is `read-only` or `danger-full-access`, never `workspace-write`, app-server
+  turns ask `approvalPolicy: 'never'`, and `codex exec` gets
+  `--dangerously-bypass-approvals-and-sandbox`.
+- **Feature defaults that changed:** now stable and on:
+  `incremental_exec_tools` (tool declarations sent in windows),
+  `external_agent_memory_import`, `statsig_gates`, and the TUI's
+  `tui_extensions_statusline` and `tui_multi_backend`.
+  `incremental_tools_legacy_gcp` is gone, and `analytics_plan_history` and
+  `defer_environment_context` are "removed". tavya sets none of them. New
+  under development (off): `rollout_image_blobs` (#68704: rollout images in a
+  SQLite store), `chatgpt_account_switching`, `prefer_search_mcp` and others.
+  Rollout compression (`local_thread_store_compression`) is still off.
+- **MCP startup:** the readiness probe is unaffected. Over three app-server
+  starts on one `CODEX_HOME`, `mcpServerStatus/list` started the pid-writing
+  fixture server every time and listed its tool, on 0.177.3 and on 0.180.0.
+  0.178.0 also stops a local stdio server's leftover child processes at
+  shutdown (#66779).
+- **Rollouts: the same record types as 0.177.3.** The comparison covered a
+  real `codex exec` turn with a shell call on GPT-6.3 Astra on each version,
+  and the live app-server turns (GPT-5.5, GPT-6.3 Astra, `turn/steer`) on
+  0.180.0. All convert in panagent and in its vendored copy with only the two
+  known warnings (`codex_world_state_not_represented`,
+  `codex_turn_context_target_specific`), plus
+  `codex_encrypted_reasoning_unavailable` on the one turn that wrote a
+  `reasoning` item, which panagent has always reported. The sub-agent fixture,
+  re-recorded on 0.180.0, has identical events.
+- Unchanged for tavya: `codex exec` gained `--effort`, `--verbosity`,
+  `--reasoning-summary`, `--service-tier`, `--approvals-reviewer`,
+  `--web-search` and memory controls (tavya still passes these through `-c`,
+  which works), and `exec resume`/`exec fork` keep the saved model and effort.
+  Long-running MCP tasks (#68372) are followed to completion. 0.178.0 puts
+  additional context before `AGENTS.md` instructions (#67353). The rest is
+  TUI, Cloud, Guardian, plugins, skills, sandboxes, Daybreak and telemetry.
+- Verified:
+  - Typecheck (every chunk).
+  - The agent suites, plus `harness-compatibility`, the real-binary Codex suites (lineage, lineage-e2e, imported ids, foreign provider, native MCP, models, usage), `limits`, `gateway` and the watcher's tests: 598 passed, 3 skipped.
+  - The override test, failing as it should for a dead key (`include_apply_patch_tool`) on both `features list` and `app-server`.
+  - `live-providers`, `live-agent` and `claude-permission` gave the same results on 0.180.0 as on master with 0.177.3: 9 passed, 2 skipped, and the native-fork test failing the way it does whenever `ANTHROPIC_API_KEY` is set. Without that key (the ambient login): 8 passed, 3 skipped, on both. The Codex tests among them were the Responses API turn, a whole `live-agent` task, the app-server turns on GPT-5.5 and GPT-6.3 Astra, and `turn/steer`.
+  - panagent's tests, with its native Codex tests on 0.180.0 (pinned and current: each reads and resumes a generated rollout).
+  - The watcher's `--dry-run`, which now says "Codex 0.180.0: current".
+- Live check after landing (the merge 733fd920 deployed by Promote #1924,
+  smoke check passed 06:20 UTC on December 27): nothing newly fails. The run
+  promoted the merge itself, logged `Update complete at 733fd920…` and
+  replayed all 599 running workflows. Its smoke check passed, including a
+  real task. Live `claude` #53 (`claude-permission`, 2 passed) and `agent`
+  #54 (1 passed) matched #49–#50. `e2b` #55 passed 10 with 1 skipped but
+  failed `ready-image-live`, because cloudflared gave no quick-tunnel URL
+  (the trycloudflare flake, not this upgrade). The next dispatch, #56, passed
+  10 plus `ready-image-live` 1, as #52 did. A production Codex turn on
+  `gpt-6.3-astra` (task #1785, E2B, stale template) ran app-server
+  `codex-cli 0.180.0` from `~/.npm/_npx/…/codex-linux-x64/…/codex`, while the
+  template's `/usr/local/bin/codex` stays at 0.153.4. Its argv carries
+  tavya's `-c mcp_servers=…` and `-c features.apps=false` overrides. Since
+  0.180.0 app-server exits on an unknown key, a turn that starts proves they
+  are accepted on a real world. `karmax_control` (`my_authorization`) and the
+  browser MCP (`new_page`, `evaluate_script` on example.com) worked.
+  example.com no longer has an `h1`; its title is still `Example Domain`.
+  The second turn ran in a new app-server process and resumed the same
+  thread: the `do` session id stayed `01a2b62b-7ebb-…` and the agent recalled
+  a word from turn 1. Turn 2's export holds turn 1's 46 records unchanged
+  except its `session_meta` header (the export id), plus 26 new ones. Both
+  exports convert in panagent and in the vendored copy (identical sources)
+  with only `codex_world_state_not_represented` and
+  `codex_turn_context_target_specific`. Their top-level record types
+  (`session_meta`, `turn_context`, `world_state`, `token_usage_record`,
+  `response_item`, `event_msg`) are 0.177.3's, and `configuration_update` is
+  among the response items, as on 0.177.3's app-server turns.
+
+## December 22, 2026 Claude Code upgrade audit
+
+Claude Agent SDK is now **0.3.356** (Claude Code **2.1.356**, from 0.3.348 /
+2.1.348): 2.1.349 through 2.1.356, eight releases (2.1.350, 2.1.351, 2.1.355 and
+2.1.356 are "bug fixes" only). The watcher started this run for 2.1.354's two
+new models, and 2.1.356 arrived on December 23 while its pull request was in
+review. Both changelogs were read over the whole range. npm's `next` tag already
+named 0.3.357 / 2.1.357, which has no GitHub release yet and was not taken.
+
+- **2.1.355 and 2.1.356 change nothing tavya can see.** Their notes say only
+  "bug fixes". Against 0.3.354, `sdk.d.ts` differs only in comments, and the
+  `CLAUDE_SDK_*` warning codes, message types and model ids are the same. The
+  account-switch check gave 2.1.354's result again: `-p` refuses, and the SDK
+  resumes with or without the flag. The live turns, the two 5.6 models,
+  `/usage` and the session record types (nine 2.1.356 sessions, none with a
+  warning) all matched 2.1.354.
+
+- **New models: Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6
+  (`claude-sonnet-5-6`)**, Claude Code's new default Opus and Sonnet. They are
+  now in `CLAUDE_MODEL_PRESETS` and the console's offline list, and priced from
+  the release's own `/claude-api` skill: Opus 5.6 at Opus 5.5's $4 / $20 (cache
+  reads $0.20, 5-minute writes $5; before this change the older Opus row priced
+  it at $5 / $25), Sonnet 5.6 at $2 / $10 with cache reads at $0.10. Sonnet 5.5
+  also reads its cache at $0.10, and it had been priced at Sonnet 5's $0.20, so it
+  now shares the 5.6 row. Those are the only two model ids that the 2.1.354
+  binary has and 2.1.348 lacks. Effort levels follow
+  `effort.ts`'s generation rule (all five on both). Both models start at effort
+  `medium`. tavya sends an effort only when a profile sets one, and its forms
+  already show `medium`.
+  `CLAUDE_DEFAULT_MODEL` stays `claude-opus-5-5`: Opus 5.6 requires 30-day data
+  retention, and on Enterprise plans both models are off until an admin allows
+  them. An exact id stamped on every role would refuse those logins. A profile
+  on `default`, `opus` or `sonnet` follows Claude Code's own choice per account.
+  A real subscription turn ran on each model (effort `high`).
+- **Adapter change: `--allow-account-switch` on every turn.** Today
+  `claude -p --resume` refuses a session whose `session-owner` records name
+  another account ("This session was started with another account…"), on
+  2.1.348 as well as 2.1.354. On 2026-12-16 both resumed it, so the refusal was
+  switched on from Anthropic's side. The SDK path tavya uses still resumed it,
+  with the same id, and recalled turn 1. tavya carries sessions between logins
+  (`carryClaudeSession`), so it now says so up front (`CLAUDE_EXTRA_ARGS`,
+  `tests/claude-account-switch.test.ts`). Both paths accept the flag, and
+  `harness-compatibility` runs every turn with it on the real binary.
+- **Changes tavya does not hit, or that only help it.** On resume, headless and
+  SDK sessions no longer lose their earlier conversation (2.1.352). A resumed
+  session is told that a call interrupted by a crash may have run (2.1.349;
+  2.1.354 adds the `call-started` record below). `claude -p` no longer exits 1
+  with "No messages returned from query" when a usage-limit update arrives
+  after the result. A stale `.oauth_refresh.lock` no longer fails every prompt
+  with a 401 (2.1.354). With `ANTHROPIC_AUTH_TOKEN` and a custom
+  `ANTHROPIC_BASE_URL`, Claude Code no longer sends `x-api-key` (2.1.353). The
+  model gateway proxy reads the bearer first
+  (`src/gateway/model-gateway-proxy.ts`). Sonnet 5.6 refuses
+  `CLAUDE_CODE_EXTRA_BODY` thinking `disabled`/`between_tools`, and tavya
+  sets neither. In 2.1.349, git reads "ask first" outside auto mode: a bypass
+  `-p` turn ran `git -C child status` and `log` with no denial. Subscription
+  requests behind a custom CA may go to paths under `/v1/messages/` (2.1.352).
+  The gateway proxy accepts any `/v1/…` path.
+- **SDK surface.** `sdk.d.ts` adds fork-copy helpers and remote-control types.
+  `TerminalReason` gains `conversation_ended`, which tavya only displays. The
+  `SDKMessage` `type`/`subtype` set, the `…Delivery` options, the
+  `CLAUDE_SDK_*` warning codes and the peer `@modelcontextprotocol/sdk ^1.29.0`
+  are unchanged. 0.3.349 copies the options a session is sent, and tavya does
+  not change them after `query()`. The disk-full wording is unchanged (the one
+  new "check disk space" string is advice on removing a worktree).
+- **Session records.** 2.1.354 writes `call-started`
+  (`{toolUseId, name, input, promptUuid, lastRowUuid}`) before each tool call
+  runs, ahead of the assistant record that holds the call. panagent (and the
+  vendored copy) is silent when the transcript holds that call. When it does
+  not, the call was interrupted with its outcome unknown, and panagent warns
+  `claude_interrupted_call_not_represented`. Every other record type in the 12
+  real 2.1.354 sessions was already known.
+- Verified on 2.1.354, and again on 2.1.356: typecheck (every chunk,
+  `TYPECHECK_HEAP_MB=3000`) and the agent suites. On 2.1.354 that was 33
+  files: 455 passed, 2 skipped (the live `claude-permission`). It includes
+  `harness-compatibility` on the real binary with the new flag. On 2.1.356,
+  with `model-field.browser` added, it was 35 files: 460 passed, 2 skipped. The
+  live Claude turns matched master's 2.1.348 run exactly on both. With
+  `ANTHROPIC_API_KEY`: 6 passed, with native fork failing only on the
+  documented Messages-API fallback, and `live-agent` passed. On the
+  subscription: 5 passed, native fork included. No SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`. `probeClaudeUsage` parses 2.1.354's
+  `/usage` (week and per-model). panagent's tests passed, with its native
+  Claude tests on 2.1.354. The watcher's `--dry-run` reports Claude Code
+  current.
+- Live check after landing (the merge fc3e8552 deployed 08:15 UTC on
+  December 23 by Promote #1736): nothing the upgrade touched fails. Promote
+  #1727 (03:48) took 5cf8f4b0, the commit before the merge, and the
+  240-minute interval held the merge until #1736. That run promoted the merge
+  itself (canary 14/14 on staging at 04:26) and logged `Update complete at
+  fc3e8552…`. Its smoke check passed, including a real Claude task, and
+  `/api/health/ready` reports revision fc3e8552. Live `claude` #49
+  (`claude-permission`, 2 passed, no SDK warning other than
+  `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`) and `agent` #50 (1 passed) matched
+  #45–#46. `e2b` #51 failed `resource-on-demand-live` with
+  `SandboxNotFoundError: Paused sandbox … not found`, a race this upgrade
+  cannot cause (the suite runs the mock agent). The test opens a task's second
+  world right after destroying its first. E2B still listed the killed sandbox,
+  and `findProvisioningSandbox` tried to adopt it. A candidate E2B reports
+  missing is now nothing to adopt, so a new sandbox is allocated
+  (`tests/e2b-lifecycle.test.ts`). The next dispatch, #52, passed 10 with 1
+  skipped, plus `ready-image-live` 1. That is #47's 9 plus `desktop-live`,
+  added since. This task paused through the deploy. Its first turn after it,
+  on the stale E2B template, ran SDK 0.3.356 and Claude Code 2.1.356 from a new
+  `~/.npm/_npx/…/claude-code` folder, while the template's Codex stayed at
+  0.153.4. The argv has `--allow-account-switch` and
+  `--await-initialize --initialize-fields=settings`, and has neither
+  `--settings` nor `--mcp-config`. It resumed the same session with
+  `--resume`. Bash saw project secrets that Claude Code's own environment
+  lacks. `karmax_control` (`my_authorization`, `platform_request`,
+  `update_status`, the Actions calls) and the browser MCP (`new_page`,
+  `evaluate_script` on tavya.io) worked. `/api/models` lists
+  `claude-opus-5-6` and `claude-sonnet-5-6`, and the `opus`, `sonnet` and
+  `default` entries now describe Opus 5.6 and Sonnet 5.6. tavya.io's `app.js`
+  equals master's except `CONSOLE_BUILD`, so its offline list offers both. The
+  session converted without a warning in panagent and in the vendored copy
+  (their `readers.py` are identical). It holds 705 records from 2.1.348 and 81
+  from 2.1.356, and the only type 2.1.356 added is `call-started`: nine, each
+  matched by the assistant record holding its call. Its `api-request-route`
+  records read `{provider: "anthropic", credential: "login"}`. Converting the
+  live file from inside a Bash call once warned
+  `claude_interrupted_call_not_represented` for that very call. Its
+  `call-started` is written before the call's assistant record, so a copy read
+  a moment later converted silently. That is the warning doing its job on a
+  call still in flight, not a new record.
+
 ## December 16, 2026 Claude Code upgrade audit
 
 Claude Agent SDK is now **0.3.348** (Claude Code **2.1.348**, from 0.3.347 /

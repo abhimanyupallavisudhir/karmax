@@ -1,5 +1,5 @@
 // Password managers linked live (wiki features/personal-items § Password
-// managers): Profile → Personal lists the linked managers with Link 1Password /
+// managers): Profile → Vault & payments lists the linked managers with Link 1Password /
 // Link Bitwarden (the token a secret field, what each needs in a tip), and
 // "Add from <manager>" picks a remote item by its metadata to reference. The
 // Passwords page offers the same for the organization's managers.
@@ -73,24 +73,23 @@ const shots = process.argv[2];
       if (p === '/app.js') text = text.replace(/^boot\(\)\.catch\(.*$/m, `
         S.organizationId = 'org_personal';
         S.user = { id: 'u', name: 'Ada' };
-        document.querySelector('#app').innerHTML = '<main style="padding:16px;max-width:860px">' + personalCard() + passwordsCard() + '</main>';
-        wirePersonalCard();
+        document.querySelector('#app').innerHTML = '<main style="padding:16px;max-width:860px">' + '<div class="profile-page">' + personalVaultCards() + '</div>' + passwordsCard() + '</main>';
+        wirePersonalCards();
         void wireVaultCards('org_personal');
       `);
       return route.fulfill({ body: text, contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
     });
     await page.goto('http://pm.test/');
-    const personal = page.locator('#profile-personal .personal-managers');
+    const personal = page.locator('.profile-page .personal-managers');
     await personal.getByRole('button', { name: 'Link 1Password' }).waitFor();
 
-    // What each needs is said in a tip, not on the page.
-    const tips = await personal.locator('.manager-link-row .info-dot').evaluateAll((dots) => dots.map((dot) => dot.getAttribute('title')));
-    assert.match(tips[0], /service account .*only the vaults/i);
-    assert.match(tips[1], /Secrets Manager.*machine account.*access token.*organization ID/i);
-    assert.ok(!(await personal.innerText()).includes('service account'), 'no explanation outside the tips');
+    // What a manager needs is said in the tip of its form, not on the page.
+    const needs = () => personal.locator('.manager-link-form .info-dot').getAttribute('title');
 
     // Link 1Password: the token is a secret field; a wrong one says so.
     await personal.getByRole('button', { name: 'Link 1Password' }).click();
+    assert.match(await needs(), /service account .*only the vaults/i);
+    assert.ok(!(await personal.innerText()).includes('service account'), 'no explanation outside the tips');
     const token = personal.locator('.pm-token');
     assert.equal(await token.getAttribute('type'), 'password');
     await token.fill('not-a-token');
@@ -104,10 +103,11 @@ const shots = process.argv[2];
     // Bitwarden asks for the organization ID and region too.
     await personal.getByRole('button', { name: 'Link Bitwarden' }).click();
     assert.equal(await personal.locator('.pm-org').count(), 1);
+    assert.match(await needs(), /Secrets Manager.*machine account.*access token.*organization ID/i);
     assert.equal(await personal.locator('.pm-region option').count(), 2);
     await personal.getByRole('button', { name: 'Cancel' }).click();
     assert.equal(await personal.locator('.pm-token').count(), 0);
-    if (shots) await page.locator('#profile-personal').screenshot({ path: path.join(shots, 'personal-password-managers.png') });
+    if (shots) await page.locator('.profile-page [data-personal="logins"]').screenshot({ path: path.join(shots, 'personal-password-managers.png') });
 
     // Add from 1Password: search its items by metadata, add one.
     await personal.getByRole('button', { name: 'Add from 1Password…' }).click();
@@ -122,7 +122,7 @@ const shots = process.argv[2];
     assert.deepEqual(posts.at(-1), { path: '/api/user/vault/items', search: '', body: { reference: { managerId: 'pm_1', ref: 'op://vault-shared/item-github' } } });
     await page.keyboard.press('Escape');
     await picker.waitFor({ state: 'detached' });
-    await page.locator('#profile-personal .personal-items').getByText('GitHub', { exact: true }).waitFor();
+    await page.locator('.profile-page .personal-items').getByText('GitHub', { exact: true }).waitFor();
 
     // The Passwords page: the organization's managers, references made as the organization's.
     const vault = page.locator('#vault-card .vault-managers');
@@ -138,7 +138,7 @@ const shots = process.argv[2];
     // Unlink: its items go too.
     await personal.getByRole('button', { name: 'Unlink 1Password' }).click();
     await page.locator('.toast', { hasText: '1 item removed' }).waitFor();
-    await personal.getByText('None linked').waitFor();
+    await personal.locator('.manager-row').waitFor({ state: 'detached' });
     assert.deepEqual(errors, []);
     console.log('password managers: ok');
   } finally { await browser.close(); }

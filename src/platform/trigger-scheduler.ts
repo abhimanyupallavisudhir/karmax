@@ -10,6 +10,7 @@ import {
   projectEventMatchesTrigger,
   statusSatisfiesDependency,
   dependencyMet,
+  pinnedAttemptLost,
   nextCronFire,
   validateTriggers,
   normalizeFollowUpTriggers,
@@ -380,6 +381,7 @@ export class TriggerScheduler {
       if (entry.fired || !entry.triggers.some((t) => t.kind === 'dependency')) continue;
       const satisfied = (await this.satisfiedDependencies(entry));
       if (this.armed.get(entry.task.id) !== entry || entry.fired) continue;
+      if ((await this.voidIfLost(entry))) continue;
       const missed = [...satisfied].filter((dep) => !entry.satisfiedDeps.has(dep));
       entry.satisfiedDeps = satisfied;
       if (!missed.length) continue;
@@ -525,6 +527,9 @@ export class TriggerScheduler {
     // completed before this task was armed, or while karmax was down).
     (await this.refreshDependencies(entry));
     if (this.armed.get(task.id) !== entry) return;
+    // An attempt it is pinned to may already be past landing (cancelled while
+    // this process was down, or before the task was armed).
+    if ((await this.voidIfLost(entry))) return;
 
     // Arm time-based triggers.
     for (const trig of triggers) {
@@ -547,6 +552,11 @@ export class TriggerScheduler {
     for (const trig of entry.triggers) {
       if (trig.kind !== 'dependency') continue;
       for (const dep of trig.tasks ?? []) {
+        if (trig.exactAttempt) {
+          const status = (await this.deps.store.taskMetadata(dep))?.lastView?.status;
+          if (status && statusSatisfiesDependency(trig.on, status)) satisfied.add(dep);
+          continue;
+        }
         const group = (await this.deps.store.attemptPrincipalState(dep));
         const status = group
           ? group.status
@@ -555,6 +565,78 @@ export class TriggerScheduler {
       }
     }
     return satisfied;
+  }
+
+  /**
+   * Why this entry can never fire because an attempt it is pinned to
+   * (`exactAttempt`) can no longer reach what it waits for; `undefined` while
+   * it still can. Every dependency trigger must be met, so one lost trigger
+   * loses the entry: `all` loses with any of its attempts, `any` with all.
+   */
+  private async lostReason(entry: ArmedEntry): Promise<string | undefined> {
+    for (const trig of entry.triggers) {
+      if (trig.kind !== 'dependency' || !trig.exactAttempt || !trig.tasks?.length) continue;
+      const reasons: string[] = [];
+      for (const dep of trig.tasks) {
+        const reason = (await this.pinnedLost(trig, dep));
+        if (reason) reasons.push(reason);
+        else if ((trig.mode ?? 'all') === 'any') break;
+      }
+      if ((trig.mode ?? 'all') === 'any' ? reasons.length === trig.tasks.length : reasons.length) return reasons[0];
+    }
+    return undefined;
+  }
+
+  /** One pinned attempt: read its own status, and its task's choice of an
+   *  attempt to land only when that can matter (it was cancelled or failed). */
+  private async pinnedLost(trig: DependencyTrigger, dep: string): Promise<string | undefined> {
+    const store = this.deps.store;
+    const attempt = (await store.taskMetadata(dep));
+    const status = attempt?.lastView?.status;
+    if (!attempt || !status) return undefined;
+    // Lost by its own outcome, or a failed attempt that another may have overtaken.
+    const overtakable = status === 'failed' && !['failed', 'settled'].includes(trig.on ?? 'success');
+    if (!overtakable && !pinnedAttemptLost(trig.on, '', { status })) return undefined;
+    let chosen: { attemptNumber?: number; status?: string } | undefined;
+    let exclusive = false;
+    if (attempt.intentId) {
+      const { committedAttemptId } = (await store.attemptCommitAsync(dep));
+      if (committedAttemptId && committedAttemptId !== dep) {
+        const winner = (await store.taskMetadata(committedAttemptId));
+        chosen = { attemptNumber: winner?.attemptNumber, status: winner?.lastView?.status };
+        exclusive = (await store.kvGet(`attempt-policy:${attempt.intentId}`)) !== 'keep';
+      }
+    }
+    const state = { status, ...(chosen ? { chosen, exclusive } : {}) };
+    if (!pinnedAttemptLost(trig.on, '', state)) return undefined;
+    const root = attempt.intentId && attempt.intentId !== attempt.id ? (await store.taskMetadataAsync(attempt.intentId)) : attempt;
+    const num = attempt.num ?? root?.num;
+    const ref = `${num != null ? `#${num}` : JSON.stringify(attempt.title)} attempt ${attempt.attemptNumber ?? 1}`;
+    return pinnedAttemptLost(trig.on, ref, state);
+  }
+
+  /**
+   * End an entry that can never fire (`lostReason`): a task waiting to start is
+   * cancelled, never started, with the reason as its one line; a started task's
+   * follow-up triggers are dropped, since each of them needed the lost one.
+   * Returns true when the entry was ended.
+   */
+  private async voidIfLost(entry: ArmedEntry): Promise<boolean> {
+    if (entry.fired || entry.activationInFlight || !entry.triggers.some((t) => t.kind === 'dependency' && t.exactAttempt)) return false;
+    const reason = (await this.lostReason(entry));
+    const taskId = entry.task.id;
+    if (!reason || this.armed.get(taskId) !== entry || entry.fired || entry.activationInFlight) return false;
+    // Stored first: a write that fails leaves it armed for the next pass to retry.
+    try {
+      if (entry.followUp) (await this.deps.store.updateFollowUpTriggers(taskId, () => [], { clearPending: true }));
+      else (await this.deps.store.cancelArmedTask(taskId, reason));
+    } catch (error) {
+      this.log(`could not end ${taskId} (${reason}): ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    if (this.armed.get(taskId) === entry) this.disarm(taskId);
+    this.log(`${entry.followUp ? `dropped the follow-up triggers of ${taskId}` : `cancelled ${taskId}`}: ${reason}`);
+    return true;
   }
 
   disarm(taskId: string): void {
@@ -593,10 +675,15 @@ export class TriggerScheduler {
       }
       if (entry.fired || firedNow || !this.armed.has(entry.task.id)) continue;
       // `dependency` triggers: fold the event into satisfaction, then re-evaluate.
-      let advanced = false;
+      let advanced = false, pinnedMoved = false;
       for (const trig of entry.triggers) {
-        if (trig.kind === 'dependency') advanced = (await this.applyDependencyEvent(entry, trig, ev)) || advanced;
+        if (trig.kind !== 'dependency') continue;
+        const applied = (await this.applyDependencyEvent(entry, trig, ev));
+        advanced = applied.advanced || advanced;
+        pinnedMoved = (applied.matched && !!trig.exactAttempt) || pinnedMoved;
       }
+      // Any attempt of a pinned attempt's task moving may have taken its chance to land.
+      if (pinnedMoved && (await this.voidIfLost(entry))) continue;
       if (advanced) this.evaluate(entry);
     }
   }
@@ -615,21 +702,29 @@ export class TriggerScheduler {
    *    completes. While the set was append-only, a repeatable dependency series
    *    fired at most once in its whole life and then sat armed doing nothing.
    */
-  private async applyDependencyEvent(entry: ArmedEntry, trig: DependencyTrigger, ev: KarmaxEvent): Promise<boolean> {
-    if (ev.type !== LIFECYCLE_EVENT) return false;
+  private async applyDependencyEvent(entry: ArmedEntry, trig: DependencyTrigger, ev: KarmaxEvent): Promise<{ advanced: boolean; matched: boolean }> {
+    if (ev.type !== LIFECYCLE_EVENT) return { advanced: false, matched: false };
     const eventTask = (await this.deps.store.taskMetadata(ev.taskId));
     const eventIntent = eventTask?.intentId ?? ev.taskId;
-    let advanced = false;
+    let advanced = false, matched = false;
     for (const dep of trig.tasks ?? []) {
-      const declared = (await this.deps.store.taskMetadata(dep));
+      const declared = dep === ev.taskId ? eventTask : (await this.deps.store.taskMetadata(dep));
       if ((declared?.intentId ?? dep) !== eventIntent) continue;
-      // Read the logical task's CURRENT principal after Store.saveView has run.
-      // Cancelling one attempt therefore cannot satisfy `settled` while another
-      // eligible attempt remains; the eventual winner's outcome can.
-      const group = (await this.deps.store.attemptPrincipalState(eventIntent));
-      const status = group
-        ? group.status ?? (group.principalAttemptId === ev.taskId ? (ev.payload as { status?: string })?.status : undefined)
-        : (ev.payload as { status?: string })?.status;
+      matched = true;
+      let status: string | undefined;
+      if (trig.exactAttempt) {
+        // Pinned to one attempt: its own outcome, never its task's (SPEC §3.3).
+        // Another attempt's event only matters for whether this one can still land.
+        status = declared?.lastView?.status ?? (dep === ev.taskId ? (ev.payload as { status?: string })?.status : undefined);
+      } else {
+        // Read the logical task's CURRENT principal after Store.saveView has run.
+        // Cancelling one attempt therefore cannot satisfy `settled` while another
+        // eligible attempt remains; the eventual winner's outcome can.
+        const group = (await this.deps.store.attemptPrincipalState(eventIntent));
+        status = group
+          ? group.status ?? (group.principalAttemptId === ev.taskId ? (ev.payload as { status?: string })?.status : undefined)
+          : (ev.payload as { status?: string })?.status;
+      }
       if (!status) continue;
       if (statusSatisfiesDependency(trig.on, status)) {
         if (!entry.satisfiedDeps.has(dep)) {
@@ -641,7 +736,7 @@ export class TriggerScheduler {
         entry.satisfiedDeps.delete(dep);
       }
     }
-    return advanced;
+    return { advanced, matched };
   }
 
   // ─── Project events (the inbox) ────────────────────────────────────────────

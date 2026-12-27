@@ -34,7 +34,8 @@ describe('personal Git development settings', () => {
 
   it('saves an account\'s own GitHub token behind its Token button, for pull requests on forked repositories', async () => {
     const ui = await open('/profile', ({ method, path }) => path === '/api/user/github-accounts' ? githubAccounts
-      : method === 'PUT' && path === '/api/user/github-accounts/a1/token' ? { profile: { githubToken: true } } : undefined, '.github-account-row');
+      : method === 'PUT' && path === '/api/user/github-accounts/a1/token' ? { profile: { githubToken: true } } : undefined, '.profile-github-account');
+    await ui.page.locator('.profile-github-account summary').click();
     const button = ui.page.locator('#profile-github .github-token');
     expect(await button.innerText()).toBe('Token');
     expect(await button.getAttribute('title')).toMatch(/pull requests on repositories you forked/);
@@ -50,19 +51,20 @@ describe('personal Git development settings', () => {
   });
 
   it('opens the token dialog for the active account when a task links to it', async () => {
-    const ui = await open('/profile#github-token', ({ path }) => path === '/api/user/github-accounts' ? githubAccounts : undefined, '.github-account-row');
+    const ui = await open('/profile#github-token', ({ path }) => path === '/api/user/github-accounts' ? githubAccounts : undefined, '.profile-github-account');
     const dialog = ui.page.getByRole('dialog', { name: 'GitHub token' });
     await dialog.waitFor();
     expect(await ui.run<string>('location.hash')).toBe('');
     await ui.close();
   });
 
-  it('puts connected GitHub accounts and custom identity controls inside the main profile card', async () => {
+  it('puts connected GitHub accounts and custom identity controls in the account page’s GitHub card', async () => {
     const ui = await open('/profile', ({ method, path }) => path === '/api/user/github-accounts' ? githubAccounts
-      : method === 'PUT' && path === '/api/user/github-accounts/a1/identity' ? {} : undefined, '.github-account-row');
-    const card = ui.page.locator('.profile-card');
-    expect(await card.locator('#profile-github .github-account-row .github-account-label').innerText()).toContain('octo');
-    expect(await card.locator('#profile-github .github-add').innerText()).toBe('Add new GitHub account');
+      : method === 'PUT' && path === '/api/user/github-accounts/a1/identity' ? {} : undefined, '.profile-github-account');
+    const card = ui.page.locator('#profile-github-card');
+    expect(await card.locator('.profile-github-account summary').innerText()).toContain('octo');
+    expect(await card.locator('.github-add').innerText()).toBe('Add account');
+    await card.locator('.profile-github-account summary').click();
     // Tokens, SSH keys and a commit email are not typed in here: GitHub authorization supplies them.
     expect(await ui.page.locator('input[type="password"], textarea').evaluateAll((fields) =>
       fields.filter((field) => field.closest('#profile-github')).length)).toBe(0);

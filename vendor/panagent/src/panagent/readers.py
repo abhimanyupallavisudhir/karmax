@@ -70,8 +70,30 @@ def read_claude_code(text: str, *, source_uri: str | None = None, **_: Any) -> d
             cursor = graph[cursor].get("parentUuid")
     compacted = False
     summary_title: str | None = None
+    # Every tool call any branch of the transcript holds: a call-started record
+    # (Claude Code 2.1.354) whose call is among them repeats it.
+    recorded_calls = {
+        block.get("id")
+        for _, record in records
+        if record.get("type") == "assistant" and isinstance(record.get("message"), dict)
+        and isinstance(record["message"].get("content"), list)
+        for block in record["message"]["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    }
     for index, record in records:
         record_type = record.get("type")
+        if record_type == "call-started":
+            # Written before a tool call runs, so that a session resumed after a crash
+            # is told the call may have run. One the transcript lacks was interrupted.
+            if record.get("toolUseId") not in recorded_calls:
+                warning(
+                    conv,
+                    "claude_interrupted_call_not_represented",
+                    f"A Claude Code {record.get('name') or 'tool'} call that started but was not saved "
+                    "(its outcome is unknown) was not represented.",
+                    path=f"records[{index}]",
+                )
+            continue
         embedded = record.get("panagent") if isinstance(record.get("panagent"), dict) else {}
         if embedded.get("source") and "upstream" not in conv["source"]:
             conv["source"]["upstream"] = embedded["source"]

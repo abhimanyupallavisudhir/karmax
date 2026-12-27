@@ -678,7 +678,7 @@ export class ProjectResourceService {
                 { cwd: world.handle.root });
             // Its listing, not its bytes: what the task chose, or what it held when it last parked, comes back.
             const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, otherPlaces(target, places),
-              options.signal, imageHolds ? 'held' : choice ?? (onDemand(attachment) ? 'none' : 'all'));
+              options.signal, imageHolds ? 'held' : choice ?? (onDemand(attachment) ? 'none' : 'all'), options.clock);
             projections[attachment.id] = { target, revisionId, access: attachment.access, onDemand: true, ...listing };
             await settle(attachment, lease, target, revisionId);
           } else if (revisionId) {
@@ -884,7 +884,7 @@ export class ProjectResourceService {
    * and `tavya-data` gets the listing and a grant to fetch the rest. `held`:
    * a ready image already holds all of it. */
   private async materializeOnDemand(world: World, taskId: string, attachment: ResourceAttachment, target: string, leaseId: string,
-    revisionId: string | undefined, others: OtherPlaces, signal: AbortSignal | undefined, choice: DataChoice | 'held')
+    revisionId: string | undefined, others: OtherPlaces, signal: AbortSignal | undefined, choice: DataChoice | 'held', clock?: SetupTime)
     : Promise<{ name: string; bytes: number; files: number; parts: number; held: number; chosen?: string; missing?: string[] }> {
     const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
     if (revisionId && !revision) throw new Error(`resource "${attachment.name}" revision is missing`);
@@ -916,11 +916,28 @@ export class ProjectResourceService {
       const began = performance.now();
       await this.store.appendEvent({ taskId, type: 'world.resource-restoring', ts: startedAt, payload: { attachmentId: attachment.id, revisionId,
         bytes, files: whole.reduce((sum, name) => sum + parts[name]!.files, 0) } });
-      for (const name of whole) await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
-        { key: `restore:${leaseId}:${name}`, checkContinue: async () => { signal?.throwIfAborted(); } }), { itemId: attachment.id });
-      for (const [name, paths] of inPart) await timed('resource.restore', () => restorePartial(this.restic, { world, path: absolute }, repository,
-        parts[name]!.snapshot, name, paths, [], { key: `restore:${leaseId}:${name}:paths`, checkContinue: async () => { signal?.throwIfAborted(); } }),
-        { itemId: attachment.id });
+      await setupPhase('data', 'Restoring project data', bytes ? dataSize(bytes) : attachment.name);
+      // Restoring takes as long as the data needs, not setup's budget, as long
+      // as it keeps moving (setup-clock.ts), like every restore of the project's
+      // data. pramana #316 (tavya-error c0eed977e2a579f8): all of a 212 GB
+      // on-demand resource, restored on the clock, failed setup 16 times.
+      const restoreAll = async (moved: () => void) => {
+        let done = 0;
+        for (const name of whole) {
+          const watch = restoreMoves(moved, (reached) => { if (bytes) void setupProgress(`${dataSize(Math.min(done + reached, bytes))} of ${dataSize(bytes)}`); });
+          await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
+            { key: `restore:${leaseId}:${name}`, checkContinue: async () => { signal?.throwIfAborted(); }, onProgress: watch }), { itemId: attachment.id });
+          done += parts[name]!.bytes;
+          moved();
+        }
+        for (const [name, paths] of inPart) {
+          await timed('resource.restore', () => restorePartial(this.restic, { world, path: absolute }, repository,
+            parts[name]!.snapshot, name, paths, [], { key: `restore:${leaseId}:${name}:paths`, checkContinue: async () => { signal?.throwIfAborted(); },
+              onProgress: restoreMoves(moved) }), { itemId: attachment.id });
+          moved();
+        }
+      };
+      await (clock ? clock.offClock(restoreAll) : restoreAll(() => {}));
       const durationMs = Math.round(performance.now() - began);
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: startedAt + durationMs,
         payload: { attachmentId: attachment.id, revisionId, durationMs } });
@@ -4029,6 +4046,25 @@ function sameParts(a: Parts, b: Parts): boolean {
 function sameSet<T>(a: Set<T>, b: Set<T>): boolean { return a.size === b.size && [...a].every((value) => b.has(value)); }
 /** Worlds get its listing, and fetch its parts themselves. */
 function onDemand(value: ResourceAttachment): boolean { return onDemandResource(value); }
+
+/**
+ * A restore's status lines as setup's clock reads them (setup-clock.ts):
+ * `moved` each time a line says something new. A remote restore's poll reads
+ * restic's last line again until it writes the next, and that is not
+ * progress, or a stuck restore would look alive for ever; a line lower than
+ * the last (the next of several restics starting) is. `reached`: the bytes it
+ * says are restored.
+ */
+function restoreMoves(moved: () => void, reached?: (bytes: number) => void): (progress: ResticProgress) => void {
+  let last: string | undefined;
+  return (progress) => {
+    const now = `${progress.bytes} ${progress.files}`;
+    if (now === last) return;
+    last = now;
+    moved();
+    reached?.(progress.bytes);
+  };
+}
 
 /**
  * A restore that failed because the world's disk filled: said as the

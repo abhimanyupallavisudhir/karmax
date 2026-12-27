@@ -7,6 +7,7 @@ import {
   cleanAddress,
   normalizeInbound,
   extractMimeText,
+  htmlToText,
   decodeQuotedPrintable,
   parseMultipart,
   parseRawMail,
@@ -33,6 +34,24 @@ describe('agent mail code/link extraction (§8)', () => {
     expect(extractLink('Click https://site.com/verify?t=abc to confirm')).toBe('https://site.com/verify?t=abc');
     expect(extractLink('visit https://site.com/home or https://site.com/confirm/9')).toBe('https://site.com/confirm/9');
     expect(extractLink('no links')).toBeUndefined();
+  });
+});
+
+describe('HTML-only mail keeps its buttons\' links', () => {
+  // FormSubmit's activation mail is HTML only: its "Activate form" button was
+  // stripped to bare text, so the agent never saw the one link it needed.
+  const html = '<p>You are one step away from making forms on https://portal.example/signin functional.</p>'
+    + '<a class="btn" href="https://formsubmit.co/confirm/9ba6?ref=a&amp;t=1">ACTIVATE FORM</a>'
+    + ' <a href="mailto:help@formsubmit.co">help</a> <a href="#top">top</a> <a href="https://x.example/docs">https://x.example/docs</a>';
+  it('writes each web link\'s target beside its label, once', () => {
+    const text = htmlToText(html);
+    expect(text).toContain('ACTIVATE FORM (https://formsubmit.co/confirm/9ba6?ref=a&t=1)');
+    expect(text).toContain('help top');
+    expect(text.match(/x\.example\/docs/g)).toHaveLength(1);
+  });
+  it('so the button is the extracted link of a raw HTML-only message', () => {
+    const raw = ['From: submissions@formsubmit.co', 'Content-Type: text/html; charset=utf-8', '', html].join('\r\n');
+    expect(extractLink(extractMimeText(raw))).toBe('https://formsubmit.co/confirm/9ba6?ref=a&t=1');
   });
 });
 
@@ -124,6 +143,16 @@ describe('inbound payload normalization (meet providers where they are)', () => 
     expect(normalizeInbound({ envelope: { to: 'a@b.c', from: 'x@y.z' }, headers: { subject: 'Hi' }, plain: 'hello' }).text).toBe('hello');
     expect(normalizeInbound({ recipient: 'a@b.c', sender: 'x@y.z', subject: 'Hi', 'body-plain': 'hey' }).to).toBe('a@b.c');
     expect(normalizeInbound({ to: 'a@b.c', from: 'x@y.z', subject: 'Hi', text: 'plain' }).text).toBe('plain');
+  });
+  it('routes by the envelope recipient, not the To header a forward keeps', () => {
+    // Postmark's OriginalRecipient and SendGrid's envelope name the address the
+    // mail was delivered to; To is whatever the sender wrote (hello@… before a forward).
+    expect(normalizeInbound({ To: 'hello@tavya.io', OriginalRecipient: 'agent-ab@x.co', From: 'x@y.z', TextBody: 'hi' }))
+      .toMatchObject({ to: 'hello@tavya.io', recipient: 'agent-ab@x.co' });
+    expect(normalizeInbound({ to: 'hello@tavya.io', envelope: JSON.stringify({ to: ['agent-ab@x.co'], from: 'x@y.z' }), from: 'x@y.z', text: 'hi' }))
+      .toMatchObject({ to: 'hello@tavya.io', recipient: 'agent-ab@x.co' });
+    expect(normalizeInbound({ envelope: { to: 'agent-ab@x.co', from: 'x@y.z' }, headers: { to: 'hello@tavya.io', subject: 'Hi' }, plain: 'hello' }))
+      .toMatchObject({ to: 'hello@tavya.io', recipient: 'agent-ab@x.co' });
   });
   it('falls back to stripped HTML when no plain body exists', () => {
     expect(normalizeInbound({ To: 'a@b.c', From: 'x@y.z', HtmlBody: '<p>Your code is <b>987654</b></p>' }).text).toContain('987654');
@@ -246,6 +275,21 @@ describe('mail ownership boundaries (AU-1)', () => {
   });
 });
 
+it('files a message by its recipient, shows its To, and keeps the inbox in arrival order', async () => {
+  const mail = new AgentMail(memStore());
+  const address = await mail.address('org_a');
+  expect((await mail.ingest({ recipient: address, to: 'hello@tavya.io', from: 'a@b.c', text: 'forwarded', receivedAt: 2_000 })).delivered).toBe(true);
+  expect((await mail.ingest({ to: address, from: 'a@b.c', text: 'late', receivedAt: 1_000 })).delivered).toBe(true);
+  expect((await mail.ingest({ recipient: 'stranger@agent.local', to: address, from: 'a@b.c', text: 'not ours' })).delivered).toBe(false);
+  expect((await mail.recent('org_a')).map((m) => [m.text, m.to])).toEqual([['forwarded', 'hello@tavya.io'], ['late', address]]);
+});
+it('does not file a message older than everything a full inbox keeps', async () => {
+  const mail = new AgentMail(memStore());
+  const to = await mail.address('org_a');
+  for (let i = 0; i < 200; i++) await mail.ingest({ to, from: 'a@b.c', text: `m${i}`, receivedAt: 10_000 + i });
+  expect((await mail.ingest({ to, from: 'a@b.c', text: 'ancient', receivedAt: 1 })).delivered).toBe(false);
+  expect((await mail.recent('org_a', { match: 'ancient' }))).toHaveLength(0);
+});
 it('bounds stored mail bodies and total inbox bytes (AU-6)', async () => {
   const store = memStore();
   const mail = new AgentMail(store);

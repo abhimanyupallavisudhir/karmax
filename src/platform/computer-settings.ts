@@ -46,7 +46,8 @@ export async function saveOrganizationComputer(store: Store, organizationId: str
   const current = (await store.getOrganizationExecutionPolicy(organizationId));
   const chosen = computerConfig(spec);
   return store.setOrganizationExecutionPolicy(organizationId, {
-    worldProvider: chosen.worldProvider ?? fallback.worldProvider,
+    // None named: the installation's default, as it changes (never stored).
+    worldProvider: chosen.worldProvider,
     // `undefined` drops a size the organization no longer sets (JSON omits it).
     resources: { ...current.resources, cpu: spec.cpu ?? fallback.resources?.cpu, memoryMb: spec.memoryMb ?? fallback.resources?.memoryMb,
       diskGb: spec.diskGb },

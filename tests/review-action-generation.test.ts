@@ -21,7 +21,7 @@ function staleViewRunner() {
     createExecution: async (execution: any) => { executions.push(execution); },
     setExecutionRunning: async () => {}, finishExecution: async () => {}, appendExecutionFrame: async () => {},
     createPreviewLease: async (lease: any) => { leases.push(lease); return lease; }, revokePreviewLease: async () => undefined,
-    heartbeatExecution: async () => {}, execution: async () => ({}),
+    heartbeatExecution: async () => {}, execution: async () => ({}), listExecutions: async () => [],
   };
   const worlds = { get: () => ({ capabilities: { remote: true } }), open: vi.fn(async () => opened) };
   const runners = { acquire: async () => ({ leaseId: 'runner-lease' }), release: async (id: string) => { released.push(id); } };

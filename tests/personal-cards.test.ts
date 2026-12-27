@@ -12,6 +12,7 @@ import { PersonalCards } from '../src/autonomy/personal-cards.js';
 import { personalAvatarKey } from '../src/autonomy/personal-avatars.js';
 import { personalAskText } from '../src/domain/personal-items.js';
 import { storeBackends } from './helpers/store-backends.js';
+import { autonomyFor } from '../src/platform/autonomy/index.js';
 import { translate } from '../src/store/postgres-sql.mjs';
 
 /**
@@ -56,23 +57,27 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     const labels = async (taskId: string) => (await budget.cards(ctx(taskId))).map((card) => card.label);
     const add = (userId: string, label: string, extra: Record<string, unknown> = {}) =>
       personal.register(userId, { label, cap: 5_000, details: TEST_CARD, ...extra });
-    return { home, store, org, project, broker, registry, budget, personal, task, ctx, labels, add };
+    /** Their own tasks pay without asking, within the budget (their Money row at Full; wiki features/autonomy § Spending). */
+    const full = (userId: string) => autonomyFor(store).deps.tables.change({ kind: 'user', id: userId }, (s) => ({ ...s, preset: 'full', cells: {} }),
+      { by: `user:${userId}`, via: 'profile', mayLoosen: true });
+    return { home, store, org, project, broker, registry, budget, personal, task, ctx, labels, add, full };
   }
 
   it('are registered on the owner’s own card rail, under their own data key, in no organization', async () => {
     const f = await fixture();
     const card = await f.add('abhi', 'Visa');
+    // Under Balanced their Money row asks: their own tasks ask for each payment (the old field reads as the table says).
     expect(card).toMatchObject({ scope: 'user', scopeId: 'abhi', provider: 'vault-card', label: 'Visa', cap: 5_000, last4: '4242',
-      sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me' } });
+      sharing: { visibility: 'organization', ownTasks: 'ask', decides: 'me' } });
     expect(JSON.stringify(card)).not.toContain('4242424242424242');
     expect(await f.broker.scopeOf(cardSecretHandle(card.id))).toBe('user:abhi');
     expect(await f.broker.scopeOf(cardCvcHandle(card.id))).toBe('user:abhi');
     // The organization's cards know nothing of it.
     expect(await f.store.listCards(f.project.id, f.org)).toEqual([]);
     expect(await f.store.listOrganizationCards(f.org)).toEqual([]);
-    // Its sharing is stored with it.
+    // Its sharing is stored with it; the old fields are stored as the table says them (never neutral, so an old reader is no looser).
     const narrowed = await f.personal.update('abhi', card.id, { sharing: { visibility: 'private', people: { jane: 'use' } } });
-    expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'private', ownTasks: 'allow', decides: 'me', people: { jane: 'use' } });
+    expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'private', ownTasks: 'ask', decides: 'me', people: { jane: 'use' } });
     expect(narrowed.sharing?.visibility).toBe('private');
     // A name is unique among the owner's own cards only.
     await expect(f.add('abhi', 'visa')).rejects.toThrow(/unique/);
@@ -117,6 +122,7 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     const orgCard = await mock.provisionCard({ scope: 'organization', scopeId: f.org, label: 'Company', cap: 100_000 });
     const projectCard = await mock.provisionCard({ scope: 'project', scopeId: f.project.id, label: 'Shop card', cap: 100_000 });
     for (const card of [orgCard, projectCard]) await mock.fund(card.id, 100_000);
+    await f.full('abhi');
     const abhis = await f.add('abhi', 'Abhi Visa');
     const janes = await f.add('jane', 'Jane Visa');
     const mine = await f.task('abhi', 100_000, [orgCard.id, projectCard.id]);
@@ -135,8 +141,9 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     expect(await f.budget.request(f.ctx(bare.id), { amount: 300, why: 'domain' })).toMatchObject({ status: 'needs_approval', cardId: janes.id });
   });
 
-  it('the owner’s own tasks spend by their task budget (Allow), or ask for every payment (Ask)', async () => {
+  it('the owner’s own tasks spend by their task budget (Money: Do), or ask for every payment (an Ask at the card)', async () => {
     const f = await fixture();
+    await f.full('abhi');
     const card = await f.add('abhi', 'Visa');
     const mine = await f.task('abhi', 1_000);
     expect(await f.budget.request(f.ctx(mine.id), { amount: 600, why: 'a' })).toMatchObject({ status: 'granted', cardId: card.id });
@@ -147,7 +154,7 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     expect(await f.budget.approve(over.requestId!, 'user:abhi')).toMatchObject({ status: 'granted' });
     await f.personal.update('abhi', card.id, { sharing: { ownTasks: 'ask' } });
     const asked = await f.budget.request(f.ctx(mine.id), { amount: 10, why: 'c' });
-    expect(asked).toMatchObject({ status: 'needs_approval', ownerUserId: 'abhi', reason: expect.stringMatching(/every payment/) });
+    expect(asked).toMatchObject({ status: 'needs_approval', ownerUserId: 'abhi', reason: expect.stringMatching(/as their Autonomy says/) });
     // Reconciling the task's budget never answers it.
     expect(await f.budget.reconcileTask(f.ctx(mine.id))).toEqual([]);
     expect((await f.store.getPaymentSpendRequest(asked.requestId!)).status).toBe('pending_approval');
@@ -171,10 +178,11 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
     expect(await f.budget.approve(asked.requestId!, 'user:abhi')).toMatchObject({ status: 'granted', cardId: card.id });
     expect(await f.budget.request(f.ctx(janes.id), { amount: 50, why: 'more', cardName: 'Visa' })).toMatchObject({ status: 'needs_approval' });
 
-    // The Authorizer he chose decides when the card says so; while it says "me", it does not.
+    // The Authorizer he chose decides when the card says so (Lending at the card); while it says "me", it does not.
     const avatar = await f.store.createTask({ projectId: f.project.id, title: 'Abhi’s Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     await f.store.kvSet(personalAvatarKey('abhi', f.org), avatar.id);
+    autonomyFor(f.store).forgetAuthorizer('abhi'); // (written behind setPersonalAvatar's back)
     const third = await f.budget.request(f.ctx(janes.id), { amount: 70, why: 'third', cardName: 'Visa' });
     await expect(f.budget.approve(third.requestId!, `avatar:${avatar.id}`)).rejects.toThrow(/Only Abhimanyu/);
     await f.personal.update('abhi', card.id, { sharing: { decides: 'avatar' } });
@@ -226,11 +234,15 @@ describe.each(storeBackends)('a person’s cards ($name)', ({ open }) => {
       return authorize(...args);
     };
     expect(await f.budget.approve(asked.requestId!, 'user:abhi', false, { always: true })).toMatchObject({ status: 'granted' });
+    // Who always may is the card's (Jane added); his own tasks' Ask and his Authorizer for others' tasks are his table's (kept),
+    // and the stored old fields say them too.
     expect((await f.store.getCard(card.id)).sharing).toEqual({ visibility: 'organization', ownTasks: 'ask', decides: 'avatar', people: { jane: 'use' } });
+    expect((await f.personal.get('abhi', card.id))!.sharing).toMatchObject({ ownTasks: 'ask', decides: 'avatar' });
   });
 
   it('its cap is the owner’s budget for it, across every task', async () => {
     const f = await fixture();
+    await f.full('abhi');
     const card = await f.add('abhi', 'Visa', { cap: 3_000 });
     const first = await f.task('abhi', null);
     const second = await f.task('abhi', null, [], 'Second');

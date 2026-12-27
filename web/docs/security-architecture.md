@@ -24,7 +24,14 @@ Each vault item has two policies: **Blind use** (Automatic or Ask) and **Agent s
 - **Reveal.** Only **Agent sees** hands an agent the plain value (`get_credential`), and then it travels to the model provider. With **Ask**, each reveal waits for approval.
 - **Scrubbing.** Secret values known to a task are replaced with `[redacted]` in what tavya stores and serves: agent replies, events, results, terminal output and conversation downloads ([`activity.ts`](https://github.com/abhimanyupallavisudhir/karmax/blob/master/src/agent/activity.ts)). Raw, JSON-escaped, URL-encoded and base64 forms are matched. Values under 8 characters are not.
 
-Blind use keeps secrets out of tool results and transcripts. It does not stop an agent that has gone wrong: the page it typed into is in a browser the agent controls. API keys and SSH keys under blind use arrive in the computer's environment, where the agent can read them. Choose who may run agents with which items accordingly.
+Blind use keeps secrets out of tool results and transcripts, and a login is never typed on another site. It does not stop an agent that has gone wrong:
+
+- **A filled login** sits in a page of a browser the agent controls. The agent can read the field through the browser's debugging port from its own commands, which the redaction does not see; run a script in the page that sends the value to another server (the tool's answer is redacted, the request is not); or press the site's own "Show password" and take a screenshot, whose pixels are not redacted.
+- **Subdomains.** A login fills on its domains and their subdomains. Save it for the site's own sign-in host (`accounts.example.com`), never for a host whose subdomains are other people's pages (`github.io`, `herokuapp.com`): such a page would receive it.
+- **API keys, SSH keys and .env files** under blind use arrive in the computer's environment when a turn starts. The agent's commands can read them and send them anywhere; there is no site lock.
+- **2FA:** blind use gives the agent current one-time codes, never the 2FA secret.
+
+Choose who may run agents with which items accordingly.
 
 ## The vault: encryption and keys
 

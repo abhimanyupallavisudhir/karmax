@@ -50,6 +50,8 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { ELICITATION_PREFIX, type McpElicitation } from '../src/platform/mcp-elicitations.js';
 import { setElicitationPolicy } from '../src/platform/elicitation-policy.js';
+import { autonomyFor } from '../src/platform/autonomy/index.js';
+import { applyLegacySharing, itemPlace } from '../src/platform/autonomy/items.js';
 
 const SEED = Number(process.env.KARMAX_AUTHZ_SEED ?? 20261203);
 const RUNS = process.env.KARMAX_AUTHZ_RUNS ? Number(process.env.KARMAX_AUTHZ_RUNS) : undefined;
@@ -681,7 +683,13 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         const ownersTask = world.tasks.find((task) => task.person === owner && !task.parentId);
         if (ownerLeaves && owner !== world.owner) await s.store.deprovisionOrganizationUser(world.organizationId, owner);
         const member = await s.store.hasOrganizationMembershipAsync(world.organizationId, owner);
-        const avatarMay = kind === 'spend' ? avatarDecides === true : avatarDecides !== false;
+        // A person's card: their own task's payment is their Money row, which no Authorizer decides; someone else's task's is
+        // Lending at the card, which their table routes to their Authorizer only when it says so (once Sharing's `decides`).
+        const spendTask = world.tasks.find((task) => task.person !== owner) ?? world.tasks[0];
+        const cardId = unique('card');
+        if (kind === 'spend' && avatarDecides) await applyLegacySharing(autonomyFor(s.store).deps.tables, owner, itemPlace(cardId), 'money', { decides: 'avatar' },
+          { by: `user:${owner}`, mayLoosen: true });
+        const avatarMay = kind === 'spend' ? avatarDecides === true && !!spendTask && spendTask.person !== owner : avatarDecides !== false;
         const action = kind === 'decide-personal'
           ? { kind: 'decide-personal', owner, organizationId: world.organizationId, label: 'GitHub', ...(avatarDecides === undefined ? {} : { avatarDecides }) }
           : kind === 'credential'
@@ -689,8 +697,8 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
               request: { id: unique('vreq'), taskId: ownersTask?.id ?? world.tasks[0]?.id ?? 'task', status: 'pending', mode: 'use', ownerUserId: owner,
                 label: 'GitHub' } as unknown as CredentialAccessRequest }
             : { kind: 'decide-request', type: 'spend', verb: 'approve', organizationId: world.organizationId,
-              request: { id: unique('pay'), taskId: world.tasks[0]?.id ?? 'task', projectId },
-              card: { scope: 'user', scopeId: owner, label: 'Visa', sharing: { decides: avatarDecides ? 'avatar' : 'me' } } };
+              request: { id: unique('pay'), taskId: spendTask?.id ?? 'task', projectId },
+              card: { id: cardId, scope: 'user', scopeId: owner, label: 'Visa' } };
         for (const decider of deciders) {
           let bearer: string | undefined;
           let expected = false;

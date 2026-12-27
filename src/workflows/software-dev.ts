@@ -369,6 +369,9 @@ export interface SoftwareDevInput extends TaskInput {
   /** Test override for how many events a run records before it continues as
    * new (CONTINUE_AFTER_EVENTS). */
   continueAfterEvents?: number;
+  /** Test override for the first reread of the pull requests a task waits for
+   * (PULL_REQUEST_RECHECK_MS); later rereads double it, up to a day. */
+  pullRequestRecheckMs?: number;
 }
 
 const MAX_RESOLVE_ATTEMPTS = 2;
@@ -785,6 +788,11 @@ const CONTINUE_SOONER = 'software-dev-continue-sooner-v1';
  * closes: the reconciler used to settle it a minute later as "workflow
  * failed", with the cause left in Temporal's history (pramana#13, #137). */
 const FAILURE_NAMES_CAUSE = 'software-dev-failure-names-cause-v1';
+/** A cancel is final (karmax#1737, xatra#21): once a run has accepted one,
+ * whatever fails after it, the cancelled Setup's own provisioning ("… failed:
+ * CANCELLED") or the cleanup after it (pramana#276: a world's suspension
+ * timing out), ends the run cancelled, never failed. */
+const CANCEL_IS_FINAL = 'software-dev-cancel-is-final-v1';
 /** The snapshot before sub-tasks heartbeats instead of a 5-minute limit, and
  * a failure goes to the asking agent as a failed create_sub_task (pramana#137). */
 const SUBTASK_SNAPSHOT_TO_AGENT = 'software-dev-subtask-snapshot-to-agent-v1';
@@ -809,6 +817,23 @@ const CONTINUE_RETRY_EVENTS = 500;
  * reread, so once daily the event limit is over a decade away. */
 const CHILD_SETTLEMENT_RECHECK_MS = 60 * 60 * 1000;
 const CHILD_SETTLEMENT_RECHECK_MAX_MS = 24 * 60 * 60 * 1000;
+/** A wait may last days, so it records only what happens, never the time
+ * passing (tavya-error 418ba394d9ba31f1, News Platform #6, 2026-12-22): a task
+ * waiting for its pull requests reread them every 5 minutes and republished
+ * its whole view (40 KB with 338 changed files) and parked its world again
+ * each time, 19 MB of history a day, so a pull request in Review for three
+ * days ended its task at Temporal's 50 MB limit. Now the wait is published
+ * when what it shows changes, and the reread (for a settlement signal that
+ * went missing) backs off from PULL_REQUEST_RECHECK_MS to a day. */
+const QUIET_PULL_REQUEST_WAITS = 'software-dev-quiet-pull-request-waits-v1';
+const PULL_REQUEST_RECHECK_MS = 5 * 60 * 1000;
+/** A Do turn retried every few minutes for room or credit (CAPACITY_WAIT_MS)
+ * records some 60 events a round, and a person's Retry starts another day of
+ * rounds within the same stage, so it never reached the top of Do to continue
+ * as new: two CEO tasks out of credits were ended at the 51,200-event limit
+ * seven times (2026-11-25 to 2026-12-17). The wait now continues as new
+ * between rounds once the run has grown, carrying its day's clock. */
+const CAPACITY_WAIT_CONTINUES = 'software-dev-capacity-wait-continues-v1';
 
 /**
  * Internal sentinel for cancellation. Throwing a plain Error out of workflow
@@ -2686,11 +2711,14 @@ async function softwareDevImpl(
     // Without its conversation (the platform's lifecycle reads): a long
     // conversation is larger than any query answer may be (gRPC's 4 MB), and
     // the store holds it already. `conversationRef` names the publication
-    // that holds exactly this conversation; none while one is still saving.
+    // that holds exactly this conversation; `conversationPatch` says what it
+    // adds to the last one, as a message that arrived mid-turn does until the
+    // turn ends (tavya-error afc5c00300b75c52). Neither while loading it.
+    // A query commands nothing, so running histories read it as they replay.
     if (options?.conversation === false) {
       const { messages, transcripts, ...lifecycle } = buildView();
-      const reference = loadingConversation ? undefined : publishConversation.acknowledges({ messages, transcripts });
-      return { ...lifecycle, ...(reference ? { conversationRef: reference } : {}) } as TaskView;
+      const reading = loadingConversation ? undefined : publishConversation.reading({ messages, transcripts });
+      return { ...lifecycle, ...reading } as TaskView;
     }
     if (loadingConversation) throw new Error('The task is loading its conversation after continuing as new; try again.');
     return buildView();
@@ -3262,7 +3290,7 @@ async function softwareDevImpl(
   async function withResolve<T>(stageName: string, fn: () => Promise<T>, manual?: {
     action: 'openPr' | 'confirm';
     finish: () => Promise<T>;
-  }, options: { messageReturnsToDo?: boolean } = {}): Promise<T> {
+  }, options: { messageReturnsToDo?: boolean; continuesWhileWaiting?: boolean } = {}): Promise<T> {
     // Usually identical to stageName, except the Confirm agent runs inside the
     // public Review stage. Preserve the actual UI stage for a later human retry.
     const resumeStage = stage;
@@ -3276,6 +3304,11 @@ async function softwareDevImpl(
       let capacityRounds = 0;
       /** When this stage first met a full limit: its day of waiting is wall-clock time. */
       let capacitySince: number | undefined;
+      // The run continued as new from this wait: it goes on with its day.
+      if (options.continuesWhileWaiting && capacityWaitCarry) {
+        ({ since: capacitySince, rounds: capacityRounds } = capacityWaitCarry);
+        capacityWaitCarry = undefined;
+      }
       let freshContext = false;
       // Waits for an unavailable model provider (PROVIDER_WAIT_MS), and how long they took.
       let providerRetries = 0;
@@ -3374,6 +3407,17 @@ async function softwareDevImpl(
             outOfDisk = true;
             break;
           }
+          // World setup failed the same way twice in a row, each time on a fresh
+          // computer (src/world/setup-repeats.ts): a third would too. Stop for a
+          // person with the activity's one plain line — no outage waits, no
+          // Resolve turn (pramana #316: 18 setups of 30 minutes, 9 hours). A new
+          // type: no history holds it, so no patch marker is needed.
+          if (failureHasType(err, 'world-setup-repeated')) {
+            cause = 'infrastructure';
+            lastError = innermostMessage(err);
+            error = lastError;
+            break;
+          }
           // A full disk is the computer's, not the code's: no Resolve turn and no
           // blind retry, which would only fail again. Like a policy rejection this
           // type has no historical command sequence, so no patch marker is needed.
@@ -3458,6 +3502,10 @@ async function softwareDevImpl(
             ({ status, waitingFor } = resume);
             if (cancelled || halted()) throw new Cancelled();
             retryRequested = false;
+            // Between rounds a run grown long goes on in a new one, whose Do
+            // turn is this wait's next round (CAPACITY_WAIT_CONTINUES).
+            if (options.continuesWhileWaiting && capacitySince !== undefined)
+              await continueFromCapacityWait({ since: capacitySince, rounds: capacityRounds });
             await publish();
             continue;
           }
@@ -4329,6 +4377,7 @@ async function softwareDevImpl(
           return { completed: true, providerCompleted: true, output: '', openPrRequested: true };
         },
       } : undefined,
+      { continuesWhileWaiting: true },
     ));
     // Stopped: nothing it did this turn is folded in; it waits for a message.
     if (!ran) {
@@ -6248,14 +6297,14 @@ Inspect the complete current diff and specifically compare its delta from the re
       await getExternalWorkflowHandle(cid).signal(lane ? closePullRequestSignal : cancelSignal).catch(() => undefined);
     }
     if (others.length) await condition(() => others.every((cid) => settled.some((s) => s.childTaskId === cid)), '10 seconds');
+    const quietWait = settlementWait(input.pullRequestRecheckMs ?? 60_000);
     for (;;) {
       const open = openShipments();
       if (!open.length) break;
       status = 'waiting';
       waitingFor = { kind: 'subtask', detail: `Finishing: waiting for ${open.length === 1
         ? `the pull request for "${open[0]!.checkout}"` : `${open.length} pull requests`} to land or close` };
-      await publish();
-      if (!(await condition(() => openShipments().length !== open.length, '1 minute'))) {
+      if (!(await quietWait(open, () => openShipments().length !== open.length, '1 minute'))) {
         const children = await coreChild.settledChildTasks(taskId, open.map((shipment) => shipment.childTaskId)).catch(() => []);
         for (const child of children) noteShipmentSettled(child.taskId, child.stage);
       }
@@ -6279,10 +6328,36 @@ Inspect the complete current diff and specifically compare its delta from the re
     return { stage };
   }
 
+  /** One round of a wait for pull requests to settle: it publishes the wait,
+   * then waits for `settled` or until the next reread of the children. From
+   * QUIET_PULL_REQUEST_WAITS it publishes only when the pull requests waited
+   * for changed (else nothing it shows did), and the reread backs off from
+   * `firstMs` to a day; histories without it publish every round and reread
+   * every `legacy`. Decided each round, so a wait under way when it shipped
+   * turns quiet at its next round. True when `settled` woke it. */
+  function settlementWait(firstMs: number) {
+    let shown: string | undefined;
+    let next = firstMs;
+    return async (open: TaskShipment[], settled: () => boolean, legacy: string): Promise<boolean> => {
+      const quiet = patched(QUIET_PULL_REQUEST_WAITS);
+      const showing = open.map((shipment) => shipment.childTaskId).join(' ');
+      if (!quiet || showing !== shown) {
+        await publish();
+        shown = showing;
+        next = firstMs;
+      }
+      if (!quiet) return condition(settled, legacy);
+      const woke = await condition(settled, next);
+      if (!woke) next = Math.min(next * 2, CHILD_SETTLEMENT_RECHECK_MAX_MS);
+      return woke;
+    };
+  }
+
   /** Hold this task's end until every pull request it opened has settled
    * (v1.30). Anything its agent must act on — a pull request needing a change,
    * a person's message — wakes it instead; a landing is quiet news. */
   async function awaitPullRequests(): Promise<'settled' | 'agent' | 'cancelled'> {
+    const quietWait = settlementWait(input.pullRequestRecheckMs ?? PULL_REQUEST_RECHECK_MS);
     try {
       for (;;) {
         if (cancelled) return 'cancelled';
@@ -6295,10 +6370,10 @@ Inspect the complete current diff and specifically compare its delta from the re
         waitingFor = { kind: 'subtask', detail: open.length === 1
           ? `Waiting for the pull request for "${open[0]!.checkout}" to land`
           : `Waiting for ${open.length} pull requests to land` };
-        await publish();
         // A settlement arrives by the child's result or its durable signal; one
         // restored without a handle is also read again now and then.
-        if (!(await condition(() => cancelled || mainUnread() || openShipments().length !== open.length, '5 minutes'))) {
+        const waited = await quietWait(open, () => cancelled || mainUnread() || openShipments().length !== open.length, '5 minutes');
+        if (!waited) {
           const children = await coreChild.settledChildTasks(taskId, open.map((shipment) => shipment.childTaskId)).catch(() => []);
           for (const child of children) noteShipmentSettled(child.taskId, child.stage);
         }
@@ -6797,6 +6872,21 @@ Inspect the complete current diff and specifically compare its delta from the re
   const retryContinuationLater = () => {
     continueRetryAt = workflowInfo().historyLength + CONTINUE_RETRY_EVENTS;
   };
+  /** The Do turn's wait for room or credit, carried from the run before and
+   * taken up by its first wait; set while this run continues from one. */
+  let capacityWaitCarry: TaskContinuation['capacityWait'] = continued?.capacityWait;
+
+  /** Continue as new from the Do turn's wait for room or credit, between its
+   * rounds, once the run has grown as far as the top of Do would continue it:
+   * the next run enters Do and runs the turn again, as the next round would,
+   * with the wait's day carried. Returns when it cannot continue now (children
+   * it holds, a landing, agents at work, a refused pin), as at the top of Do. */
+  async function continueFromCapacityWait(wait: { since: number; rounds: number }): Promise<void> {
+    if (!continuesAsNew || !historyGrown() || (concurrentAgents && (lines.size > 0 || landingNow !== undefined))) return;
+    if (!patched(CAPACITY_WAIT_CONTINUES) || !patched('software-dev-continue-as-new-v1')) return;
+    capacityWaitCarry = wait;
+    try { await continueRun(); } finally { capacityWaitCarry = undefined; }
+  }
   /** The repositories this run's world adopted: the next run is a task with them. */
   let adoption: AdoptedRepositories | undefined;
   let adoptionNoted = false;
@@ -6827,6 +6917,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           ...(shipments.length ? { shipments } : {}), ...(queuedSubTasks.length ? { queued: queuedSubTasks } : {}),
           ...(shippedHeads.size ? { shippedHeads: Object.fromEntries(shippedHeads) } : {}) },
         ...(pendingHead ? { pullRequest: { pendingHead } } : {}),
+        ...(capacityWaitCarry ? { capacityWait: capacityWaitCarry } : {}),
         collaborations: { pending: [...pendingCollaborations], settled: [...settledCollaborations] },
         consumed: [...consumed],
         checkoutHeads,
@@ -7062,7 +7153,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     stage = recoveryStage;
     status = 'waiting';
     waitingFor = preservesHumanHoldContext && recovery.humanWait
-      ? { kind: 'human', audience: [...recovery.humanWait.audience], detail: recovery.humanWait.detail }
+      ? { kind: 'human', audience: [...recovery.humanWait.audience], detail: recovery.humanWait.detail, ...(recovery.humanWait.reason ? { reason: recovery.humanWait.reason } : {}) }
       : { kind: 'human', audience: ['@creator'], detail: `Paused during ${recoveryStage}` };
     retryRequested = false;
     await publish();
@@ -9360,6 +9451,12 @@ Inspect the complete current diff and specifically compare its delta from the re
   }
   return { stage, sha };
   } catch (e) {
+    // A cancel the run accepted is final: what fails after it (the Setup it
+    // stopped, the clean-up of abort itself) does not turn it into a failure.
+    // Finish and a lifecycle replacement set `cancelled` too, and keep their own ending.
+    if (cancelled && !finishing && !lifecycleReplacement
+      && (e instanceof Cancelled || e instanceof TemporalFailure) && patched(CANCEL_IS_FINAL))
+      return await endCancelled(e);
     if (e instanceof Cancelled || (isCancellation(e) && cancelled)) return await abort();
     // Only a Temporal failure fails the run; anything else (a bug) fails the
     // workflow task, which Temporal retries, so the run is not over.
@@ -9377,6 +9474,25 @@ Inspect the complete current diff and specifically compare its delta from the re
     waitingFor = undefined;
     error = `workflow failed: ${innermostMessage(e)}`;
     await publish().catch(() => undefined);
+  }
+
+  /** End a cancelled run as cancelled, whatever failed after the cancel. A
+   * failure of abort's own clean-up (closing pull requests, parking the world)
+   * is logged and the run still ends cancelled: the lifecycle sweep reclaims a
+   * world left behind, as it does for any task that ended. */
+  async function endCancelled(cause: unknown): Promise<{ stage: Stage }> {
+    if (stage !== 'cancelled') {
+      try { return await abort(); } catch (cleanup) {
+        if (!(cleanup instanceof TemporalFailure)) throw cleanup;
+        cause = cleanup;
+      }
+    }
+    log.warn('cancelled run: a step after the cancel failed', { taskId, error: innermostMessage(cause) });
+    stage = 'cancelled';
+    status = 'cancelled';
+    waitingFor = undefined;
+    await publish().catch(() => undefined);
+    return { stage };
   }
 
   async function abort() {

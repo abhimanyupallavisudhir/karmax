@@ -8,7 +8,7 @@ import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gat
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { McpElicitations } from '../src/platform/mcp-elicitations.js';
-import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, totalsFit } from '../src/platform/person-browser.js';
+import { CLOSED_BY_PERSON, PersonBrowser, access, breachKey, deviceKindOf, normalizeSite, forgetTaskLending, organizationSettingKey, pausedKey, personBreachKey, siteOkKey, siteRefusedBrowserNote, totalsFit } from '../src/platform/person-browser.js';
 import type { BrowserKind } from '../src/gateway/browser-hub.js';
 import { PRESETS, PRESETS_ORDER, ROWS as AUTONOMY_ROWS } from '../src/domain/autonomy.js';
 import { createAutonomy } from '../src/platform/autonomy/index.js';
@@ -18,6 +18,8 @@ import { setRolloutStage } from '../src/platform/early-access.js';
 import { actionAsks, actionRow, approxSite, siteAccess, siteRule } from '../browser-extension/lib/policy.js';
 import { classifyAction, judgeReported, reportedWhy, ROWS, RULES } from '../browser-extension/lib/classify.js';
 import sites from '../browser-extension/lib/sites.json' with { type: 'json' };
+import * as oldExtension from './fixtures/browser-extension-1.0.0/policy.js';
+import oldSites from './fixtures/browser-extension-1.0.0/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
 import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_SERVER_ACTIONS } from '../src/domain/person-browser-tool.js';
@@ -226,8 +228,10 @@ describe('the extension', () => {
   it('signs in only as itself: the copy from tavya.io/download (its ID from its key) and the stores’ listed copies', () => {
     expect(bundledExtensionId()).toBe(extensionIdFromKey((manifest as { key: string }).key));
     expect(bundledExtensionId()).toMatch(/^[a-p]{32}$/);
-    expect(STORE_EXTENSION_IDS.chrome).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
-    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome].map((id) => `https://${id}.chromiumapp.org/signed-in`));
+    expect(STORE_EXTENSION_IDS.chrome).toBe('bpldfmjddhjgnpkhceagkkcnlpkgnjpg');
+    // The first listing's copies, installed before it went unavailable, keep signing in.
+    expect(STORE_EXTENSION_IDS.chromeLegacy).toBe('mhonfehplnhlolcnadgcpiablgmdiclc');
+    expect(browserRedirectUris()).toEqual([bundledExtensionId(), STORE_EXTENSION_IDS.chrome, STORE_EXTENSION_IDS.chromeLegacy].map((id) => `https://${id}.chromiumapp.org/signed-in`));
   });
   it('asks for no permission to read the person’s tabs, history, bookmarks, passwords or pages', () => {
     const permissions = (manifest as { permissions: string[] }).permissions;
@@ -317,7 +321,8 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const broadcasts: Array<{ userId: string; message: any }> = [];
   let respond: (command: { name: string; args: Record<string, unknown>; approved?: any }) => Reply = () => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/', title: 'Shop', site: 'example.com' } });
   // One browser of Ada's, speaking the decide protocol: it acknowledges each policy at once (`acks`), unless a test says not to.
-  const browser: any = { userId: 'ada', grantId: 'g1', kind, device: { id: 'd', browser: 'Chrome', version: '1.2.0' }, pages: new Set<string>(), attached: new Map(),
+  // It is this repository's extension (its version), as the stand-ins below decide with its policy.js.
+  const browser: any = { userId: 'ada', grantId: 'g1', kind, device: { id: 'd', browser: 'Chrome', version: manifest.version }, pages: new Set<string>(), attached: new Map(),
     learned: new Set<string>(), decides: true, policy: { version: 0, json: '', acked: 0, waiters: [] } };
   const control = { acks: true };
   // Commands waiting for Ada's browser to come back (whenOnline), and what agents were told when it did.
@@ -396,9 +401,15 @@ describe.each(BROWSER_KINDS)('who may use whose browser (%s)', (kind) => {
     const f = await fixture({ kind });
     expect(await f.run((await f.task(undefined)).id, 'list_pages')).toMatchObject({ status: 'refused', code: 'no_person' });
     const own = await f.task('ada');
-    await f.service.setStopped('ada', true, 'user:ada');
-    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'stopped' });
-    await f.service.setStopped('ada', false, 'user:ada');
+    // The browser's Stop is Stop all: an agent may press it; every surface is refused; only the person resumes.
+    await f.service.setStopped('ada', true, `task-agent:${own.id}:do`, { mayLoosen: false });
+    expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'stopped', reason: expect.stringMatching(/stopped every agent acting as them/) });
+    expect(f.broadcasts.filter((b) => b.userId === 'ada').at(-1)?.message.policy).toMatchObject({ stopped: true });
+    expect((await f.autonomy.decide({ taskId: own.id, personUserId: 'ada', organizationId: f.org, projectId: f.project.id, principal: `task:${own.id}` },
+      { surface: 'app', row: 'act', what: 'Send', outward: true })).verdict).toBe('block');
+    await expect(f.service.setStopped('ada', false, `task-agent:${own.id}:do`, { mayLoosen: false })).rejects.toThrow(/Only you can/);
+    await f.service.setStopped('ada', false, 'user:ada', { mayLoosen: true });
+    expect((await f.autonomy.deps.tables.get({ kind: 'user', id: 'ada' })).stopped).toBeUndefined();
     f.online.delete('ada');
     expect(await f.run(own.id, 'list_pages')).toMatchObject({ status: 'refused', code: 'offline' });
     expect(f.sent).toEqual([]);
@@ -567,7 +578,7 @@ describe('when the browser is away (tavya #1644: a VPN switch, an hour “connec
     const f = await fixture();
     const routes = new PersonBrowserRoutes({ store: f.store, service: f.service, hub: f.hub, grants: { get: async () => ({}) } as any, consoleHosts: () => ['tavya.io'] });
     const events = routes.hubEvents();
-    await f.service.setStopped('ada', true, 'user:ada');
+    await f.service.setStopped('ada', true, 'user:ada', { mayLoosen: true });
     const stop = (await f.service.settings('ada')).stopped!;
     // The stop's own time reaches the extension in its policy.
     await f.service.welcome(f.browser, { id: 'ada', name: 'Ada' });
@@ -649,8 +660,8 @@ describe('tavya’s browser on the person’s computer', () => {
   it('only the person’s own whole sign-in of the CLI or the desktop app connects as it; the extension’s stays the extension; nothing else', () => {
     const whole = { createdBy: { kind: 'user' as const } };
     expect(browserAdmission({ kind: 'browser', clientId: 'tavya-browser' })).toEqual({ kind: 'extension' });
-    expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ...whole })).toEqual({ kind: 'computer' });
-    expect(browserAdmission({ kind: 'app', clientId: 'tavya-desktop' })).toEqual({ kind: 'computer' });
+    expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ...whole })).toEqual({ kind: 'computer', app: 'cli' });
+    expect(browserAdmission({ kind: 'app', clientId: 'tavya-desktop' })).toEqual({ kind: 'computer', app: 'desktop' });
     // Held back or approved by an agent: refused with why (the relay stops trying and says it).
     expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ceiling: { projectIds: ['p1'] } }).refused).toMatch(/limited/);
     expect(browserAdmission({ kind: 'cli', clientId: 'tavya-cli', ceiling: { files: true } }).refused).toMatch(/limited/);
@@ -688,7 +699,7 @@ describe('tavya’s browser on the person’s computer', () => {
     const own = await f.task('ada');
     const answer = await f.run(own.id, 'new_page', { url: 'https://chromewebstore.google.com/', browser: 'computer' }) as any;
     expect(answer).toMatchObject({ status: 'refused', code: 'offline' });
-    expect(answer.reason).toMatch(/^Ada’s tavya browser \(a Chrome of its own that their tavya relay opens on their computer, CLI 1\.9\.0 or later\) hasn’t connected to tavya/);
+    expect(answer.reason).toMatch(/^Ada’s tavya browser \(a Chrome of its own that the tavya app or their tavya relay opens on their computer: app 1\.2\.0, CLI 1\.9\.0 or later\) hasn’t connected to tavya/);
     expect(answer.reason).toContain('person_browser {action: "ask_person", browser: "computer", why: "…"}');
     // Never a bare relay command in what an agent reads: it copies the step's.
     expect(answer.reason).not.toMatch(/tavya relay(?! opens)/);
@@ -727,13 +738,68 @@ describe('tavya’s browser on the person’s computer', () => {
     expect(answer.reason).toMatch(/^Ada’s tavya browser \(Chrome 143 on macOS\) has been offline since .*: Ada closed it\./);
     // Offline long: what usually causes it, never the extension's words.
     await f.service.disconnected(computer(f, 50 * MIN) as any, { code: 1006, reason: '' });
-    expect(((await f.run(own.id, 'list_pages')) as any).reason).toMatch(/Sleep, a network change or a stopped relay usually causes this/);
+    expect(((await f.run(own.id, 'list_pages')) as any).reason).toMatch(/Sleep, a network change, or the tavya app or relay that opened it stopping usually causes this/);
     // It opens again: the waiting task is woken, once.
     f.online.add('ada');
     await f.service.connected(computer(f) as any);
     await f.service.connected(computer(f) as any);
     expect(f.woke.map((w) => w.taskId)).toEqual([own.id]);
     expect(f.woke[0]!.text).toMatch(/tavya browser/);
+  });
+
+  // tavya-error 4bfde3fb1a535f1c (#1519, 2026-12-26): Google refused the browser itself after the address, whoever typed.
+  // The agent is told why and the one way on, so it neither retries nor fills a password Google will never take.
+  it('Google refuses the browser itself: an older one is to be updated; a current one, the person signs in by hand', async () => {
+    const rejected = 'https://accounts.google.com/v3/signin/rejected?continue=https%3A%2F%2Fchrome.google.com%2Fwebstore%2Fdevconsole&hl=en';
+    const f = await fixture({ kind: 'computer' });
+    const own = await f.task('ada');
+    f.respondWith(() => ({ ok: true, data: { page_id: 1, url: rejected, title: 'Couldn’t sign you in', site: 'accounts.google.com' } }));
+    // CLI 1.10.0: its hello carried no `ordinary`: navigator.webdriver was true there.
+    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.10.0' }, ordinary: undefined });
+    let answer = await f.run(own.id, 'click', { uid: '10', page_id: 1 }) as any;
+    expect(answer).toMatchObject({ status: 'done', url: rejected });
+    expect(answer.note).toMatch(/^Google refused to sign in in this browser \(“This browser or app may not be secure”\): retrying here meets the same answer\. /);
+    expect(answer.note).toContain('Ada’s tavya browser (tavya CLI 1.10.0) is an older version that tells sites it is automated');
+    expect(answer.note).toContain('`npm install -g @tavya/cli@latest`, then `tavya relay` again');
+    // The app's own way to update.
+    Object.assign(f.browser, { app: 'desktop', device: { ...f.browser.device, version: '1.2.0' } });
+    answer = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
+    expect(answer.note).toContain('(tavya app 1.2.0)');
+    expect(answer.note).toContain('the tavya app’s menu → Check for updates…');
+    expect(answer.note).not.toContain('npm install');
+    // App 1.2.1 already hides automation (#1759) though its hello says nothing of it.
+    Object.assign(f.browser, { device: { ...f.browser.device, version: '1.2.1' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('looks to sites like ordinary Chrome');
+    // So does CLI 1.10.2 (#1759's release); 1.10.1, the last without the flag, is told to update.
+    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.10.2' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('looks to sites like ordinary Chrome');
+    Object.assign(f.browser, { device: { ...f.browser.device, version: '1.10.1' } });
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('(tavya CLI 1.10.1) is an older version');
+    // A current one (`ordinary`): Google's own judgement of this attempt; the person signs in by hand, else their everyday Chrome.
+    Object.assign(f.browser, { ordinary: true });
+    answer = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
+    expect(answer.note).toContain('looks to sites like ordinary Chrome');
+    expect(answer.note).toContain('Ask Ada to click Try again on that page and sign in there by hand');
+    expect(answer.note).toContain('browser: "extension"');
+    expect(answer.note).not.toMatch(/older version|update/i);
+    // Any other page of Google's sign-in (the address, the password, a challenge) says nothing.
+    for (const url of ['https://accounts.google.com/v3/signin/identifier?hl=en', 'https://accounts.google.com/v3/signin/challenge/pwd?TL=x',
+      'https://accounts.google.com/v3/signin/challenge/recaptcha?TL=x', 'https://example.com/v3/signin/rejected', 'https://accounts.google.com.evil.example/v3/signin/rejected']) {
+      f.respondWith(() => ({ ok: true, data: { page_id: 1, url, title: 'Sign in', site: 'accounts.google.com' } }));
+      expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note, url).toBeUndefined();
+    }
+  });
+});
+
+describe('siteRefusedBrowserNote', () => {
+  it('in the person’s own Chrome (the extension): they sign in by hand outside this task’s tabs', () => {
+    const note = siteRefusedBrowserNote('https://accounts.google.com/signin/rejected', { kind: 'extension', device: { id: 'd', browser: 'Chrome', version: '1.3.2' } } as any, 'Ada');
+    expect(note).toMatch(/^Google refused/);
+    expect(note).toContain('Ask Ada to sign in by hand in their own Chrome, outside this task\'s tabs');
+    // A computer browser whose program tavya does not know: both ways to update.
+    const unknown = siteRefusedBrowserNote('https://accounts.google.com/v3/signin/rejected#x', { kind: 'computer', device: { id: 'd', browser: 'Chrome', version: '' } } as any, 'Ada');
+    expect(unknown).toContain('Ada’s tavya browser is an older version');
+    expect(unknown).toContain('Check for updates…, or `npm install -g @tavya/cli@latest` for `tavya relay`');
   });
 });
 
@@ -1019,7 +1085,7 @@ describe.each(BROWSER_KINDS)('sensitive sites ask the person (personal-website #
     await f.service.setSite('ada', 'google.com', { access: 'blocked' }, 'user:ada');
     const refused = await f.run(f.own.id, 'navigate_page', { url: SIGN_IN }) as any;
     expect(refused).toMatchObject({ status: 'refused', code: 'blocked' });
-    expect(refused.reason).toBe('Ada blocked google.com for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); '
+    expect(refused.reason).toBe('Ada blocked google.com for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser & computer); '
       + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.');
     expect(await f.elicitations.records(f.own.id)).toEqual([]);
     // The same words when the extension is the one that refuses (the page went there).
@@ -1413,7 +1479,7 @@ describe.each(storeBackends)('actions on ordinary sites ($name)', ({ open }) => 
 
 
 /**
- * Old extensions never bypass a stricter table (planned/autonomy § Decisions;
+ * Old extensions never bypass a stricter table (features/autonomy § Decisions;
  * the CEO's conditions of 2026-12-18): the broadcast policy is the strictest
  * of every task attached to the browser, anything it cannot express asks the
  * server; (a) a stale policy is never looser — until the browser acknowledges
@@ -1671,5 +1737,135 @@ describe.each(storeBackends)('old extensions never bypass a stricter table ($nam
       }
     }
     expect(outcomes).toHaveLength(24);
+  });
+});
+
+describe.each(storeBackends)('phase 3 review: lending is logged once per grant, and what happened in a spike is logged ($name)', ({ open }) => {
+  const full = (f: { autonomy: any }) => f.autonomy.deps.tables.change({ kind: 'user', id: 'ada' }, (t: any) => ({ ...t, preset: 'full', cells: {} }), { by: 'user:ada', via: 'profile', mayLoosen: true });
+
+  it('30 commands from a task of someone she lends to make one log row, and no brake', async () => {
+    const f = await fixture({ open, fresh: true });
+    await full(f);
+    await f.service.setSharing('ada', { visibility: 'organization', people: { jane: 'use' } });
+    const borrowing = await f.task('jane');
+    for (let n = 0; n < 30; n++) expect([n, (await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status]).toEqual([n, 'done']);
+    const lent = (await f.autonomy.deps.actions!.list('ada', { row: 'lending' })).actions;
+    expect(lent).toHaveLength(1);
+    expect(lent[0]).toMatchObject({ taskId: borrowing.id, via: 'sharing', surface: 'browser' });
+    expect((await f.elicitations.records(borrowing.id)).filter((r) => r.status === 'open')).toEqual([]);
+    expect(await f.autonomy.deps.brake!.pausedFor('ada')).toEqual([]);
+    // Taken back (she no longer lends): it asks again, and a new grant is logged once more.
+    await f.service.setSharing('ada', { people: null });
+    expect((await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status).not.toBe('done');
+    // Lent again: a new grant, logged (and counted) once more.
+    await f.service.setSharing('ada', { visibility: 'organization', people: { jane: 'use' } });
+    for (let n = 0; n < 3; n++) expect((await f.run(borrowing.id, 'take_snapshot', { person: 'ada' })).status).toBe('done');
+    expect((await f.autonomy.deps.actions!.list('ada', { row: 'lending' })).actions).toHaveLength(2);
+    // The task ends: nothing of its lending is kept.
+    expect((await f.store.kvEntries('person-browser:lent:')).length).toBe(1);
+    await forgetTaskLending(f.store, borrowing.id);
+    expect(await f.store.kvEntries('person-browser:lent:')).toEqual([]);
+  });
+
+  it('an action the extension reports after the fact while the brake is tripped is logged (it happened)', async () => {
+    const f = await fixture({ open, fresh: true });
+    await full(f);
+    const own = await f.task('ada');
+    const actor = { taskId: own.id, personUserId: 'ada', organizationId: f.org, projectId: f.project.id, principal: `task:${own.id}` };
+    for (let n = 1; n <= 21; n++) await f.autonomy.decide(actor, { surface: 'app', row: 'act', kind: 'send', place: { kind: 'app', key: 'slack' }, what: `Send ${n}`, outward: true });
+    expect(await f.autonomy.deps.brake!.pausedFor('ada')).toHaveLength(1);
+    f.respondWith((command) => command.name === 'click' ? { ok: true, data: { page_id: 1, site: 'example.com', clicked: 'Send' } }
+      : { ok: true, data: { page_id: 1, url: 'https://example.com/', site: 'example.com' } });
+    await f.run(own.id, 'click', { uid: '4' });
+    const logged = (await f.autonomy.deps.actions!.list('ada', { surface: 'browser', task: own.id })).actions;
+    expect(logged.map((a) => a.what)).toEqual(['Send']);
+    // Not a breach: the table allowed it; the brake pauses what follows.
+    expect(await f.store.kvGet(pausedKey('ada', own.id))).toBeUndefined();
+  });
+});
+
+/**
+ * One task's Allow once while another task shares an older browser (tavya-error 0021d4809ec23835, 2026-12-23):
+ * the Chrome Web Store's extension (1.0.0) reads no per-task rules (`policy.tasks`, 1.3.2) and takes a site's
+ * `ask` for blocked, so admin-docs #13's bill.com (allowed on its card) was refused four times while #12 shopped
+ * on Amazon in the same browser: "The browser kept asking; try again." The stand-in below decides exactly as
+ * that extension does (its own policy.js and sites.json, on the policy tavya last sent it).
+ */
+describe.each(storeBackends)('one task’s Allow once in a browser that reads no per-task rules ($name)', ({ open }) => {
+  async function shared(version: string) {
+    const f = await fixture({ open, fresh: true });
+    f.browser.device.version = version;
+    const old = version === '1.0.0';
+    if (old) f.browser.decides = false;
+    const tabs = new Map<string, string>();
+    // As the extension judges a tab: 1.0.0 by the shared rules only; a current one by its task's own first (commands.js access()).
+    const verdict = (url: string, taskId: string) => {
+      const policy = f.broadcasts.at(-1)?.message.policy;
+      const own = policy?.tasks?.[taskId]?.sites;
+      return old ? oldExtension.siteAccess(oldSites, policy, url, { consoleHosts: ['tavya.io'] })
+        : siteAccess(sites, own ? { ...policy, sites: { ...policy.sites, ...own } } : policy, url, { consoleHosts: ['tavya.io'], siteOf: approxSite });
+    };
+    /** Each task's one tab: a navigation goes where its policy lets it; a click on `Pay bills` follows a link to bill.com. */
+    f.respondWith(((command: { name: string; args: Record<string, unknown>; task?: { id: string } }) => {
+      const taskId = String((command as any).taskId ?? '');
+      const here = tabs.get(taskId) ?? 'about:blank';
+      const target = command.name === 'new_page' || command.name === 'navigate_page' ? String(command.args.url) : command.name === 'click' ? 'https://app.bill.com/Home' : here;
+      const v = verdict(target, taskId);
+      if (v.access !== 'allowed') return { ok: false, error: `${v.site} isn't allowed yet.`, code: old ? 'blocked' : 'needs_site', site: v.site, url: target, ...(v.category ? { category: v.category } : {}) };
+      tabs.set(taskId, target);
+      return { ok: true, data: { page_id: 1, url: target, site: v.site, ...(command.name === 'take_snapshot' ? { snapshot: `the page at ${target}` } : {}) } };
+    }) as any);
+    const shopping = await f.task('ada');
+    const receipts = await f.task('ada');
+    expect(await f.run(shopping.id, 'new_page', { url: 'https://www.amazon.com/cart' })).toMatchObject({ status: 'done' });
+    return { ...f, shopping, receipts, tabs };
+  }
+
+  it.each(['1.0.0', manifest.version])('the task allowed on its card uses the site at once (extension %s)', async (version) => {
+    const f = await shared(version);
+    const first = f.run(f.receipts.id, 'new_page', { url: 'https://spend.bill.com/' });
+    const shown = await f.card(f.receipts.id);
+    expect(shown.request.message).toMatch(/^Let agents use \*\*bill\.com\*\* in your browser\?/);
+    await f.elicitations.answer(f.receipts.id, shown.id, 'ada', 'accept');
+    expect(await first).toMatchObject({ status: 'done', url: 'https://spend.bill.com/' });
+    expect(await f.run(f.receipts.id, 'navigate_page', { type: 'url', url: 'https://login.us.bill.com/neo/login' })).toMatchObject({ status: 'done' });
+    // The other task was not let in: its own call asks Ada, on a card of its own.
+    const theirs = f.run(f.shopping.id, 'navigate_page', { type: 'url', url: 'https://spend.bill.com/' });
+    expect((await f.card(f.shopping.id)).request.message).toMatch(/^Let agents use \*\*bill\.com\*\*/);
+    expect(await theirs).toMatchObject({ status: 'waiting' });
+  });
+
+  it('the other task’s tab that a link takes there gives its agent nothing from the page until Ada allows it', async () => {
+    const f = await shared('1.0.0');
+    const first = f.run(f.receipts.id, 'new_page', { url: 'https://spend.bill.com/' });
+    await f.elicitations.answer(f.receipts.id, (await f.card(f.receipts.id)).id, 'ada', 'accept');
+    expect(await first).toMatchObject({ status: 'done' });
+    // That browser's own check now opens bill.com for every tab (it cannot tell tabs apart): tavya checks the page instead.
+    const clicked = f.run(f.shopping.id, 'click', { uid: '7' });
+    const shown = await f.card(f.shopping.id);
+    expect(shown.request.message).toMatch(/^Let agents use \*\*bill\.com\*\*/);
+    expect(await clicked).toMatchObject({ status: 'waiting' });
+    expect(f.tabs.get(f.shopping.id)).toBe('https://app.bill.com/Home');
+    // Read there, it still asks, and nothing of the page reaches the agent.
+    const read = await f.run(f.shopping.id, 'take_snapshot');
+    expect(read).toMatchObject({ status: 'waiting' });
+    expect(JSON.stringify(read)).not.toContain('the page at');
+    // Declined: refused, and the agent is told so.
+    await f.elicitations.answer(f.shopping.id, shown.id, 'ada', 'decline');
+    expect(await f.run(f.shopping.id, 'take_snapshot')).toMatchObject({ status: 'refused', code: 'declined' });
+  });
+
+  it('a browser that still disagrees after tavya allowed the site says which site and which browser, not “try again”', async () => {
+    const f = await shared('1.0.0');
+    // A browser that refuses bill.com whatever tavya sends it.
+    f.respondWith(((command: any) => command.name === 'new_page' && String(command.args.url).includes('bill.com')
+      ? { ok: false, error: 'no', code: 'needs_site', site: 'bill.com', url: command.args.url } : { ok: true, data: { page_id: 1, url: 'about:blank', site: '' } }) as any);
+    const first = f.run(f.receipts.id, 'new_page', { url: 'https://spend.bill.com/' });
+    await f.elicitations.answer(f.receipts.id, (await f.card(f.receipts.id)).id, 'ada', 'accept');
+    const answer: any = await first;
+    expect(answer).toMatchObject({ status: 'refused', code: 'failed' });
+    expect(answer.reason).toContain('bill.com');
+    expect(answer.reason).toContain('1.0.0');
+    expect(answer.reason).not.toMatch(/try again/i);
   });
 });
