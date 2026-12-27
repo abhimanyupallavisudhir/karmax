@@ -281,6 +281,33 @@ describe.each(storeBackends)('withdraw_ask: every ask of a task, by any of its a
     expect(item).toMatchObject({ id: 'device:browser', open: false, withdrawn: { reason: 'Done in the cloud browser' } });
     expect(await devices.openAsk('owner', 'browser')).toBeUndefined();
     expect(await devices.waitingFor(f.asking.id)).toEqual([]);
+    // Its Do wait parked on the step looks again at once, and goes on without it.
+    expect(f.signals.map(([name]) => name)).toContain('connectionsChanged');
+  });
+
+  // tavya-error 30025cdc780b9978 (admin-docs #13): the person put the task's
+  // wait aside (Not now), the agent was told to carry on, and the device step
+  // still held the task in Do as before, with only Cancel offered.
+  it('Not now on the wait of a task parked on a person\'s device step: the task stops waiting on it, other tasks keep it', async () => {
+    const f = await fixture(openStore);
+    const devices = new PersonDevices({ store: f.store, wake: async () => {} });
+    f.api.setPersonDevices(devices);
+    await devices.ask({ user: 'owner', kind: 'browser', minVersion: '1.3.0' }, f.stranger.id, { explicit: true });
+    await devices.ask({ user: 'owner', kind: 'browser', minVersion: '1.3.0' }, f.asking.id, { explicit: true });
+    const [held] = await devices.asksFor(f.asking.id);
+    const detail = `Waiting for Ann: ${held!.ask.title}. This task resumes by itself once their browser is back.`;
+    await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'request', detail } });
+    const owner = await f.person('owner');
+    const wait = (await f.api.listTodos(owner, f.asking.id)).items.find((item) => item.wait);
+    expect(wait).toMatchObject({ id: 'question:wait', dismiss: 'not-now' });
+    await f.api.dismissTodo(owner, f.asking.id, wait!.id);
+    // The wait no longer holds it: core.pendingRelayAsk answers null.
+    expect(await devices.asksFor(f.asking.id)).toEqual([]);
+    expect(await devices.waitingFor(f.asking.id)).toEqual([]);
+    expect(f.signals.map(([name]) => name)).toContain('connectionsChanged');
+    // Put aside on this task's card, not on the step: another task waiting on it still does.
+    expect((await devices.openAsk('owner', 'browser'))?.tasks.map((t) => t.taskId)).toEqual([f.stranger.id]);
+    expect(await devices.asksFor(f.stranger.id)).toHaveLength(1);
   });
 
   it('not asks to withdraw: an error tavya holds the task on, and a person\'s own step', async () => {

@@ -314,6 +314,83 @@ it.each([['just-do', justDoV1_7], ['software-dev', softwareDevV1_26]] as const)(
     expect(turns).toBe(1);
   });
 
+// tavya-error 30025cdc780b9978 (admin-docs #13): a turn that opened its pull
+// request was held in Do by a device step an earlier turn had asked ("Update
+// the tavya extension"), with only Cancel offered: open_pr never reached Review.
+describe('a device step does not hold a task whose agent finished with open_pr', () => {
+  // A task with a repository: open_pr opens a pull request.
+  const task = { ...input, project: { repos: ['app'] }, confirm: { layers: [{ kind: 'human' }] } };
+  const step = 'Waiting for Ada: Update the tavya extension. This task resumes by itself once their browser is back.';
+
+  it('a turn that opened its pull request leaves the steps it waited on and goes on to Review', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    // The step stays open for as long as the task does not leave it.
+    let left = false;
+    wf.activities.pendingRelayAsk = vi.fn(async (_taskId: string, opts?: { leave?: boolean }) => {
+      if (opts?.leave) left = true;
+      return left ? null : { detail: step };
+    });
+    wf.activities.runAgentTurn.mockResolvedValue({ openPrRequested: true, completed: true });
+    // Past Do's waits, the proposal is checked on its way to Review.
+    let reviewed = false;
+    wf.activities.checkProposal = vi.fn(async () => { reviewed = true; wf.handlers.get('cancel')!(); return { ready: false, note: 'stop' }; });
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      // Held in Do by the step: the bug.
+      expect(view.waitingFor?.detail).not.toBe(step);
+      wf.handlers.get('cancel')!();
+    };
+    await softwareDevV1_30(task);
+    expect(reviewed).toBe(true);
+    expect(left).toBe(true);
+    expect(wf.activities.pendingRelayAsk).toHaveBeenCalledWith('task', { leave: true });
+  });
+
+  it('a history recorded before the fix keeps waiting on the step, Open PR still inert there', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.absentPatches = new Set(['open-pr-ends-device-wait-v1']);
+    wf.activities.pendingRelayAsk = vi.fn(async () => ({ detail: step }));
+    wf.activities.runAgentTurn.mockResolvedValue({ openPrRequested: true, completed: true });
+    let held: any;
+    wf.wait = () => {
+      held = wf.handlers.get('view')!();
+      wf.handlers.get('cancel')!();
+    };
+    await softwareDevV1_30(task);
+    expect(held).toMatchObject({ stage: 'do', waitingFor: { kind: 'human', reason: 'request', detail: step } });
+    expect(held.actions.map((action: any) => action.name)).not.toContain('openPr');
+    expect(wf.activities.pendingRelayAsk).toHaveBeenCalledWith('task', { autoAsk: false });
+  });
+
+  it('a person\'s Open PR while the task waits on a step sends it to Review', async () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    let left = false;
+    wf.activities.pendingRelayAsk = vi.fn(async (_taskId: string, opts?: { leave?: boolean }) => {
+      if (opts?.leave) left = true;
+      return left ? null : { detail: step };
+    });
+    // The agent ended its turn on the step (it needs the browser): no pull request yet.
+    wf.activities.runAgentTurn.mockResolvedValue({ completed: true, providerCompleted: true });
+    // Past Do's waits, the proposal is checked on its way to Review.
+    let reviewed = false;
+    wf.activities.checkProposal = vi.fn(async () => { reviewed = true; wf.handlers.get('cancel')!(); return { ready: false, note: 'stop' }; });
+    let asked = 0;
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.stage === 'do' && view.waitingFor?.detail === step && asked++ === 0) {
+        expect(view.actions.map((action: any) => action.name)).toContain('openPr');
+        wf.handlers.get('openPr')!();
+        return;
+      }
+      wf.handlers.get('cancel')!();
+    };
+    await softwareDevV1_30(task);
+    expect(asked).toBe(1);
+    expect(reviewed).toBe(true);
+    expect(left).toBe(true);
+  });
+});
+
 it('WF-4: recovered conversations are not copied into every agent task input', async () => {
   wf.activities.accountPoolSize.mockResolvedValue(0);
   let taskInput: any;

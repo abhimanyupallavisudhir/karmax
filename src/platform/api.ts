@@ -6497,6 +6497,9 @@ export class KarmaxApi {
       detail: { taskId, itemId, kind: item.kind, title: item.title, by: caller.actor } });
     // Off For me with it (materializeInbox), and every open page re-reads.
     await this.deps.store.appendEvent({ taskId, type: 'ask.dismissed', ts: at, payload: { itemId, kind: item.kind, wait: !!item.wait, by: caller.actor } });
+    // The wait is a person's step for their device (its only face on the task's card): put aside here, the task
+    // stops waiting on that device, or its wait would hold it again after the agent carried on (tavya-error 30025cdc780b9978).
+    if (item.wait && view?.waitingFor?.kind === 'human' && view.waitingFor.reason === 'request') await this.leaveDeviceSteps(taskId);
     const who = (await this.todos.label(caller.actor)) ?? 'Someone';
     const note = `${who} put aside "${item.title}" (Not now) without answering it.`;
     // A wait with no deadline would wait on a question nobody now sees: the agent hears it now.
@@ -6513,6 +6516,23 @@ export class KarmaxApi {
     }
     await this.todos.addAskNotice(taskId, note);
     return this.listTodos(token, taskId);
+  }
+
+  /**
+   * The task stops waiting on a person's device and leaves its part in their
+   * step for it (wiki features/person-devices § The ask): the steps it is
+   * listed on, or with `all` every device it waits on. A Do wait parked on one
+   * looks again at once (connectionsChanged), so it goes on without it.
+   * Returns how many of its waits it ended.
+   */
+  private async leaveDeviceSteps(taskId: string, kind?: DeviceKind, opts: { all?: boolean } = {}): Promise<number> {
+    const devices = this.personDevices ?? new (await import('./person-devices.js')).PersonDevices({ store: this.deps.store, wake: async () => {} });
+    const kinds = opts.all ? [kind] : [...new Set((await devices.asksFor(taskId)).map((held) => held.kind))].filter((held) => !kind || held === kind);
+    let ended = 0;
+    for (const each of kinds) ended += await devices.withdraw(taskId, each);
+    if (ended || (!opts.all && kinds.length))
+      await this.connectionsChanged(taskId).catch((error) => console.warn(`[devices] could not tell ${taskId} to look again:`, (error as Error)?.message ?? error));
+    return ended;
   }
 
   /** `POST /api/tasks/:id/status/seen` {ids, seen?}: mark items seen (or new again) for the caller — seen is per person. */
@@ -6622,8 +6642,7 @@ export class KarmaxApi {
     if (device) {
       await may();
       if (input.replaced) throw new ValidationError(`${itemId} is a device step: withdraw it, then ask again`);
-      const devices = this.personDevices ?? new (await import('./person-devices.js')).PersonDevices({ store: this.deps.store, wake: async () => {} });
-      const ended = opts.check ? 0 : await devices.withdraw(taskId, device);
+      const ended = opts.check ? 0 : await this.leaveDeviceSteps(taskId, device, { all: true });
       const at = opts.at ?? Date.now();
       if (ended) await this.deps.store.appendAudit({ principalId: by, action: 'ask.withdrawn', scopeKey: `project:${task.projectId}`, detail: { taskId, itemId, reason } });
       return { item: { id: itemId, title: `Turn on the person's ${device === 'computer' ? 'computer' : 'browser'}`, section: 'you', owner: 'you', createdBy: 'system:asks',
