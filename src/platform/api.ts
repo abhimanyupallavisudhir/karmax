@@ -25,7 +25,8 @@ import { activateJudge, approvingJudges, judgeAuthorized, judgeRoute, organizati
 import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText, judgeAvatarPrompt, normalizeJudge, storedJudge, type JudgeDuties, type JudgeScope } from '../domain/judge.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
-import { fillReportAsk } from '../domain/fill-reports.js';
+import { fillReportAsk, fillReportKey } from '../domain/fill-reports.js';
+import type { DeviceKind } from '../domain/person-devices.js';
 import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent } from '../domain/card-shortfall.js';
 import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
 import { approvalPillTone, approvalPool, money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
@@ -158,7 +159,7 @@ import { applyEnvironmentChange, changedFieldsWords, changesNothing, editedField
 import { EnvironmentChangeFollower } from './environment-change-checks.js';
 import type { BuildConnections } from '../world/environment-build-start.js';
 import { ProjectEnvironment } from '../store/project-environment.js';
-import { McpElicitations, elicitationAnswers, type McpElicitation } from './mcp-elicitations.js';
+import { McpElicitations, elicitationAnswers, withdrawElicitation, type McpElicitation } from './mcp-elicitations.js';
 import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, subjectKinds, type AvatarCall, type AvatarCallEnd, type AvatarCallSubject } from '../domain/avatar-calls.js';
 import { elicitationFields } from '../mcp/elicitation.js';
 import { baseTaskAuthority, endedTaskGrants, previousTaskGrants, taskAuthorityNow, taskGrants, tokenScopeOf } from './task-authority.js';
@@ -225,9 +226,9 @@ import { escalatedQuestion, putTo, throughYouText, viaParent, type Via } from '.
 import { TaskTodos, statusState, type TodoCaller, type TodoInput } from './task-todos.js';
 import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
-import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
+import { OWN_AGENT, statusTask, statusWaitsOn, todoClosed, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
-import { approverName, money as askMoney, offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
+import { approverName, money as askMoney, offeredOwners, personalRequestTitle, spendAskTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
@@ -6639,29 +6640,62 @@ export class KarmaxApi {
   }
 
   /**
-   * `POST /api/tasks/:id/asks/:itemId/withdraw` (withdraw_ask): the task takes
-   * back something it asked of people — a question or form (one of its "You"
-   * items, by id), or a request of any kind it raised (permission,
-   * authorization, vault credential, app connection, GitHub repository
-   * access, spend, browsing through a person's computer). It closes everywhere: off the task's list, For me and the
-   * inbox, no longer answerable. `replaced`: a question the task asks again
-   * reworded (`replaces` on pause or escalate_to_human), folded as Replaced
-   * by that next ask. Only the asking task does this; people answer, put
-   * aside (Not now) or decline. Already closed or answered: returned as it is.
+   * `POST /api/tasks/:id/asks/:itemId/withdraw` and `POST /api/agent/asks/:itemId/withdraw`
+   * (withdraw_ask; withdraw_permission_request is the same, named by request
+   * id): take back something a task asked and no longer needs — the one way
+   * for every kind (wiki features/task-status § Withdrawing an ask). A question
+   * or form; a request of any kind (permission, authorization, vault
+   * credential, app connection, GitHub repository access, spend — also a
+   * payment it reported failed —, browsing through a person's computer, an
+   * environment change, an app's or a person's browser's card); a Needs-you
+   * step an agent put on its card; its part in a person's step to turn a device
+   * on (`device:<kind>`). It closes everywhere: off the task's card, For me and
+   * the inbox, no longer answerable. `replaced`: a question the task asks again
+   * reworded (`replaces` on pause or escalate_to_human), folded as Replaced by
+   * that next ask. Who may (withdrawsAsksOf): any agent working in the task,
+   * and whoever created it. A person's answer or decision already given stays
+   * as it is: a closed ask is returned as it is. Not asks to withdraw: an error
+   * tavya holds the task on (Retry ends it) and a Review (it is decided).
    */
-  async withdrawAsk(token: string, itemId: string, input: { reason?: unknown; replaced?: unknown } = {},
+  async withdrawAsk(token: string, itemId: string, input: { reason?: unknown; replaced?: unknown; task?: unknown } = {},
     opts: { at?: number; check?: boolean } = {}): Promise<TodoItemView> {
+    return (await this.withdrawTaskAsk(token, itemId, input, opts)).item;
+  }
+
+  private async withdrawTaskAsk(token: string, itemId: string, input: { reason?: unknown; replaced?: unknown; task?: unknown },
+    opts: { at?: number; check?: boolean } = {}, reasonMax = 1_000): Promise<{ item: TodoItemView; task: TaskRecord }> {
     const verified = await this.deps.tokens.verify(token);
-    const taskId = verified?.taskId && verified.taskId !== '*' ? verified.taskId : undefined;
-    if (!taskId) throw new CapabilityError('Only the task that asked can withdraw what it asked: answer a question, put it aside (Not now), or decline a request instead');
-    const task = await this.deps.store.getTask(taskId);
-    const caller = await this.require(token, 'withdraw_ask', { projectId: task?.projectId ?? '__missing__', taskId });
-    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const named = typeof input.task === 'string' && input.task.trim() ? input.task.trim() : undefined;
+    const ref = named ?? (verified?.taskId && verified.taskId !== '*' ? verified.taskId : undefined);
+    if (!ref) throw new ValidationError('Name the task whose ask it is (task_id): a person answers a question, puts it aside (Not now) or declines a request');
+    const found = await this.taskByRef(token, ref).catch((error) => { if (error instanceof NotFoundError) return undefined; throw error; });
+    const caller = await this.require(token, 'withdraw_ask', { projectId: found?.projectId ?? '__missing__', taskId: found?.id ?? ref });
+    if (!found) throw new NotFoundError(`no task ${ref}`);
+    const task = found;
+    const taskId = task.id;
     const reason = String(input.reason ?? '').trim() || (input.replaced ? 'Asked again, reworded' : 'No longer needed');
-    if ([...reason].length > 1_000) throw new ValidationError('reason must be at most 1000 characters');
+    if ([...reason].length > reasonMax) throw new ValidationError(`reason must be at most ${reasonMax} characters`);
     const project = await this.deps.store.getProject(task.projectId);
     const organizationId = project?.organizationId ?? 'org_personal';
-    const find = async () => (await this.listTodos(token, taskId)).items.find((candidate) => candidate.id === itemId && !!candidate.kind);
+    const actor = this.todoCaller(caller, taskId);
+    const byLabel = (await this.todos.label(actor.actor)) ?? 'Agent';
+    const may = async (askedBy?: string) => {
+      if (await this.withdrawsAsksOf(caller, task, askedBy)) return;
+      throw new CapabilityError('Only the task\'s own agents, or whoever created it, withdraw what it asked: '
+        + 'answer a question, put it aside (Not now), or decline a request instead');
+    };
+    const by = decidingPrincipal(caller);
+    const emit = async (event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }) => {
+      const seq = await this.deps.store.appendEvent(event);
+      this.deps.bus?.emit({ ...event, seq });
+    };
+    // The card as the withdrawer reads it, without the read capability: withdraw_ask is its own (task:escalate).
+    const list = async () => {
+      const snapshot = (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined;
+      const view = snapshot && await this.withLiveWait(taskId, snapshot).catch(() => snapshot);
+      return (await this.todos.list(taskId, actor, view, await this.todoAsks(token, caller, task, view))).items;
+    };
+    const find = async () => (await list()).find((candidate) => candidate.id === itemId && !!candidate.kind);
     // A request that no longer waits (withdrawn, expired) is not listed: its own record says it is closed. The answer
     // then says so too, never the item as read before (tavya-error 4bfde3fb1a535f1c: a withdrawn credential request
     // answered open: true), and withdrawing it again is answered the same (the tool is idempotent).
@@ -6669,41 +6703,80 @@ export class KarmaxApi {
       const [kind, ...rest] = itemId.split(':');
       const requestId = rest.join(':');
       const record = (await taskRequests(this.deps.store, organizationId, taskId, undefined, {}, { lean: true }).catch(() => []))
-        .find((candidate) => candidate.kind === kind && candidate.id === requestId && candidate.state === 'closed' && !candidate.putOff);
+        .find((candidate) => candidate.kind === kind && candidate.id === requestId && candidate.state !== 'open' && !candidate.putOff);
       if (!record) return undefined;
       // What only an open ask has (who may decide it, its buttons, an Authorizer deciding it) goes with it.
       const { mayDecide: _mayDecide, waitingOn: _waitingOn, linkedDecider: _linked, dismiss: _dismiss, dismissRoute: _dismissRoute,
         actions: _actions, shortcuts: _shortcuts, noAuthorizer: _noAuthorizer, avatarDecision: _avatar, fill: _fill, fillRoute: _fillRoute, ...kept } = before
         ?? { id: itemId, kind: record.kind, requestId: record.id, title: record.title, section: 'you' as const, owner: 'you' as const,
-          createdBy: 'system:asks' as const, createdAt: record.createdAt, updatedAt: record.createdAt, changedAt: record.createdAt, done: false } satisfies TodoItemView;
+          createdBy: 'system:asks' as const, createdAt: record.createdAt, updatedAt: record.createdAt, changedAt: record.createdAt, done: record.state === 'done' } satisfies TodoItemView;
       const at = withdrawn?.at ?? kept.updatedAt;
-      return { ...kept, done: false, open: false, ...(withdrawn ? { withdrawn } : {}), updatedAt: at, changedAt: at };
+      return { ...kept, done: record.state === 'done', open: false, ...(withdrawn ? { withdrawn } : {}), updatedAt: at, changedAt: at };
     };
+
+    // A Needs-you step an agent put on the card: dropped, saying why. A person's own step is theirs.
+    const row = !itemId.includes(':') ? (await this.deps.store.todoRows(taskId)).find((candidate) => candidate.id === itemId && !candidate.deletedAt) : undefined;
+    if (row) {
+      if (row.section !== 'you') throw new ValidationError(`"${row.title}" is an item of the card, not an ask: change its status (update_status) instead`);
+      if (row.createdBy.startsWith('user:')) throw new ValidationError(`"${row.title}" is a step a person added for themselves, not something asked of them`);
+      await may();
+      if (input.replaced) throw new ValidationError(`${itemId} is a Needs-you step: update it (update_status) instead`);
+      if (opts.check || todoClosed(row)) return { item: await this.todos.item(taskId, itemId, actor), task };
+      await this.todos.dismissItem(taskId, task.projectId, actor, itemId, { reason });
+      return { item: await this.todos.item(taskId, itemId, actor), task };
+    }
+    // Its part in a person's step to turn a device on (wiki features/person-devices § The ask).
+    const device = /^device:(browser|computer|computer-browser)$/.exec(itemId)?.[1] as DeviceKind | undefined;
+    if (device) {
+      await may();
+      if (input.replaced) throw new ValidationError(`${itemId} is a device step: withdraw it, then ask again`);
+      const devices = this.personDevices ?? new (await import('./person-devices.js')).PersonDevices({ store: this.deps.store, wake: async () => {} });
+      const ended = opts.check ? 0 : await devices.withdraw(taskId, device);
+      const at = opts.at ?? Date.now();
+      if (ended) await this.deps.store.appendAudit({ principalId: by, action: 'ask.withdrawn', scopeKey: `project:${task.projectId}`, detail: { taskId, itemId, reason } });
+      return { item: { id: itemId, title: `Turn on the person's ${device === 'computer' ? 'computer' : 'browser'}`, section: 'you', owner: 'you', createdBy: 'system:asks',
+        createdAt: at, updatedAt: at, changedAt: at, done: false, open: false,
+        ...(ended ? { withdrawn: { by: actor.actor, byLabel, at, reason } } : {}) } as TodoItemView, task };
+    }
+
     const item = await find();
     if (!item) {
+      await may();
       const closed = await closedRequest();
-      if (closed) return closed;
-      const open = (await this.listTodos(token, taskId)).items.filter((candidate) => candidate.kind && askOpen(candidate)).map((candidate) => candidate.id);
+      if (closed) return { item: closed, task };
+      // A payment no longer asking anyone, decided by its policy (not listed: it asked nobody): closed.
+      const spend = itemId.startsWith('spend:') ? await this.deps.store.getPaymentSpendRequest(itemId.slice(6)) : undefined;
+      if (spend?.taskId === taskId) return { item: { id: itemId, kind: 'spend', requestId: spend.id, title: spendAskTitle(spend), section: 'you', owner: 'you',
+        createdBy: 'system:asks', createdAt: spend.createdAt, updatedAt: spend.updatedAt, changedAt: spend.updatedAt, done: false, open: false } as TodoItemView, task };
+      // A question no list shows any more (answered, or asked under the rule before ASKS_STAY_OPEN_FROM, which the
+      // conversation moved past) is closed: said again, it is answered as closed, never "not on this task".
+      const question = /^(?:form:(.+):\d+|question:(.+))$/.exec(itemId);
+      const messageId = question?.[1] ?? question?.[2];
+      const view = (await this.deps.store.taskSnapshotAsync(taskId)) ?? task.lastView;
+      const message = messageId && messageId !== 'wait' ? view?.messages?.find((candidate) => candidate.id === messageId && candidate.role === 'agent') : undefined;
+      if (message) return { item: { id: itemId, kind: 'question', title: message.text.split('\n').find((line) => line.trim())?.trim().slice(0, 200) ?? itemId,
+        section: 'you', owner: 'you', createdBy: 'system:asks', createdAt: message.ts, updatedAt: message.ts, changedAt: message.ts, done: false, open: false } as TodoItemView, task };
+      const open = (await list()).filter((candidate) => askOpen(candidate) && (candidate.kind || candidate.section === 'you')).map((candidate) => candidate.id);
       throw new NotFoundError(`no question or request ${itemId} on this task${open.length ? `; its open ones: ${open.join(', ')}` : ''}`);
     }
+    const authorization = item.kind === 'authorization'
+      ? (await new AuthorizationRequests(this.deps.store, organizationId).requests({ taskId })).find((candidate) => candidate.id === item.requestId) : undefined;
+    await may(authorization ? (authorization.askedBy ?? authorization.requestedBy) : undefined);
     if (input.replaced && item.kind !== 'question') throw new ValidationError(`${itemId} is a ${item.kind} request: withdraw it, then ask again`);
-    if (!askOpen(item) || opts.check) return item;
-    const by = decidingPrincipal(caller);
-    const emit = async (event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }) => {
-      const seq = await this.deps.store.appendEvent(event);
-      this.deps.bus?.emit({ ...event, seq });
-    };
+    if (item.kind === 'attention') throw new ValidationError('This is tavya holding the task on an error, not something asked: Retry ends it');
+    if (item.kind === 'review' || item.kind === 'review-named') throw new ValidationError('A Review is decided, not withdrawn: to change the work, message its agent');
+    if (!askOpen(item) || opts.check) return { item, task };
+    const at = opts.at ?? Date.now();
     const requestId = item.requestId!;
     switch (item.kind) {
       case 'question': {
         const how: AskClosure['how'] = input.replaced ? 'replaced' : 'withdrawn';
-        const at = opts.at ?? Date.now();
         const { kvUpdate } = await import('../scheduling/state.js');
         await kvUpdate<{ items: AskClosures; openFrom?: number }>(this.deps.store, askClosuresKey(taskId), (previous) => {
           const items = readAskClosures(previous);
           const openFrom = readAsksOpenFrom(previous);
-          // The task's own agent, as the list names it ("Agent").
-          items[itemId] = { how, by: OWN_AGENT, at, reason };
+          // Who took it back, as the list names them: "Agent" (any of the task's own), another task's agent, a person.
+          items[itemId] = { how, by: actor.actor, at, reason };
           // Bounded: the oldest closures go first (their messages have long left the open asks).
           return { items: Object.fromEntries(Object.entries(items).sort(([, a], [, b]) => a.at - b.at).slice(-200)),
             ...(openFrom !== undefined ? { openFrom } : {}) };
@@ -6714,9 +6787,36 @@ export class KarmaxApi {
         await emit({ taskId, type: 'ask.withdrawn', ts: at, payload: { itemId, how, wait: !!item.wait, by } });
         break;
       }
-      case 'permission':
-        await this.withdrawPermissionRequest(token, { requestId, reason, organizationId });
+      case 'permission': {
+        const permissions = new PermissionRequests(this.deps.store, organizationId);
+        const withdrawn = await permissions.withdraw(requestId, by, reason);
+        if (withdrawn.status !== 'withdrawn') break;
+        await emit({ taskId, type: 'permission.approval-resolved', ts: Date.now(),
+          payload: { requestId, action: 'withdraw', resolvedBy: withdrawn.withdrawn?.by, reason } });
+        await this.tellGrantorsDecided(withdrawn);
+        // Another agent took back what this one asked for, and this one may be waiting for the answer: it hears that none is coming.
+        const role = caller.taskId === taskId ? await this.callerRole(caller) : undefined;
+        if (role !== withdrawn.role)
+          await this.resumeAfterCredentialDecision(taskId, `[${BRAND} permission decision]\n\n`
+            + `Your request for ${[...withdrawn.capabilities, ...(withdrawn.projectIds ?? []).map((id) => `project ${id}`)].join(', ')} `
+            + `was withdrawn by ${role ? `this task's ${role} agent` : byLabel}, so nobody will decide it.\n`
+            + `${untrustedBlock('its reason', reason)}\nContinue without it, or ask again if you still need it.`, withdrawn.role);
         break;
+      }
+      case 'authorization': {
+        const authorizations = new AuthorizationRequests(this.deps.store, organizationId);
+        const withdrawn = await authorizations.withdraw(requestId, by, reason);
+        if (!withdrawn) {
+          const now = (await authorizations.requests({ taskId })).find((candidate) => candidate.id === requestId);
+          if (now?.status === 'pending') throw new ConflictError('a decision on this request is already in progress');
+          break;
+        }
+        // A draft waiting for it to start is a draft again, as after a denial.
+        await this.releaseApprovalWait(withdrawn);
+        await emit({ taskId, type: 'authorization.approval-resolved', ts: Date.now(),
+          payload: { requestId, action: 'withdraw', resolvedBy: withdrawn.withdrawn?.by, reason } });
+        break;
+      }
       case 'credential': {
         const withdrawn = await new VaultItems(this.deps.store, undefined, undefined, organizationId).withdraw(requestId, by, reason);
         if (withdrawn?.status === 'withdrawn')
@@ -6724,8 +6824,8 @@ export class KarmaxApi {
         break;
       }
       case 'connection': case 'account': case 'project-account':
-        try { await withdrawConnectionRequest(this.deps.store, requestId, by, reason); }
-        catch (error) { throw new ConflictError(error instanceof Error ? error.message : String(error)); }
+        // Also while someone is signing in: their sign-in then ends ("the task withdrew this request").
+        await withdrawConnectionRequest(this.deps.store, requestId, by, reason);
         break;
       case 'repository-access': {
         const request = (await taskRepositoryAccessRequests(this.deps.store, organizationId, taskId)).find((candidate) => candidate.id === requestId);
@@ -6743,6 +6843,16 @@ export class KarmaxApi {
           await this.deps.store.appendAudit({ principalId: by, action: 'payment.request.withdrawn', scopeKey: `project:${task.projectId}`,
             detail: { requestId, taskId, reason } });
           await emit({ taskId, type: 'spend.approval-resolved', ts: Date.now(), payload: { requestId, status: 'canceled', reason } });
+          break;
+        }
+        // A payment it reported failed (its card was filled): taking the report back keeps the payment as charged —
+        // nothing is released, which only whoever decides payments on the card does (wiki features/payments).
+        const report = await fillReportOf(this.deps.store, requestId);
+        if (report) {
+          await this.deps.store.kvDelete(fillReportKey(requestId));
+          await this.deps.store.appendAudit({ principalId: by, action: 'payment.fill.report-withdrawn', scopeKey: `project:${task.projectId}`,
+            detail: { requestId, taskId, report, reason } });
+          await emit({ taskId, type: 'spend.approval-resolved', ts: Date.now(), payload: { requestId, status: 'kept', reason } });
         }
         break;
       }
@@ -6761,13 +6871,57 @@ export class KarmaxApi {
           payload: { requestId, ownerUserId: withdrawn.owner, action: 'withdraw', by, reason } });
         break;
       }
-      default:
-        throw new ValidationError(item.kind === 'attention' ? 'This is tavya asking a person to look at an error, not your question'
-          : item.kind === 'authorization' ? 'Whoever created this task asked for its authorization: they withdraw it (withdraw_permission_request)'
-          : item.kind === 'elicitation' ? 'An app asked this, not you: it ends with the app\'s tool call'
-          : 'A Review is not withdrawn: it is decided');
+      case 'elicitation': {
+        // An app's or a person's browser's card asked for one of its tool calls: a call still waiting on it gets "cancel".
+        const withdrawn = await withdrawElicitation(this.deps.store, taskId, requestId, by, reason);
+        if (withdrawn) await emit({ taskId, type: 'mcp.elicitation-resolved', ts: Date.now(), payload: { requestId, action: 'withdraw', by, reason } });
+        break;
+      }
     }
-    return (await find()) ?? (await closedRequest(item, { by: OWN_AGENT, byLabel: 'Agent', at: Date.now(), reason })) ?? item;
+    await this.tellAskWithdrawn(task, item, caller, byLabel, reason);
+    const withdrawn = { by: actor.actor, byLabel, at, reason };
+    return { item: (await find()) ?? (await closedRequest(item, withdrawn)) ?? item, task };
+  }
+
+  /**
+   * Who may take back what a task asked (wiki features/task-status §
+   * Withdrawing an ask), whatever its kind: any agent working in it — its
+   * main agent, Responder, Reviewer, an agent called in, a fork of another
+   * task's agent in any of those places: each holds the task's own token —,
+   * and whoever created it: the agents of the task that created it (its
+   * parent), or the person who did (themself, not through a task), in their
+   * own session. An authorization
+   * request is also its asker's (`askedBy`: a project's CEO is started by
+   * whoever may start tasks there). Never a person only because the task acts
+   * for them, nor another of their tasks' agents.
+   */
+  private async withdrawsAsksOf(caller: ScopedToken, task: TaskRecord, askedBy?: string): Promise<boolean> {
+    if (caller.taskId !== '*' && caller.kind === 'agent') {
+      if (caller.taskId === task.id || caller.taskId === task.parentTaskId) return true;
+      if (task.createdBy?.kind === 'task-agent' && task.createdBy.taskId === caller.taskId) return true;
+      return !!askedBy && principalTaskId(askedBy) === caller.taskId;
+    }
+    const person = caller.taskId === '*' ? speakingUser(caller) : undefined;
+    return !!person && task.createdBy?.kind === 'user' && task.createdBy.userId === person;
+  }
+
+  /**
+   * After an ask was withdrawn, whoever waits on it hears it: the agent whose
+   * pause waits on that very question, when someone else took it back (its
+   * pause ends: nobody will answer); the task's agents, on their next turn,
+   * when someone outside the task did (its creator).
+   */
+  private async tellAskWithdrawn(task: TaskRecord, item: TodoItemView, caller: ScopedToken, byLabel: string, reason: string): Promise<void> {
+    if (item.kind !== 'question') return;
+    const own = caller.taskId === task.id;
+    const view = (await this.deps.store.taskSnapshotAsync(task.id)) ?? task.lastView;
+    const waiting = item.wait && view?.status === 'waiting' ? view.waitingFor?.participant ?? MAIN_AGENT : undefined;
+    const note = `${own ? `${byLabel} (${caller.participant ?? 'agent'})` : byLabel} withdrew your question "${item.title}": ${reason}`;
+    if (waiting && (!own || (caller.participant ?? MAIN_AGENT) !== waiting)) {
+      const told = await this.resumeAfterCredentialDecision(task.id, `${note}. Nobody will answer it: carry on without it, or ask again if you still need it.`, waiting);
+      if (told.resumed) return;
+    }
+    if (!own) await this.todos.addAskNotice(task.id, `${note}.`);
   }
 
   /**
@@ -10597,67 +10751,33 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
   }
 
   /**
-   * Take back a request made with `request_permission` that is no longer
-   * needed: a task's own permission request (only that task's agents may), or
-   * an authorization request for a task held for it (whoever may route it: its
-   * creator). It leaves every inbox and can no longer be approved; a request
-   * already decided is returned as it is, and nothing granted is revoked.
+   * withdraw_permission_request: withdraw_ask by a request's id
+   * (`preq_…`, `areq_…`, or any other request the caller's task raised, as
+   * `vreq_…`), for the task it was asked for — the caller's, or one it created
+   * (a held draft's authorization). The same rule and the same effects
+   * (withdrawTaskAsk); answered with the request's record as it is now.
    */
   async withdrawPermissionRequest(token: string, input: { requestId: string; reason?: string; organizationId?: string })
-    : Promise<PermissionRequest | AuthorizationRequest> {
-    const caller = (await this.require(token, 'withdraw_permission_request'));
-    const callerTask = caller.taskId !== '*' ? (await this.deps.store.getTask(caller.taskId)) : undefined;
+    : Promise<PermissionRequest | AuthorizationRequest | TodoItemView> {
+    const caller = await this.require(token, 'withdraw_permission_request');
+    const callerTask = caller.taskId !== '*' ? await this.deps.store.getTask(caller.taskId) : undefined;
     const organizationId = input.organizationId
       || (callerTask && (await this.deps.store.getProject(callerTask.projectId))?.organizationId);
     if (!organizationId) throw new ValidationError('organizationId is required');
-    const reason = String(input.reason ?? '').trim() || 'No longer needed';
-    if ([...reason].length > 4_000) throw new ValidationError('reason must be at most 4000 characters');
-    const emit = async (event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }) => {
-      const seq = (await this.deps.store.appendEvent(event));
-      this.deps.bus?.emit({ ...event, seq });
-    };
-
     const permissions = new PermissionRequests(this.deps.store, organizationId);
-    const permission = (await permissions.requests()).find((candidate) => candidate.id === input.requestId);
-    if (permission) {
-      (await this.require(token, 'withdraw_permission_request', { projectId: permission.projectId, taskId: permission.taskId, organizationId }));
-      if (caller.taskId !== permission.taskId) throw new CapabilityError('only the task that asked can withdraw its permission request');
-      if (permission.status !== 'pending') return permission;
-      const withdrawn = (await permissions.withdraw(permission.id, decidingPrincipal(caller), reason));
-      if (withdrawn.status !== 'withdrawn') return withdrawn;
-      await emit({ taskId: withdrawn.taskId, type: 'permission.approval-resolved', ts: Date.now(),
-        payload: { requestId: withdrawn.id, action: 'withdraw', resolvedBy: withdrawn.withdrawn?.by, reason } });
-      await this.tellGrantorsDecided(withdrawn);
-      // Another of the task's agents took back what this one asked for, and
-      // this one may be waiting for the answer: it hears that none is coming.
-      const role = (await this.callerRole(caller));
-      if (role !== withdrawn.role)
-        await this.resumeAfterCredentialDecision(withdrawn.taskId, `[${BRAND} permission decision]\n\n`
-          + `Your request for ${[...withdrawn.capabilities, ...(withdrawn.projectIds ?? []).map((id) => `project ${id}`)].join(', ')} `
-          + `was withdrawn by this task's ${role} agent, so nobody will decide it.\n`
-          + `${untrustedBlock('its reason', reason)}\nContinue without it, or ask again if you still need it.`, withdrawn.role);
-      return withdrawn;
-    }
-
     const authorizations = new AuthorizationRequests(this.deps.store, organizationId);
-    const authorization = (await authorizations.requests()).find((candidate) => candidate.id === input.requestId);
-    if (!authorization) throw new NotFoundError(`no permission request ${input.requestId}`);
-    (await this.require(token, 'withdraw_permission_request', { projectId: authorization.projectId, organizationId }));
-    const target = (await this.deps.store.getTask(authorization.target.taskId));
-    if (!target || !(await this.routesAuthorizationOf(caller, target)))
-      throw new CapabilityError('only the task creator can withdraw its authorization request');
-    if (authorization.status !== 'pending') return authorization;
-    const withdrawn = (await authorizations.withdraw(authorization.id, decidingPrincipal(caller), reason));
-    if (!withdrawn) {
-      const now = (await authorizations.requests()).find((candidate) => candidate.id === authorization.id)!;
-      if (now.status !== 'pending') return now;
-      throw new ValidationError('a decision on this request is already in progress');
-    }
-    // A draft waiting for it to start is a draft again, as after a denial.
-    (await this.releaseApprovalWait(withdrawn));
-    await emit({ taskId: target.id, type: 'authorization.approval-resolved', ts: Date.now(),
-      payload: { requestId: withdrawn.id, action: 'withdraw', resolvedBy: withdrawn.withdrawn?.by, reason } });
-    return withdrawn;
+    const permission = (await permissions.requests()).find((candidate) => candidate.id === input.requestId);
+    const authorization = permission ? undefined : (await authorizations.requests()).find((candidate) => candidate.id === input.requestId);
+    const taskId = permission?.taskId ?? authorization?.target.taskId ?? callerTask?.id;
+    const own = !permission && !authorization && callerTask
+      ? (await taskRequests(this.deps.store, organizationId, callerTask.id, undefined, {}, { lean: true }).catch(() => []))
+        .find((request) => request.id === input.requestId) : undefined;
+    const kind = permission ? 'permission' : authorization ? 'authorization' : own?.kind;
+    if (!taskId || !kind) throw new NotFoundError(`no permission request ${input.requestId}`);
+    const { item } = await this.withdrawTaskAsk(token, `${kind}:${input.requestId}`, { reason: input.reason, task: taskId }, {}, 4_000);
+    if (permission) return (await permissions.requests({ taskId })).find((candidate) => candidate.id === permission.id) ?? permission;
+    if (authorization) return (await authorizations.requests()).find((candidate) => candidate.id === authorization.id) ?? authorization;
+    return item;
   }
 
   /** The agent role a token acts as, as a permission request records it. */

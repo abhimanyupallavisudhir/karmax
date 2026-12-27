@@ -119,7 +119,7 @@ export interface PlatformOps {
   messageAgent(taskId: string, text: string, role?: string): Promise<string>;
   stopAgent(taskId: string, agent: string): Promise<unknown>;
   escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string; attachments?: unknown; expiresInMinutes?: unknown; tab?: number }): Promise<unknown>;
-  withdrawAsk(a: { id: string; reason?: string }): Promise<unknown>;
+  withdrawAsk(a: { id: string; reason?: string; task_id?: string }): Promise<unknown>;
   notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
   requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
@@ -232,7 +232,7 @@ export function apiOps(api: KarmaxApi, getToken: () => string): PlatformOps {
     requestPermission: (a) => api.requestPermission(getToken(), a),
     requestAgentAction: (a) => api.requestAgentAction(getToken(), a),
     withdrawPermissionRequest: (a) => api.withdrawPermissionRequest(getToken(), a),
-    withdrawAsk: (a) => api.withdrawAsk(getToken(), a.id, { reason: a.reason }),
+    withdrawAsk: (a) => api.withdrawAsk(getToken(), a.id, { reason: a.reason, task: a.task_id }),
     cancelAgentAction: (requestId) => api.cancelAgentAction(getToken(), requestId),
     reorderQueue: (domain, id) => api.reorderQueue(getToken(), domain, id),
     saveSkill: (a) => api.saveSkill(getToken(), a) as Promise<unknown>,
@@ -362,7 +362,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       method: 'POST', body: JSON.stringify(a.reason ? { reason: a.reason } : {}),
     }),
     withdrawAsk: (a) => req(`/api/agent/asks/${encodeURIComponent(a.id)}/withdraw`, {
-      method: 'POST', body: JSON.stringify(a.reason ? { reason: a.reason } : {}),
+      method: 'POST', body: JSON.stringify({ ...(a.reason ? { reason: a.reason } : {}), ...(a.task_id ? { taskId: a.task_id } : {}) }),
     }),
     cancelAgentAction: (requestId) => req(`/api/agent/collaboration/${encodeURIComponent(requestId)}/cancel`, {
       method: 'POST', body: '{}',
@@ -798,6 +798,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
       inputSchema: {
         id: z.string().trim().min(1).describe('The question\'s or request\'s id, as update_status lists it under "Needs you".'),
         reason: z.string().trim().max(1_000).optional().describe('Why it is no longer needed (shown to the people asked).'),
+        task_id: z.string().trim().min(1).optional().describe('A task you created whose ask it is (id or number); omit for your own.'),
       },
     },
     async (a) => wrap(async () => (await ops.withdrawAsk(a))),

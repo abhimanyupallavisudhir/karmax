@@ -398,6 +398,26 @@ export class PersonDevices {
     return asked;
   }
 
+  /**
+   * The task takes back its part of a person's step (withdraw_ask `device:<kind>`,
+   * wiki features/task-status § Withdrawing an ask): it no longer waits on that
+   * device and leaves the step, which closes (off For you) when no task is left
+   * on it. Nobody is woken: the task itself said it no longer needs it.
+   * Returns how many of its waits it ended (0: it waited on none).
+   */
+  async withdraw(taskId: string, kind?: DeviceKind): Promise<number> {
+    let ended = 0;
+    for (const row of await this.waitingFor(taskId)) {
+      if (kind && row.kind !== kind) continue;
+      if (await this.claim(row)) ended++;
+    }
+    for (const { key } of await this.deps.store.kvEntries(`${ASKED}${taskId}:`)) {
+      const [user, other] = key.slice(`${ASKED}${taskId}:`.length).split(':');
+      if (user && DEVICE_KINDS.includes(other as DeviceKind) && (!kind || other === kind)) await this.unlist(user, other as DeviceKind, taskId);
+    }
+    return ended;
+  }
+
   /** "I did it": the step's device is looked at again; ticked if it is online (as the right account, new enough). */
   async check(user: string, kind: DeviceKind): Promise<{ done: boolean; text?: string }> {
     const ask = await this.openAsk(user, kind);

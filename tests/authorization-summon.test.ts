@@ -323,14 +323,14 @@ describe('withdrawing a request', () => {
     expect(resumed).toHaveBeenCalledWith(f.parent.id, expect.stringMatching(/withdrawn by this task's responder agent/), 'do');
   });
 
-  it('is only for the task that asked, and leaves a decided request as it was', async () => {
+  it('is only for the task\'s agents (and its creator), and leaves a decided request as it was', async () => {
     const f = await asking();
     const other = await f.store.createTask({ projectId: f.project.id, title: 'Other', workflow: 'software-dev',
       workflowVersion: '1.4.0', createdBy: { kind: 'user', userId: 'dev' }, params: { prompt: 'work' } });
     await expect(f.api.withdrawPermissionRequest(await f.agentOf(other.id), { requestId: f.requestId }))
-      .rejects.toThrow(/only the task that asked/);
+      .rejects.toThrow(/Only the task's own agents, or whoever created it/);
     await expect(f.api.withdrawPermissionRequest(await f.human('admin'),
-      { requestId: f.requestId, organizationId: f.organization.id })).rejects.toThrow(/only the task that asked/);
+      { requestId: f.requestId, organizationId: f.organization.id })).rejects.toThrow(/Only the task's own agents, or whoever created it/);
     await expect(f.api.withdrawPermissionRequest(await f.agentOf(f.parent.id), { requestId: 'preq_nope' }))
       .rejects.toThrow(/no permission request/);
 
@@ -351,7 +351,7 @@ describe('withdrawing a request', () => {
     const stranger = await f.store.createTask({ projectId: f.project.id, title: 'Other', workflow: 'software-dev',
       workflowVersion: '1.4.0', createdBy: { kind: 'user', userId: 'dev' }, params: { prompt: 'work' } });
     await expect(f.api.withdrawPermissionRequest(await f.agentOf(stranger.id), { requestId: asked.requestId! }))
-      .rejects.toThrow(/only the task creator/);
+      .rejects.toThrow(/Only the task's own agents, or whoever created it/);
 
     const withdrawn = await f.api.withdrawPermissionRequest(await f.agentOf(f.parent.id),
       { requestId: asked.requestId!, reason: 'Someone else deployed.' });

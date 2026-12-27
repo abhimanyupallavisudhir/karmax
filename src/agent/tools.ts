@@ -1350,6 +1350,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         id: { type: 'string', description: 'The question\'s or request\'s id, as update_status lists it under "Needs you".' },
         reason: { type: 'string', maxLength: 1_000, description: 'Why it is no longer needed (shown to the people asked).' },
+        task_id: { type: 'string', description: 'A task you created whose ask it is (id or number); omit for your own.' },
       },
       required: ['id'],
     },
@@ -2554,7 +2555,7 @@ export function platformToolHandlers(
     },
     async withdraw_ask(args) {
       return JSON.stringify(await platformRequest('POST', `/api/agent/asks/${encodeURIComponent(String(args?.id ?? ''))}/withdraw`,
-        args?.reason ? { reason: String(args.reason) } : {}));
+        { ...(args?.reason ? { reason: String(args.reason) } : {}), ...(args?.task_id ? { taskId: String(args.task_id) } : {}) }));
     },
     async my_authorization(args) {
       const explain = explainQuery(args);

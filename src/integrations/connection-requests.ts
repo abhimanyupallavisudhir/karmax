@@ -74,8 +74,8 @@ export async function withdrawConnectionRequest(
     const raw = await store.kvGet(CONNECTION_PREFIX + id);
     if (!raw) return undefined;
     const c = JSON.parse(raw) as ServiceConnection;
-    if (c.status === 'connecting') throw new Error('Someone is signing in to it now: it can no longer be withdrawn.');
-    if (c.status !== 'requested') return c;
+    // Also while someone is signing in: the task no longer needs it, so their sign-in ends (finishMcp says why).
+    if (c.status !== 'requested' && c.status !== 'connecting') return c;
     const at = Date.now();
     // Told already: the reconcile sweep resumes a task only for a decision it has not heard.
     Object.assign(c, { status: 'withdrawn', withdrawn: { by, at, reason }, updatedAt: at, notifiedAt: at });
