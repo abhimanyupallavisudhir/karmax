@@ -1,5 +1,5 @@
 /**
- * Usage of clouds that bill a stopped machine nothing (AWS, Google Cloud): a
+ * Usage of clouds that bill a stopped machine nothing (AWS, Google Cloud, Fly): a
  * machine's runs, cut into fixed slices. The usage feed books a row once and
  * never changes it (`reconcileProviderUsage`), so only a slice that is over —
  * a full one, or the last of a run that ended — is reported; a run in
@@ -12,7 +12,8 @@ export const RUN_SLICE_MS = 5 * 60_000;
 export const DISK_SLICE_MS = 3_600_000;
 
 export interface MachineRun { start: number; end?: number }
-export interface RunSlice { id: string; start: number; end: number }
+/** `run`: the start of the run it is part of. */
+export interface RunSlice { id: string; start: number; end: number; run?: number }
 
 /** The finished slices of `runs` that end after `from`. A run's slices are
  * named by its start, so a run seen again yields the same ids. */
@@ -29,7 +30,7 @@ export function runSlices(runs: MachineRun[], now: number, from: number, sliceMs
       const end = Math.min(start + sliceMs, last);
       // Still running and not yet a whole slice: reported once it is.
       if (end < start + sliceMs && run.end === undefined) break;
-      if (end > from) slices.push({ id: `${run.start}:${index}`, start, end });
+      if (end > from) slices.push({ id: `${run.start}:${index}`, start, end, run: run.start });
     }
   }
   return slices;

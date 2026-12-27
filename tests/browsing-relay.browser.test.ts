@@ -5,7 +5,7 @@ import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { startRelay } from '../src/relay/tunnel.mjs';
 import { flushRelayLog } from '../src/platform/relays.js';
 
-/** Profile → Personal → My computer (wiki features/browsing-relay): whether a
+/** Profile → Browser & computer → My computer (wiki features/browsing-relay): whether a
  * computer of yours carries agents' browsing now, whose tasks it serves, and
  * the log of which task reached which host — with a real relay signed in as
  * the CLI is. */
@@ -36,8 +36,8 @@ it('shows the relay online, its log by host and task, and saves who it serves', 
   const console = await openConsole(browser, { ip: '192.0.2.83', viewport: { width: 1200, height: 900 } });
   const { page } = console;
   await signIn(console.context, f.g.url, f.user.email, f.password);
-  await page.goto(`${f.g.url}/profile`);
-  const section = page.locator('#profile-personal [data-personal="relay"]');
+  await page.goto(`${f.g.url}/profile#browser`);
+  const section = page.locator('.profile-page [data-personal="relay"]');
   await console.step('says the relay is on, and which computer', async () => {
     await section.locator('.personal-row', { hasText: 'Ada’s MacBook' }).waitFor();
     expect(await section.locator('.relay-dot.on').count()).toBe(1);
@@ -51,7 +51,7 @@ it('shows the relay online, its log by host and task, and saves who it serves', 
     expect(rows[2]).toContain('Refused');
   });
   await console.step('keeps its connection history apart from the log', async () => {
-    await section.locator('.relay-history summary', { hasText: 'History' }).click();
+    await section.locator('.relay-history summary', { hasText: 'Connection' }).click();
     const rows = await section.locator('.relay-history-table tbody tr').allInnerTexts();
     expect(rows.length).toBeGreaterThan(0);
     expect(rows[0]).toContain('Ada’s MacBook');
@@ -66,7 +66,7 @@ it('shows the relay online, its log by host and task, and saves who it serves', 
     relay!.stop();
     await expect.poll(async () => (await f.call('GET', '/api/user/relay')).body.relay.online).toBe(false);
     await page.reload();
-    await section.locator('.personal-row', { hasText: 'Turn it on in the tavya app, or run tavya relay' }).waitFor();
+    await section.locator('.personal-row', { hasText: 'or run tavya relay' }).waitFor();
   });
   await console.context.close();
 }, 90_000);

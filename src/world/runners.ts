@@ -1182,9 +1182,12 @@ export class WorldLifecycleManager {
           const attribution = new Map<string, Awaited<ReturnType<Store['taskAttribution']>>>();
           for (let offset = 0; offset < events.length; offset += 100) {
             const batch = events.slice(offset, offset + 100);
-            const recorded = (await this.store.recordedUsageEvents(batch.map(event => `usage:${provider.kind}:${event.id}`)));
+            const recorded = (await this.store.recordedUsageEvents([...new Set(batch.flatMap(event =>
+              [`usage:${provider.kind}:${event.id}`, ...(event.partOf ? [`usage:${provider.kind}:${event.partOf}`] : [])]))]));
             for (const event of batch) {
               const id = `usage:${provider.kind}:${event.id}`;
+              // A slice of a run an earlier release booked whole is booked already.
+              if (event.partOf && !recorded.has(id) && recorded.has(`usage:${provider.kind}:${event.partOf}`)) continue;
               const existing = recorded.get(id);
               if (existing?.taskId) {
                 if (managedFeed && existing.fundingSource === 'managed'

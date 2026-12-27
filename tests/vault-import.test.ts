@@ -86,6 +86,7 @@ describe('connector import (web)', () => {
       return undefined;
     } });
     await ui.run(`document.getElementById('main').innerHTML = passwordsCard(); wireVaultCards('o')`);
+    await ui.page.locator('#vault-card .vault-import > summary').click(); // Import folds open to its stores
     await ui.page.locator('#vault-card [data-conn="pass-git"]').waitFor();
     return ui;
   }

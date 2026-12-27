@@ -985,7 +985,7 @@ export class PersonBrowser {
         ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) }, connection.lastHeard);
   }
 
-  /** A person's browser history (connects and drops), newest first: Profile → Browser. */
+  /** A person's browser history (connects and drops), newest first: Profile → Browser & computer. */
   async connectionHistory(userId: string): Promise<BrowserEvent[]> {
     return (await browserEvents(this.deps.store, userId)).reverse();
   }
@@ -1465,7 +1465,7 @@ export function withTabLinks(out: BrowserAnswer, address: string | undefined, op
 /** Why a site is refused, and who can change that: only the person's own block (or tavya itself) refuses. */
 function blockedText(verdict: SiteAccess, ownerName: string): string {
   if (verdict.category === 'tavya') return 'tavya itself is never open to agents in a person’s browser: use tavya’s own tools for it.';
-  return `${ownerName} blocked ${verdict.rule ?? verdict.site} for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); `
+  return `${ownerName} blocked ${verdict.rule ?? verdict.site} for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser & computer); `
     + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.';
 }
 

@@ -51,7 +51,7 @@ it('shows one Notify per level, what is this device\'s, and every header over it
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto(`${g.url}/profile#notifications`);
-    const card = page.locator('#notifications');
+    const card = page.locator('#notifications-card');
     await card.waitFor();
     await expect.poll(() => page.locator('#push-this-device').isChecked()).toBe(true);
     await expect.poll(() => page.locator('[data-notify="high:email"]').isDisabled()).toBe(false);

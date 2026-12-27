@@ -65,7 +65,7 @@ for (const device of [
 
     await step('Profile → Autonomy: Lending Do approves your own tasks’ requests (no separate toggle)', async () => {
       await page.goto(`${g.url}/profile#autonomy`);
-      const pane = page.locator('#profile-autonomy');
+      const pane = page.locator('.settings-pane[data-pane="autonomy"]');
       await pane.locator('[data-autonomy-cell="lending"]').waitFor({ state: 'attached' });
       // "Approve all I hold" is the Lending row now: its old switch is gone.
       expect(await page.locator('input[data-auto-org]').count()).toBe(0);
@@ -73,10 +73,10 @@ for (const device of [
       await pane.locator('summary', { hasText: 'Customize table' }).first().click();
       await pane.locator('[data-autonomy-cell="lending"]').selectOption('do');
       await expect.poll(() => personAutoApproves(g.store, user.id)).toBe(true);
-      const section = pane.locator('[data-personal="auto-approve"]');
+      const section = pane.locator('.personal-authorizers');
       await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Acme/);
       await section.scrollIntoViewIfNeeded();
-      await shoot(page, `${device.name}-profile-lending`, '#profile-autonomy');
+      await shoot(page, `${device.name}-profile-lending`, '.settings-pane[data-pane="autonomy"]');
     });
 
     await step('the organization’s Lending (its switch before): Approver by default; Ask says so on the person’s Autonomy', async () => {
@@ -89,9 +89,9 @@ for (const device of [
       await lending.selectOption('ask');
       await expect.poll(() => g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBe('disabled');
       await page.goto(`${g.url}/profile#autonomy`);
-      const section = page.locator('#profile-autonomy [data-personal="auto-approve"]');
+      const section = page.locator('.personal-authorizers');
       await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Automatic approvals off/);
-      await shoot(page, `${device.name}-profile-disabled`, '#profile-autonomy [data-personal="auto-approve"]');
+      await shoot(page, `${device.name}-profile-disabled`, '.personal-authorizers');
       await consoleRequest(context, g.url, 'PATCH', `/api/organizations/${organization.id}/autonomy`, { cells: { lending: 'authorizer' } });
       expect(await g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBeUndefined();
     });

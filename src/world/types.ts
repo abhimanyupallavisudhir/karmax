@@ -470,6 +470,10 @@ export interface ProviderUsageEvent {
   /** The provider's own price for this execution, when it publishes one
    * (Fly's per-second formula, Hetzner's hourly price). Absent: karmax's rates. */
   costMicros?: number;
+  /** The id this row's whole run was booked under by a release that booked a
+   * run only once it ended (Fly before tavya-error 832ea345d0b219f9): while
+   * that id is booked, this slice is part of it and is not booked again. */
+  partOf?: string;
   /** `owner`: not a charge, never booked. Who owned a world deleted lately,
    * its shape and the days its last reading covered (`startedAt`–`endedAt`),
    * kept so a ledger that settles later can still be read for it (Agent37). */

@@ -1024,7 +1024,7 @@ export class ServiceConnections {
       return this.view((await this.save(c)));
     });
   }
-  /** A person's own accounts in every organization (Profile → Personal): not
+  /** A person's own accounts in every organization (Profile → Vault & payments): not
    * requests, grants or sign-ins again. */
   async personalAccounts(ownerId: string) {
     return (await this.all()).filter((c) => c.ownerId === ownerId && !c.grantedConnectionId && !c.instant && !c.reconnects

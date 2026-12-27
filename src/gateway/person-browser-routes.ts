@@ -5,7 +5,7 @@
  *   its own grant's access token (sent as a WebSocket subprotocol: browsers
  *   cannot set headers on a WebSocket). Those tokens open nothing else.
  * - `POST /api/person-browser`: the `person_browser` tool, for a task's agent.
- * - `/api/user/browser…`: Profile → Personal → Browser (the person, their CLI,
+ * - `/api/user/browser…`: Profile → Browser & computer (the person, their CLI,
  *   or an agent acting for them, which may only narrow): always the caller's
  *   own browser, so nobody (an admin included) sets another person's, such as
  *   who answers its requests (`answeredBy`). `…/pages` and `…/pages/show`: Show
@@ -348,7 +348,7 @@ export class PersonBrowserRoutes {
     }
   }
 
-  /** Profile → Personal → Browser: its browsers, sharing, sites, Stop, and recent activity. */
+  /** Profile → Browser & computer: its browsers, sharing, sites, Stop, and recent activity. */
   async view(userId: string) {
     const { service, store, hub, grants } = this.deps;
     const settings = await service.settings(userId);

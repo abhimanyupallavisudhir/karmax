@@ -97,7 +97,7 @@ export interface AuthorizerRoute {
  *  (src/integrations/repository-access.ts). */
 export type AutoApprovableKind = 'permission' | 'authorization' | 'credential' | 'spend' | 'repository-access';
 
-/** A person's opt-in, per organization (Profile → Personal). Only they set it, from their own session. */
+/** A person's opt-in, per organization (Profile → Autonomy). Only they set it, from their own session. */
 export const autoApproveKey = (userId: string, organizationId: string) => `auto-approve:${userId}:${organizationId}`;
 export const autoApprovePrefix = (userId: string) => `auto-approve:${userId}:`;
 /** An organization's switch (Settings → Security): `disabled` stops every automatic approval there. Absent: allowed. */

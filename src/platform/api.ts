@@ -15077,21 +15077,36 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
    * parked or lost machines and their disks — in the projects the caller can
    * read: one place to see why a provider's limit is full, and what to free.
    */
-  async listComputers(token: string, organizationId: string): Promise<{ computers: HeldComputer[] }> {
+  /** The computers the organization's tasks hold, in the projects the caller
+   * may read; for a caller who may read the organization (and so its compute
+   * bill), the rest are counted in `elsewhere` by provider and state, so a
+   * bill never shows a provider this list seems not to use (tavya-error
+   * 832ea345d0b219f9: a project-scoped agent saw Fly charges and "no Fly
+   * machine", the parked one being in another project). */
+  async listComputers(token: string, organizationId: string): Promise<{ computers: HeldComputer[]; elsewhere?: ComputersElsewhere[] }> {
     if (!(await this.deps.store.getOrganization(organizationId))) throw new NotFoundError(`no such organization ${organizationId}`);
     const projects = await this.deps.store.listOrganizationProjects(organizationId);
     const readable: Project[] = [];
     for (const project of projects)
       if ((await this.authz.check(token, 'task:read', { projectId: project.id, organizationId })).ok) readable.push(project);
-    if (!readable.length) {
+    const organizationReader = (await this.authz.check(token, 'organization:read', { organizationId })).ok;
+    if (!readable.length && !organizationReader) {
       (await this.require(token, 'get_task', { organizationId }));
       return { computers: [] };
     }
     const names = new Map(readable.map((project) => [project.id, project.name]));
     const editable = new Map<string, boolean>();
     const computers: HeldComputer[] = [];
-    for (const held of await this.deps.store.heldWorlds(readable.map((project) => project.id))) {
+    const elsewhere = new Map<string, ComputersElsewhere>();
+    for (const held of await this.deps.store.heldWorlds((organizationReader ? projects : readable).map((project) => project.id))) {
       if (!isRemoteWorldKind(held.handle.kind)) continue; // a host's own worktree holds nothing at a provider
+      if (!names.has(held.task.projectId)) {
+        const key = `${held.handle.kind}\u0000${held.state}`;
+        const counted = elsewhere.get(key) ?? { provider: held.handle.kind, state: held.state as HeldComputer['state'], count: 0 };
+        counted.count += 1;
+        elsewhere.set(key, counted);
+        continue;
+      }
       if (!editable.has(held.task.projectId))
         editable.set(held.task.projectId, (await this.authz.check(token, 'task:edit', { projectId: held.task.projectId, taskId: held.task.id })).ok);
       const machine = held.handle.meta?.computer as MachineShape | undefined;
@@ -15107,7 +15122,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         ...(freeing ? { freeing: freeing.at } : {}),
       });
     }
-    return { computers };
+    return { computers, ...(elsewhere.size ? { elsewhere: [...elsewhere.values()] } : {}) };
   }
 
   /** The machine a task's Computer asks for, when its world runs on another
@@ -16531,6 +16546,14 @@ export interface HeldComputer {
   releasable: boolean;
   /** Someone asked to free it then; it is being freed (saved first when it runs). */
   freeing?: number;
+}
+
+/** Computers held in projects the caller may not read, counted: what bills
+ * the organization there, without naming its tasks. */
+export interface ComputersElsewhere {
+  provider: string;
+  state: HeldComputer['state'];
+  count: number;
 }
 
 /** The person a caller speaks as in a conversation. An agent's token names the

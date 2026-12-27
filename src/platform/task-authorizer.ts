@@ -248,7 +248,7 @@ export async function noteAutoApproval(store: Pick<Store, 'kvSet' | 'appendAudit
     scopeKey: `project:${record.projectId}`, detail: { kind: record.kind, requestId: record.requestId, taskId: record.taskId } });
 }
 
-/** Keep one automatic approval for the person's list (Profile → Personal) and its Revoke. */
+/** Keep one automatic approval for the person's list (Profile → Autonomy) and its Revoke. */
 export async function recordAutoApproval(store: Pick<Store, 'kvSet'>, record: AutoApproval): Promise<void> {
   const key = autoApprovalKey(record);
   await store.kvSet(key, JSON.stringify(record));

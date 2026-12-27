@@ -420,6 +420,32 @@ describe('managed compute usage', () => {
       byFundingSource: { managed: 133_200, byok: 2 * 133_200 } });
     expect((await computeCredit(f.store, f.organization.id, Date.UTC(2026, 9, 15))).usedMicros).toBe(266_400);
   });
+  it('books a running machine\'s slices, but not those of a run an earlier release booked whole', async () => {
+    // tavya-error 832ea345d0b219f9: Fly now reports runs in slices as they
+    // accrue (`<machine>:<start>:<n>`); a run that ended before that release
+    // is already one row, `<machine>:<start>`, which each slice names as
+    // `partOf`. The next full scan reads those runs again: they must stay booked once.
+    const f = await fixture();
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'fly', apiKey: 'operator-key' });
+    const task = await f.task();
+    const hour = (n: number) => Date.UTC(2026, 9, 1, n);
+    await f.store.recordUsage({ id: 'usage:fly:m_1:' + hour(8), organizationId: f.organization.id, projectId: f.project.id, taskId: task.id,
+      worldId: task.id, provider: 'fly', kind: 'world.active', quantity: 3600, unit: 'second', costMicros: 100_000,
+      startedAt: hour(8), endedAt: hour(9), fundingSource: 'managed' });
+    const slice = (start: number, index: number) => ({ id: `m_1:${start}:${index}`, partOf: `m_1:${start}`, sandboxId: 'app', taskId: task.id,
+      organizationId: f.organization.id, startedAt: start + index * 1_800_000, endedAt: start + (index + 1) * 1_800_000,
+      activeMs: 1_800_000, cpu: 4, memoryMb: 8192, costMicros: 50_000 });
+    // The old run again, in slices; and a machine running since 10:00.
+    const events = [slice(hour(8), 0), slice(hour(8), 1), slice(hour(10), 0), slice(hour(10), 1)];
+    const worlds = new WorldRegistry();
+    worlds.register({ kind: 'fly', parkable: true, listUsageEvents: async () => ({ events }) } as any);
+    const sweeper = new WorldLifecycleManager(f.store, worlds, {} as any);
+    await sweeper.sweep(hour(12));
+    expect((await f.store.usageSummary(f.organization.id)).costMicros).toBe(200_000);
+    // Read again, nothing is booked twice.
+    await sweeper.sweep(hour(13));
+    expect((await f.store.usageSummary(f.organization.id)).costMicros).toBe(200_000);
+  });
 });
 
 describe('out-of-compute notices', () => {

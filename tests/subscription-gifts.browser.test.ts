@@ -177,7 +177,7 @@ it('shows a purchased subscription on the profile and upgrades or cancels it the
       headers: { origin: server.url, 'x-forwarded-for': '192.0.2.173' }, data: { email: user.email, password: 'long-fixture-password' },
     });
     expect(login.status()).toBe(200);
-    await page.goto(`${server.url}/profile`);
+    await page.goto(`${server.url}/profile#plans`);
     const plans = page.locator('#profile-plans');
     await plans.getByText(org.name, { exact: true }).waitFor({ timeout: 10_000 }).catch(async error => {
       throw new Error(`${error.message}\nPage: ${await page.locator('body').innerText()}\nErrors: ${errors.join('; ')}`);

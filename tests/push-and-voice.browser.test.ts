@@ -409,7 +409,7 @@ it('turns push on for this device from the notification settings, asking permiss
       keys: { p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', auth: 'BTBZMqHH6r4Tts7J_aSIgg' },
       label: 'Chrome on Android' });
     const toggle = page.locator('#push-this-device');
-    const card = page.locator('#notifications');
+    const card = page.locator('#notifications-card');
 
     await step('Notify first, beside Email, and the device switch, off', async () => {
       await page.goto(`${g.url}/profile#notifications`);
@@ -440,7 +440,7 @@ it('turns push on for this device from the notification settings, asking permiss
       await expect.poll(async () => (await g.store.getDeliveryPreferences(user.id, organization.id)).pushUrgencies?.normal).toBe(true);
       // Her other devices are listed under this one, each removable.
       await expect.poll(() => card.locator('.push-device .setting-label').allInnerTexts()).toEqual(['Chrome on Android']);
-      await shot(page, 'push-settings', '#notifications');
+      await shot(page, 'push-settings', '#notifications-card');
     });
 
     // #1546: quiet at night is on unless turned off; critical still rings (ring-policy.ts).
@@ -475,7 +475,7 @@ it('turns push on for this device from the notification settings, asking permiss
       const macRow = card.locator('.push-device', { hasText: 'Safari on Mac' });
       await expect.poll(() => macRow.locator('.push-last-send.warn').innerText()).toMatch(/^Test alert .+ · refused \(403\)$/);
       expect((await g.store.listPushSends(user.id)).filter((send) => send.test).map((send) => send.outcome).sort()).toEqual(['accepted', 'accepted', 'refused']);
-      if (SHOTS) { await page.waitForTimeout(600); await shot(page, 'push-test-alert', '#notifications'); }
+      if (SHOTS) { await page.waitForTimeout(600); await shot(page, 'push-test-alert', '#notifications-card'); }
       // A level that does not notify tests this browser alone.
       await card.locator('[data-notify-test="low"]').click();
       await page.locator('.toast', { hasText: 'low notifications are silent here.' }).waitFor();
@@ -507,7 +507,7 @@ it('turns push on for this device from the notification settings, asking permiss
     await signIn(plain.context, g.url, 'bea@example.test', PASSWORD);
     await plain.step('where the browser cannot be notified, its switch says so, and the column stays', async () => {
       await plain.page.goto(`${g.url}/profile#notifications`);
-      await plain.page.locator('#notifications [data-notify="critical:notify"]').waitFor();
+      await plain.page.locator('#notifications-card [data-notify="critical:notify"]').waitFor();
       await plain.page.locator('#push-this-device').waitFor();
       expect(await plain.page.locator('#push-this-device').isDisabled()).toBe(true);
       expect(await plain.page.locator('#push-device-row .setting-value').innerText()).toMatch(/^Not available here/);
@@ -658,7 +658,7 @@ it('tells an iPhone Safari tab to add tavya to the Home Screen instead of offeri
       expect(await line.innerText()).toMatch(/^Add tavya to your Home Screen to get alerts/);
       expect(await tab.page.locator('#push-this-device').count()).toBe(0);
       await line.scrollIntoViewIfNeeded();
-      await shot(tab.page, 'push-iphone-tab-profile', '#notifications');
+      await shot(tab.page, 'push-iphone-tab-profile', '#notifications-card');
     });
     await tab.step('an ask arriving: the banner says the same, with no push button', async () => {
       await tab.page.goto(`${g.url}/`);
