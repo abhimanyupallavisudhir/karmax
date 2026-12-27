@@ -44,7 +44,6 @@ const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'da
  * and marks per spot field.
  */
 export const FORM_LIMITS = { fields: 20, options: 50, text: 200, blocks: 10, blockText: 4000, draft: 20_000, media: 12, files: 5, marks: 5 } as const;
-/** One media file a form shows (options, blocks, a spot's image), saved when asked. */
 /** A form answer's name, as a file it carries names it (FileRef.answer): `<message>-<n>`. */
 export const ANSWER_REF = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/;
 export const FORM_MEDIA_BYTES = 25 * 1024 * 1024;
