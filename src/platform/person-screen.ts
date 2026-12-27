@@ -1,0 +1,208 @@
+/**
+ * Agents on a person's own screen (wiki features/person-computer-use): the `desktop` tool with `screen: "person"`,
+ * carried to the tavya app on their computer over its screen socket (SCREEN_SOCKET_PATH, a BrowserHub of kind
+ * `screen`), one high-level action at a time. No raw control crosses the network: the app does each action itself and
+ * refuses what is never done (src/domain/person-screen.ts), seeing the window under it; tavya tells it, with every
+ * action, which identity apps are lent to agents, and borrows one when the app says the action needs it.
+ *
+ * - Whose: only the person the task acts for. Their own tasks use their screen once they turned on "Let agents use
+ *   this screen" (that switch is their yes for that computer); nobody else's tasks, in this version.
+ * - One task at a time per screen: another waits up to BUSY_WAIT_MS, then hears who has it.
+ * - Offline, stopped (Esc), locked: the task waits through the one mechanism of wiki features/person-devices (kind
+ *   `screen`) or, while the app is connected but held, a waiter of its own that the app's `available` wakes.
+ */
+import type { Store } from '../store/db.js';
+import type { BrowserConnection, BrowserHub } from '../gateway/browser-hub.js';
+import type { PersonDevices } from './person-devices.js';
+import { featureEnabled } from './early-access.js';
+import { deviceAsideText, deviceMeanwhileText, deviceName } from '../domain/person-devices.js';
+import { possessive } from '../domain/personal-items.js';
+import { DESKTOP_ACTIONS } from '../agent/desktop-tool.js';
+import {
+  PERSON_SCREEN_FLAG, PERSON_SCREEN_MARK, appSite, refusalText, type ScreenApp, type ScreenRefusal,
+} from '../domain/person-screen.js';
+
+/** How the tavya app's identity apps are borrowed: #1796's one identity request (wiki features/simple-permissions). */
+export interface ScreenIdentity {
+  /** The `app:<key>` subjects lent to agents by this person. */
+  lent(owner: string): Promise<string[]>;
+  /** Ask to borrow one (Authorizer first, then the person); lent already → granted. */
+  borrow(args: { taskId: string; projectId: string; owner: string; app: ScreenApp; why?: string }):
+    Promise<{ status: 'granted' } | { status: 'denied' } | { status: 'needs_approval'; requestId: string } | { status: 'unavailable'; reason: string }>;
+}
+
+export interface PersonScreenDeps {
+  store: Store;
+  hub: BrowserHub<'screen'>;
+  devices: Pick<PersonDevices, 'wait' | 'ask' | 'online' | 'offline' | 'waitingFor'>;
+  identity: ScreenIdentity;
+  /** Tell a task's agent, waking it (KarmaxApi.deviceNotice: durable). */
+  wake(taskId: string, text: string): Promise<void>;
+  now?: () => number;
+}
+
+/** What the tool answers: done (with the screenshot), refused (with why), or waiting (a request was raised). */
+export type ScreenAnswer =
+  | { status: 'done'; result: Record<string, unknown>; image?: { data: string; mimeType: string } }
+  | { status: 'refused'; code: string; reason: string; [key: string]: unknown }
+  | { status: 'waiting'; requestId?: string; reason: string };
+
+/** A screen another task used this recently is its; a newcomer waits up to BUSY_WAIT_MS for it. */
+export const BUSY_MS = 30_000;
+export const BUSY_WAIT_MS = 30_000;
+/** One action, from sending it to the app's answer (a drag, a long type, a wait of 30 s). */
+const COMMAND_MS = 75_000;
+const HELD = 'person-screen:held:';
+const heldKey = (user: string, taskId: string) => `${HELD}${user}:${taskId}`;
+
+/** The arguments an action has (the desktop tool's), and nothing else. */
+const ACTION_ARGS = ['x', 'y', 'to_x', 'to_y', 'direction', 'amount', 'text', 'key', 'seconds', 'screenshot'] as const;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export class PersonScreen {
+  /** Which task each screen is busy with, and since when (in memory: a lease of seconds). */
+  private busy = new Map<string, { taskId: string; at: number }>();
+  constructor(private deps: PersonScreenDeps) {}
+  private now() { return this.deps.now?.() ?? Date.now(); }
+
+  /** One `desktop {screen: "person"}` call of a task's agent. */
+  async run(input: { taskId: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<ScreenAnswer> {
+    const { store } = this.deps;
+    const refused = (code: string, reason: string, extra: Record<string, unknown> = {}): ScreenAnswer => ({ status: 'refused', code, reason, ...extra });
+    const task = await store.getTask(input.taskId);
+    if (!task) return refused('bad_request', 'No such task');
+    const project = await store.getProject(task.projectId);
+    const organizationId = project?.organizationId ?? 'org_personal';
+    if (!(await featureEnabled(store, organizationId, PERSON_SCREEN_FLAG)))
+      return refused('unavailable', 'Agents on people’s own screens are not available in this organization yet.');
+    const owner = await store.taskPersonUserId(task.id);
+    if (!owner) return refused('no_person', 'This task acts for nobody, so no person’s screen is its to use.');
+    const ownerName = (await store.userDisplayName(owner)) ?? 'The person';
+    const { action, why } = input.args;
+    // Only an action's own arguments reach the app: what it is told beside them (the lent apps, the task) is tavya's.
+    const rest = Object.fromEntries(ACTION_ARGS.filter((name) => input.args[name] !== undefined).map((name) => [name, input.args[name]]));
+    if (action === 'ask_person') {
+      const answer = await this.deps.devices.ask({ user: owner, kind: 'screen', feature: 'desktop',
+        ...(typeof why === 'string' && why.trim() ? { why: why.trim().slice(0, 500) } : {}) }, task.id, { explicit: true });
+      return { status: 'done', result: { online: answer.status === 'online', asked: answer.status === 'asked', note: answer.text } };
+    }
+    if (!DESKTOP_ACTIONS.includes(action as (typeof DESKTOP_ACTIONS)[number]))
+      return refused('bad_request', `action must be one of ${[...DESKTOP_ACTIONS, 'ask_person'].join(', ')}`);
+
+    const connection = this.screenFor(owner, task.id);
+    if (!connection) return refused('offline', await this.offlineText(owner, ownerName, task.id));
+    const label = connection.device.browser || 'their computer';
+    const taken = await this.take(connection, task.id, input.signal);
+    if (taken) {
+      const holder = await store.getTask(taken);
+      return refused('busy', `${possessive(ownerName)} screen (${label}) is in use by ${holder?.num ? `task #${holder.num}` : 'another task'}. `
+        + 'One task uses it at a time: pause a few minutes (pause {minutes: 5}) and try again.');
+    }
+    connection.attached.set(task.id, { organizationId, projectId: task.projectId, person: owner, at: this.now() });
+
+    // A borrowed app is lent at once on its yes (or was already): the action is sent again, once.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const lent = await this.deps.identity.lent(owner);
+      // The app's pill names the task ("#1712 · Clicking “Export”"); it never learns more of it.
+      const result = await this.deps.hub.commandOn(connection, { taskId: task.id, name: 'desktop', args: { action, ...rest }, lent,
+        task: { id: task.id, ...(task.num != null ? { num: task.num } : {}) } }, COMMAND_MS);
+      this.busy.set(connection.id, { taskId: task.id, at: this.now() });
+      if (result.ok) return this.done(result.data, ownerName, label);
+      const code = String(result.code ?? '') as ScreenRefusal | 'offline' | 'timeout';
+      if (code === 'offline') return refused('offline', await this.offlineText(owner, ownerName, task.id));
+      if (code === 'stopped' || code === 'locked') {
+        await store.kvSet(heldKey(owner, task.id), JSON.stringify({ at: this.now(), code }));
+        return refused(code, refusalText(code, { ownerName }));
+      }
+      if (code === 'needs_app') {
+        const app = result.app as ScreenApp | undefined;
+        if (!app?.key) return refused('bad_request', 'The tavya app named no app.');
+        const name = String(app.name || app.key).slice(0, 80);
+        const asked = await this.deps.identity.borrow({ taskId: task.id, projectId: task.projectId, owner, app: { key: String(app.key), name },
+          ...(typeof why === 'string' && why.trim() ? { why: why.trim().slice(0, 500) } : {}) });
+        if (asked.status === 'granted') continue;
+        if (asked.status === 'unavailable') return refused('unavailable', asked.reason, { app: name });
+        if (asked.status === 'denied') return refused('declined', `${ownerName} did not lend ${name} to agents. Continue without it, and don’t ask again unless they tell you to.`, { app: name });
+        return { status: 'waiting', requestId: asked.requestId,
+          reason: `${name} holds ${possessive(ownerName)} signed-in identity: asked them (or their Authorizer) to lend it to agents. Pause; you are woken when they answer.` };
+      }
+      const resumeIn = Number(result.resume_in);
+      return refused(code || 'failed', refusalText(code, { ownerName, ...(result.error ? { error: String(result.error) } : {}),
+        ...(Number.isFinite(resumeIn) ? { resumeIn } : {}) }), Number.isFinite(resumeIn) ? { resume_in: resumeIn } : {});
+    }
+    return refused('failed', 'The tavya app still asks for an app that was lent: take a screenshot and try once more.');
+  }
+
+  /** The app's answer as the agent sees it: the screenshot apart, the marker in its words. */
+  private done(data: Record<string, unknown>, ownerName: string, label: string): ScreenAnswer {
+    const { image, mimeType, ...result } = data;
+    const shown = typeof image === 'string' && image ? { data: image, mimeType: typeof mimeType === 'string' ? mimeType : 'image/png' } : undefined;
+    return { status: 'done', result: { ...result, screen: `${possessive(ownerName)} screen (${label})`, of: PERSON_SCREEN_MARK }, ...(shown ? { image: shown } : {}) };
+  }
+
+  /** The screen this task's call goes to: the one it used, else the one connected last. */
+  private screenFor(owner: string, taskId: string): BrowserConnection<'screen'> | undefined {
+    const online = this.deps.hub.online(owner, 'screen').filter((c) => c.helloAt !== undefined);
+    return online.find((c) => c.attached.has(taskId)) ?? online[0];
+  }
+
+  /** Make this screen the task's: undefined once it is, else the task holding it (after waiting up to BUSY_WAIT_MS). */
+  private async take(connection: BrowserConnection<'screen'>, taskId: string, signal?: AbortSignal): Promise<string | undefined> {
+    const until = this.now() + BUSY_WAIT_MS;
+    for (;;) {
+      const holder = this.busy.get(connection.id);
+      if (!holder || holder.taskId === taskId || this.now() - holder.at >= BUSY_MS) {
+        this.busy.set(connection.id, { taskId, at: this.now() });
+        return undefined;
+      }
+      if (this.now() >= until || signal?.aborted) return holder.taskId;
+      await sleep(Math.min(1000, Math.max(50, holder.at + BUSY_MS - this.now())));
+    }
+  }
+
+  /** Why the screen cannot be reached now; the task is woken when it connects. */
+  private async offlineText(owner: string, ownerName: string, taskId: string): Promise<string> {
+    const { online, aside } = await this.deps.devices.wait({ user: owner, kind: 'screen', feature: 'desktop' }, taskId);
+    if (online) return `${possessive(ownerName)} screen${online.label ? ` (${online.label})` : ''} just connected to tavya: repeat your call.`;
+    if (aside) return `${deviceAsideText({ kind: 'screen', ownerName, title: aside.title, at: aside.at })}`;
+    return `${deviceName('screen', ownerName)} is not connected: the tavya app is closed, its “Let agents use this screen” is off, or the computer is asleep. `
+      + deviceMeanwhileText('screen');
+  }
+
+  // ── The app's socket ─────────────────────────────────────────────────────
+
+  /** The app said hello: kept, and the tasks waiting on this person's screen woken (the one mechanism). */
+  async connected(connection: BrowserConnection<'screen'>): Promise<void> {
+    await this.deps.store.appendAudit({ principalId: `user:${connection.userId}`, action: 'person-screen.connected',
+      detail: { grantId: connection.grantId, device: connection.device.id, label: connection.device.browser, version: connection.device.version } });
+    await this.deps.devices.online({ user: connection.userId, kind: 'screen', version: connection.device.version, app: 'desktop',
+      ...(connection.device.browser ? { label: connection.device.browser } : {}) });
+  }
+
+  async disconnected(connection: BrowserConnection<'screen'>, close: { code: number; reason: string; endedBy?: string }): Promise<void> {
+    this.busy.delete(connection.id);
+    if (close.endedBy === 'replaced' || this.deps.hub.online(connection.userId, 'screen').length) return;
+    await this.deps.devices.offline({ user: connection.userId, kind: 'screen', version: connection.device.version, app: 'desktop',
+      ...(connection.device.browser ? { label: connection.device.browser } : {}) }, connection.lastHeard);
+  }
+
+  /**
+   * What the app tells: `available` (the person resumed after Esc, or unlocked the screen): the tasks it held are
+   * woken; `busy-with` nothing else. Its other words are refusals to commands, answered on the command itself.
+   */
+  async message(connection: BrowserConnection<'screen'>, message: Record<string, unknown>): Promise<void> {
+    if (message.type !== 'available') return;
+    const owner = connection.userId;
+    const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'The person';
+    await this.deps.store.appendAudit({ principalId: `user:${owner}`, action: 'person-screen.available', detail: { device: connection.device.id } });
+    for (const { key, value } of await this.deps.store.kvEntries(`${HELD}${owner}:`)) {
+      if (!(await this.deps.store.kvCompareAndSet(key, value, undefined))) continue;
+      const taskId = key.slice(`${HELD}${owner}:`.length);
+      await this.deps.wake(taskId, `${possessive(ownerName)} screen${connection.device.browser ? ` (${connection.device.browser})` : ''} is available to agents again. `
+        + 'Take a screenshot, then continue the work that needed it.').catch((error) => console.warn('[screen] could not wake', taskId, error?.message ?? error));
+    }
+  }
+}
+
+/** The marker the scrubber finds (re-exported for the rails). */
+export { PERSON_SCREEN_MARK, appSite };

@@ -60,6 +60,10 @@ import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
+import { PersonScreen } from '../platform/person-screen.js';
+import { screenIdentity } from '../platform/person-screen-identity.js';
+import { SCREEN_SOCKET_PATH } from '../domain/person-screen.js';
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
@@ -445,6 +449,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   const scopeTable = scopeAutonomyRoute(p);
   if (scopeTable) return scopeTable.kind === 'organization' ? (read ? 'organization:read' : 'organization:edit') : (read ? 'project:read' : 'project:settings:write');
   if (/^\/api\/tasks\/[^/]+\/autonomy$/.test(p)) return 'task:read';
+  const personScreenRoute = personScreenRouteCapability(p);
+  if (personScreenRoute) return personScreenRoute as KnownCapability;
   const personBrowserRoute = personBrowserRouteCapability(p, read);
   if (personBrowserRoute) return personBrowserRoute as KnownCapability | 'none';
   if (p === '/api/settings/access') return url?.searchParams.get('projectId') ? 'project:read' : 'organization:read';
@@ -1350,6 +1356,9 @@ export class Gateway {
   /** People's own browsers, through the tavya extension (wiki features/browser-extension). */
   browserHub!: BrowserHub;
   personBrowser!: PersonBrowser;
+  screenHub!: BrowserHub<'screen'>;
+  personScreen!: PersonScreen;
+  private personScreenRoutes!: PersonScreenRoutes;
   /** Work waiting on a person's devices (wiki features/person-devices). */
   personDevices!: PersonDevices;
   /** decide() and the Autonomy tables (wiki features/autonomy). */
@@ -1595,6 +1604,16 @@ export class Gateway {
         const task = await deps.store.taskMetadata(taskId);
         return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
       } });
+    // Computer use on a person's own screen (wiki features/person-computer-use): the tavya app's screen socket, a hub of its own.
+    let screenRoutes: PersonScreenRoutes | undefined;
+    this.screenHub = new BrowserHub<'screen'>({ hello: (c) => screenRoutes!.hubEvents(() => this.personScreen).hello(c),
+      message: (c, m) => screenRoutes!.hubEvents(() => this.personScreen).message(c, m), grantLive: (id) => screenRoutes!.hubEvents(() => this.personScreen).grantLive(id),
+      closed: (c, close) => screenRoutes!.hubEvents(() => this.personScreen).closed(c, close) });
+    this.personDevices.setPresence('screen', (user) => this.screenHub.online(user, 'screen').filter((c) => c.helloAt !== undefined)
+      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+    this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity(),
+      wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
+    this.personScreenRoutes = screenRoutes = new PersonScreenRoutes({ grants: this.appGrants, hub: this.screenHub, service: this.personScreen });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -2482,6 +2501,8 @@ export class Gateway {
     }
     // The browser extension: its own grant's token, from its own origin (person-browser-routes.ts).
     if (url.pathname === BROWSER_SOCKET_PATH) return this.personBrowserRoutes.upgradePrincipal(req);
+    // The tavya app lending its screen: its own sign-in's token, as the browser's (person-screen-routes.ts).
+    if (url.pathname === SCREEN_SOCKET_PATH) return this.personScreenRoutes.upgradePrincipal(req);
     if (!['/ws', '/ws/terminal', '/ws/review-action'].includes(url.pathname) || !this.sameOriginRequest(req)) return;
     const ticket = url.pathname === '/ws/terminal' ? this.terminalTickets.get(url.searchParams.get('ticket') ?? '') : undefined;
     // A live ticket admits its person while the session that asked for it is
@@ -2557,6 +2578,8 @@ export class Gateway {
     const wssPreview = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
     // Screenshots and uploads cross it: up to 24 MiB a message.
     const wssBrowser = new WebSocketServer({ noServer: true, maxPayload: 24 * 1024 * 1024, handleProtocols: PersonBrowserRoutes.handleProtocols });
+    // A screenshot (≤ 1280×800 PNG, a few MB at most) is the largest message.
+    const wssScreen = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024, handleProtocols: PersonScreenRoutes.handleProtocols });
     // Browsing relays (wiki features/browsing-relay): a person's computer and
     // each task's computer, paired by the hub. Frames carry at most 32 KB of data.
     const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024, perMessageDeflate: false });
@@ -2628,7 +2651,7 @@ export class Gateway {
         const wss = onPreviewOrigin || (url.pathname.startsWith('/preview/') && !configuredPreviewOrigin()) ? wssPreview
           : url.pathname === '/ws' ? wssEvents
           : url.pathname === '/ws/terminal' ? wssTerm : url.pathname === '/ws/review-action' ? wssAction
-          : url.pathname === BROWSER_SOCKET_PATH ? wssBrowser : undefined;
+          : url.pathname === BROWSER_SOCKET_PATH ? wssBrowser : url.pathname === SCREEN_SOCKET_PATH ? wssScreen : undefined;
         if (!wss) { socket.destroy(); return; }
         socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
         socket.once('close', () => {
@@ -2655,6 +2678,10 @@ export class Gateway {
     wssBrowser.on('connection', (ws, req) => {
       ws.on('error', () => {});
       this.personBrowserRoutes.connection(ws, req);
+    });
+    wssScreen.on('connection', (ws, req) => {
+      ws.on('error', () => {});
+      this.personScreenRoutes.connection(ws, req);
     });
     wssPreview.on('connection', (ws, req) => {
       ws.on('error', () => {});
@@ -2753,6 +2780,7 @@ export class Gateway {
           // then force any remaining HTTP keep-alive sockets to drain.
           stopDeviceSweeps();
           await this.browserHub.close();
+          await this.screenHub.close();
           await this.relayHub?.close().catch(() => undefined);
           for (const wss of [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser]) {
             for (const ws of wss.clients) ws.terminate();
@@ -3926,6 +3954,7 @@ export class Gateway {
       if (await this.autonomyRoutes.handleScope(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
+      if (await this.personScreenRoutes.handleApi(req, res, url, { record: authRecord, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
       const publicAccess = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/public-access$/);
       if (publicAccess) {
@@ -13049,7 +13078,7 @@ export class Gateway {
       if (p === '/api/user/relay' || /^\/api\/relay\/requests\/[^/]+\/(?:allow|deny)$/.test(p) || /^\/api\/tasks\/[^/]+\/relay\/requests$/.test(p)
         || /^\/api\/organizations\/[^/]+\/relay-settings$/.test(p))
         return this.relayRoute(req, res, method, p, callerIdentity, token, authRecord);
-      const deviceStep = p.match(/^\/api\/user\/devices\/(browser|computer|computer-browser)\/(check|dismiss)$/);
+      const deviceStep = p.match(/^\/api\/user\/devices\/(browser|computer|computer-browser|screen)\/(check|dismiss)$/);
       if (deviceStep) return this.deviceStepRoute(res, method, callerIdentity, deviceStep[1] as DeviceKind, deviceStep[2] as 'check' | 'dismiss');
 
       // Git profiles: a person's development identity lives at /api/user/…;

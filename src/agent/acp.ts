@@ -428,7 +428,7 @@ function mcpServers(input: TurnInput, control?: ControlBridge, remote?: { turn: 
   const gateway = platformMcpSpec(process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505');
   // A harness that caps its tool declarations gets the durable tools that fit
   // (the controls come through the bridge below).
-  const schemas = forWorld(input.world, PLATFORM_TOOL_SCHEMAS);
+  const schemas = forWorld(input.world, PLATFORM_TOOL_SCHEMAS, { personScreen: input.personScreen });
   const offered = harnessTools(input.profile.provider, schemas, SDK_CONTROL_TOOL_NAMES);
   if (offered.length < schemas.length) gateway.env = { ...gateway.env,
     [PLATFORM_MCP_TOOLS_ENV]: offered.filter((tool) => !SDK_CONTROL_TOOL_NAMES.has(tool.name)).map((tool) => tool.name).join(',') };
@@ -687,7 +687,7 @@ export class AcpAdapter implements AgentAdapter {
         // they mutate (control-bridge.ts). In a sandbox they also carry the
         // durable platform tools, as remote Claude and Codex do. Their list
         // goes with the turn's files, so the harness sees them at once.
-        remoteBridge = remoteControlBridge(handlers, harnessTools(this.provider, forWorld(input.world, PLATFORM_TOOL_SCHEMAS), SDK_CONTROL_TOOL_NAMES));
+        remoteBridge = remoteControlBridge(handlers, harnessTools(this.provider, forWorld(input.world, PLATFORM_TOOL_SCHEMAS, { personScreen: input.personScreen }), SDK_CONTROL_TOOL_NAMES));
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: this.provider, localHome, session: input.session,
           systemPrompt: input.systemPrompt, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         systemPrompt = `{file:${remoteTurn.promptFile}}`;
