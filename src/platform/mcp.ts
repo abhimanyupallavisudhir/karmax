@@ -45,16 +45,18 @@ import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, 
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { RENEW_MODEL_LOGIN_DESCRIPTION } from '../domain/model-login-sign-in.js';
-import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_UPLOAD_MAX_BYTES, uploadMediaType } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, keepDownloads, uploadFiles, uploadPaths } from '../domain/person-browser-tool.js';
 
 /** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
 function personBrowserShape() {
   return { action: z.enum(PERSON_BROWSER_ACTIONS), page_id: z.number().optional(), url: z.string().optional(),
     type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
     elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
-    dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
+    dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(), file_paths: z.array(z.string()).optional(),
     full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional(),
-    browser: z.enum(['extension', 'computer']).optional() };
+    browser: z.enum(['extension', 'computer']).optional(), from_uid: z.string().optional(), to_uid: z.string().optional(),
+    answer: z.enum(['accept', 'dismiss']).optional(), prompt_text: z.string().optional(),
+    function: z.string().optional(), args: z.array(z.string()).optional() };
 }
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
@@ -627,7 +629,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         // wholesale) — exactly what the sparse merge exists to prevent.
         const base = (a.projectId ? current?.override : (current?.organization ?? current)) ?? {};
         if (wantsResources) {
-          const resources: Record<string, unknown> = { ...(base.resources ?? {}) };
+          const resources: Record<string, unknown> = { ...base.resources };
           if (a.cpu !== undefined) resources.cpu = a.cpu;
           if (a.memoryMb !== undefined) resources.memoryMb = a.memoryMb;
           if (a.diskGb !== undefined) resources.diskGb = a.diskGb;
@@ -635,7 +637,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
           policy.resources = resources;
         }
         if (wantsNetwork) {
-          const network: Record<string, unknown> = { ...(base.network ?? {}) };
+          const network: Record<string, unknown> = { ...base.network };
           if (a.unrestrictedInternet !== undefined) network.unrestricted = a.unrestrictedInternet;
           if (a.basicInternet !== undefined) network.basic = a.basicInternet;
           if (a.allowDomains !== undefined) network.allowDomains = a.allowDomains;
@@ -1254,16 +1256,19 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     { description: PERSON_BROWSER_DESCRIPTION, inputSchema: personBrowserShape() },
     async (a: Record<string, unknown>) => {
       try {
-        const { file_path: filePath, ...rest } = a;
+        const fs = await import('node:fs/promises');
+        const { file_path: filePath, file_paths: filePaths, ...rest } = a;
         if (rest.action === 'upload_file') {
-          const fs = await import('node:fs/promises');
-          const where = String(filePath ?? '');
-          const bytes = await fs.readFile(where);
-          if (bytes.length > PERSON_BROWSER_UPLOAD_MAX_BYTES) return ok(JSON.stringify({ status: 'refused', code: 'bad_request', reason: 'Files up to 10 MB can be uploaded.' }));
-          const name = where.split('/').pop() || 'file';
-          Object.assign(rest, { name, mime: uploadMediaType(name), data: bytes.toString('base64') });
+          const read = await uploadFiles(uploadPaths({ file_path: filePath, file_paths: filePaths }), (path) => fs.readFile(path));
+          if ('refused' in read) return ok(JSON.stringify({ status: 'refused', code: 'bad_request', reason: read.refused }));
+          rest.files = read.files;
         }
-        const result = await ops.platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
+        const result = await keepDownloads(await ops.platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>, async (where, bytes) => {
+          const file = (await import('node:path')).resolve(where);
+          await fs.mkdir((await import('node:path')).dirname(file), { recursive: true });
+          await fs.writeFile(file, bytes);
+          return file;
+        });
         if (typeof result?.png !== 'string') return ok(JSON.stringify(result));
         const { png, ...text } = result;
         return { content: [{ type: 'text' as const, text: JSON.stringify(text) }, { type: 'image' as const, data: png as string, mimeType: 'image/png' }] };

@@ -15,4 +15,5 @@ export const DEFAULT_CDP_PORT = Number(process.env.KARMAX_CDP_PORT) || 19222;
 /** What an agent with the browser tools in a cloud world is told, so a browser of its own never takes theirs. */
 export const BROWSER_PORT_NOTE = `\n\nYour browser tools drive a browser on port ${DEFAULT_CDP_PORT} of this computer, with a profile of its own. `
   + 'A browser you start yourself (a Playwright script, a signed-in Chrome in a job) must use another --remote-debugging-port '
-  + 'and another --user-data-dir: on either of theirs it keeps your browser tools from starting.';
+  + 'and another --user-data-dir: on either of theirs it keeps your browser tools from starting. '
+  + 'A file a page downloads there (an invoice, an export) lands in ~/Downloads of this computer, without a word: look there after the click.';

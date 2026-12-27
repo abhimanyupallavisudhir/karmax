@@ -1,4 +1,4 @@
-export const CONSEQUENCES: { send: string; purchase: string; delete: string; account: string; post: string; upload: string };
+export const CONSEQUENCES: { send: string; purchase: string; delete: string; account: string; post: string; upload: string; script: string };
 export type Consequence = keyof typeof CONSEQUENCES;
 export interface ActionTarget {
   tag?: string; role?: string; label?: string; inputType?: string; autocomplete?: string; href?: string; editable?: boolean; url?: string;

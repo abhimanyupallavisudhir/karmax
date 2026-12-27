@@ -108,6 +108,15 @@ const PAGES: Record<string, string> = {
     <span role="button" tabindex="0" onclick="setTimeout(() => icon.click(), 150)">Select icon</span><p id="seen"></p>
     <script>icon.addEventListener('change', async () => { seen.textContent = 'Icon ' + icon.files[0].name + ': ' + await icon.files[0].text(); });</script>`,
   'blocked.example/widget': '<!doctype html><title>Widget</title><p>blocked-widget-text</p><button>Widget button</button>',
+  // #1786: the Chrome Web Store's "Add new item" dialog, reduced: a "Select file" button whose real file input is hidden
+  // (it is not in the snapshot), and another site's upload widget in a frame of its own process, with its input hidden too.
+  'store.example/new': `<!doctype html><title>Add new item</title><div role="dialog" aria-label="Add new item"><h2>Add new item</h2>
+    <button id="pick">Select file</button><p>or drop it here</p>
+    <input id="file" type="file" accept=".zip" hidden onchange="file.files[0].text().then((text) => { document.title = 'Got ' + file.files[0].name + ': ' + text; })">
+    <script>pick.onclick = () => file.click();</script></div>
+    <iframe title="Upload widget" src="http://pay.example:PORT/upload" width="400" height="120"></iframe>`,
+  'pay.example/upload': `<!doctype html><title>Upload</title><button onclick="other.click()">Choose a file</button>
+    <input id="other" type="file" hidden onchange="other.files[0].text().then((text) => { state.textContent = 'Frame got ' + other.files[0].name + ': ' + text; })"><p id="state"></p>`,
 };
 // A checkout whose card form is a payment provider's frame from another site (its own process), as Stripe's or
 // Braintree's: a number box that moves focus on by itself once complete, MM / YY and CVC. The frame says what it holds
@@ -476,6 +485,30 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     const popup = await personBrowser(token, { action: 'take_snapshot', page_id: verify.page_id });
     expect(await personBrowser(token, { action: 'click', uid: uidOf(popup.snapshot, /button "Confirm with your bank"/), page_id: verify.page_id }))
       .toMatchObject({ status: 'done', title: 'Verified' });
+  });
+
+  it('gives a file through a "Select file" button whose input is hidden, in the page and in another site’s frame (#1786)', async () => {
+    const own = await task(ABHI, 'Publish the extension');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://store.example:${sitePort}/new` });
+    expect(opened, JSON.stringify(opened)).toMatchObject({ status: 'done' });
+    const pageId = opened.page_id;
+    const zip = { name: 'extension.zip', type: 'application/zip', data: Buffer.from('the packaged extension').toString('base64') };
+    // An upload may ask the person first (their Autonomy table): Abhimanyu allows it.
+    const upload = async (args: Record<string, unknown>) => {
+      const call = personBrowser(token, { action: 'upload_file', page_id: pageId, ...args });
+      const card = await Promise.race([call.then(() => undefined), openCard(own.id).catch(() => undefined)]);
+      if (card) await elicitations().answer(own.id, card.id, ABHI, 'accept');
+      return call;
+    };
+    const snap = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+    expect(snap.snapshot).not.toMatch(/No file chosen/);
+    const uploaded = await upload({ uid: uidOf(snap.snapshot, /button "Select file"/), files: [zip] });
+    expect(uploaded, JSON.stringify(uploaded)).toMatchObject({ status: 'done', uploaded: 'extension.zip', via: 'chooser', title: 'Got extension.zip: the packaged extension' });
+    // The same through the other site's frame: its chooser comes on the frame's own session.
+    const framed = await upload({ uid: uidOf(snap.snapshot, /button "Choose a file"/), files: [{ ...zip, name: 'logo.zip' }] });
+    expect(framed, JSON.stringify(framed)).toMatchObject({ status: 'done', via: 'chooser' });
+    expect(await personBrowser(token, { action: 'wait_for', text: 'Frame got logo.zip: the packaged extension', page_id: pageId })).toMatchObject({ status: 'done' });
   });
 
   it('another site’s frame is read and driven like the page: snapshot, fill, click, wait_for, the key it gets; a blocked site’s frame is left out', async () => {

@@ -23,7 +23,8 @@ import { gitCredential } from './commands/git-credential.js';
 import { emit } from './commands/events.js';
 import { glossary } from './commands/glossary.js';
 import { relay, RELAY_HELP } from './commands/relay.js';
-import { longRunning, UPDATE_CHECK_EVERY_MS, updateCheck, updateCheckWanted } from './update.js';
+import { longRunning, PACKAGING, UPDATE_CHECK_EVERY_MS, updateCheck, updateCheckWanted } from './update.js';
+import { autoUpdates, delegate } from './self-update.js';
 import { VERSION } from './version.js';
 
 export { VERSION } from './version.js';
@@ -431,7 +432,12 @@ export async function cli(argv = process.argv.slice(2)): Promise<never> {
     await refreshCompletion(argv.slice(1)).catch(() => undefined);
     process.exit(0);
   }
+  // A newer version this computer keeps (src/cli/self-update.ts) runs instead of this one.
+  const delegated = delegate(VERSION, PACKAGING, argv);
+  if (delegated) process.exit(await delegated);
   let update = updateCheckWanted(argv, interactive()) ? updateCheck(VERSION) : undefined;
+  // A relay that keeps itself current says so itself (self-update.ts keepCurrent), not with an install command.
+  if (update && longRunning(argv) && autoUpdates(PACKAGING)) update = undefined;
   if (update && longRunning(argv)) {
     // `tavya relay` runs for days: say so when it starts, and again if a newer one comes out while it runs.
     let told = '';

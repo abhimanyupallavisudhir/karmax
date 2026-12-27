@@ -217,7 +217,9 @@ describe('which actions ask (policy.js actionAsks, shared with the extension)', 
     expect(actionRow(sites as any, { kind: 'send' }, 'mail.google.com')).toBe('sensitive');
     expect(actionRow(sites as any, { kind: 'post' }, 'x.com')).toBe('ordinary');
     expect(actionRow(sites as any, undefined, 'x.com')).toBeUndefined();
-    expect(ROWS).toEqual({ purchase: 'money', account: 'security', send: 'ordinary', post: 'ordinary', delete: 'ordinary', upload: 'ordinary' });
+    expect(ROWS).toEqual({ purchase: 'money', account: 'security', send: 'ordinary', post: 'ordinary', delete: 'ordinary', upload: 'ordinary', script: 'security' });
+    // The agent's JavaScript (evaluate_script, #1786) can do anything the person can there: the Security row, on any site.
+    expect(actionRow(sites as any, { kind: 'script' }, 'x.com')).toBe('security');
   });
   it('a policy from an older tavya that does not say asks; an upload allowed for the site does not', () => {
     expect(ask({ kind: 'post' }, 'x.com')).toBe(true);
@@ -282,6 +284,8 @@ describe('the extension', () => {
     const background = fs.readFileSync(path.resolve('browser-extension/lib/commands.js'), 'utf8');
     for (const action of PERSON_BROWSER_ACTIONS) {
       if (PERSON_BROWSER_SERVER_ACTIONS.includes(action)) expect(background, action).not.toContain(`case '${action}':`);
+      // chrome-devtools' names for an action it has (#1786): press_key is type_text's key, fill_form is fill's elements.
+      else if (action === 'press_key' || action === 'fill_form') expect(background, action).toContain(`if (name === '${action}') name = `);
       else expect(background, action).toContain(`case '${action}':`);
     }
   });

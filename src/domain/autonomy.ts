@@ -68,7 +68,9 @@ export type Place = { kind: 'site' | 'app' | 'item' | 'merchant'; key: string };
 /** What an action is, finer than its row, for exceptions narrower than a row (a site allowed to *open*, downloads on one site). */
 export const ACTION_KINDS = ['open', 'download', 'upload', 'send', 'post', 'delete', 'purchase', 'account', 'share',
   // Phase 2's surfaces: a vault item's use or reveal, an app's question (MCP elicitation), lending authority, a new app connection.
-  'use', 'reveal', 'answer', 'lend', 'connect'] as const;
+  'use', 'reveal', 'answer', 'lend', 'connect',
+  // #1786: the agent's JavaScript in a page of the person's browser (the Security row).
+  'script'] as const;
 export type ActionKind = typeof ACTION_KINDS[number];
 
 export interface Exception {

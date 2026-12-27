@@ -9,11 +9,60 @@ import { siteAccess, siteRule, hostOf, actionAsks } from './policy.js';
 import { classifyAction, CONSEQUENCES, RULES } from './classify.js';
 
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
-/** How long upload_file waits for the file chooser a click opens (some pages open it a moment later). */
-const CHOOSER_WAIT_MS = 3000;
+/** How long a click upload_file makes waits for the file chooser it should open. */
+const CHOOSER_MS = 3000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The largest file a download brings back to the agent (it crosses tavya's socket in one answer). */
+export const DOWNLOAD_MAX_BYTES = 15 * 1024 * 1024;
+
+/** The name a download's response gives its file (Content-Disposition), else its address's last part. */
+export function downloadName(disposition, url, type) {
+  const star = /filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;]+)/i.exec(String(disposition ?? ''));
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(String(disposition ?? ''));
+  let name = '';
+  try { name = star ? decodeURIComponent(star[1].trim()) : plain ? plain[1].trim() : decodeURIComponent(new URL(url).pathname.split('/').pop() ?? ''); } catch { name = plain?.[1] ?? ''; }
+  name = name.replace(/[\\/\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 150) || 'download';
+  if (!/\.[a-z0-9]{1,8}$/i.test(name) && /pdf/.test(type ?? '')) name += '.pdf';
+  return name;
+}
+
+/** Does Chrome show a response of this type as a page (else it downloads it)? A PDF opens in its viewer. */
+const SHOWN = /^(text\/|image\/|video\/|audio\/|application\/(xhtml\+xml|xml|json|pdf|javascript)$|multipart\/)/i;
+
+/** The files of an upload_file command: `files` [{name, type, data}], or (tavya before #1786) one `name`, `type`, `data`. */
+export function filesOf(args) {
+  const list = Array.isArray(args.files) ? args.files : args.data !== undefined ? [{ name: args.name, type: args.type, data: args.data }] : [];
+  return list.slice(0, 20).map((file) => ({ name: String(file?.name ?? 'file').replace(/[\\/]/g, '_').slice(0, 200) || 'file',
+    type: String(file?.type ?? ''), data: String(file?.data ?? '') }));
+}
+
+/** What an input's `accept` (".zip,image/*") says of `files`: a note when some are not what it asks for. */
+export function acceptNote(accept, files) {
+  const rules = String(accept ?? '').split(',').map((rule) => rule.trim().toLowerCase()).filter(Boolean);
+  if (!rules.length) return undefined;
+  const fits = (file) => rules.some((rule) => rule.startsWith('.') ? file.name.toLowerCase().endsWith(rule)
+    : rule.endsWith('/*') ? file.type.toLowerCase().startsWith(rule.slice(0, -1)) : file.type.toLowerCase() === rule);
+  const off = files.filter((file) => !fits(file));
+  return off.length ? `The page asks for ${accept}: it may refuse ${off.map((file) => file.name).join(', ')}.` : undefined;
+}
 
 /** A refusal: its message for the agent, and `extra` (its code, the site…) for tavya. */
 export const refuse = (message, extra = {}) => Object.assign(new Error(message), { extra });
+
+/** A JavaScript dialog as an answer shows it ({type, message, default_prompt}). */
+export const shownDialog = (dialog) => ({ type: dialog.type, message: dialog.message, ...(dialog.type === 'prompt' ? { default_prompt: dialog.defaultPrompt ?? '' } : {}) });
+
+/** What an agent is told of a dialog the page shows (alert, confirm, prompt, or leaving a page with unsaved changes). */
+export function dialogText(dialog) {
+  const what = dialog.type === 'beforeunload' ? 'asks whether to leave it (changes made there may be lost)' : `shows a${dialog.type === 'alert' ? 'n' : ''} ${dialog.type} dialog`;
+  const said = dialog.message && dialog.type !== 'beforeunload' ? `: “${dialog.message}”` : '';
+  const answer = dialog.type === 'alert' ? 'handle_dialog {answer: "accept"}'
+    : `handle_dialog {answer: "accept" | "dismiss"${dialog.type === 'prompt' ? ', prompt_text' : ''}}`;
+  return `The page ${what}${said}. Answer it with ${answer}: nothing else works on this page until it is answered.`;
+}
+
+/** Actions that work while a page shows a dialog (the others would wait on it). */
+const BESIDE_DIALOG = new Set(['list_pages', 'new_page', 'close_page', 'handle_dialog']);
 
 /** What the opener's next answer says of a page it opened. */
 export function openedNote(pageId, url) {
@@ -104,6 +153,9 @@ export function agentCommands(host) {
     // does), and its note says which page it is. One that never came (a popup Chrome blocked) holds nothing up later.
     const pending = () => entry.opening > 0 || (entry.openedAt !== undefined && Date.now() - entry.openedAt < 1500);
     for (const end = Date.now() + 1500; pending() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
+    // A download being read for the agent (keepDownload): its file comes with this answer.
+    for (const end = Date.now() + 10_000; entry.capturing > 0 && Date.now() < end;) await sleep(50);
+    const files = entry.downloads.splice(0);
     const notes = entry.notes.splice(0);
     if (entry.blocked) {
       const { url, method } = entry.blocked;
@@ -114,7 +166,7 @@ export function agentCommands(host) {
         throw Object.assign(error, { extra: { ...error.extra, notes } });
       }
     }
-    return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}) };
+    return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}), ...(files.length ? { downloads: files } : {}) };
   }
 
   /** Is `verdict` (a consequential action) the one tavya says the person approved? */
@@ -158,22 +210,151 @@ export function agentCommands(host) {
     return id;
   }
 
+  // ── files (driver.js § files: the doors a page has for a file, tried in turn) ──
+  /** Set a file input's files: what it took, or a refusal that says why not. */
+  async function setFiles(tabId, ref, files) {
+    const set = await cdp.setFiles(tabId, ref, files);
+    if (set?.error === 'single') throw refuse(`That file input takes one file; ${files.length} were given.`, { code: 'bad_request' });
+    if (set?.error === 'disabled') throw refuse('That file input is disabled: the page does not take a file there now.', { code: 'bad_request' });
+    if (set?.error) throw refuse('That element is not a file input.', { code: 'bad_request' });
+    return set;
+  }
+
+  /**
+   * Give `files` to the page through the node `target`: its own file input (or the one its label names, or the one in
+   * it); else it is clicked, and the file chooser it opens is answered (an <input type=file>'s, or showOpenFilePicker's);
+   * else they are dropped on it. The click is judged as clicks are: a button that pays or sends is no file control.
+   */
+  async function putFiles(tabId, target, files) {
+    const input = await cdp.fileInputOf(tabId, target).catch(() => undefined);
+    if (input) return { via: 'input', ...(await setFiles(tabId, input, files)) };
+    const described = await describe(tabId, target);
+    const name = described.label || described.tag || 'it';
+    const clickVerdict = classifyAction('click', described, undefined);
+    if (clickVerdict && clickVerdict.kind !== 'upload') {
+      throw refuse(`“${name}” is not a file control: it ${CONSEQUENCES[clickVerdict.kind]}. Give upload_file the uid of the file input, `
+        + 'the button that opens the file chooser, or the drop zone.', { code: 'bad_request' });
+    }
+    const entry = cdp.state(tabId);
+    const armed = await cdp.armPicker(tabId, target, files, CHOOSER_MS + 1000).catch(() => undefined);
+    let chooser;
+    let waiter;
+    const opened = new Promise((resolve) => { waiter = resolve; entry.choosers.push(resolve); });
+    try {
+      const clicked = await cdp.click(tabId, target).then(() => true, () => false);
+      for (const end = Date.now() + CHOOSER_MS; clicked && !chooser && Date.now() < end;) {
+        chooser = await Promise.race([opened, sleep(100)]);
+        if (!chooser && (await cdp.pickerUsed(tabId, armed)).used) break;
+      }
+    } finally {
+      entry.choosers = entry.choosers.filter((resolve) => resolve !== waiter);
+    }
+    let picked = await cdp.pickerUsed(tabId, armed, true);
+    if (picked.used) {
+      for (const end = Date.now() + 10_000; !picked.done && !picked.error && Date.now() < end; picked = await cdp.pickerUsed(tabId, armed)) await sleep(100);
+      if (picked.error) throw refuse(`The page asked for the file (showOpenFilePicker), and giving it failed: ${picked.error}`, { code: 'failed' });
+      return { via: 'picker' };
+    }
+    if (chooser?.node) {
+      const ref = { node: chooser.node, ...(chooser.session || chooser.frameId !== entry.mainFrameId ? { frame: chooser.frameId } : {}),
+        ...(chooser.session ? { session: chooser.session } : {}) };
+      if (chooser.mode === 'selectSingle' && files.length > 1) throw refuse(`The page’s file chooser takes one file; ${files.length} were given.`, { code: 'bad_request' });
+      return { via: 'chooser', ...(await setFiles(tabId, ref, files)) };
+    }
+    if (chooser) throw refuse('The page asked for a file in a way tavya cannot answer (a file chooser of no input). Ask the person to choose it there by hand.', { code: 'failed' });
+    // Nothing opened: a drop zone that only takes files dropped on it.
+    const dropped = await cdp.dropFiles(tabId, target, files).catch(() => undefined);
+    if (dropped?.took) return { via: 'drop' };
+    throw refuse(`“${name}” took no file: it has no file input, clicking it opened no file chooser, and it took no files dropped on it. `
+      + 'take_snapshot and give upload_file the uid of the button or area that asks for the file.', { code: 'bad_request' });
+  }
+
+  /** Called when a page of a tab agents drive shows a JavaScript dialog (run() answers at once then). */
+  const dialogWatchers = new Set();
+
   async function run({ name, args = {}, task, approved }) {
     if (await host.stopped()) throw refuse('The person stopped agents in this browser.', { code: 'stopped' });
     if (!task?.id) throw refuse('No task', { code: 'bad_request' });
     const logged = async (site, outcomeText = 'done', kind) => host.record({ taskId: task.id, num: task.num, site, action: name, ...(kind ? { kind } : {}), outcome: outcomeText });
+    // A dialog that opens meanwhile (a click's confirm()) holds up everything the page runs, the action's own last
+    // step too: the answer comes now, naming the dialog, instead of when the command times out.
+    let watcher;
+    const dialogOpened = new Promise((resolve) => {
+      watcher = (tabId) => { void Promise.resolve(host.taskOf(tabId)).then((owner) => { if (owner === task.id) resolve(tabId); }, () => {}); };
+      dialogWatchers.add(watcher);
+    });
     try {
-      const result = await act(name, args, task, approved, logged);
-      return result;
+      const working = act(name, args, task, approved, logged);
+      const first = await Promise.race([working.then((result) => ({ result })), dialogOpened.then((tabId) => ({ tabId }))]);
+      if ('result' in first) return first.result;
+      working.catch(() => {});
+      const dialog = cdp.state(first.tabId).dialog;
+      const pageId = (await host.pages.list(task)).find((page) => page.tabId === first.tabId)?.pageId;
+      const { url, title } = await cdp.location(first.tabId).catch(() => ({ url: '', title: '' }));
+      await logged('', 'done');
+      return { page_id: pageId, url, title, ...(dialog ? { dialog: shownDialog(dialog), notes: [dialogText(dialog)] } : {}) };
     } catch (error) {
       const code = error?.extra?.code;
       if (code === 'needs_approval' || code === 'needs_site' || code === 'blocked') await logged(error.extra.site ?? '', code === 'needs_approval' ? 'asked' : code === 'needs_site' ? 'asked for site' : 'refused', error.extra.kind);
       throw error;
+    } finally {
+      dialogWatchers.delete(watcher);
     }
   }
 
   async function act(name, args, task, approved, logged) {
+    // A page that shows a dialog answers nothing else until the dialog is answered.
+    if (!BESIDE_DIALOG.has(name)) {
+      const { tabId } = await host.pages.get(task, args.page_id);
+      const open = cdp.state(tabId).dialog;
+      if (open) throw refuse(dialogText(open), { code: 'dialog', dialog: shownDialog(open) });
+    }
+    // chrome-devtools' names for what these do here.
+    if (name === 'press_key') name = 'type_text';
+    if (name === 'fill_form') name = 'fill';
     switch (name) {
+      case 'select_page': {
+        const { tabId, pageId } = await host.pages.get(task, args.page_id);
+        return { ...(await pageInfo(tabId, pageId)), selected: true };
+      }
+      case 'handle_dialog': {
+        const { tabId, pageId } = await host.pages.get(task, args.page_id);
+        const entry = cdp.state(tabId);
+        const open = entry.dialog;
+        if (!open) throw refuse('No dialog is open on this page.', { code: 'bad_request' });
+        const answer = args.answer === undefined ? 'accept' : String(args.answer);
+        if (!['accept', 'dismiss'].includes(answer)) throw refuse('handle_dialog answer must be accept or dismiss.', { code: 'bad_request' });
+        const accept = answer === 'accept';
+        const { site } = await checkPage(tabId);
+        // Its OK is the page's button: judged as a click on one that says what the dialog asks (“Delete this repository?”).
+        const verdict = accept && (open.type === 'confirm' || open.type === 'prompt')
+          ? classifyAction('click', { tag: 'button', label: open.message, url: open.url }, args.consequence) : undefined;
+        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
+        const text = open.type === 'prompt' && accept && args.prompt_text !== undefined ? { promptText: String(args.prompt_text) } : {};
+        await cdp.send(tabId, 'Page.handleJavaScriptDialog', { accept, ...text }, open.session);
+        entry.dialog = undefined;
+        const result = await outcome(tabId, pageId);
+        await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
+        return { ...result, answered: answer, ...did(verdict, site) };
+      }
+      case 'hover': {
+        const { tabId, pageId } = await host.pages.get(task, args.page_id);
+        const { site } = await checkPage(tabId);
+        await cdp.hover(tabId, await node(tabId, args.uid));
+        await sleep(200);
+        await logged(site);
+        return await pageInfo(tabId, pageId);
+      }
+      case 'drag': {
+        const { tabId, pageId } = await host.pages.get(task, args.page_id);
+        const { site } = await checkPage(tabId);
+        const from = await node(tabId, args.from_uid);
+        const to = await node(tabId, args.to_uid);
+        await cdp.drag(tabId, from, to);
+        const result = await outcome(tabId, pageId);
+        await logged(site);
+        return { ...result, dragged: true };
+      }
       case 'list_pages': {
         const pages = [];
         for (const { tabId, pageId, selected } of await host.pages.list(task)) {
@@ -254,6 +435,8 @@ export function agentCommands(host) {
         const verdict = classifyAction('click', described, args.consequence);
         if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
         if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
+        // A file chooser it opens is closed (nothing chosen), and its note names this uid for upload_file.
+        cdp.state(tabId).clicked = String(args.uid);
         await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
@@ -357,42 +540,43 @@ export function agentCommands(host) {
         await logged(site);
         return { ...(await pageInfo(tabId, pageId)), found: true };
       }
+      case 'evaluate_script': {
+        const { tabId, pageId } = await host.pages.get(task, args.page_id);
+        const { site } = await checkPage(tabId);
+        const fn = String(args.function ?? '').trim();
+        if (!fn) throw refuse('evaluate_script needs function: a JavaScript function, e.g. "() => document.title".', { code: 'bad_request' });
+        // A script could read what fill_credential typed, which never reaches the agent.
+        if (cdp.state(tabId).secrets) throw refuse('Not on this page: tavya typed a saved login into it, which a script could read. Finish with the other actions, or run it after the page moves on.', { code: 'secret_on_page' });
+        const refs = [];
+        for (const element of Array.isArray(args.args) ? args.args : []) refs.push(await node(tabId, String(element?.uid ?? element)));
+        const verdict = { kind: 'script', label: fn.slice(0, 2000), why: 'a script the agent runs' };
+        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
+        const ran = await cdp.script(tabId, fn, refs).catch((error) => { throw refuse(`The script could not run: ${String(error?.message ?? error).slice(0, 300)}`, { code: 'bad_request' }); });
+        const result = await outcome(tabId, pageId);
+        await logged(site, approved ? 'done (approved)' : 'done', 'script');
+        if (ran.late) return { ...result, script: 'still running after 10 s: its result is not known (it goes on in the page)', ...did(verdict, site) };
+        if (ran.error) return { ...result, error: ran.error, ...did(verdict, site) };
+        let shownValue = ran.value === undefined ? ran.type ?? 'undefined' : JSON.stringify(ran.value);
+        if (await cdp.isSecret(tabId, typeof ran.value === 'string' ? ran.value : '')) shownValue = '"••••"';
+        return { ...result, result: shownValue.length > 20_000 ? `${shownValue.slice(0, 20_000)}… (cut at 20,000 characters)` : shownValue, ...did(verdict, site) };
+      }
       case 'upload_file': {
         // `uid`: the file input, or what opens its file chooser (a "Select file" button, a label, a drop zone): most
         // sites hide the input itself (display:none: no uid), and the chooser that click opens names it (driver.js § File choosers).
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
         const target = await node(tabId, args.uid);
-        const name = String(args.name ?? 'file').slice(0, 200);
-        if (String(args.data ?? '').length * 0.75 > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
-        const described = await describe(tabId, target);
-        const fileInput = described?.tag === 'input' && described.inputType === 'file';
-        // The click that opens the chooser is only that: one that would do something else is a click, asked as a click.
-        const clicking = fileInput ? undefined : classifyAction('click', described, undefined);
-        if (clicking && clicking.kind !== 'upload') {
-          throw refuse(`That is not a file input, and clicking it ${CONSEQUENCES[clicking.kind]} (${clicking.why}): upload_file only clicks what opens a file chooser.`, { code: 'bad_request' });
-        }
-        const verdict = { kind: 'upload', label: name, why: 'a file from the agent' };
+        const files = filesOf(args);
+        if (!files.length) throw refuse('upload_file needs a file: file_path (a file of your world).', { code: 'bad_request' });
+        if (files.reduce((sum, file) => sum + file.data.length * 0.75, 0) > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
+        const label = files.map((file) => file.name).join(', ').slice(0, 200);
+        const verdict = { kind: 'upload', label, why: 'a file from the agent' };
         if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
-        let input = target;
-        if (!fileInput) {
-          const chooser = cdp.nextFileChooser(tabId, CHOOSER_WAIT_MS);
-          await cdp.click(tabId, target);
-          const opened = await chooser;
-          if (!opened) {
-            const { notes } = await outcome(tabId, pageId).catch(() => ({}));
-            throw refuse(`That is not a file input, and clicking it opened no file chooser: pass the uid of the file input or of the button that opens one (“Select file”, “Browse”, “Upload”).`,
-              { code: 'bad_request', acted: true, ...(notes ? { notes } : {}) });
-          }
-          if (!opened.node) throw refuse('Clicking it opened a file picker of the page’s own (not a file input’s), which tavya cannot fill: ask the person to choose the file there.', { code: 'bad_request', acted: true });
-          input = opened;
-        }
-        if ((await cdp.upload(tabId, input, name, String(args.type ?? ''), String(args.data ?? ''))) === null) {
-          throw refuse('That element is not a file input: take_snapshot again.', { code: 'stale_uid' });
-        }
+        const put = await putFiles(tabId, target, files);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', 'upload');
-        return { ...result, uploaded: name, ...did(verdict, site) };
+        const notes = [...(result.notes ?? []), acceptNote(put.accept, files)].filter(Boolean);
+        return { ...result, uploaded: label, via: put.via, ...(notes.length ? { notes } : {}), ...did(verdict, site) };
       }
       default:
         throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
@@ -407,8 +591,20 @@ export function agentCommands(host) {
     const entry = cdp.state(tabId);
     if (method === 'Target.attachedToTarget') return cdp.frameAttached(tabId, params, session);
     if (method === 'Target.detachedFromTarget') return cdp.frameDetached(tabId, params.sessionId);
-    if (session && !['Page.windowOpen', 'Page.downloadWillBegin', 'Page.fileChooserOpened'].includes(method)) return;
-    if (method === 'Fetch.requestPaused') {
+    if (session && !['Page.windowOpen', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.javascriptDialogOpening', 'Page.javascriptDialogClosed'].includes(method)) return;
+    if (method === 'Page.javascriptDialogOpening') {
+      // On the session of the frame that opened it (another site's frame too): answered there.
+      entry.dialog = { type: params.type, message: String(params.message ?? '').slice(0, 500), defaultPrompt: String(params.defaultPrompt ?? '').slice(0, 500),
+        url: params.url ?? '', ...(session ? { session } : {}) };
+      for (const watcher of dialogWatchers) watcher(tabId);
+      return;
+    }
+    // Answered (by the agent, or by the person in the window).
+    if (method === 'Page.javascriptDialogClosed') { entry.dialog = undefined; return; }
+    if (method === 'Input.dragIntercepted') { entry.dragged?.(params.data); return; }
+    if (method === 'Fetch.requestPaused' && params.responseStatusCode !== undefined) {
+      void captureResponse(tabId, entry, params).catch(() => cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId }).catch(() => {}));
+    } else if (method === 'Fetch.requestPaused') {
       void (async () => {
         const main = params.frameId === entry.mainFrameId;
         const verdict = main ? await tabAccess(tabId, params.request.url) : { access: 'allowed' };
@@ -438,16 +634,80 @@ export function agentCommands(host) {
     } else if (method === 'Page.downloadWillBegin') {
       void (async () => {
         const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
-        const { policy } = await host.settings();
-        // `downloads: 'allow'`: tavya's decide() lets every task here download, on any site it may open.
-        if (site && (policy?.downloads === 'allow' || siteRule(policy, site).downloads)) return;
+        if (await downloadsAllowed(site)) {
+          // A file the page made itself (blob: or data:, no response to catch): read where it was made, for the agent.
+          if (/^(blob|data):/i.test(String(params.url ?? '')) && !session) await keepDownload(entry, async () => {
+            const where = params.frameId && params.frameId !== entry.mainFrameId ? { frame: params.frameId } : {};
+            const read = await cdp.readBlob(tabId, params.url, where);
+            return { name: downloadName(`filename="${params.suggestedFilename ?? ''}"`, params.url, read.type), type: read.type, data: read.data };
+          });
+          return;
+        }
         entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'} (the person can allow them in tavya).`);
         host.blockDownload(params.url, params.guid);
       })();
     } else if (method === 'Page.fileChooserOpened') {
-      // upload_file's click opened it: its input is the one to fill. Otherwise nobody asked for it.
-      if (!cdp.fileChooserOpened(tabId, params, session)) entry.notes.push('A file chooser opened and was dismissed: use upload_file with the uid of what opened it.');
+      // upload_file's own click waits for it; any other is closed with nothing chosen (no dialog on the person's screen).
+      const waiting = entry.choosers.shift();
+      if (waiting) return waiting({ node: params.backendNodeId, frameId: params.frameId, mode: params.mode, ...(session ? { session } : {}) });
+      const uid = entry.clicked ? ` {uid: "${entry.clicked}", file_path}` : ' with the uid you clicked and file_path';
+      entry.notes.push(`The page opened a file chooser, which tavya closed (nothing was chosen). To choose a file, call upload_file${uid}.`);
     }
+  }
+
+  /** May agents download on `site` (tavya's decide(): `downloads: 'allow'` for every site it may open, or the site's own rule)? */
+  async function downloadsAllowed(site) {
+    const { policy } = await host.settings();
+    return !!site && (policy?.downloads === 'allow' || !!siteRule(policy, site).downloads);
+  }
+
+  /** Read a file for the agent (`read` → {name, type, data}); its answer (outcome) brings it back. */
+  async function keepDownload(entry, read) {
+    entry.capturing++;
+    try {
+      const file = await read();
+      if (file.data.length * 0.75 > DOWNLOAD_MAX_BYTES) entry.notes.push(`${file.name} is over ${DOWNLOAD_MAX_BYTES / 1024 / 1024} MB: too large to bring into your world.`);
+      else entry.downloads.push(file);
+    } catch (error) {
+      entry.notes.push(`A download could not be read for you (${String(error?.message ?? error).slice(0, 120)}).`);
+    } finally { entry.capturing--; }
+  }
+
+  /**
+   * A response of the page's own document (Fetch's response stage): a file it downloads (an attachment, or a type
+   * Chrome does not show), when the person lets agents download on that site, or a PDF it opens, is read for the agent
+   * as it goes by; the page and the download go on as they would. Anything else just goes on.
+   */
+  async function captureResponse(tabId, entry, params) {
+    const go = () => cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+    const headers = Object.fromEntries((params.responseHeaders ?? []).map((h) => [String(h.name).toLowerCase(), String(h.value)]));
+    const type = String(headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    const attachment = /^\s*attachment/i.test(headers['content-disposition'] ?? '') || (!!type && !SHOWN.test(type));
+    const pdf = type === 'application/pdf';
+    const status = Number(params.responseStatusCode);
+    if (params.frameId !== entry.mainFrameId || status < 200 || status >= 300 || !(attachment || pdf)) return go();
+    // Counted from here, not from the read: the action's answer (outcome) waits for this decision too.
+    entry.capturing++;
+    try { return await keepResponse(tabId, entry, params, { headers, type, attachment, go }); } finally { entry.capturing--; }
+  }
+
+  async function keepResponse(tabId, entry, params, { headers, type, attachment, go }) {
+    const url = String(params.request?.url ?? '');
+    const verdict = await tabAccess(tabId, url);
+    // A PDF the page opens is the page (as a snapshot or a screenshot is); a download is the person's download setting's.
+    if (verdict.access !== 'allowed' || (attachment && !(await downloadsAllowed(verdict.site)))) return go();
+    const length = Number(headers['content-length']);
+    if (length > DOWNLOAD_MAX_BYTES) {
+      entry.notes.push(`${downloadName(headers['content-disposition'], url, type)} is over ${DOWNLOAD_MAX_BYTES / 1024 / 1024} MB: too large to bring into your world.`);
+      return go();
+    }
+    let body;
+    await keepDownload(entry, async () => {
+      body = await cdp.send(tabId, 'Fetch.getResponseBody', { requestId: params.requestId });
+      return { name: downloadName(headers['content-disposition'], url, type), type,
+        data: body.base64Encoded ? body.body : btoa(unescape(encodeURIComponent(body.body))) };
+    });
+    return go();
   }
 
   return { run, onEvent, access, checkPage };
