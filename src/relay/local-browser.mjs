@@ -22,6 +22,7 @@ import path from 'node:path';
 import * as cdp from '../../browser-extension/driver.js';
 import { agentCommands, openedNote, refuse } from '../../browser-extension/lib/commands.js';
 import sites from '../../browser-extension/lib/sites.json' with { type: 'json' };
+import { Transfers } from './transfers.mjs';
 
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 /** tavya pings every 20 s: nothing heard for this long and the socket is dead (as the extension). */
@@ -31,7 +32,7 @@ const CHECK_MS = 10_000;
 const RECEIPTS_KEPT = 50;
 const LOG_KEPT = 300;
 /** Commands that only read: tavya sends them again after a drop, so they need no receipt. */
-const READS = new Set(['list_pages', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for']);
+const READS = new Set(['list_pages', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for', 'receive_files']);
 const BUSY_CODES = new Set([1001, 1012, 1013]);
 /** Closed by tavya for good: signed out (4003), or a hello it refused. */
 const ENDED_CODES = new Set([4001, 4003]);
@@ -283,6 +284,11 @@ export class LocalBrowser {
     this.ended = false;
     this.retryMs = 1000;
     this.lastHeard = 0;
+    // Large uploads, received here before a page gets them (transfers.mjs): a folder beside the profile, this relay's alone.
+    this.transfers = new Transfers({ dir: options.uploads ?? `${options.profile}-uploads`, server: this.server, token: (asked) => options.token(asked),
+      onEvent: (event) => options.onEvent?.(event), onReceived: (file) => this.received(file) });
+    /** Files that arrived while tavya was out of reach: said once it is back. */
+    this.unsaid = [];
     this.commands = agentCommands({
       cdp,
       settings: async () => this.settings,
@@ -305,7 +311,17 @@ export class LocalBrowser {
       },
       blockDownload: (url, guid) => { if (guid) void this.cdp?.send('Browser.cancelDownload', { guid }).catch(() => {}); },
       taskOf: async (tabId) => routes.get(tabId)?.taskId,
+      files: { receive: (files, asked) => this.transfers.receive(files, asked), path: (file, asked) => this.transfers.path(file, asked) },
     });
+  }
+
+  /** Is a large upload arriving here, or one a page may still be sending (given to an open tab within the hour)? */
+  busy() { return this.transfers.busy(); }
+
+  /** A large file arrived whole: tavya hears it (a task waiting on it goes on, and its staged copy is deleted). */
+  received(file) {
+    const said = { type: 'received', file: { upload: file.upload, sha256: file.sha256 } };
+    if (this.live()) this.send(this.socket, said); else this.unsaid.push(said);
   }
 
   status(status, detail) {
@@ -325,6 +341,8 @@ export class LocalBrowser {
     const hold = holdProfile(profile, this.options.app ?? 'cli');
     if (hold.held) { this.heldElsewhere(hold.held); return; }
     this.releaseProfile = hold.release;
+    // Received files a relay that crashed left behind: gone (the profile is this program's now).
+    await this.transfers.clear();
     try { await this.launch(chrome); } catch (error) {
       try { this.child?.kill(); } catch {}
       this.cdp?.close();
@@ -401,6 +419,8 @@ export class LocalBrowser {
       const waited = new Promise((resolve) => setTimeout(resolve, 10_000).unref?.());
       if (await Promise.race([exited.then(() => true), waited.then(() => false)]) === false) { try { child.kill('SIGKILL'); } catch {} }
     }
+    // Its received files go with it, once Chrome no longer reads them (only the program holding the profile owns their folder).
+    if (this.releaseProfile) await this.transfers.stop(); else this.transfers.stopped = true;
     this.releaseProfile?.();
     this.releaseProfile = undefined;
   }
@@ -414,6 +434,7 @@ export class LocalBrowser {
     if (this.ended) return;
     if (this.heldTimer) { clearTimeout(this.heldTimer); this.heldTimer = undefined; void this.recheckHeld(); return; }
     if (!this.cdp) return;
+    this.transfers.nudge();
     this.retryMs = 1000;
     const ws = this.socket;
     if (!ws) {
@@ -434,6 +455,7 @@ export class LocalBrowser {
     this.ended = true;
     clearInterval(this.timer);
     clearTimeout(this.retryTimer);
+    void this.transfers.stop();
     if (this.socket) { try { this.socket.close(1000, 'closed by the person'); } catch {} this.socket = undefined; }
     this.cdp?.close();
     // Still this program's until it stops (another one would open it again at once): marked closed for it to say.
@@ -448,6 +470,8 @@ export class LocalBrowser {
     const tab = routes.get(tabId);
     routes.delete(tabId);
     cdp.tabs.delete(tabId);
+    // A received file given to this tab only: the page that would read it is gone.
+    this.transfers.released(tabId);
     // tavya stops offering to show it (Show tab).
     if (tab && this.live()) this.send(this.socket, { type: 'page-closed', taskId: tab.taskId, pageId: tab.pageId });
   }
@@ -590,7 +614,7 @@ export class LocalBrowser {
       ws.onopen = () => {
         this.lastHeard = Date.now();
         this.send(ws, { type: 'hello', device: { id: this.deviceId, browser: this.label, version: this.options.version ?? '' }, stopped: false,
-          policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1 },
+          policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1 },
           pages: [...routes.values()].filter((tab) => tab.browser === this).map(({ taskId, pageId }) => ({ taskId, pageId })) });
       };
       ws.onmessage = (event) => {
@@ -654,6 +678,7 @@ export class LocalBrowser {
       if (message.type === 'welcome') {
         this.user = message.user ?? this.user;
         this.status('online');
+        for (const said of this.unsaid.splice(0)) this.send(ws, said);
       }
       this.settings = { policy: message.policy, consoleHosts: message.consoleHosts ?? this.settings.consoleHosts, server: this.server };
       this.stopped = !!message.policy?.stopped;

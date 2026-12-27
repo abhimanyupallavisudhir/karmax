@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.js';
 import { PersonDevices } from '../src/platform/person-devices.js';
+import { PersonBrowserUploads } from '../src/platform/person-browser-uploads.js';
+import { LocalObjectStore } from '../src/store/objects.js';
+import crypto from 'node:crypto';
 import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gateway/person-browser-routes.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
@@ -308,7 +311,8 @@ afterEach(async () => {
 type Reply = { ok: true; data: Record<string, unknown> } | ({ ok: false; error: string; code?: string } & Record<string, unknown>);
 /** `fresh`: Ada never chose “Other sites” or “Actions on ordinary sites” (Allow and Don't ask, the defaults); else she chose
  *  “Ask me first” and “Ask first”, as people who used their browser before the defaults changed were pinned, so sites and actions raise cards. */
-async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number; kind?: BrowserKind } = {}) {
+async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; fresh?: boolean; authorizer?: boolean; reconnectWaitMs?: number; kind?: BrowserKind;
+  uploads?: (store: Store) => PersonBrowserUploads; transferWaitMs?: number } = {}) {
   // Which of Ada's browsers is online: her own (the extension), or tavya's browser on her computer (`tavya relay`), which agents name.
   const kind: BrowserKind = options.kind ?? 'extension';
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-'));
@@ -367,7 +371,7 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; f
   const devices = new PersonDevices({ store, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
   devices.setPresence(deviceKindOf(kind), (user) => online.has(user) ? [{ user, kind: deviceKindOf(kind), version: browser.device.version }] : []);
   service = new PersonBrowser({ store, hub, elicitations: () => elicitations, consoleHosts: () => ['tavya.io'], autonomy, ackWaitMs: 30,
-    devices,
+    devices, ...(options.uploads ? { uploads: options.uploads(store) } : {}), ...(options.transferWaitMs !== undefined ? { transferWaitMs: options.transferWaitMs } : {}),
     reconnectWaitMs: options.reconnectWaitMs ?? 2_000, tell: async (taskId, text, opts) => { told.push({ taskId, text, opts }); },
     avatar: () => ({ judge: async () => 'avatar_1', call: async (record) => { avatarCalls.push(record.request.message); return true; } }) });
   if (!options.fresh) { await service.setOtherSites('ada', 'ask'); await service.setOrdinaryActions('ada', 'ask'); }
@@ -464,6 +468,89 @@ describe.each(BROWSER_KINDS)('who may use whose browser (%s)', (kind) => {
     expect((await f.card(own.id)).request.message).toBe(`Let your task #${own.num} use your browser?`);
     await f.elicitations.answer(own.id, (await f.card(own.id)).id, 'ada', 'decline');
     expect(await asked).toMatchObject({ status: 'refused', code: 'declined' });
+  });
+});
+
+/**
+ * Large files (#1815, wiki features/browser-capabilities § Large files): staged in tavya by the agent's tool, they reach
+ * the person's computer through their relay first (receive_files); upload_file then names them there. The relay's side
+ * is tests/relay-transfers.test.ts, the whole path in a real browser tests/computer-browser.browser.test.ts.
+ */
+describe('large files reach the person’s computer before the page gets them (#1815)', () => {
+  const bytes = crypto.randomBytes(4096);
+  const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  async function setup(kind: BrowserKind = 'computer', browser: Record<string, unknown> = { files: true, transfers: true }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'person-browser-uploads-'));
+    dirs.push(dir);
+    let uploads!: PersonBrowserUploads;
+    const f = await fixture({ fresh: true, kind, transferWaitMs: 50, uploads: (store) => uploads = new PersonBrowserUploads({ store, objects: () => new LocalObjectStore(dir) }) });
+    Object.assign(f.browser, browser);
+    const own = await f.task('ada');
+    // What the agent's tool does (prepareUpload): register, announce and send the one chunk, complete.
+    const { id } = await uploads.create({ taskId: own.id, owner: 'ada', name: 'tavya-1.3.2-x64.appx', size: bytes.length });
+    await uploads.chunk(id, own.id, 0, sha256);
+    await uploads.putChunk(id, own.id, 0, bytes);
+    expect(await uploads.complete(id, own.id, sha256)).toEqual({ complete: true });
+    const upload = (args: Record<string, unknown> = {}) => f.run(own.id, 'upload_file', { page_id: 1, uid: '1_4', uploads: [id], ...args });
+    return { ...f, uploads, own, id, upload };
+  }
+  const file = { name: 'tavya-1.3.2-x64.appx', type: 'application/vnd.ms-appx', size: bytes.length, sha256 };
+
+  it('arrived: upload_file names the file on their computer, never its bytes', async () => {
+    const f = await setup();
+    f.respondWith((command) => command.name === 'receive_files'
+      ? { ok: true, data: { files: [{ name: file.name, sha256, state: 'ready', received: file.size, size: file.size }] } }
+      : { ok: true, data: { page_id: 1, url: 'https://partner.microsoft.com/', files: 1 } });
+    expect(await f.upload()).toMatchObject({ status: 'done' });
+    const receive = f.sent.find((sent) => sent.name === 'receive_files')!;
+    expect(receive.args.files).toEqual([expect.objectContaining({ upload: f.id, name: file.name, size: file.size, sha256, chunks: [sha256] })]);
+    const given = f.sent.find((sent) => sent.name === 'upload_file')!;
+    expect(given.args.files).toEqual([expect.objectContaining({ name: file.name, size: file.size, sha256 })]);
+    expect(given.args).not.toHaveProperty('uploads');
+    expect(JSON.stringify(given.args)).not.toContain(bytes.toString('base64').slice(0, 40));
+  });
+
+  it('still arriving: the agent hears how far, nothing reaches the page, and its task is woken once the relay has it all', async () => {
+    const f = await setup();
+    f.respondWith((command) => command.name === 'receive_files'
+      ? { ok: true, data: { files: [{ name: file.name, sha256, state: 'receiving', received: 1024, size: file.size }] } }
+      : { ok: true, data: {} });
+    const answer = await f.upload() as any;
+    expect(answer).toMatchObject({ status: 'transferring', files: [{ name: file.name, state: 'receiving', received: 1024, size: file.size }] });
+    expect(answer.note).toMatch(/Still arriving on Ada’s computer.*repeat this upload_file call/);
+    expect(f.sent.map((sent) => sent.name)).not.toContain('upload_file');
+    // Their relay has it: the staged copy goes, and the task hears it (woken).
+    await f.service.received(f.browser, { upload: f.id });
+    expect(await f.uploads.wasReceived(f.id)).toBe(true);
+    expect(f.told).toEqual([{ taskId: f.own.id, text: expect.stringMatching(/tavya-1\.3\.2-x64\.appx you uploaded is on Ada’s computer now/), opts: { wake: true } }]);
+    // Said twice (a reconnect resends it): told once.
+    await f.service.received(f.browser, { upload: f.id });
+    expect(f.told).toHaveLength(1);
+    // Another person's relay cannot claim it.
+    const g = await setup();
+    await g.service.received({ ...g.browser, userId: 'jane' }, { upload: g.id });
+    expect(await g.uploads.wasReceived(g.id)).toBe(false);
+  });
+
+  it('gone from their computer since (tavya’s browser restarted): refused with how to send it again, and it is staged afresh', async () => {
+    const f = await setup();
+    await f.uploads.received('ada', f.id);
+    f.respondWith(() => ({ ok: true, data: { files: [{ name: file.name, sha256, state: 'failed', received: 0, size: file.size, error: 'gone' }] } }));
+    expect(await f.upload()).toMatchObject({ status: 'refused', code: 'failed', reason: expect.stringMatching(/no longer on Ada’s computer.*call upload_file again/) });
+    expect(await f.uploads.wasReceived(f.id)).toBe(false);
+  });
+
+  it('their own browser (the extension) takes none, and says which does; an older relay is to be updated; neither is sent anything', async () => {
+    const ext = await setup('extension', { files: true });
+    const refusedThere = await ext.upload() as any;
+    expect(refusedThere).toMatchObject({ status: 'refused', code: 'bad_request' });
+    expect(refusedThere.reason).toMatch(/takes files up to 10 MB.*browser: "computer"/);
+    expect(ext.sent).toEqual([]);
+    const old = await setup('computer', { files: true, transfers: false });
+    const older = await old.upload() as any;
+    expect(older).toMatchObject({ status: 'refused' });
+    expect(older.reason).toMatch(/too old to take a file over 10 MB.*1\.13\.0/);
+    expect(old.sent).toEqual([]);
   });
 });
 

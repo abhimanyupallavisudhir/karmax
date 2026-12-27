@@ -184,6 +184,8 @@ interface Served {
   browser?: LocalBrowser;
   /** Its status last printed. */
   browserSaid?: string;
+  /** What was last said of each large upload arriving (said again only when it moves on). */
+  transferSaid?: Map<string, string>;
   /** online/connecting/offline: still serving; refused/replaced/stopped: not, until something changes. */
   status: string;
   /** The sign-in it last connected with (a new one reconnects a refused relay). */
@@ -228,7 +230,8 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
   // How long no agent has used this relay (no stream open, no browser action): it updates itself only then.
   let lastUse = Date.now();
   let streams = 0;
-  const idleFor = () => streams > 0 ? 0 : Date.now() - lastUse;
+  // A large upload arriving, or one a page may still be sending, is use too (an update would restart tavya's browser).
+  const idleFor = () => streams > 0 || [...served.values()].some((entry) => entry.browser?.busy()) ? 0 : Date.now() - lastUse;
   /** More than one account: each line says whose. */
   const several = () => served.size > 1 || store.signedIn(server).filter(wanted).length > 1;
   const tag = (entry: Served) => several() ? `  ${accountName(entry.account, store.accounts(server))}` : '';
@@ -299,6 +302,19 @@ async function run(context: RelayContext, out: Output, flags: Record<string, any
           lastUse = Date.now();
           // What an agent did in it, as it happens (never what a page holds).
           print({ ...event, browser: true, ...who }, `${clock()}${tag(entry)}  ${taskName(event.task)}  browser  ${event.action}${event.site ? `  ${event.site}` : ''}${event.outcome && event.outcome !== 'done' ? `  ${event.outcome}` : ''}`);
+          return;
+        }
+        if (event.type === 'transfer') {
+          lastUse = Date.now();
+          // A large upload arriving for an agent: said as it starts, each quarter, and as it ends.
+          const quarter = event.size ? Math.floor((event.received / event.size) * 4) : 4;
+          const said = `${event.name}:${event.state}:${event.state === 'receiving' ? quarter : ''}`;
+          if (entry.transferSaid?.get(event.name) === said) return;
+          (entry.transferSaid ??= new Map()).set(event.name, said);
+          const mb = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
+          const words = event.state === 'ready' ? 'received' : event.state === 'failed' ? `not received: ${event.error ?? ''}`
+            : `receiving  ${mb(event.received)} of ${mb(event.size)}`;
+          print({ ...event, ...who }, `${clock()}${tag(entry)}  file  ${event.name}  ${words}`);
           return;
         }
         const words: Record<string, string> = {
