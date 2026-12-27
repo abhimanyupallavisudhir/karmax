@@ -325,7 +325,7 @@ global.CHORD = { pending: [], timer: null };
 global.NEW_TAB = { mode: '', pushes: 0 };
 global.location = { pathname: '/', search: '' };
 for (const name of ['adjacentAttemptCard', 'cycleAttempt', 'linkHref', 'allCommands', 'echoKeys', 'clearPendingEcho', 'resetChord', 'dispatchKey', 'takesTypedKeys', 'bindKeys',
-  'runCommand', 'commandHref', 'consumeNewTab', 'currentPath']) eval(extractFn(name));
+  'runCommand', 'commandHref', 'consumeNewTab', 'currentPath', 'liveFormPicks']) eval(extractFn(name));
 bindKeys();
 const press = (key, typing = false) => attemptKeydown({
   ...ev(key), preventDefault() {},
