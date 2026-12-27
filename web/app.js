@@ -21677,7 +21677,7 @@ const FORM_FILE_WORD = { image: 'photo', video: 'video', audio: 'recording', pdf
 function addFormFiles(v, key, field, files, drop) {
   const state = formMediaState(key);
   const list = state.files[field.name] ||= [];
-  const all = () => [...Object.values(state.files).flat(), ...Object.values(state.voice).filter((said) => said.blob)];
+  const all = () => [...Object.values(state.files).flat(), ...Object.values(state.voice)];
   const room = field.multiple ? FORM_ANSWER_LIMITS.perField : 1;
   if (!field.multiple) { for (const entry of list.splice(0)) { entry.xhr?.abort(); if (entry.preview) URL.revokeObjectURL(entry.preview); } }
   for (const file of files) {
@@ -21814,7 +21814,7 @@ function wireFormVoice(formEl, v, key, form) {
     const field = form.fields.find((candidate) => candidate.name === box.dataset.name);
     if (!field) return;
     const said = state.voice[field.name];
-    if (said?.blob) { box.dataset.state = 'recorded'; box.querySelector('.ask-voice-time').textContent = formatClock(said.seconds); }
+    if (said) { box.dataset.state = 'recorded'; box.querySelector('.ask-voice-time').textContent = formatClock(said.seconds); }
     if (box.dataset.wired) return;
     box.dataset.wired = '1';
     const micKey = box.querySelector('[data-mic]')?.dataset.mic;
@@ -21827,16 +21827,21 @@ function wireFormVoice(formEl, v, key, form) {
       live = null;
       clearInterval(clock);
       const seconds = recording.seconds();
-      const blob = await recording.stop();
-      if (micKey) await dictationSettled(micKey);
-      const entry = { blob, seconds, url: URL.createObjectURL(blob), size: blob.size };
+      // Kept at once, so Send waits for it (its upload and the last words heard) rather than missing it.
+      const entry = { seconds };
       state.voice[field.name] = entry;
       box.dataset.state = 'recorded';
       time.textContent = formatClock(seconds);
-      const ext = /ogg/.test(blob.type) ? '.ogg' : /mp4/.test(blob.type) ? '.m4a' : '.webm';
-      entry.done = uploadFormFile(v, entry, blob, `${field.name}${ext}`, 'audio')
-        .then((ref) => { entry.ref = ref; })
-        .catch((error) => { if (!error.cancelled) { entry.error = plainError(error); toast(entry.error, true); } });
+      entry.done = (async () => {
+        const blob = await recording.stop();
+        Object.assign(entry, { blob, url: URL.createObjectURL(blob), size: blob.size });
+        const ext = /ogg/.test(blob.type) ? '.ogg' : /mp4/.test(blob.type) ? '.m4a' : '.webm';
+        await Promise.all([
+          uploadFormFile(v, entry, blob, `${field.name}${ext}`, 'audio').then((ref) => { entry.ref = ref; })
+            .catch((error) => { if (!error.cancelled) { entry.error = plainError(error); toast(entry.error, true); } }),
+          micKey ? dictationSettled(micKey) : null,
+        ]);
+      })();
     };
     box.addEventListener('click', async (event) => {
       const action = event.target.closest('[data-voice]')?.dataset.voice;

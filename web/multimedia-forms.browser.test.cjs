@@ -141,7 +141,7 @@ const SPOT = { title: 'Checkout', fields: [{ name: 'tax', label: 'Click where th
     await page.locator('body').click({ position: { x: 5, y: 5 } }).catch(() => {});
     await page.keyboard.down(' ');
     await page.waitForFunction(() => document.querySelector('#ck-thread .ask-talk')?.dataset.state === 'recording');
-    await page.waitForTimeout(1800);
+    await page.waitForTimeout(3000);
     if (shots) await page.screenshot({ path: `${shots}/desktop-holding-to-talk.png` });
     await page.keyboard.up(' ');
     await page.waitForFunction(() => document.querySelectorAll('#ck-thread .msg.user').length > 1, null, { timeout: 15000 });
@@ -179,7 +179,7 @@ const SPOT = { title: 'Checkout', fields: [{ name: 'tax', label: 'Click where th
     assert.equal(uploads[0].name, 'photo.JPG', 'named after its field');
     await form.locator('[data-voice="record"]').click();
     await page.waitForFunction(() => document.querySelector('.ask-voice')?.dataset.state === 'recording');
-    await page.waitForTimeout(1800);
+    await page.waitForTimeout(3000);
     await form.locator('[data-voice="stop"]').click();
     await page.waitForFunction(() => document.querySelector('.ask-voice')?.dataset.state === 'recorded');
     await page.waitForFunction(() => document.querySelector('.ask-transcript')?.value.includes('crushed'), null, { timeout: 15000 });
