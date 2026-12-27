@@ -32,6 +32,9 @@ describe('what a notification says (alert-text.ts)', () => {
   it('asks for what is wanted, and names the task in its body', () => {
     expect(alertText({ kind: 'approval-requested', task, event: { type: 'credential.approval-requested', payload: { itemType: 'ssh-key' } } }))
       .toMatchObject({ title: 'Approve SSH key use for #12', body: 'Publish the browser extension' });
+    // Borrowing an identity (wiki features/simple-permissions): a site of the person's own Chrome, their browser, an app.
+    for (const [site, title] of [['x.com', 'Lend x.com to #12'], ['*', 'Lend your browser to #12'], ['app:figma', 'Lend figma to #12']])
+      expect(alertText({ kind: 'approval-requested', task, event: { type: 'credential.approval-requested', payload: { site } } }).title).toBe(title);
     expect(alertText({ kind: 'escalated', task, event: { type: 'task.escalated', payload: { detail: 'Please open https://x.example/verify?code=123' } } }))
       .toEqual({ title: 'Reply to #12', body: 'Publish the browser extension' });
     expect(alertText({ kind: 'review-requested', task }).title).toBe('Review #12');

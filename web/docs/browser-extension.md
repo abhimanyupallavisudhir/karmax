@@ -15,11 +15,11 @@ If you switch networks or a VPN, the extension notices within a minute and recon
 ## What agents can do
 
 - **Their own tab group.** Each task's agent works in tabs it opens, grouped as “tavya #42” in a window of their own. It never reads your other tabs, your history, bookmarks or saved passwords.
-- **Sites.** Agents use sites you have not blocked. Email, banking, payments, password managers, government, sign-in, tax and health sites ask you each, even under a site you allowed. To be asked about every new site, choose **Other sites: Ask me first** in the extension.
-- **They ask before it matters.** Paying (Place order, Pay, a card number, once per checkout) and changing your password, email, phone, two-step sign-in, keys, members or an app's access wait for your **Allow once**. A spend you already approved for that task and site counts. On sensitive sites, sending, posting, deleting and uploading ask too. On other sites they run without asking and show in the log; choose **Actions on ordinary sites: Ask first** to be asked. Signing in or up never asks.
+- **They act freely.** Once a site is open, nothing they do there asks: clicking, sending, posting, deleting, uploading.
+- **Your sign-ins ask once.** A site your browser holds sign-in data for (cookies or stored data) asks you, or your Authorizer, the first time agents open it; so does signing in to a new site with Google, GitHub or another account. A yes lends that site to all your tasks until you revoke it in **Profile → Agents** or in the extension. Sites with no sign-in data open without asking. tavya’s cards pay only through a spend you approve.
 - **Saved logins, unseen.** An agent can type a login from your tavya vault into a page in its tab without being shown it: only on that login's own site, and only logins you can see yourself.
-- **One click stops them.** **Stop agents** in the extension, or **Stop all** in **Profile → Browser & computer**, stops every agent in all your browsers. Chrome shows “started debugging this browser” while an agent works.
-- **A log of what happened**: which task used which site and what it did there — never what the pages said — in the extension and in Profile.
+- **One click stops them.** **Stop agents** in the extension stops every agent in that browser. Chrome shows “started debugging this browser” while an agent works.
+- **A log of what happened**: which task used which site and what it did there — never what the pages said — in the extension and in Profile → Agents.
 
 ## Give a task one site's sign-in
 

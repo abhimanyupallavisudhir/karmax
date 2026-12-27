@@ -31,7 +31,7 @@ import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
 import { queryNumber } from './query-params.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
-import { personalAvatar } from '../platform/personal-owner.js';
+import { revokeSite } from '../platform/lent.js';
 import type { BrowserConnection, BrowserHub, BrowserKind } from './browser-hub.js';
 import type { AppGrant } from '../auth/app-grants.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
@@ -150,20 +150,9 @@ export class PersonBrowserRoutes {
   hubEvents() {
     const { service, store, grants } = this.deps;
     return {
-      hello: async (connection: BrowserConnection, stopped: boolean, said: { resumed?: { of?: number } } = {}) => {
+      hello: async (connection: BrowserConnection) => {
         await service.rememberDevice(connection.grantId, connection.device);
-        // Stopped there while offline: everywhere now (the safe side).
-        let settings = await service.settings(connection.userId);
-        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`, { mayLoosen: true });
-        // Resumed there while offline (wiki features/person-devices § 5): that very stop is lifted, never a newer one made
-        // elsewhere since (the extension names the stop it saw, by tavya's own clock, not the computer's).
-        else if (!stopped && settings.stopped && said.resumed?.of === settings.stopped.at) {
-          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`, { mayLoosen: true });
-          await store.appendAudit({ principalId: `user:${connection.userId}`, action: 'person-browser.resume',
-            detail: { via: { kind: 'browser', grantId: connection.grantId }, offline: true } });
-        }
         const name = (await store.userDisplayName(connection.userId)) ?? '';
-        void settings;
         await service.welcome(connection, { id: connection.userId, name });
         // Kept in its history, and the tasks refused while it was away woken (not awaited: commands waiting for it go on now).
         void service.connected(connection).catch((error) => console.warn('[browser] connect not recorded:', error?.message ?? error));
@@ -180,19 +169,11 @@ export class PersonBrowserRoutes {
         const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`,
           detail: { via: { kind: 'browser', grantId: connection.grantId }, ...detail } });
         try {
-          if (message.type === 'stop' || message.type === 'resume') {
-            // The person's own extension (its grant is theirs): Stop and Resume both.
-            await service.setStopped(connection.userId, message.type === 'stop', by, { mayLoosen: true });
-            await audit(message.type, {});
-          } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
-            await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
-            await audit('site', { site: message.site, rule: message.rule });
-          } else if (message.type === 'received' && message.file && typeof message.file === 'object') {
+          // The extension's own Stop and Resume hold agents in that browser only (it refuses their commands itself).
+          if (message.type === 'stop' || message.type === 'resume') await audit(message.type, {});
+          else if (message.type === 'received' && message.file && typeof message.file === 'object') {
             // A large upload arrived whole on their computer (tavya's browser there): its staged copy goes, and the task waiting on it hears it.
             await service.received(connection, message.file as { upload?: unknown });
-          } else if (message.type === 'set-other-sites') {
-            await service.setOtherSites(connection.userId, message.value as 'ask' | 'allow');
-            await audit('other-sites', { value: message.value });
           }
         } catch (error) {
           this.deps.hub.send(connection, { type: 'error', error: error instanceof Error ? error.message : String(error) });
@@ -205,6 +186,16 @@ export class PersonBrowserRoutes {
 
   /** The extension's questions: giving a site's sign-in to a task, and the sign-ins given. */
   private async request(connection: BrowserConnection, message: Record<string, unknown>): Promise<unknown> {
+    // The person takes a site back from agents in their extension: for every task of theirs.
+    if (message.op === 'revoke-site') {
+      const site = String(message.site ?? '');
+      if (await revokeSite(this.deps.store, connection.userId, site)) {
+        await this.deps.store.appendAudit({ principalId: `user:${connection.userId}`, action: 'identity.revoke-site',
+          detail: { site, via: { kind: 'browser', grantId: connection.grantId } } });
+        await this.deps.service.pushPolicies(connection.userId);
+      }
+      return { ok: true };
+    }
     const handovers = this.deps.handovers;
     if (!handovers) throw new Error('Giving sign-ins is not available on this tavya.');
     const userId = connection.userId;
@@ -330,14 +321,6 @@ export class PersonBrowserRoutes {
             await service.setSharing(userId, next, { by, mayLoosen: decides });
             await audit('sharing', { sharing: next });
           }
-          if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !decides }); await audit('other-sites', { value: b.otherSites }); }
-          if (b.ordinaryActions !== undefined) { await service.setOrdinaryActions(userId, b.ordinaryActions, { narrowOnly: !decides }); await audit('ordinary-actions', { value: b.ordinaryActions }); }
-          // Who answers their browser's requests: their own choice, only ever for themself (an admin sets their own);
-          // an agent acting for them may only take it back towards them.
-          if (b.answeredBy !== undefined) {
-            await service.setAnsweredBy(userId, b.answeredBy, { narrowOnly: !decides });
-            await audit('answered-by', { from: prior.answeredBy ?? 'me', value: b.answeredBy });
-          }
         } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/browser' }), true;
         return json(res, 200, await this.view(userId)), true;
       }
@@ -358,23 +341,6 @@ export class PersonBrowserRoutes {
           if (error instanceof UploadRefused) return json(res, error.code === 'not_found' ? 404 : 400, { error: error.message }), true;
           throw error;
         }
-      }
-      if (p === '/api/user/browser/stop') {
-        if (method !== 'POST') return json(res, 405, { error: 'POST {stopped}' }), true;
-        const b = await ctx.body(req);
-        const stopped = b?.stopped !== false;
-        if (!stopped && !decides) return json(res, 403, { error: onlyYouText('let agents back into your browser'), code: DECIDE_IN_BROWSER }), true;
-        await service.setStopped(userId, stopped, by, { mayLoosen: decides });
-        await audit(stopped ? 'stop' : 'resume', {});
-        return json(res, 200, await this.view(userId)), true;
-      }
-      const site = p.match(/^\/api\/user\/browser\/sites\/([^/]+)$/);
-      if (site) {
-        if (method !== 'PUT' && method !== 'DELETE') return json(res, 405, { error: 'PUT {access, approvals?, downloads?, uploads?} or DELETE' }), true;
-        const b = method === 'DELETE' ? { access: 'ask' } : await ctx.body(req);
-        await service.setSite(userId, decodeURIComponent(site[1]!), b, by, { narrowOnly: !decides });
-        await audit('site', { site: decodeURIComponent(site[1]!), rule: b });
-        return json(res, 200, await this.view(userId)), true;
       }
       const device = p.match(/^\/api\/user\/browser\/devices\/([^/]+)$/);
       if (device) {
@@ -444,7 +410,7 @@ export class PersonBrowserRoutes {
     }
   }
 
-  /** Profile → Browser & computer: its browsers, sharing, sites, Stop, and recent activity. */
+  /** Profile → Browser & computer: its browsers, sharing, and recent activity. */
   async view(userId: string) {
     const { service, store, hub, grants } = this.deps;
     const settings = await service.settings(userId);
@@ -468,34 +434,12 @@ export class PersonBrowserRoutes {
         signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.createdAt) });
     }
     const people = Object.keys(settings.sharing.people ?? {});
-    return { sharing: settings.sharing, otherSites: settings.otherSites, ordinaryActions: settings.ordinaryActions, sites: settings.sites, stopped: settings.stopped ?? null, browsers,
-      answeredBy: settings.answeredBy ?? 'me', authorizerChosen: await this.authorizerChosen(userId),
-      authorizerDecisions: await this.decisionsView(userId, 100),
+    return { sharing: settings.sharing, browsers,
       ...(people.length ? { peopleNames: Object.fromEntries(await Promise.all(people.map(async (id) => [id, (await store.userDisplayName(id)) ?? 'a former member'] as const))) } : {}),
       ...(this.deps.handovers ? { signIns: await this.deps.handovers.list(userId) } : {}),
       log: await this.logView(userId, 50),
       // Connects and drops, newest first (wiki features/browser-extension § Connection).
       history: (await service.connectionHistory(userId)).slice(0, 50) };
-  }
-
-  /** Whether the person chose an Authorizer for their own items in any organization of theirs (else every card comes to them). */
-  private async authorizerChosen(userId: string): Promise<boolean> {
-    const { store } = this.deps;
-    for (const organizationId of (await store.personReachAsync(userId)).memberOf)
-      if (await personalAvatar(store, userId, organizationId)) return true;
-    return false;
-  }
-
-  /** What their Authorizer decided for them, each with its Authorizer's name. */
-  private async decisionsView(userId: string, limit: number) {
-    const { store, service } = this.deps;
-    const names = new Map<string, string>();
-    return Promise.all((await service.authorizerDecisions(userId, limit)).map(async (entry) => {
-      if (!names.has(entry.avatarId)) names.set(entry.avatarId, (await store.getAvatar(entry.avatarId).catch(() => undefined))?.name ?? 'Your Authorizer');
-      const decision = entry.decisionTaskId ? await store.getTask(entry.decisionTaskId).catch(() => undefined) : undefined;
-      return { ...entry, avatarName: names.get(entry.avatarId),
-        ...(decision?.num != null ? { decisionTaskNum: decision.num, decisionProjectId: decision.projectId } : {}) };
-    }));
   }
 
   private async logView(userId: string, limit: number) {

@@ -12,15 +12,12 @@ import { formatMinorUnits, minorUnitDigits } from '../util/currency.js';
 import type { CredentialBroker } from './broker.js';
 import { INSTALLATION_SCOPE, organizationScope, userScope, type VaultScope } from './vault-keys.js';
 import { BRAND } from '../domain/brand.js';
-import { inResolutionOrder, normalizeSharing, possessive, resolutionTier, sharingAlwaysFor, sharingShows,
+import { inResolutionOrder, normalizeSharing, possessive, resolutionTier, sharingAllows, sharingAlwaysFor, sharingShows,
   type OwnerView, type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar } from '../platform/personal-owner.js';
-import type { Action } from '../platform/autonomy/decide.js';
-import { askCardOf, keepCard, orgCardModel, type AskVerdict } from '../platform/autonomy/cards.js';
-import { itemPlace, sharingInput, withPlaceCell } from '../platform/autonomy/items.js';
 import { CapabilityError, ValidationError } from '../platform/errors.js';
 import { fundingRail, raisesInOneStep } from '../domain/card-shortfall.js';
-import { approvalPool, type ApprovalShortfall, type PoolState } from './approval-budgets.js';
+import { approvalPool, type ApprovalShortfall } from './approval-budgets.js';
 import { merchantAllowed } from '../domain/card-rules.js';
 import { MAX_OPEN_FILL_REPORTS, fillReportKey, fillReportOf, type FillReport } from '../domain/fill-reports.js';
 
@@ -1036,7 +1033,7 @@ export interface SpendResult extends SpendDecision {
   transactionId?: string;
   requestId?: string;
   fundingUrl?: string;
-  /** The approver's approval budget could not cover this approval (wiki features/approval-budgets): it still waits. */
+  /** An agent approver's own task budget could not cover this approval (wiki features/payments § Budgets): it still waits. */
   approvalShort?: ApprovalShortfall;
   /** It asks for a card the task may not use yet: whoever decides that card answers (once, for this task, always). */
   cardAsk?: true;
@@ -1048,65 +1045,18 @@ export interface SpendResult extends SpendDecision {
 export type CardGrantScope = 'once' | 'task' | 'always';
 const CARD_GRANT_SCOPES: readonly CardGrantScope[] = ['once', 'task', 'always'];
 export const isCardGrantScope = (value: unknown): value is CardGrantScope => CARD_GRANT_SCOPES.includes(value as CardGrantScope);
-/** decide() for a payment on a person's card (BudgetService.personalTerms says how; the authorization rule asks it live). */
-export async function personalCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskId'> & Partial<Pick<SpendCtx, 'projectId' | 'organizationId' | 'participant'>>, card: Card,
-  spend?: { amount: number; merchant?: string | null; why?: string | null },
-  /** The payment goes ahead on this verdict now (decide(): logged, counted by the burst brake); else only what it would say. */
-  { paying = false }: { paying?: boolean } = {}): Promise<{ owner: string; allowed: boolean; reason: string; ask?: { verdict: AskVerdict; action: Action } } | undefined> {
+/**
+ * A payment on a person's card (wiki features/personal-items § Cards): a task of someone they lent it to pays within
+ * the budget, caps and merchant locks; any other payment, their own tasks' too, asks them (their Authorizer first,
+ * which decides it but never approves it automatically).
+ */
+export async function personalCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskId'>, card: Card): Promise<{ owner: string; allowed: boolean; reason: string } | undefined> {
   if (card.scope !== 'user' || !card.scopeId) return undefined;
   const owner = card.scopeId;
   const person = await store.taskPersonUserId(ctx.taskId);
   const name = (await store.userDisplayName(owner)) ?? 'its owner';
-  const reason = person === owner ? `${name} approves this payment on their card “${card.label}”, as their Autonomy says`
-    : `${name} decides payments on their card “${card.label}”`;
-  const { autonomyFor } = await import('../platform/autonomy/index.js');
-  const autonomy = autonomyFor(store);
-  const amount = spend ? { minor: spend.amount, currency: cardCurrency(card) } : undefined;
-  const label = `${card.label}${card.last4 ? ` ••${card.last4}` : ''}`;
-  const action: Action = { surface: 'spend', row: person === owner ? 'money' : 'lending', kind: 'purchase', place: itemPlace(card.id),
-    resource: { id: card.id, label }, owner: { kind: 'user', userId: owner }, ...(amount ? { amount } : {}),
-    what: `Pay${spend?.merchant ? ` ${spend.merchant}` : ''} with “${label}”`, ...(spend?.why ? { why: spend.why.slice(0, 500) } : {}), outward: true };
-  const actor = { taskId: ctx.taskId, ...(person ? { personUserId: person } : {}), organizationId: ctx.organizationId ?? '', projectId: ctx.projectId ?? '',
-    principal: `task:${ctx.taskId}`, ...(ctx.participant ? { participant: ctx.participant } : {}) };
-  const sharing = await sharingInput(autonomy.deps.tables, owner, person ?? undefined, normalizeSharing(card.sharing));
-  const verdict = paying ? await autonomy.decide(actor, action, sharing) : await autonomy.evaluate(actor, action, sharing);
-  // Beyond the budget is the budget's to ask (as ever): Money's Do never reaches past it, and nothing here passes it.
-  const allowed = verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.cause === 'budget');
-  if (verdict.verdict === 'block') return { owner, allowed: false, reason: `${name}’s “${card.label}”: ${verdict.reason}` };
-  // (Their own task's payment is Money, never an Authorizer's; someone else's task is Lending, which their table may route to one.)
-  const ask = verdict.verdict === 'ask' && !allowed ? { verdict, action } : undefined;
-  return { owner, allowed, reason, ...(ask ? { ask } : {}) };
-}
-
-/**
- * decide() for a payment on an organization's or a project's card (phase 4; wiki features/autonomy § Organizations and
- * projects): Money of the organization's table and the task's project's (never looser), and the task's own field —
- * never the person's table (Decision 1: their Money is about their money). Full (and Do) pays within the budget as
- * before phase 4; any other cell asks the people who approve payments, every payment, in budget too. `paying`: the
- * payment goes ahead on this verdict now (decide(): logged in its person's log, counted by their burst brake).
- */
-export async function orgCardTerms(store: Store, ctx: Pick<SpendCtx, 'taskId'> & Partial<Pick<SpendCtx, 'projectId' | 'organizationId' | 'participant'>>, card: Card,
-  spend?: { amount: number; merchant?: string | null; why?: string | null },
-  { paying = false }: { paying?: boolean } = {}): Promise<{ allowed: boolean; blocked?: true; reason: string; ask?: { verdict: AskVerdict; action: Action } } | undefined> {
-  if (card.scope !== 'organization' && card.scope !== 'project') return undefined;
-  const projectId = ctx.projectId || (await store.getTask(ctx.taskId))?.projectId || '';
-  const organizationId = ctx.organizationId || (await store.getProject(projectId))?.organizationId || 'org_personal';
-  const person = await store.taskPersonUserId(ctx.taskId);
-  const { autonomyFor } = await import('../platform/autonomy/index.js');
-  const autonomy = autonomyFor(store);
-  const label = `${card.label}${card.last4 ? ` ••${card.last4}` : ''}`;
-  const action: Action = { surface: 'spend', row: 'money', kind: 'purchase', place: itemPlace(card.id), resource: { id: card.id, label },
-    ...(spend ? { amount: { minor: spend.amount, currency: cardCurrency(card) } } : {}),
-    what: `Pay${spend?.merchant ? ` ${spend.merchant}` : ''} with “${label}”`, ...(spend?.why ? { why: spend.why.slice(0, 500) } : {}), outward: true, org: {} };
-  const actor = { taskId: ctx.taskId, ...(person ? { personUserId: person } : {}), organizationId, projectId, principal: `task:${ctx.taskId}`,
-    ...(ctx.participant ? { participant: ctx.participant } : {}) };
-  const verdict = paying ? await autonomy.decide(actor, action) : await autonomy.evaluate(actor, action);
-  if (verdict.verdict === 'block') return { allowed: false, blocked: true, reason: `“${card.label}”: ${verdict.reason}` };
-  // Beyond the budget is the budget's own ask (as ever): Money's Do never reaches past it.
-  const allowed = verdict.verdict === 'allow' || (verdict.verdict === 'ask' && verdict.cause === 'budget');
-  const whose = verdict.verdict === 'ask' && verdict.scope?.kind === 'project' ? 'The project’s' : 'The organization’s';
-  return { allowed, reason: allowed ? 'within the budget' : `${whose} Autonomy asks before payments with “${card.label}”`,
-    ...(verdict.verdict === 'ask' && !allowed ? { ask: { verdict, action } } : {}) };
+  const allowed = !!person && person !== owner && sharingAllows(normalizeSharing(card.sharing), owner, person, 'use');
+  return { owner, allowed, reason: `${name} approves payments on their card “${card.label}”` };
 }
 
 /** How long after its approval an agent may still report that its payment didn't go through. */
@@ -1152,44 +1102,12 @@ export class BudgetService {
     return (await this.store.paymentSpent(taskId, true, currency));
   }
 
-  /** An agent's own payment policy, when its authority sets one. */
-  private async ownPolicy(taskId: string, participant: string | undefined) {
-    if (!participant) return undefined;
-    return participantAuthorization((await this.store.getTask(taskId))?.params, participant)?.paymentPolicy;
-  }
-
-  /**
-   * What one agent may spend: the task's cards narrowed to the agent's own, and
-   * a budget that is the smaller of what is left of the task's and what is left
-   * of the agent's own (which counts only that agent's payments). `budget` and
-   * `spent` are the agent's, so `budget - spent` is exactly what it has left.
-   */
-  async participantPolicy(projectId: string, taskId: string, participant?: string): Promise<PaymentPolicy & { spent: number; own?: true }> {
+  /** What one agent may spend: the task's cards narrowed to the agent's own, within the task's one budget. */
+  async participantPolicy(projectId: string, taskId: string, participant?: string): Promise<PaymentPolicy & { spent: number }> {
     const task = (await this.policy(projectId, taskId));
-    const taskSpent = (await this.spent(taskId, task.currency));
-    const own = (await this.ownPolicy(taskId, participant));
-    if (!own) return { ...task, spent: taskSpent };
-    const cardIds = own.cardIds ? task.cardIds.filter((id) => own.cardIds!.includes(id)) : task.cardIds;
-    if (own.budget === undefined || own.budget === null) return { ...task, cardIds, spent: taskSpent };
-    const spent = (await this.store.paymentSpent(taskId, false, task.currency, participant));
-    // Budgets in two currencies cannot be compared: every spend asks.
-    if (own.currency && own.currency !== task.currency) return { cardIds, budget: spent, currency: task.currency, spent, own: true };
-    const remaining = Math.max(0, Math.min(own.budget - spent, task.budget === null ? Number.MAX_SAFE_INTEGER : task.budget - taskSpent));
-    return { cardIds, budget: spent + remaining, currency: task.currency, spent, own: true };
-  }
-
-  /** An agent's own budget, checked after the task's: over it asks approval. */
-  private async ownBudgetDecision(ctx: SpendCtx, amount: number, currency: string): Promise<SpendDecision | undefined> {
-    const own = (await this.ownPolicy(ctx.taskId, ctx.participant));
-    if (!own || own.budget === undefined || own.budget === null) return undefined;
-    const label = participantLabel(ctx.participant!, taskAgentKeys(await this.store.getTask(ctx.taskId)));
-    if (own.currency && own.currency !== currency)
-      return { status: 'needs_approval', reason: `the ${label}'s ${own.currency.toUpperCase()} budget cannot count this ${currency.toUpperCase()} payment` };
-    const spent = (await this.store.paymentSpent(ctx.taskId, false, currency, ctx.participant));
-    if (spent + amount <= own.budget) return undefined;
-    const code = currency.toUpperCase();
-    const money = (minor: number) => `${formatMinorUnits(minor, code)} ${code}`;
-    return { status: 'needs_approval', reason: `over the ${label}'s budget (${money(spent)} spent + ${money(amount)} > ${money(own.budget)})` };
+    const spent = (await this.spent(taskId, task.currency));
+    const own = participant ? participantAuthorization((await this.store.getTask(taskId))?.params, participant)?.paymentPolicy?.cardIds : undefined;
+    return { ...task, ...(own ? { cardIds: task.cardIds.filter((id) => own.includes(id)) } : {}), spent };
   }
 
   /**
@@ -1242,31 +1160,13 @@ export class BudgetService {
     return ctx.organizationId ?? (await this.store.getProject(ctx.projectId))?.organizationId ?? 'org_personal';
   }
 
-  /**
-   * A person's card, as a spend of `ctx`'s task meets it (wiki features/autonomy § Spending): decide() on its owner's
-   * Money row at the card (their own task), or Lending through its Sharing (anyone else's) — a payment from their money
-   * is never an Authorizer's. `allowed`: it pays without asking them, within the budget, caps and merchant locks, which
-   * still hold (a payment beyond the budget asks as ever). Otherwise `ask` is the card decide() would show.
-   */
-  private personalTerms(ctx: Parameters<typeof personalCardTerms>[1], card: Card, spend?: Parameters<typeof personalCardTerms>[3], opts?: Parameters<typeof personalCardTerms>[4]) {
-    return personalCardTerms(this.store, ctx, card, spend, opts);
-  }
-
-  private orgTerms(ctx: Parameters<typeof orgCardTerms>[1], card: Card, spend?: Parameters<typeof orgCardTerms>[3], opts?: Parameters<typeof orgCardTerms>[4]) {
-    return orgCardTerms(this.store, ctx, card, spend, opts);
-  }
-
   /** Whether `by` may approve a payment on `owner`'s card here: the owner, while a member and their account open, or the
-   * Authorizer they chose for this organization where decide() routes it to them now (someone else's task: Lending —
-   * never their own task's Money). */
-  private async personalDecides(card: Card, by: string, organizationId: string, terms?: { ask?: { verdict: AskVerdict } }): Promise<boolean> {
+   * Authorizer they chose for this organization. */
+  private async personalDecides(card: Card, by: string, organizationId: string): Promise<boolean> {
     const owner = card.scopeId!;
     if (!(await this.store.hasOrganizationMembershipAsync(organizationId, owner))) return false;
     if (by === `user:${owner}`) return !(await this.store.kvGet(`account-closed:${owner}`));
-    const decider = terms?.ask?.verdict.decider;
-    if (by.startsWith('avatar:') && decider?.kind === 'authorizer')
-      return (await personalAvatar(this.store, owner, organizationId))?.id === by.slice('avatar:'.length);
-    return false;
+    return by.startsWith('avatar:') && (await personalAvatar(this.store, owner, organizationId))?.id === by.slice('avatar:'.length);
   }
 
   /** A spend's result, saying whose card it is when a person's. */
@@ -1655,8 +1555,7 @@ export class BudgetService {
     }
     const provider = this.provider(card);
     const refreshed = await provider.getCard(card.id) ?? card;
-    const personal = await this.personalTerms({ ...ctx, organizationId }, refreshed, args, { paying: true });
-    const organization = personal ? undefined : await this.orgTerms({ ...ctx, organizationId }, refreshed, args, { paying: true });
+    const personal = await personalCardTerms(this.store, ctx, refreshed);
     const reserved = (await this.store.paymentTransaction(async () => {
       if (!(await this.reaches(ctx, card.id)))
         return { request: { status: 'denied', reason: 'card is no longer selected for this task' }, created: false };
@@ -1672,16 +1571,12 @@ export class BudgetService {
         merchantLock: refreshed.merchantLock });
       const taskDecision: SpendDecision = comparable || evaluated.status === 'denied' ? evaluated : { status: 'needs_approval',
         reason: `a ${cardCurrency(refreshed).toUpperCase()} card cannot be counted against this ${currency.toUpperCase()} budget` };
-      const budgeted: SpendDecision = taskDecision.status === 'granted' || taskDecision.status === 'needs_funding'
-        ? (await this.ownBudgetDecision(ctx, args.amount, cardCurrency(refreshed))) ?? taskDecision : taskDecision;
       // A person's card: past its cap is past its owner's budget for it; within
-      // it, a task they do not let pay asks them for every payment.
-      // An organization's or project's card: its table may ask people before every payment, in budget too (or refuse it).
-      const decision: SpendDecision = !personal ? (organization?.blocked ? { status: 'denied', reason: organization.reason }
-          : organization && !organization.allowed && budgeted.status !== 'denied' ? { status: 'needs_approval', reason: organization.reason } : budgeted)
-        : budgeted.status === 'denied' && budgeted.reason === 'exceeds the card hard cap'
+      // it, a task they have not lent it to asks them for every payment.
+      const decision: SpendDecision = !personal ? taskDecision
+        : taskDecision.status === 'denied' && taskDecision.reason === 'exceeds the card hard cap'
           ? { status: 'denied', reason: await capReason(this.store, refreshed, await this.remainingCap(provider, refreshed)) }
-          : !personal.allowed && budgeted.status !== 'denied' ? { status: 'needs_approval', reason: personal.reason } : budgeted;
+          : !personal.allowed && taskDecision.status !== 'denied' ? { status: 'needs_approval', reason: personal.reason } : taskDecision;
       const status = decision.status === 'granted'
         ? provider.authorizationMode === 'webhook' ? 'authorized' : 'authorizing'
         : decision.status === 'needs_approval' ? 'pending_approval' : decision.status;
@@ -1692,12 +1587,6 @@ export class BudgetService {
       return { request, created: true };
     }));
     const pending = reserved.request;
-    // Asking its owner: the one card (what, where, how much, why, “Always ▾”), kept with the request.
-    if (reserved.created && pending.status === 'pending_approval' && personal?.ask)
-      await keepCard(this.store, 'spend', pending.id, { ...askCardOf(personal.ask.verdict, personal.ask.action),
-        decider: personal.ask.verdict.decider.kind === 'authorizer' ? 'authorizer' : 'person', owner: personal.owner });
-    if (reserved.created && pending.status === 'pending_approval' && organization?.ask)
-      await keepCard(this.store, 'spend', pending.id, orgCardModel(organization.ask.verdict, organization.ask.action, organizationId));
     if (!reserved.created || pending.status !== 'authorizing') {
       const fundingUrl = pending.status === 'needs_funding' && !personal ? (await provider.balance(organizationId)).fundingUrl : undefined;
       return this.withOwner({ ...this.result(pending), ...(fundingUrl ? { fundingUrl } : {}) });
@@ -1805,10 +1694,7 @@ export class BudgetService {
       if (request.cardId && (await this.cardAskOf(request.id)) && !(await this.reaches(requester, request.cardId, request.id))) continue;
       // Waiting on a person's say, not on the budget: it holds nothing up.
       const card = request.cardId ? (await this.store.getCard(request.cardId)) as Card | undefined : undefined;
-      if (card && !((await this.personalTerms(requester, card, request))?.allowed ?? true)) continue;
-      // Waiting on the people its organization's table asks: the budget never answers for them.
-      if (card && !((await this.orgTerms(requester, card, request))?.allowed ?? true)) continue;
-      if (await this.ownBudgetDecision(requester, request.amount, cardCurrency(request))) break;
+      if (card && !((await personalCardTerms(this.store, requester, card))?.allowed ?? true)) continue;
       if (!request.cardId || !(await this.reaches(requester, request.cardId))) break;
       const result = await this.approve(request.id, 'system:task-budget', true);
       results.push(result);
@@ -1834,7 +1720,7 @@ export class BudgetService {
     const request = await this.store.getPaymentSpendRequest(requestId);
     if (!request || request.cardId || !['pending_approval', 'needs_funding'].includes(request.status)) return undefined;
     const card = await this.cardFor(request);
-    const personal = card ? await this.personalTerms(request, card) : undefined;
+    const personal = card ? await personalCardTerms(this.store, request, card) : undefined;
     if (!card || !personal) return undefined;
     return this.store.paymentTransaction(async () => {
       const current = await this.store.getPaymentSpendRequest(requestId);
@@ -1925,10 +1811,8 @@ export class BudgetService {
    * with a CapabilityError — and `always` lets the asking task's person pay
    * with it without asking from now on, within their tasks' budgets. */
   async approve(requestId: string, resolvedBy: string, onlyWithinBudget = false, opts: { always?: boolean;
-    /** Whose approval budget it draws on, when not `resolvedBy` (an Authorizer's fork decides as `avatar:<id>`). */
+    /** Whose task's budget it draws on, when not `resolvedBy` (an Authorizer's fork decides as `avatar:<id>`). */
     approver?: string;
-    /** "Approve all I hold": only within a budget someone set, and never past it, Owners too. */
-    automatic?: boolean;
     /** A card ask: how far the approval lets the task use the card (default this payment only). */
     grant?: CardGrantScope } = {}): Promise<SpendResult> {
     const request = (await this.store.getPaymentSpendRequest(requestId));
@@ -1983,19 +1867,14 @@ export class BudgetService {
       granting = true;
     }
     if (!card) return this.result(await refuse('card no longer exists'));
-    // Released by the budget (the release loop only looked): the payment goes ahead on this verdict, its one decide().
-    const personal = await this.personalTerms(request, card, request, { paying: resolvedBy === 'system:task-budget' });
+    const personal = await personalCardTerms(this.store, request, card);
     if (personal) {
-      // Within the task's budget, a task its owner lets pay is released by the
+      // Within the task's budget, a task its owner lent it to is released by the
       // budget; anything else on it is the owner's to approve, never authority's.
       if (onlyWithinBudget && !personal.allowed) return this.result(request);
-      if (!(onlyWithinBudget && resolvedBy === 'system:task-budget') && !(await this.personalDecides(card, resolvedBy, request.organizationId, personal)))
+      if (!(onlyWithinBudget && resolvedBy === 'system:task-budget') && !(await this.personalDecides(card, resolvedBy, request.organizationId)))
         throw new CapabilityError(await ownerOnlyText(this.store, personal.owner, card.label, 'payments on'));
     }
-    // An organization's or project's card its table asks about: people approve it, never the budget's release loop.
-    const organization = personal ? undefined : await this.orgTerms(request, card, request, { paying: resolvedBy === 'system:task-budget' });
-    if (organization?.blocked) return this.result(await refuse(organization.reason));
-    if (organization && onlyWithinBudget && !organization.allowed) return this.result(request);
     if (granting) await this.grantCard(request, card, opts.grant ?? 'once', resolvedBy);
     const always = opts.always || (granting && opts.grant === 'always');
     if (!request.cardId) (await this.store.setPaymentSpendRequestCard(request.id, card.id, cardCurrency(card)));
@@ -2013,7 +1892,6 @@ export class BudgetService {
       const policy = (await this.policy(request.projectId, request.taskId));
       if (onlyWithinBudget && !withinBudget(policy, current, await this.spent(request.taskId, policy.currency))) return current;
       const requester = { projectId: request.projectId, taskId: request.taskId, participant: request.participant ?? undefined };
-      if (onlyWithinBudget && (await this.ownBudgetDecision(requester, request.amount, cardCurrency(request)))) return current;
       if (!(await this.reaches(requester, card.id, request.id))) return current;
       if (refreshed.status === 'canceled' || refreshed.status === 'inactive')
         return (await this.store.updatePaymentSpendRequest(request.id,
@@ -2032,9 +1910,9 @@ export class BudgetService {
           shortfall: request.amount - refreshed.available, resolvedBy,
         }));
       }
-      // The approver's approval budget: checked and drawn here, under the
+      // An agent approver's own task budget: checked and drawn here, under the
       // payment lock, so two approvals at once can't both spend what is left.
-      const gate = await this.approvalGate(current, refreshed, opts.approver ?? resolvedBy, !!opts.automatic);
+      const gate = await this.approvalGate(current, opts.approver ?? resolvedBy);
       if (gate.short) { short = gate.short; return current; }
       (await this.store.setPaymentSpendRequestDraw(request.id, gate.draw?.pool ?? null, gate.draw ? gate.draw.covered : null));
       if (provider.authorizationMode === 'webhook') {
@@ -2048,14 +1926,9 @@ export class BudgetService {
     const outcome = wonClaim ? await this.authorizeImmediate(provider, claimed, resolvedBy) : this.result(claimed);
     if (personal && always && outcome.status === 'granted') {
       const person = await this.store.taskPersonUserId(request.taskId);
-      // Their own task: “Always allow” this card on their Money row (an exception at the card; never past the budget).
-      if (person === personal.owner) {
-        const { autonomyFor } = await import('../platform/autonomy/index.js');
-        await autonomyFor(this.store).deps.tables.change({ kind: 'user', id: person },
-          (settings) => withPlaceCell(settings, itemPlace(card.id), 'money', 'do', { by: resolvedBy, at: Date.now(), via: 'card', label: card.label }),
-          { by: resolvedBy, via: 'card', mayLoosen: resolvedBy === `user:${person}` });
+      // Someone else's task: lend them the card (each payment on it still within the budget). Their own task: each payment asks.
       // Read again where it is written: what its owner changed meanwhile stays; only this person's entry changes.
-      } else if (person) await this.store.paymentTransaction(async () => {
+      if (person && person !== personal.owner) await this.store.paymentTransaction(async () => {
         const now = (await this.store.getCard(card.id)) as Card | undefined;
         if (now) (await this.store.updateCard(card.id, { sharing: sharingAlwaysFor(normalizeSharing(now.sharing), personal.owner, person, 'use') }));
       });
@@ -2063,229 +1936,81 @@ export class BudgetService {
     return this.withOwner(outcome);
   }
 
-  // ── approval budgets (wiki features/approval-budgets) ──────────────────────
+  // ── an agent approves from its own task's budget (wiki features/payments § Budgets) ──
 
-  /** What of `request` its requester's own budgets cover: the task's (with its family's) and its agent's own. */
-  async requesterCovers(request: { projectId: string; taskId: string; amount: number; currency?: string | null; participant?: string | null }): Promise<number> {
-    const currency = cardCurrency(request);
+  /** What of `request` its task's budget (with its family's) still covers. */
+  async requesterCovers(request: { projectId: string; taskId: string; amount: number; currency?: string | null }): Promise<number> {
     const policy = await this.policy(request.projectId, request.taskId);
-    let room = policy.budget === null ? Number.MAX_SAFE_INTEGER : policy.currency !== currency ? 0
-      : Math.max(0, policy.budget - (await this.spent(request.taskId, policy.currency)));
-    const own = await this.ownPolicy(request.taskId, request.participant ?? undefined);
-    if (own && own.budget !== undefined && own.budget !== null) {
-      room = Math.min(room, own.currency && own.currency !== currency ? 0
-        : Math.max(0, own.budget - (await this.store.paymentSpent(request.taskId, false, currency, request.participant ?? undefined))));
-    }
-    return Math.min(request.amount, room);
+    if (policy.budget === null) return request.amount;
+    if (policy.currency !== cardCurrency(request)) return 0;
+    return Math.min(request.amount, Math.max(0, policy.budget - (await this.spent(request.taskId, policy.currency))));
   }
 
-  /** Whether `approver` is the money's owner here: a person's own card's owner on it, or an Owner of the organization. */
-  async approvalExempt(approver: string, organizationId: string, card?: Pick<Card, 'scope' | 'scopeId'>): Promise<boolean> {
-    if (!/^user:[^:]+$/.test(approver)) return false;
-    const userId = approver.slice('user:'.length);
-    if (card?.scope === 'user' && card.scopeId === userId) return true;
-    return (await this.store.organizationMembership(organizationId, userId))?.role === 'owner';
-  }
-
-  /** The organization's budget currency: what a person's new pool counts. */
-  async organizationCurrency(organizationId: string): Promise<string> {
-    const settings = ((await this.store.getSettings(`organization:${organizationId}`, 'payments')) ?? {}) as { currency?: unknown };
-    return typeof settings.currency === 'string' && /^[a-z]{3}$/i.test(settings.currency) ? settings.currency.toLowerCase() : 'usd';
-  }
-
-  /** A pool now: what is left of it, what that is measured against, and when it was last topped up. */
-  async poolState(organizationId: string, pool: string): Promise<PoolState> {
-    const row = await this.store.getApprovalBudget(organizationId, pool);
-    const stamp = row ? { toppedUpAt: row.toppedUpAt, ...(row.toppedUpBy ? { toppedUpBy: row.toppedUpBy } : {}) } : {};
-    if (pool.startsWith('user:')) {
-      const exempt = await this.approvalExempt(pool, organizationId);
-      if (!row || row.granted === null)
-        return { pool, left: null, original: 0, currency: row?.currency ?? (await this.organizationCurrency(organizationId)), explicit: false, ...(exempt ? { exempt } : {}) };
-      const drawn = await this.store.approvalDraws([pool], { organizationId, currency: row.currency });
-      return { pool, left: Math.max(0, row.granted - drawn), original: row.original, currency: row.currency, explicit: true, ...stamp, ...(exempt ? { exempt } : {}) };
-    }
-    const taskId = pool.slice('task:'.length);
+  /** What is left of a task's budget (`left: null`: unlimited). */
+  async taskBudgetLeft(taskId: string): Promise<{ left: number | null; currency: string }> {
     const task = await this.store.getTask(taskId);
-    if (!task) return { pool, left: 0, original: 0, currency: 'usd', explicit: true };
+    if (!task) return { left: 0, currency: 'usd' };
     const policy = await this.policy(task.projectId, taskId);
-    if (policy.budget === null) return { pool, left: null, original: 0, currency: policy.currency, explicit: false };
-    const left = Math.max(0, policy.budget - (await this.spent(taskId, policy.currency)));
-    return { pool, left, original: row?.original ?? policy.budget, currency: policy.currency, explicit: true,
-      ...(row ? stamp : { toppedUpAt: task.createdAt }) };
+    return { left: policy.budget === null ? null : Math.max(0, policy.budget - (await this.spent(taskId, policy.currency))), currency: policy.currency };
   }
 
   /**
-   * Whether `approver` may approve `request` from its approval budget, and
-   * what that draws: the part beyond the requester's own budget (all of it for
-   * its own family's request, which its budget already counts). Nothing beyond
-   * the requester's budget, tavya, an unlimited person, or the money's owner
-   * clicking: nothing drawn. Automatic approval needs a budget someone set.
+   * What approving `request` as `approver` costs it: an agent (an Authorizer,
+   * a task's agent) pays the part beyond the asker's budget from its own task's
+   * budget — all of it for a request of its own family, which that budget
+   * already counts. A person, or tavya, pays nothing: only the card's cap limits them.
    */
-  private async approvalGate(request: any, card: Card, approver: string, automatic: boolean)
-    : Promise<{ short?: ApprovalShortfall; draw?: { pool: string; covered: number } }> {
+  async approvalCost(request: { projectId: string; taskId: string; amount: number; currency?: string | null }, approver: string)
+    : Promise<{ pool: string; covered: number; cost: number } | undefined> {
     const pool = approvalPool(approver);
-    if (!pool) return {};
+    if (!pool?.startsWith('task:')) return undefined;
     const covered = await this.requesterCovers(request);
-    if (request.amount - covered <= 0) return {};
-    if (!automatic && (await this.approvalExempt(approver, request.organizationId, card))) return {};
-    const state = await this.poolState(request.organizationId, pool);
+    if (request.amount - covered <= 0) return undefined;
+    const inFamily = (await this.store.paymentBudgetFamily(pool.slice('task:'.length))).taskIds.includes(request.taskId);
+    return { pool, covered, cost: inFamily ? request.amount : request.amount - covered };
+  }
+
+  /** Whether `approver` may approve `request` from its own task's budget, and what that draws (`draw.covered`: what the asker's budget covered). */
+  private async approvalGate(request: any, approver: string): Promise<{ short?: ApprovalShortfall; draw?: { pool: string; covered: number } }> {
+    const need = await this.approvalCost(request, approver);
+    if (!need) return {};
+    const state = await this.taskBudgetLeft(need.pool.slice('task:'.length));
     const currency = cardCurrency(request);
-    const inFamily = pool.startsWith('task:') && (await this.store.paymentBudgetFamily(pool.slice('task:'.length))).taskIds.includes(request.taskId);
-    const cost = inFamily ? request.amount : request.amount - covered;
     const shortOf = (left: number, why?: ApprovalShortfall['why']): { short: ApprovalShortfall } =>
-      ({ short: { approver, pool, left, cost, shortfall: Math.max(0, cost - left), currency: why === 'currency' ? state.currency : currency, ...(why ? { why } : {}) } });
-    if (automatic && (!state.explicit || state.left === null)) return shortOf(0, 'no-budget');
+      ({ short: { approver, pool: need.pool, left, cost: need.cost, shortfall: Math.max(0, need.cost - left), currency: why === 'currency' ? state.currency : currency, ...(why ? { why } : {}) } });
     if (state.left === null) return {};
     if (state.currency !== currency) return shortOf(0, 'currency');
-    if (state.left < cost) return shortOf(state.left);
-    return { draw: { pool, covered } };
+    if (state.left < need.cost) return shortOf(state.left);
+    return { draw: { pool: need.pool, covered: need.covered } };
   }
 
   /**
-   * Take `amount` from `giver`'s pool to give `target` (wiki features/approval-budgets
-   * § Top-ups): delegation never exceeds what the giver holds. An unlimited giver,
-   * or the money's owner, gives without a pool; an agent giving to its own
-   * family gives what its budget already counts. Refuses with what is left.
+   * A task's budget edited (Parameters, a create's own policy). An agent that
+   * raises the budget of a task outside its own family gives the raise from its
+   * own task's budget, as an approval would draw it: otherwise raising the
+   * asker's budget would get around its own. People: only the card's cap.
    */
-  private async giveFrom(organizationId: string, giver: string, amount: number, currency: string, target: string, dryRun = false): Promise<void> {
-    const pool = approvalPool(giver);
-    if (!pool) return;
-    // The money's owner gives freely, and may set their own budget (it limits only what is approved for them automatically).
-    if (await this.approvalExempt(giver, organizationId)) return;
-    if (pool === approvalPool(target)) throw new ValidationError('You can’t top up your own approval budget.');
-    const state = await this.poolState(organizationId, pool);
-    if (state.left === null) return;
-    const targetPool = approvalPool(target)!;
-    if (pool.startsWith('task:') && targetPool.startsWith('task:')
-      && (await this.store.paymentBudgetFamily(pool.slice(5))).taskIds.includes(targetPool.slice(5))) return;
-    if (state.currency !== currency) throw new ValidationError(`Your approval budget is in ${state.currency.toUpperCase()}; this is ${currency.toUpperCase()}.`);
-    if (state.left < amount) throw new ValidationError(`You have ${formatMinorUnits(state.left, currency.toUpperCase())} ${currency.toUpperCase()} left to give.`);
-    if (dryRun) return;
-    await this.addToPool(organizationId, pool, -amount, state);
-    await this.store.appendApprovalLedger({ organizationId, principal: pool, kind: 'give', amount: -amount, currency, by: giver, counterpart: targetPool });
-  }
-
-  /** Add (or take, negative) `delta` to a limited pool, keeping what its colour is measured against. */
-  private async addToPool(organizationId: string, pool: string, delta: number, state: PoolState): Promise<void> {
-    const row = await this.store.getApprovalBudget(organizationId, pool);
-    if (pool.startsWith('user:')) {
-      await this.store.putApprovalBudget({ organizationId, principal: pool, currency: state.currency,
-        granted: (row?.granted ?? 0) + delta, original: row?.original ?? state.original, toppedUpAt: row?.toppedUpAt ?? Date.now(),
-        ...(row?.toppedUpBy ? { toppedUpBy: row.toppedUpBy } : {}) });
-      return;
-    }
-    const task = (await this.store.getTask(pool.slice(5)))!;
-    await this.store.patchTaskParams(task.id, { paymentPolicy: await this.raisedPolicy(task, delta) });
-    if (!row) await this.store.putApprovalBudget({ organizationId, principal: pool, currency: state.currency, granted: null,
-      original: state.original, toppedUpAt: state.toppedUpAt ?? Date.now() });
-  }
-
-  /** A task's own payment policy with its budget raised by `delta`. */
-  private async raisedPolicy(task: { id: string; projectId: string; params?: any }, delta: number): Promise<PaymentPolicy> {
-    const own = (task.params?.paymentPolicy ?? undefined) as PaymentPolicy | undefined;
-    const resolved = await resolvePaymentPolicy(this.store, task.projectId, task.id);
-    const base = own ?? resolved;
-    const budget = (base.budget ?? 0) + delta;
-    if (budget < 0) throw new ValidationError('That is more than its budget holds.');
-    return { cardIds: base.cardIds ?? resolved.cardIds, currency: base.currency ?? resolved.currency, budget };
-  }
-
-  /**
-   * Top up `target`'s approval budget by `amount` as `by` (who may is the
-   * caller's to check: payment authority over the scope). From `by`'s own pool
-   * when it has one. A person without a budget gets one of `amount`. Sets
-   * the original the colour is measured against, and writes the audit trail.
-   */
-  async topUp(organizationId: string, target: string, amount: number, by: string): Promise<PoolState> {
-    if (!Number.isSafeInteger(amount) || amount <= 0) throw new ValidationError('amount must be a positive whole number in the smallest unit of the currency');
-    const pool = approvalPool(target);
-    if (!pool) throw new ValidationError(`${target} has no approval budget`);
-    return this.store.paymentTransaction(async () => {
-      const state = await this.poolState(organizationId, pool);
-      if (pool.startsWith('task:') && state.left === null) throw new ValidationError('Its budget is unlimited.');
-      await this.giveFrom(organizationId, by, amount, state.currency, target);
-      const now = Date.now();
-      if (pool.startsWith('user:')) {
-        const drawn = await this.store.approvalDraws([pool], { organizationId, currency: state.currency });
-        const left = (state.left ?? 0) + amount;
-        await this.store.putApprovalBudget({ organizationId, principal: pool, currency: state.currency, granted: left + drawn,
-          original: left, toppedUpAt: now, toppedUpBy: by });
-      } else {
-        const task = (await this.store.getTask(pool.slice(5)))!;
-        await this.store.patchTaskParams(task.id, { paymentPolicy: await this.raisedPolicy(task, amount) });
-        const after = await this.poolState(organizationId, pool);
-        await this.store.putApprovalBudget({ organizationId, principal: pool, currency: after.currency, granted: null,
-          original: after.left ?? 0, toppedUpAt: now, toppedUpBy: by });
-      }
-      const giverPool = approvalPool(by);
-      await this.store.appendApprovalLedger({ organizationId, principal: pool, kind: state.explicit || pool.startsWith('task:') ? 'top-up' : 'set',
-        amount, currency: state.currency, by, ...(giverPool && giverPool !== pool ? { counterpart: giverPool } : {}) });
-      return this.poolState(organizationId, pool);
-    });
-  }
-
-  /** A person's approval budget removed: unlimited again (agents' pools are their task budgets). */
-  async removeBudget(organizationId: string, target: string, by: string): Promise<PoolState> {
-    const pool = approvalPool(target);
-    if (!pool?.startsWith('user:')) throw new ValidationError('Only a person’s approval budget can be removed; an agent’s is its task budget.');
-    return this.store.paymentTransaction(async () => {
-      const state = await this.poolState(organizationId, pool);
-      if (state.explicit) {
-        await this.store.deleteApprovalBudget(organizationId, pool);
-        await this.store.appendApprovalLedger({ organizationId, principal: pool, kind: 'unlimited', amount: 0, currency: state.currency, by });
-      }
-      return this.poolState(organizationId, pool);
-    });
-  }
-
-  /**
-   * A task's budget edited (Parameters, a create's own policy): recorded on its
-   * pool's trail as a top-up or take-back, and its colour measured from the new
-   * amount. A raise by someone with a limited pool, of a task outside their
-   * family, is given from that pool: otherwise raising the requester's budget
-   * would get around the approver's.
-   */
-  async budgetEdited(organizationId: string, task: { id: string }, before: number | null, after: number | null,
+  async budgetEdited(_organizationId: string, task: { id: string }, before: number | null, after: number | null,
     currency: string, by: string, apply: () => Promise<void>, opts: { dryRun?: boolean } = {}): Promise<void> {
-    if (before === after) return opts.dryRun ? undefined : apply();
-    const pool = `task:${task.id}`;
+    const pool = approvalPool(by);
+    const giver = pool?.startsWith('task:') ? pool.slice('task:'.length) : undefined;
+    if (before === after || !giver || (await this.store.paymentBudgetFamily(giver)).taskIds.includes(task.id))
+      return opts.dryRun ? undefined : apply();
     return this.store.paymentTransaction(async () => {
-      if (after === null && before !== null) {
-        // Unlimited is a raise without end: only from someone who is unlimited themself.
-        const giverPool = approvalPool(by);
-        const giver = giverPool && giverPool !== pool && !(await this.approvalExempt(by, organizationId))
-          ? await this.poolState(organizationId, giverPool) : undefined;
-        const family = giverPool?.startsWith('task:') && (await this.store.paymentBudgetFamily(giverPool.slice(5))).taskIds.includes(task.id);
-        if (giver && giver.left !== null && !family) throw new ValidationError('Your approval budget is limited, so you can’t make a budget unlimited.');
-      } else if (before !== null && after !== null && after > before) await this.giveFrom(organizationId, by, after - before, currency, pool, opts.dryRun);
-      if (opts.dryRun) return;
-      await apply();
-      const state = await this.poolState(organizationId, pool);
-      await this.store.putApprovalBudget({ organizationId, principal: pool, currency, granted: null, original: state.left ?? 0,
-        toppedUpAt: Date.now(), toppedUpBy: by });
-      await this.store.appendApprovalLedger({ organizationId, principal: pool, kind: 'budget',
-        amount: after === null || before === null ? 0 : after - before, currency, by, ...(after === null ? { note: 'unlimited' } : {}) });
+      const own = await this.taskBudgetLeft(giver);
+      if (after === null && own.left !== null) throw new ValidationError('Your own task’s budget is limited, so you can’t make a budget unlimited.');
+      const raise = before !== null && after !== null ? after - before : 0;
+      if (raise > 0 && own.left !== null) {
+        if (own.currency !== currency) throw new ValidationError(`Your task’s budget is in ${own.currency.toUpperCase()}; this is ${currency.toUpperCase()}.`);
+        if (own.left < raise) throw new ValidationError(`Your task has ${formatMinorUnits(own.left, currency.toUpperCase())} ${currency.toUpperCase()} left to give.`);
+        if (!opts.dryRun) {
+          const giverTask = (await this.store.getTask(giver))!;
+          const policy = await resolvePaymentPolicy(this.store, giverTask.projectId, giver);
+          await this.store.patchTaskParams(giver, { paymentPolicy: { cardIds: policy.cardIds, currency: policy.currency, budget: policy.budget! - raise } });
+        }
+      }
+      if (!opts.dryRun) await apply();
     });
-  }
-
-  /** A pool's audit trail, newest first: top-ups, gives and budget edits, and each approval's draw and its refund. */
-  async poolTrail(organizationId: string, pool: string): Promise<Array<{ at: number; kind: string; amount: number; currency: string;
-    by?: string; counterpart?: string; requestId?: string; taskId?: string; status?: string; note?: string }>> {
-    const ledger = (await this.store.approvalLedger(organizationId, pool)).map((entry) => ({ at: entry.createdAt, kind: entry.kind,
-      amount: entry.amount, currency: entry.currency, ...(entry.by ? { by: entry.by } : {}),
-      ...(entry.counterpart ? { counterpart: entry.counterpart } : {}), ...(entry.note ? { note: entry.note } : {}) }));
-    const now = Date.now();
-    const draws: Array<any> = [];
-    for (const request of await this.store.approvalDrawRequests(organizationId, [pool])) {
-      const drawn = Math.max(0, Number(request.amount) - Number(request.covered ?? 0));
-      const base = { amount: -drawn, currency: String(request.currency), requestId: String(request.id), taskId: String(request.taskId),
-        ...(request.resolvedBy ? { by: String(request.resolvedBy) } : {}), status: String(request.status) };
-      draws.push({ ...base, at: Number(request.approvedAt ?? request.createdAt), kind: 'draw' });
-      const status = String(request.status);
-      const live = ['authorizing', 'consumed', 'settled'].includes(status) || (status === 'authorized' && Number(request.expiresAt) > now);
-      if (!live && drawn > 0) draws.push({ ...base, amount: drawn, at: Number(request.updatedAt), kind: 'refund' });
-    }
-    return [...ledger, ...draws].sort((a, b) => b.at - a.at);
   }
 
   async deny(requestId: string, resolvedBy: string): Promise<SpendResult> {

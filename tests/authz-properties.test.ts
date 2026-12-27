@@ -50,8 +50,6 @@ import { WorldRegistry } from '../src/world/registry.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { ELICITATION_PREFIX, type McpElicitation } from '../src/platform/mcp-elicitations.js';
 import { setElicitationPolicy } from '../src/platform/elicitation-policy.js';
-import { autonomyFor } from '../src/platform/autonomy/index.js';
-import { applyLegacySharing, itemPlace } from '../src/platform/autonomy/items.js';
 
 const SEED = Number(process.env.KARMAX_AUTHZ_SEED ?? 20261203);
 const RUNS = process.env.KARMAX_AUTHZ_RUNS ? Number(process.env.KARMAX_AUTHZ_RUNS) : undefined;
@@ -668,8 +666,8 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
     const s = await services(open);
     let judged = 0;
     await fc.assert(fc.asyncProperty(worldSpec, fc.nat(4), fc.boolean(), fc.subarray(DECIDERS, { minLength: 1 }),
-      fc.constantFrom('decide-personal' as const, 'credential' as const, 'spend' as const), fc.option(fc.boolean(), { nil: undefined }),
-      fc.boolean(), async (spec, ownerIndex, chooses, deciders, kind, avatarDecides, ownerLeaves) => {
+      fc.constantFrom('decide-personal' as const, 'credential' as const, 'spend' as const),
+      fc.boolean(), async (spec, ownerIndex, chooses, deciders, kind, ownerLeaves) => {
         const world = await buildWorld(s, spec);
         const owner = world.people[ownerIndex % world.people.length]!;
         const projectId = world.projects[0]!;
@@ -683,15 +681,11 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
         const ownersTask = world.tasks.find((task) => task.person === owner && !task.parentId);
         if (ownerLeaves && owner !== world.owner) await s.store.deprovisionOrganizationUser(world.organizationId, owner);
         const member = await s.store.hasOrganizationMembershipAsync(world.organizationId, owner);
-        // A person's card: their own task's payment is their Money row, which no Authorizer decides; someone else's task's is
-        // Lending at the card, which their table routes to their Authorizer only when it says so (once Sharing's `decides`).
+        // A person's card: every payment on it is theirs to decide, or their Authorizer's first (wiki features/simple-permissions).
         const spendTask = world.tasks.find((task) => task.person !== owner) ?? world.tasks[0];
         const cardId = unique('card');
-        if (kind === 'spend' && avatarDecides) await applyLegacySharing(autonomyFor(s.store).deps.tables, owner, itemPlace(cardId), 'money', { decides: 'avatar' },
-          { by: `user:${owner}`, mayLoosen: true });
-        const avatarMay = kind === 'spend' ? avatarDecides === true && !!spendTask && spendTask.person !== owner : avatarDecides !== false;
         const action = kind === 'decide-personal'
-          ? { kind: 'decide-personal', owner, organizationId: world.organizationId, label: 'GitHub', ...(avatarDecides === undefined ? {} : { avatarDecides }) }
+          ? { kind: 'decide-personal', owner, organizationId: world.organizationId, label: 'GitHub' }
           : kind === 'credential'
             ? { kind: 'decide-request', type: 'credential', verb: 'approve', organizationId: world.organizationId,
               request: { id: unique('vreq'), taskId: ownersTask?.id ?? world.tasks[0]?.id ?? 'task', status: 'pending', mode: 'use', ownerUserId: owner,
@@ -710,7 +704,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
             case 'other': if (others.length) bearer = await world.session(others.at(-1)!); break;
             case 'chosen-decide': if (personal) {
               bearer = await forkToken(s, world, personal.id, (await avatarFork(s, personal.id, projectId, owner, 'decide')).id);
-              expected = chooses && member && avatarMay;
+              expected = chooses && member;
             } break;
             case 'chosen-decide-for-other': if (personal && others.length)
               bearer = await forkToken(s, world, personal.id, (await avatarFork(s, personal.id, projectId, others[0], 'decide')).id); break;
@@ -723,7 +717,7 @@ describe.each(storeBackends)('permission engine properties ($name)', ({ name, op
           if (!principal) continue; // a token that no longer verifies decides nothing (property 2)
           const decision = await s.engine.authorize(principal, action as never);
           judged++;
-          expect(decision.allow, `${decider} deciding ${kind} for ${owner} (member ${member}, chosen ${chooses}, avatarDecides ${avatarDecides}): ${JSON.stringify(decision.reasons)}`)
+          expect(decision.allow, `${decider} deciding ${kind} for ${owner} (member ${member}, chosen ${chooses}): ${JSON.stringify(decision.reasons)}`)
             .toBe(expected);
         }
         // An approval of a person's own credential "for this task" holds exactly while they — or the Authorizer they
@@ -1476,9 +1470,10 @@ describe('the eight bugs of the week (fixed examples)', () => {
     expect((await approvalHolds(f.store, { capability: `use-credential:item:${login.id}`, by: 'user:admin', kind: 'credential' },
       { taskId: task.id, organizationId: f.org.id }))).toBe(false);
 
-    // Dana chooses no Authorizer any more: what it allowed ends; what she allowed herself stays.
+    // Dana chooses no Authorizer any more: its yes lent the item to Grace's tasks (wiki features/simple-permissions), which
+    // stands until Dana revokes it; an approval "for this task" by it no longer holds.
     await f.store.kvDelete(personalAvatarKey('dev', f.org.id));
-    expect(await holds(viaAuthorizer, byAuthorizer)).toEqual({ vault: false, rule: false });
+    expect(await holds(viaAuthorizer, byAuthorizer)).toEqual({ vault: true, rule: false });
     expect(await holds(login, 'user:dev')).toEqual({ vault: true, rule: true });
     // Dana leaves the organization: her own approval ends too.
     await f.store.deprovisionOrganizationUser(f.org.id, 'dev');

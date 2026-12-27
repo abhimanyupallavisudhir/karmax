@@ -180,18 +180,21 @@ it('shoots the store screenshots', async () => {
   await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.map((b: any) => b.online), { timeout: 15_000 }).toEqual([true]);
   await popup.close();
 
-  // Sites open freely under Balanced; the pictures show a person whose Autonomy asks before opening one.
-  await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask' } });
+  // Ada is signed in at the shop (a session cookie in her browser): agents act as her there only once she says yes.
+  await context.addCookies([{ name: 'pc_session', value: 'ada-signed-in', url: `https://${SHOP}/`, secure: true, httpOnly: true }]);
   const userId = ((await (await fetch(`${url}/api/session`, { headers: { cookie } })).json()) as { user: { id: string } }).user.id;
   const repo = await h.makeRepo(newId('office'));
   const project = await h.store.createProject('Office', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
   const shop = `https://${SHOP}/`;
-  // The agent's script: open the shop and put the paper in the basket; then, asked, place the order (the click asks
-  // first). The page's element ids are fixed by SHOP_PAGE (checked by the purchase in the log at the end).
+  // The agent's script: open the shop and put the paper in the basket; then, asked, place the order (nothing asks:
+  // agents act freely on a site lent to them). The page's element ids are fixed by SHOP_PAGE (checked by the purchase in the log at the end).
   const [ADD, ORDER] = ['15', '17'];
   fs.writeFileSync(script, JSON.stringify([
-    { match: 'Order a box of A4', directives: [tool({ action: 'new_page', url: shop }), tool({ action: 'take_snapshot' }), tool({ action: 'click', uid: ADD }),
+    // Ada's browser is signed in there: the first call asks her to lend the site, and the agent waits for her.
+    { match: 'Order a box of A4', directives: [tool({ action: 'new_page', url: shop }),
+      '@say You’re signed in at Paper Corner, so I asked to use it as you. I’ll carry on once you allow it.', '@pause 60'].join('\n') },
+    { match: `lent ${SHOP} to agents`, directives: [tool({ action: 'new_page', url: shop }), tool({ action: 'take_snapshot' }), tool({ action: 'click', uid: ADD }),
       '@say Paper Corner is open in your browser, in a tab group of its own. A box of A4 copier paper (5 reams) is £24.50, delivered tomorrow; it’s in the basket. Shall I place the order?',
       '@pause 60'].join('\n') },
     { match: 'place the order', directives: [tool({ action: 'click', uid: ORDER }),
@@ -201,10 +204,10 @@ it('shoots the store screenshots', async () => {
     params: { 'agent:do': { provider: 'mock' }, prompt: 'Order a box of A4 copier paper from Paper Corner, in my browser — I’m signed in there.' } });
   const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
   const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
-  const openCards = async () => (await api('GET', `/api/tasks/${task.id}/elicitations`)).filter((c: any) => c.status === 'open');
-  const card = async (match: RegExp) => {
+  const siteAsk = async () => {
     let found: any;
-    await expect.poll(async () => (found = (await openCards()).find((c: any) => match.test(c.message))) !== undefined, { timeout: 60_000 }).toBe(true);
+    await expect.poll(async () => (found = (await api('GET', `/api/vault/requests?taskId=${task.id}`)).find((r: any) => r.site?.site === SHOP)) !== undefined,
+      { timeout: 60_000 }).toBe(true);
     return found;
   };
   /**
@@ -247,15 +250,15 @@ it('shoots the store screenshots', async () => {
     return page;
   };
 
-  // 1. The site card: a new site asks the person first.
-  const siteCard = await card(new RegExp(SHOP.replace('.', '\\.')));
+  // 1. A site Ada is signed in to asks her once, then is lent to her agents.
+  const ask = await siteAsk();
   let page = await taskPage('Order a box of A4');
-  await save(page, '2-allow-site');
-  // Allowed in one click from the Status card: the ask's one place on the task page.
-  await page.locator(`#task-status .todo-item[data-todo-id="elicitation:${siteCard.id}"] [data-todo-action]`, { hasText: 'Allow once' }).click();
-  await expect.poll(async () => (await api('GET', `/api/tasks/${task.id}/elicitations`)).find((c: any) => c.id === siteCard.id)?.status, { timeout: 10_000 }).toBe('accepted');
+  await save(page, '2-lend-site');
+  // Lent in one click from the Status card: the ask's one place on the task page.
+  await page.locator(`#task-status .todo-item[data-todo-id="credential:${ask.id}"] [data-todo-action]`).first().click();
+  await expect.poll(async () => (await api('GET', '/api/user/lent')).sites?.map((s: any) => s.site), { timeout: 10_000 }).toContain(SHOP);
   await page.close();
-  await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(0);
+  await expect.poll(async () => (await replies()).some((text: string) => text.includes('Shall I place the order?')), { timeout: 90_000 }).toBe(true);
   let seen = (await replies()).length;
   const message = async (text: string) => h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text });
 
@@ -271,16 +274,12 @@ it('shoots the store screenshots', async () => {
     saved.push('1-agent-tab-group');
   }
 
-  // 3. A consequential click waits for the person: "Place order" buys.
+  // Placing the order asks nothing more: the site is lent.
   await message('Yes, place the order.');
-  const orderCard = await card(/Place order/);
-  page = await taskPage('Shall I place the order?');
-  await save(page, '3-ask-before-buying');
-  await page.close();
-  await api('POST', `/api/tasks/${task.id}/elicitations/${orderCard.id}`, { action: 'accept' });
   await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
+  expect((await api('GET', `/api/vault/requests?taskId=${task.id}`)).length, 'one ask in all').toBe(1);
 
-  // 4. Profile → Browser & computer: the browser, what agents did, Stop.
+  // 3. Profile → Browser & computer: the browser, what agents did, Stop.
   page = await context.newPage();
   await page.setViewportSize(SIZE);
   await page.goto(`${url}/profile#browser`);
@@ -315,8 +314,8 @@ it('shoots the store screenshots', async () => {
   }, { pad, ratio: SIZE.width / SIZE.height });
   expect(narrowed, 'the Browser section takes the picture’s shape').toBe(true);
   await section.evaluate((element: any) => element.scrollIntoView({ block: 'center' }));
-  expect((await log.locator('.browser-log-row > span').allInnerTexts()).filter((text) => text && text !== 'Approved'), 'what picture 4 shows of the log')
-    .toEqual(['clicked “Place order” on papercorner.example', 'clicked on papercorner.example', 'read papercorner.example', 'opened papercorner.example']);
+  expect((await log.locator('.browser-log-row > span').allInnerTexts()).filter(Boolean), 'what picture 3 shows of the log')
+    .toEqual(['clicked on papercorner.example', 'clicked on papercorner.example', 'read papercorner.example', 'opened papercorner.example', 'opened papercorner.example', 'asked']);
   const box = (await section.boundingBox())!;
   const width = Math.max(box.width + 2 * pad, (box.height + 2 * pad) * SIZE.width / SIZE.height);
   const clip = { x: box.x + box.width / 2 - width / 2, y: box.y + box.height / 2 - width * SIZE.height / SIZE.width / 2, width, height: width * SIZE.height / SIZE.width };
@@ -326,11 +325,11 @@ it('shoots the store screenshots', async () => {
   await page.waitForTimeout(400);
   if (OUT) {
     fs.mkdirSync(OUT, { recursive: true });
-    const file = path.join(OUT, '4-sites-and-activity.png');
+    const file = path.join(OUT, '3-sites-and-activity.png');
     await page.screenshot({ path: file, clip });
     // The scale rounds to a pixel either way: exactly the store's size.
     execFileSync('convert', [file, '-resize', `${SIZE.width}x${SIZE.height}!`, file]);
-    saved.push('4-sites-and-activity');
+    saved.push('3-sites-and-activity');
   }
   await page.close();
 
@@ -351,9 +350,9 @@ it('shoots the store screenshots', async () => {
   await page.close();
 
   const entries = (await api('GET', '/api/user/browser')).log;
-  // One row per action, as picture 4 shows it: each ask's row became its answer's.
+  // One row per action, as picture 3 shows it: the first opening asked to borrow Ada's sign-in, then nothing asked.
   expect(entries.filter((e: any) => e.taskId === task.id).reverse().map((e: any) => [BROWSER_WORDS[e.action] ?? e.action, e.target ?? '', e.outcome].join(' ').replace(/ +/g, ' ')))
-    .toEqual(['opened done', 'read done', 'clicked done', 'clicked Place order approved']);
+    .toEqual(['opened asked', 'opened done', 'read done', 'clicked done', 'clicked done']);
   if (OUT) for (const name of saved) {
     const size = execFileSync('identify', ['-format', '%wx%h', path.join(OUT, `${name}.png`)]).toString();
     expect(size, name).toBe(`${SIZE.width}x${SIZE.height}`);

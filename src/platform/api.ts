@@ -16,8 +16,7 @@ import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifa
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { keepLendingCard, keptCard, requestCard, requestCardActions } from './autonomy/cards.js';
-import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
+import { personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
 import { cardRulesBlock } from '../domain/card-rules.js';
 import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relayRequests, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
@@ -29,7 +28,7 @@ import { fillReportAsk, fillReportKey } from '../domain/fill-reports.js';
 import type { DeviceKind } from '../domain/person-devices.js';
 import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent } from '../domain/card-shortfall.js';
 import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
-import { approvalPillTone, approvalPool, money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
+import { money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
 import { timingEnabled, installationTiming, timingReport } from '../timing/index.js';
 import { checkoutBranches, expectedTaskRemoteHeads, recordTaskPublication } from '../world/publication.js';
@@ -126,11 +125,8 @@ import { commitProjectWiki, wikiPageAt, ensureProjectWikiRepository, fetchProjec
 import { applyAgentSpec, defaultModel, defaultEffort, ProfileResolver, organizationProfileId, profileVisibleTo, projectProfileId } from '../agent/profiles.js';
 import { effectiveParams, inputParamValues, isSet, sameValue, type EffectiveTaskParams, type ParamSource } from './effective-params.js';
 import { AUTHORIZER_DEFAULT, AUTHORIZER_FIELD, normalizeAuthorizer, type AuthorizerRoute, type AutoApproval } from '../domain/task-authorizer.js';
-import { isTaskAutonomy, PRESET_LABELS, TASK_AUTONOMY_FIELD, taskAutonomyTighter, type TaskAutonomy } from '../domain/autonomy.js';
 import { adoptJudgeAsAuthorizer, forgetJudgeAsAuthorizer } from './task-authorizer-migration.js';
-import { authorizerNominees, autoApprovalApplies, autoApprovalOf, lendingNotDone, lendingVerdict, markAutoApprovalRevoked, noteAutoApproval, orgDoApprover, orgLendingJudgeMay, taskAuthorizerField, type LendingAsk, type Nominees } from './task-authorizer.js';
-import type { Action } from './autonomy/decide.js';
-import type { AskVerdict } from './autonomy/cards.js';
+import { authorizerNominees, autoApprovalApplies, autoApprovalOf, markAutoApprovalRevoked, noteAutoApproval, taskAuthorizerField, type Nominees } from './task-authorizer.js';
 import { defaultAgentProfile, projectReadiness } from './readiness.js';
 import { assertQuote, computerRoute, readQuote, type ComputeQuote } from './computer-route.js';
 import { capacityCause, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
@@ -188,7 +184,6 @@ import { restoringWait, withRestoringWait } from '../world/restoring.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem, type VaultItemPolicy, type VaultTaskPolicyOverrides } from '../autonomy/vault-items.js';
 import { CONNECTION_PREFIX, connectionRequestsVia, passOnConnectionRequest, withdrawConnectionRequest } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
-import { judgeAccount } from './autonomy/apps.js';
 import { itemHandle, loosensPolicy } from '../autonomy/vault-items.js';
 import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatarReaches, avatarReachesSelection, avatarEnabled, avatarPrincipal, avatarRoleOf, avatarSetting, forkedAvatar, notCallableReason,
   normalizeAvatarSetting, AVATAR_ROLE_LABELS, type AvatarRole } from './avatars.js';
@@ -728,8 +723,6 @@ function withCoordinator(input: TaskInput, params: Record<string, unknown>): voi
   input.project = { ...input.project, multiPr: true };
 }
 
-/** Why a request may not go to the judge: the organization's or project's Autonomy says Ask on Lending (phase 4). */
-const LENDING_ASK_REFUSAL = 'This organization’s Autonomy leaves this to people (Lending: Ask), not to its Authorizer.';
 
 /** How recently a task must have stopped on a lapsed delegation for boot to
  * retry it once the delegation is restored (`repairLapsedDelegations`). */
@@ -794,7 +787,7 @@ const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
 };
 
 /**
- * A task's budget raised is spend approved ahead of asking (wiki features/approval-budgets): so, like
+ * A task's budget raised is spend approved ahead of asking (wiki features/simple-permissions § Budgets): so, like
  * approving, never from a token standing for a person — the CLI, an app, one an agent made (#1816).
  * Lowering it, or a raise by an agent with its own authority, is unchanged.
  */
@@ -2890,15 +2883,6 @@ export class KarmaxApi {
     // Who decides its requests (wiki features/task-authorizer): checked as it is set.
     if (args.params?.[AUTHORIZER_FIELD] !== undefined && args.params[AUTHORIZER_FIELD] !== null)
       args = { ...args, params: { ...args.params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, args.params[AUTHORIZER_FIELD], { projectId: project.id }) } };
-    // How much its agents do without asking (wiki features/autonomy): a preset or `same`.
-    if (args.params?.[TASK_AUTONOMY_FIELD] !== undefined && args.params[TASK_AUTONOMY_FIELD] !== null && !isTaskAutonomy(args.params[TASK_AUTONOMY_FIELD]))
-      throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
-    // An agent may name one only as strict as Task defaults' or stricter (a person may choose any).
-    if (caller.kind === 'agent' && isTaskAutonomy(args.params?.[TASK_AUTONOMY_FIELD])) {
-      const defaults = (await this.resolveTaskParams(manifest, project, {}).catch(() => ({} as Record<string, unknown>)))[TASK_AUTONOMY_FIELD];
-      if (isTaskAutonomy(defaults) && !taskAutonomyTighter(defaults, args.params![TASK_AUTONOMY_FIELD] as TaskAutonomy))
-        throw new CapabilityError('Only a person can give a task an Autonomy looser than Task defaults; an agent may only make it stricter.');
-    }
     const judge = args.params ? (await this.assertJudgeSetting(project, args.params)) : undefined;
     if (judge && !args.draft) throw new ValidationError('The project’s Authorizer is saved without running: create it with draft: true');
     if (judge && (args.attempts ?? 1) > 1) throw new ValidationError('The project’s Authorizer has no alternate attempts');
@@ -2956,7 +2940,7 @@ export class KarmaxApi {
 
     this.assertProfilesVisible(args.profiles, project);
     // Task-scope overrides: the form's `params` plus the legacy flat fields.
-    const taskOverrides: ValueMap = { ...(args.params ?? {}) };
+    const taskOverrides: ValueMap = { ...args.params };
     // Authority-owned fields are minted below. An API caller may never inject a
     // delegated subject or substitute the task-pinned external account through
     // the otherwise-open workflow params bag.
@@ -3145,8 +3129,8 @@ export class KarmaxApi {
         delegate: args.delegate,
         confirmationPolicy,
       }));
-      // A budget above the defaults is given from the creator's approval budget
-      // when it is limited (wiki features/approval-budgets § Top-ups).
+      // A budget above the defaults set by an agent is given from its own task's
+      // budget (wiki features/payments § Budgets).
       const ownPolicy = taskOverrides.paymentPolicy as PaymentPolicy | undefined;
       if (!mainAvatar && ownPolicy && !samePaymentPolicy(ownPolicy, paymentDefaults))
         await this.budgets().budgetEdited(project.organizationId ?? 'org_personal', task, paymentDefaults.budget, ownPolicy.budget ?? null,
@@ -3954,50 +3938,6 @@ export class KarmaxApi {
   }
 
   /**
-   * PUT /api/tasks/:id/autonomy {autonomy}: a task's Autonomy field (wiki
-   * features/autonomy § The task's field). Before its first start it is an
-   * ordinary parameter; once started it is fixed and may only become stricter
-   * (`same` → a preset, a preset → a stricter one), by a person or an agent
-   * that may edit the task. Logged in the task's project audit.
-   */
-  async setTaskAutonomy(token: string, taskId: string, value: unknown): Promise<{ autonomy: TaskAutonomy; before: TaskAutonomy }> {
-    const task = await this.deps.store.getTask(taskId);
-    if (!task) throw new NotFoundError(`no task ${taskId}`);
-    const caller = await this.require(token, 'edit_task', { projectId: task.projectId, taskId });
-    if (!isTaskAutonomy(value)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
-    const field = await this.taskAutonomy(task);
-    const started = !unstarted(task);
-    if ((started || caller.kind === 'agent') && !taskAutonomyTighter(field, value)) {
-      const what = value === 'same' ? 'Same as mine' : PRESET_LABELS[value];
-      throw (caller.kind === 'agent'
-        ? new CapabilityError(`Only a person can loosen a task’s Autonomy (to ${what}); an agent may only make it stricter.`)
-        : new ValidationError(`This task has started: its Autonomy can only become stricter, not ${what}.`));
-    }
-    await this.deps.store.patchTaskParams(taskId, { [TASK_AUTONOMY_FIELD]: value });
-    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'task.autonomy.set',
-      scopeKey: `project:${task.projectId}`, detail: { taskId, before: field, autonomy: value } });
-    return { autonomy: value, before: field };
-  }
-
-  /** A task's Autonomy field as it applies now: its own, else its start record's, else (not started) Task defaults; `same` when none says. */
-  async taskAutonomy(task: TaskRecord): Promise<TaskAutonomy> {
-    const own = task.params?.[TASK_AUTONOMY_FIELD];
-    if (isTaskAutonomy(own)) return own;
-    const start = await this.deps.store.taskStart(task.id);
-    if (start) return isTaskAutonomy(start.values[TASK_AUTONOMY_FIELD]) ? start.values[TASK_AUTONOMY_FIELD] as TaskAutonomy : 'same';
-    const now = await this.taskAutonomyDefault(task).catch(() => undefined);
-    return isTaskAutonomy(now) ? now : 'same';
-  }
-
-  /** Task defaults' Autonomy for a task not started yet. */
-  async taskAutonomyDefault(task: TaskRecord): Promise<unknown> {
-    const project = await this.deps.store.getProject(task.projectId);
-    const start = project ? this.resolveStart(task.workflow, (await this.workflowPinFor(task.projectId, task.workflow)), project.organizationId) : undefined;
-    if (!project || !start?.manifest.params.some((field) => field.name === TASK_AUTONOMY_FIELD)) return undefined;
-    return (await this.resolveTaskParams(start.manifest, project, {}))[TASK_AUTONOMY_FIELD];
-  }
-
-  /**
    * PUT /api/tasks/:id/authorizer {authorizer: [...] | null}: set (or, with null,
    * clear back to what the task started with) who decides a task's requests,
    * at any time — the platform reads it at each request, the workflow never.
@@ -4054,7 +3994,7 @@ export class KarmaxApi {
       if (request?.itemId) await new VaultItems(this.deps.store, this.deps.broker, undefined, record.organizationId)
         .revokeExtension(record.taskId, `use-credential:item:${request.itemId}`, by);
     } else if (record.kind === 'spend') {
-      // An approved payment not used yet is withdrawn (its approval budget gets the draw back); one already paid can't be.
+      // An approved payment not used yet is withdrawn; one already paid can't be.
       const done = await this.deps.store.paymentTransaction(async () => {
         const request = await this.deps.store.getPaymentSpendRequest(requestId);
         if (request?.status === 'authorized')
@@ -4234,22 +4174,6 @@ export class KarmaxApi {
       if (main || agents.length) tasks.push({ task, main, agents });
     }
     return { tasks, delegations: rows.length };
-  }
-
-  /**
-   * Stop all (wiki features/autonomy § Stop all): tell every task working now for `userId` (a live delegation of
-   * theirs, status active), in one message each. A task waiting or parked hears it from the refusal when it next acts.
-   * Best effort: a task that cannot take a message is skipped. Returns the tasks told.
-   */
-  async tellTasksActingFor(userId: string, text: string): Promise<string[]> {
-    const { tasks } = await this.personDelegationTasks(userId, 'everywhere');
-    const told: string[] = [];
-    for (const { task } of tasks) {
-      if (task.lastView?.status !== 'active' || task.params?.draft) continue;
-      try { await this.deliverWorkflowMessage(task.id, text, 'do'); told.push(task.id); }
-      catch (error) { console.warn(`[autonomy] could not tell ${task.id}: ${error instanceof Error ? error.message : String(error)}`); }
-    }
-    return told;
   }
 
   /**
@@ -5573,8 +5497,8 @@ export class KarmaxApi {
    * project's — or, `organization`, the organization's — full authority that
    * approves requests, plain agent Responder and Reviewer, a `default` wiki page
    * saying there is no human, and a permanent co-ordinator draft holding the same authority. */
-  async makeAutonomous(token: string, projectId: string, scope: AutonomyScope = 'project', opts: { mayLoosen?: boolean } = {}): Promise<ProjectAutonomy> {
-    return setUpAutonomy({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId, scope, opts);
+  async makeAutonomous(token: string, projectId: string, scope: AutonomyScope = 'project'): Promise<ProjectAutonomy> {
+    return setUpAutonomy({ api: this, store: this.deps.store, tokens: this.deps.tokens }, token, projectId, scope);
   }
 
   /** What `makeAutonomous` set up for a project, if anything. */
@@ -6241,36 +6165,8 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute' | 'line'>> {
-    const decided = await this.decideTaskRequestOnly(token, reader, task, organizationId, raw, notNowRoute);
-    if (!decided.mayDecide || decided.shortcuts) return decided;
-    const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId, token);
-    // The one ask card: Allow once · Deny · Always ▾ together, Allow once and Deny through the request's own route.
-    if (!shortcuts) return decided;
-    // Its answers are the card's Allow once · Deny (a payment's old Approve · Always · Deny too: Always ▾ is its Always now),
-    // unless it asks something else first (a card the task may not use yet, money to add).
-    const asksElse = decided.actions?.some((action) => action.label === 'Pay once') || (raw.kind === 'spend' && raw.request.status === 'needs_funding');
-    const card = asksElse ? [] : requestCardActions(raw, organizationId);
-    return { ...decided, ...shortcuts, ...(card.length ? { actions: card } : {}) };
-  }
-
-  /**
-   * “Always ▾” on a request with no card record of its own (wiki features/autonomy § Cards): its kept card's shortcuts,
-   * for the card's own person only and never on one their Authorizer decides. Each goes through POST /api/autonomy/shortcut
-   * {request, id, kind}, which changes their table; the card's Allow once then answers this request.
-   */
-  private async requestShortcuts(userId: string | undefined, raw: RawRequest, taskId: string, organizationId: string, token?: string): Promise<Pick<RequestRecord, 'shortcuts' | 'noAuthorizer'> | undefined> {
-    if (!userId) return undefined;
-    const card = await requestCard(this.deps.store, raw);
-    // An organization's or project's card (phase 4): for whoever may change the table that asked.
-    const mayChange = async (scope: { kind: string; id: string }) => !!token && (await this.authz.check(token, scope.kind === 'organization' ? 'organization:edit' : 'project:settings:write',
-      scope.kind === 'organization' ? { organizationId: scope.id } : { organizationId, projectId: scope.id })).ok;
-    if (!card || !card.shortcuts.length) return undefined;
-    if (card.decider === 'organization' ? !card.scope || !(await mayChange(card.scope)) : card.owner !== userId || card.decider !== 'person') return undefined;
-    // (An organization's card: the session must be the organization's, which the address names.)
-    const path = card.decider === 'organization' ? `/api/autonomy/shortcut?organizationId=${encodeURIComponent(organizationId)}` : '/api/autonomy/shortcut';
-    return { shortcuts: card.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path, body: { request: card.kind, id: card.id, task: taskId, organizationId, kind: s.kind } } })),
-      ...(card.noAuthorizer ? { noAuthorizer: true } : {}) };
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'fillRoute' | 'line'>> {
+    return this.decideTaskRequestOnly(token, reader, task, organizationId, raw, notNowRoute);
   }
 
   /** One open request of a task, as its asks list it (undefined: none such, or answered). */
@@ -6284,7 +6180,7 @@ export class KarmaxApi {
   }
 
   private async decideTaskRequestOnly(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute' | 'line'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'fillRoute' | 'line'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -6316,8 +6212,10 @@ export class KarmaxApi {
         const fills = view.mayApprove && !!credentialFill(raw.request);
         // In the vault: its usual answer (for this task) and Deny, as on its conversation card.
         const actions: TodoAction[] = [
-          ...(view.mayApprove && raw.request.itemId && raw.request.kind !== 'reset'
-            ? [{ label: 'Allow', primary: true, tip: 'For this task, until it ends. Other tasks still ask.', route: route({ action: 'task' }) }] : []),
+          // A person's identity (their item, a site of their Chrome) is lent to every task of the asker's; anything else, to this task.
+          ...(view.mayApprove && (raw.request.itemId || raw.request.site) && raw.request.kind !== 'reset'
+            ? [raw.request.ownerUserId ? { label: 'Allow', primary: true, tip: 'For all their tasks, until you revoke it', route: route({ action: 'always' }) }
+              : { label: 'Allow', primary: true, tip: 'For this task, until it ends. Other tasks still ask.', route: route({ action: 'task' }) }] : []),
           ...(view.mayDeny ? [{ label: 'Deny', tip: 'Refuse; the agent is told.', route: route({ action: 'deny' }) }] : []),
         ];
         return { mayDecide: !!(view.mayApprove || view.mayDeny), ...(view.waitingOn ? { waitingOn: view.waitingOn } : {}),
@@ -6369,12 +6267,7 @@ export class KarmaxApi {
             ...(deciders.projectId ? { projectId: deciders.projectId } : {}) }])).map((holder) => holder.slice('user:'.length)) }, r) : decision.whoCanGrantText;
         // Its one-click answers (a browser card's Allow and Deny), through its own route, for its item and For you rows.
         const answers = may ? elicitationAnswers(r) : undefined;
-        // Its “Always ▾” (wiki features/autonomy § Cards): the card's own person only, never on an Authorizer's card.
-        const shortcuts = may && r.autonomy?.shortcuts.length && r.policy !== 'avatar' && 'userId' in deciders && deciders.userId === userId
-          ? r.autonomy.shortcuts.map((s) => ({ ...s, route: { method: 'POST' as const, path: '/api/autonomy/shortcut', body: { card: r.id, task: r.taskId, kind: s.kind } } }))
-          : undefined;
-        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}), ...(shortcuts ? { shortcuts } : {}),
-          ...(r.autonomy?.noAuthorizer ? { noAuthorizer: true } : {}),
+        return { mayDecide: may, ...(waitingOn ? { waitingOn } : {}),
           ...(may ? { dismissRoute: { method: 'POST', path: `/api/tasks/${encodeURIComponent(r.taskId)}/elicitations/${encodeURIComponent(r.id)}/dismiss` } } : {}),
           ...(answers ? { actions: answers } : {}) };
       }
@@ -6460,8 +6353,7 @@ export class KarmaxApi {
       case 'relay': {
         // A person's computer: they alone (or the Authorizer they chose) decide (wiki features/browsing-relay).
         const owner = raw.request.owner;
-        const decider = await personalDecider(this.deps.store, reader, owner, organizationId);
-        const may = decider === 'owner' || (decider === 'avatar' && (await relaySettings(this.deps.store, owner)).sharing.decides === 'avatar');
+        const may = !!(await personalDecider(this.deps.store, reader, owner, organizationId));
         const waitingOn = may ? undefined : (await this.deps.store.userDisplayName(owner)) ?? 'the computer’s owner';
         const route = `/api/relay/requests/${encodeURIComponent(raw.request.id)}`;
         const requester = raw.request.requester && raw.request.requester !== owner ? (await this.deps.store.userDisplayName(raw.request.requester)) ?? 'their' : undefined;
@@ -6727,7 +6619,7 @@ export class KarmaxApi {
       if (!record) return undefined;
       // What only an open ask has (who may decide it, its buttons, an Authorizer deciding it) goes with it.
       const { mayDecide: _mayDecide, waitingOn: _waitingOn, linkedDecider: _linked, dismiss: _dismiss, dismissRoute: _dismissRoute,
-        actions: _actions, shortcuts: _shortcuts, noAuthorizer: _noAuthorizer, avatarDecision: _avatar, fill: _fill, fillRoute: _fillRoute, ...kept } = before
+        actions: _actions, avatarDecision: _avatar, fill: _fill, fillRoute: _fillRoute, ...kept } = before
         ?? { id: itemId, kind: record.kind, requestId: record.id, title: record.title, section: 'you' as const, owner: 'you' as const,
           createdBy: 'system:asks' as const, createdAt: record.createdAt, updatedAt: record.createdAt, changedAt: record.createdAt, done: record.state === 'done' } satisfies TodoItemView;
       const at = withdrawn?.at ?? kept.updatedAt;
@@ -7620,21 +7512,6 @@ export class KarmaxApi {
     if (params[AUTHORIZER_FIELD] !== undefined && params[AUTHORIZER_FIELD] !== null
       && !isDeepStrictEqual(params[AUTHORIZER_FIELD], task.params?.[AUTHORIZER_FIELD]))
       params = { ...params, [AUTHORIZER_FIELD]: await this.assertAuthorizerSetting(token, caller, params[AUTHORIZER_FIELD], task) };
-    // Autonomy (wiki features/autonomy): a preset or `same`. A full replace that does not name it keeps it.
-    if (opts.replace && !Object.hasOwn(params, TASK_AUTONOMY_FIELD) && task.params?.[TASK_AUTONOMY_FIELD] !== undefined)
-      params[TASK_AUTONOMY_FIELD] = task.params[TASK_AUTONOMY_FIELD];
-    if (Object.hasOwn(params, TASK_AUTONOMY_FIELD) && !isDeepStrictEqual(params[TASK_AUTONOMY_FIELD], task.params?.[TASK_AUTONOMY_FIELD])) {
-      const next = params[TASK_AUTONOMY_FIELD];
-      if (next !== null && next !== undefined && !isTaskAutonomy(next)) throw new ValidationError('autonomy must be same, careful, balanced, delegated or full');
-      // An agent may only make it stricter than the value in force (its own, else Task defaults'); clearing it
-      // falls back to Task defaults, judged the same way.
-      if (caller.kind === 'agent') {
-        const defaults = await this.taskAutonomyDefault(task).catch(() => undefined);
-        const after: TaskAutonomy = isTaskAutonomy(next) ? next : isTaskAutonomy(defaults) ? defaults : 'same';
-        if (!taskAutonomyTighter(await this.taskAutonomy(task), after))
-          throw new CapabilityError('Only a person can loosen a task’s Autonomy; an agent may only make it stricter.');
-      }
-    }
     // Platform metadata is written by the platform only, exactly as at creation
     // (PL-2) — a legacy task with no stored `_authorization` would otherwise
     // adopt the caller's.
@@ -7767,7 +7644,7 @@ export class KarmaxApi {
     // gives it, and the task is named otherwise (taskNaming).
     const naming = taskNaming(task.titleManual === false ? undefined : task.title, base, task, (await this.titleForkSource(base)));
     if (naming.triggers) base.triggers = naming.triggers;
-    // A budget raised is given from the editor's approval budget when limited (wiki features/approval-budgets).
+    // A budget an agent raises is given from its own task's budget (wiki features/payments § Budgets).
     const budgetChanged = !forkOf && params.paymentPolicy !== undefined && !samePaymentPolicy(params.paymentPolicy, task.params.paymentPolicy);
     const nextPolicy = params.paymentPolicy;
     const write = async (params: Record<string, unknown>) => {
@@ -9759,34 +9636,15 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     return avatar ? [...own, avatar] : own;
   }
 
-  /**
-   * Which Authorizers may decide what `task` asks that no person lends (a filter): all of them, unless the organization's
-   * or project's table (or the task's own field) says Ask on Lending — then never its judges (phase 4, wiki features/autonomy
-   * § Lending). A person's own Authorizer is theirs to decide with, not the organization's.
-   */
-  private async judgesHeldBack(task: TaskRecord, organizationId: string,
-    /** Already judged (a vault item's kept card says whether its table lets the judge decide): that, not Lending. */
-    judgeMay?: boolean): Promise<(avatar: { id: string }) => boolean> {
-    const judges = new Set((await approvingJudges(this.deps.store, task.projectId)).map((judge) => judge.id));
-    if (!judges.size) return () => true;
-    // (decide() keeps the judge for seconds: a judge just installed or switched on must count now.)
-    if (judgeMay === undefined) (await import('./autonomy/index.js')).autonomyFor(this.deps.store).forgetJudge(task.projectId);
-    if (judgeMay ?? await orgLendingJudgeMay(this.deps.store, task, organizationId)) return () => true;
-    return (avatar) => !judges.has(avatar.id);
-  }
-
   /** The nearest judge that decides `task`'s request (approvingJudges: the
    * project's own, then the organization's): it approves requests, is callable
    * for the person the task acts for (anyone, when Everyone) and its live
    * authority `covers` the request. */
-  private async decidingJudge(task: TaskRecord, covers: (held: Capability[]) => boolean, named?: string[],
-    /** Which of them the organization's or project's Autonomy lets decide (judgesHeldBack); the others are skipped, a named one refused. */
-    may: (avatar: { id: string }) => boolean = () => true): Promise<Avatar | undefined> {
+  private async decidingJudge(task: TaskRecord, covers: (held: Capability[]) => boolean, named?: string[]): Promise<Avatar | undefined> {
     const person = await this.deps.store.taskPersonUserId(task.id);
     // Named (a parent passing a sub-task's request on): those, each refused
     // with its reason when it may not be called for it.
     for (const id of named ?? (await approvingJudges(this.deps.store, task.projectId)).map((judge) => judge.id)) {
-      if (!may({ id })) { if (named) throw new ValidationError(LENDING_ASK_REFUSAL); continue; }
       const avatar = named ? await this.routedAvatar(task, `avatar:${id}`, person, 'decide') : await this.deps.store.getAvatar(id);
       if (!avatar || !(await avatarEnabled(this.deps.store, avatar)) || !avatarAllows(avatar, 'decide')
         || !(await avatarCallableBy(this.deps.store, avatar, person))) continue;
@@ -9816,6 +9674,8 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     // A credential not in the vault yet, or one reported broken, is for the
     // agent to create or fix itself (the wiki's autonomy page says so).
     const refuse = (why: string) => { if (named) throw new ValidationError(why); };
+    if (task && request.status === 'pending' && request.site && request.ownerUserId)
+      return this.routePersonalSite(task, request, (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal', named);
     if (!task || request.status !== 'pending' || !request.itemId || request.kind === 'reset')
       return refuse('An Authorizer decides access to a credential already in the vault; a missing or wrong one is for people (or its agent) to fix.');
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
@@ -9825,11 +9685,7 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     // A person's item: never the project's or organization's Authorizer; the
     // Authorizer its owner chose, when they let it decide (wiki features/personal-items).
     if (item.ownerUserId) return this.routePersonalRequest(task, request, item, organizationId, named);
-    // The organization's or project's table (phase 4): an ask of its table goes to the judge only where its cell is
-    // Authorizer (the kept card says); a grant the task lacks is Lending; Ask leaves it to people.
-    const kept = await keptCard(this.deps.store, 'credential', request.id);
-    const may = kept?.decider === 'organization' ? await this.judgesHeldBack(task, organizationId, !!kept.byJudge) : await this.judgesHeldBack(task, organizationId);
-    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), named, may);
+    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), named);
     if (!avatar) return refuse(`${named?.map((id) => `authorizer:${id}`).join(', ')} can't let it use "${item.label}": that needs authority over the item it does not hold.`);
     const what = item ? `"${item.label}"${item.domains?.length ? ` (${item.domains.join(', ')})` : ''}` : `vault item ${request.itemId}`;
     await this.callAvatar(avatar, 'decide', avatarTitle(`${taskRef(task)} may ${request.mode === 'reveal' ? 'see' : 'use'} ${item.label}?`),
@@ -9867,23 +9723,48 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
       if (able) avatars.push(able.id);
     }
     const routed = await this.routeByAuthorizer(field, nominees, { users, tasks: [], avatars },
-      await this.deps.store.taskPersonUserId(task.id), organizationId, { task, ask: { surface: 'permission', what: `Let task #${task.num ?? task.id} use a vault item`, id: item.id } });
+      await this.deps.store.taskPersonUserId(task.id), organizationId, task);
     if (routed.route.fallback) return { authorizerRoute: routed.route };
     return { audience: routed.route.asked, authorizerRoute: routed.route, ...(routed.auto ? { quiet: true } : {}) };
   }
 
-  /** A request for a person's item goes to the Authorizer its owner chose for
-   * their personal items here, when the item lets it decide; else it waits
-   * for the owner, who is asked either way. Named Authorizers (a parent passing
+  /** A request for a site of a person's own Chrome (wiki features/simple-permissions): the Authorizer they chose decides first. */
+  private async routePersonalSite(task: TaskRecord, request: CredentialAccessRequest, organizationId: string, named?: string[]): Promise<void> {
+    const owner = request.ownerUserId!;
+    const { site, reason, from } = request.site!;
+    const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'its owner';
+    const avatar = await personalAvatar(this.deps.store, owner, organizationId);
+    if (!avatar || (named && !named.includes(avatar.id))) {
+      if (named) throw new ValidationError(`${possessive(ownerName)} Chrome is theirs: only ${ownerName}${avatar ? ` or their Authorizer ${JSON.stringify(avatar.name)}` : ''} decides it.`);
+      return;
+    }
+    const requester = await this.deps.store.taskPersonUserId(task.id);
+    const requesterName = requester ? (await this.deps.store.userDisplayName(requester)) ?? 'a member' : 'nobody';
+    const ask = site === '*' ? `Let ${possessive(requesterName)} tasks use ${possessive(ownerName)} Chrome?`
+      : reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with ${possessive(ownerName)} ${from}` : ` as ${ownerName}`}?` : `Let agents use ${site} as ${ownerName}?`;
+    const lends = site === '*' ? `lends ${possessive(ownerName)} Chrome to every task acting for ${requesterName}`
+      : `lends ${site} in ${possessive(ownerName)} Chrome to every task acting for them`;
+    await this.callAvatar(avatar, 'decide', avatarTitle(ask),
+      `${ask}
+You decide for ${ownerName}. Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) ${site === '*' ? `acts for ${requesterName} and asks to use ${possessive(ownerName)} own Chrome`
+  : reason === 'sso' ? `is signing in to ${site}${from ? ` through ${from}` : ''} in ${possessive(ownerName)} Chrome` : `opened ${site}, where ${possessive(ownerName)} Chrome is signed in`}: agents there act as ${ownerName}.
+${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}
+` : ''}
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"always"} (${lends}, until ${ownerName} revokes it) or {"action":"deny"}; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
+      { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
+      { person: owner, subject: { kind: 'credential', id: request.id } });
+  }
+
+  /** A request for a person's item goes to the Authorizer its owner chose
+   * here, when they chose one; else it waits for the owner, who is asked
+   * either way. Named Authorizers (a parent passing
    * it on) decide only if one of them is that Authorizer. */
   private async routePersonalRequest(task: TaskRecord, request: CredentialAccessRequest, item: VaultItem,
     organizationId: string, named?: string[]): Promise<void> {
     const owner = item.ownerUserId!;
     const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'its owner';
     const refuse = (why: string) => { if (named) throw new ValidationError(why); };
-    // decide() routed it (the owner's table at the item); a request from before it did: the item's old setting.
-    const toAvatar = request.decider ? request.decider === 'avatar' : normalizeSharing(item.sharing).decides === 'avatar';
-    const avatar = toAvatar ? await personalAvatar(this.deps.store, owner, organizationId) : undefined;
+    const avatar = await personalAvatar(this.deps.store, owner, organizationId);
     if (!avatar || (named && !named.includes(avatar.id)))
       return refuse(`"${item.label}" is ${possessive(ownerName)}: only ${ownerName}${avatar ? ` or their Authorizer ${JSON.stringify(avatar.name)}` : ''} decides it.`);
     const requester = await this.deps.store.taskPersonUserId(task.id);
@@ -9896,7 +9777,9 @@ You decide for ${ownerName}: "${item.label}"${item.domains?.length ? ` (${item.d
 ${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}
 ` : ''}${request.via?.note ? `${untrustedBlock(`note from task ${request.via.taskId}, which it came through`, request.via.note)}
 ` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"once"} (this use only; for a credential given in the agent's environment — an .env bag, an API key under its envVar, an SSH key file — the agent's next turn), {"action":"task"} (for the rest of this task), {"action":"always"} (always for this person's tasks) or {"action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body ${request.mode === 'reveal'
+  ? `{"action":"once"} (this time only), {"action":"task"} (for the rest of this task)`
+  : `{"action":"always"} (lends it to every task acting for that person, until ${ownerName} revokes it)`} or {"action":"deny"}; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { person: owner, subject: { kind: 'credential', id: request.id } });
   }
@@ -9942,7 +9825,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     if (created) {
       const ask = await personalRequestTitle(store, taskId, 'use', owner, 'computer to browse');
       const audience = [`user:${owner}`];
-      const avatar = sharing.decides === 'avatar' ? await personalAvatar(store, owner, organizationId) : undefined;
+      const avatar = await personalAvatar(store, owner, organizationId);
       // Its owner's Authorizer decides first: they are told only if it needs them (Authorizer first).
       const event = { taskId, type: 'relay.approval-requested', ts: Date.now(), payload: { requestId: request.id, ownerUserId: owner, audience, ask,
         ...(avatar ? { avatarRecipients: [avatar.id] } : {}) } };
@@ -10058,7 +9941,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     if (!request) throw new NotFoundError(`no relay request ${id}`);
     const decider = await personalDecider(store, caller, request.owner, request.organizationId);
     const { sharing } = await relaySettings(store, request.owner);
-    if (decider !== 'owner' && !(decider === 'avatar' && sharing.decides === 'avatar' && action !== 'dismiss'))
+    if (decider !== 'owner' && !(decider === 'avatar' && action !== 'dismiss'))
       throw new CapabilityError(await ownerOnlyText(store, request.owner, 'computer', 'browsing through'));
     if (request.status !== 'pending') return request;
     const by = decidingPrincipal(caller);
@@ -10084,10 +9967,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName ?? 'the
     if (!task) return { audience: [] };
     const ask = await personalSpendAsk(store, request, card);
     const audience = [`user:${owner}`];
-    // Their Authorizer only where decide() routed it (someone else's task: Lending at the card); never their own task's Money.
-    const kept = await keptCard(store, 'spend', request.id);
-    const avatar = (kept ? kept.decider === 'authorizer' : normalizeSharing(card.sharing).decides === 'avatar')
-      ? await personalAvatar(store, owner, request.organizationId) : undefined;
+    // Their Authorizer decides first (it never approves one automatically: "Approve all I hold" covers no spend).
+    const avatar = await personalAvatar(store, owner, request.organizationId);
     const event = { taskId: task.id, type: 'spend.approval-requested', ts: Date.now(),
       payload: { requestId: request.id, cardId: card.id, ownerUserId: owner, audience, amount: request.amount, currency: request.currency, ask,
         ...(card.note ? { cardNote: card.note } : {}), ...(opts.cardAsk ? { cardAsk: opts.cardAsk } : {}),
@@ -10156,20 +10037,17 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
 
   /**
    * A spend waiting for approval on an organization's or project's card (wiki
-   * features/task-authorizer, features/approval-budgets): of those the task's
+   * features/task-authorizer, features/payments § Budgets): of those the task's
    * Authorizer field names, the people who may approve it (`payment:write` where
    * the card is) are asked — their inbox — and the Authorizers who may, whose
-   * approval budget covers it, are called to decide. `auto`: the person the task
-   * acts for, opted in to "Approve all I hold", whose approval budget someone set
-   * and covers it: the caller approves it as them at once (and announces it if
-   * that fails). None it names can: everyone who may approve it is asked
+   * own task's budget covers it, are called to decide. None it names can: everyone who may approve it is asked
    * (`spendDeciders`, the field's fallback). No field: undefined, and the caller
    * asks the same people (the gateway's spend route).
    */
   async routeSpendByAuthorizer(request: { id: string; taskId: string; projectId: string; organizationId: string; amount: number; currency: string;
     merchant?: string | null; why?: string | null; participant?: string | null },
     card: { id: string; scope: string; scopeId?: string; label: string; note?: string; merchantLock?: string[] },
-    opts: { cardAsk?: string } = {}): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute; auto?: string } | undefined> {
+    opts: { cardAsk?: string } = {}): Promise<{ audience: string[]; authorizerRoute: AuthorizerRoute } | undefined> {
     const store = this.deps.store;
     const authorization = this.deps.authorization;
     const task = await store.getTask(request.taskId);
@@ -10182,29 +10060,21 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const users = await __asyncCollections.filter([...nominees.users.keys()], async (userId) =>
       allows(await authorization.capabilities(`user:${userId}`, cardProject ?? task.projectId, organizationId), 'payment:write'));
     const budgets = this.budgets();
-    const fits = async (principal: string, explicitOnly = false) => {
-      const pool = approvalPool(principal)!;
-      const state = await budgets.poolState(organizationId, pool);
-      if (state.left === null) return !explicitOnly;
-      if (state.currency !== request.currency.toLowerCase()) return false;
-      const covered = await budgets.requesterCovers(request);
-      const inFamily = pool.startsWith('task:') && (await store.paymentBudgetFamily(pool.slice(5))).taskIds.includes(request.taskId);
-      return state.left >= (inFamily ? request.amount : request.amount - covered);
+    // An agent approves from its own task's budget; a person only up to the card's cap (checked when it is paid).
+    const fits = async (principal: string) => {
+      const need = await budgets.approvalCost(request, principal);
+      if (!need) return true;
+      const own = await budgets.taskBudgetLeft(need.pool.slice('task:'.length));
+      return own.left === null || (own.currency === request.currency.toLowerCase() && own.left >= need.cost);
     };
     const avatars: Avatar[] = [];
     for (const id of nominees.avatars) {
       const able = await this.decidingJudge(task, (held) => allows(held, 'payment:write'), [id]).catch(() => undefined);
       if (able && await fits(`avatar:${able.id}`)) avatars.push(able);
     }
-    const person = await store.taskPersonUserId(task.id);
-    // Their own task's spend past its budget, within their approval budget: their Lending row ("Approve all I hold" before).
-    const auto = person && users.includes(person) && (await fits(`user:${person}`, true))
-      && (await lendingVerdict(store, task, person, organizationId, { surface: 'spend', what: `Approve a payment of task #${task.num ?? task.id} past its budget`, id: request.id })).verdict === 'allow'
-      ? person : undefined;
     const asked = [...users.map((id) => `user:${id}`), ...avatars.map((avatar) => `avatar:${avatar.id}`)];
-    const route: AuthorizerRoute = auto ? { field, asked: [`user:${auto}`] } : asked.length ? { field, asked } : { field, asked: [], fallback: true };
+    const route: AuthorizerRoute = asked.length ? { field, asked } : { field, asked: [], fallback: true };
     await store.kvSet(`spend-authorizer-route:${request.id}`, JSON.stringify(route));
-    if (auto) return { audience: [], authorizerRoute: route, auto };
     // None it names can approve it: everyone who can is asked (the field's fallback). Until #1592 nobody was:
     // 10 of 11 over-budget spends in 30 days waited on an agent Authorizer that could not approve them, told to no one.
     const extra = opts.cardAsk ? { cardAsk: opts.cardAsk } : {};
@@ -10251,9 +10121,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       const seq = await store.appendEvent(event);
       this.deps.bus?.emit({ ...event, seq });
     }
-    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     for (const avatar of avatars) {
-      const state = await this.budgets().poolState(organizationId, `task:${avatar.id}`);
+      const own = await this.budgets().taskBudgetLeft(avatar.id);
       const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;
       const quoted = [untrustedBlock('title of the asking task', task.title), untrustedBlock('merchant named by the requesting agent', request.merchant ?? undefined),
         untrustedBlock('reason from the requesting agent', request.why ?? undefined)].filter(Boolean).join('\n');
@@ -10261,7 +10130,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       await this.callAvatar(avatar, 'decide', avatarTitle(ask),
         `${ask}
 ${cardAsk ? `“${card.label}” isn’t one of this task’s cards yet (${cardAsk}). Approving also lets the task use it: for this payment only (body {"grant": "once"}), for this task ({"grant": "task"}), or for this project’s tasks from now on ({"grant": "always"}). Prefer the narrowest that does the job.
-` : ''}You decide as this task's Authorizer. It is over the task's budget: approving draws the part beyond it from your approval budget${state.left === null ? '' : `, which has ${money(state.left, state.currency)} left`}.
+` : ''}You decide as this task's Authorizer. It is over the task's budget: approving draws the part beyond it from your own task’s budget${own.left === null ? '' : `, which has ${money(own.left, own.currency)} left`}.
 ${rules ? `${rules}\n` : ''}${quoted ? `${quoted}\n` : ''}
 Read the task (get_task, get_conversation) and judge whether this payment is worth it for what the task is doing${card.note ? ' and keeps to the card owner’s note' : ''}. Decide exactly once with platform_request: POST ${route}/approve with body ${cardAsk ? '{"grant": …}' : '{}'}, or POST ${route}/deny with body {}. If only a person should decide, ask them to (below). Then briefly report the decision.`,
         { taskId: task.id, type: 'avatar.spend-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
@@ -10271,13 +10140,13 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
   }
 
   /**
-   * An approver's approval budget could not cover a spend (wiki
-   * features/approval-budgets § Past the pool): the request keeps waiting, and
-   * goes on to whoever may top that approver up, as an ask that names the
-   * shortfall. Once per request and approver.
+   * An agent's own task budget could not cover a spend it approved (wiki
+   * features/payments § Budgets): the request keeps waiting, and goes to
+   * everyone who may approve it, as an ask that names the shortfall. Once per
+   * request and agent.
    */
   async routeApprovalShortfall(request: { id: string; taskId: string; organizationId: string; amount: number; currency: string; merchant?: string | null; why?: string | null },
-    card: { id: string; label: string }, short: ApprovalShortfall): Promise<{ audience: string[]; text: string }> {
+    card: { id: string; label: string; scope: string; scopeId?: string }, short: ApprovalShortfall): Promise<{ audience: string[]; text: string }> {
     const store = this.deps.store;
     const name = (await decisionMaker(store, short.approver))?.label ?? 'Its approver';
     const text = shortfallText(name, short);
@@ -10285,7 +10154,7 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     const once = `spend-short-routed:${request.id}:${short.pool}`;
     if (await store.kvGet(once)) return { audience: [], text };
     await store.kvSet(once, String(Date.now()));
-    const audience = (await this.approvalToppers(request.organizationId, short.pool)).filter((principal) => principal !== short.pool);
+    const audience = await this.spendDeciders(request, card);
     const task = await store.getTask(request.taskId);
     const amount = `${(request.amount / 100).toFixed(2)} ${request.currency.toUpperCase()}`;
     const ask = `${task ? taskRef(task) : 'A task'} may pay ${amount}${request.merchant ? ` to ${request.merchant}` : ''} with “${card.label}”? ${text}.`;
@@ -10293,122 +10162,6 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     await store.appendAudit({ principalId: short.approver, action: 'payment.approval.short', scopeKey: `organization:${request.organizationId}`,
       detail: { requestId: request.id, pool: short.pool, left: short.left, cost: short.cost, shortfall: short.shortfall, audience } });
     return { audience, text };
-  }
-
-  /** The people who may top up `pool`: payment authority over its scope (the organization; an agent's project), and a personal Authorizer's own person. */
-  async approvalToppers(organizationId: string, pool: string): Promise<string[]> {
-    const store = this.deps.store;
-    if (pool.startsWith('user:')) return this.engine.holders(organizationId, [{ capabilities: ['payment:write'] }]);
-    const task = await store.getTask(pool.slice(5));
-    if (!task) return [];
-    const holders = await this.engine.holders(organizationId, [{ capabilities: ['payment:write'], projectId: task.projectId }]);
-    const avatar = await store.getAvatar(task.id);
-    return [...new Set([...holders, ...(avatar?.ownerUserId && !avatar.duties ? [`user:${avatar.ownerUserId}`] : [])])];
-  }
-
-  /** Whether `caller` may top up (or remove) `principal`'s approval budget in `organizationId`. */
-  private async mayTopUp(caller: ScopedToken, token: string, organizationId: string, principal: string): Promise<{ pool: string }> {
-    const store = this.deps.store;
-    const pool = approvalPool(principal);
-    if (!pool) throw new ValidationError(`${principal} has no approval budget`);
-    if (pool.startsWith('user:')) {
-      if (!(await store.hasOrganizationMembershipAsync(organizationId, pool.slice(5)))) throw new NotFoundError('not a member of that organization');
-      await this.require(token, 'manage_payments', { organizationId });
-      return { pool };
-    }
-    const task = await store.getTask(pool.slice(5));
-    const project = task ? await store.getProject(task.projectId) : undefined;
-    if (!task || (project?.organizationId ?? 'org_personal') !== organizationId) throw new NotFoundError(`no ${principal} in that organization`);
-    if ((await this.checkTool(token, 'manage_payments', { projectId: task.projectId, taskId: task.id })).ok) return { pool };
-    const avatar = await store.getAvatar(task.id);
-    // Its owner, in their browser: a token standing for them never widens what their Authorizer may approve (#1816).
-    if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId && tokenDecides(caller)) return { pool };
-    throw new CapabilityError('Topping up an approval budget needs the right to manage its payments.', { missing: 'payment:write' });
-  }
-
-  private async verifiedCaller(token: string): Promise<ScopedToken> {
-    const caller = await this.deps.tokens.verify(token);
-    if (!caller) throw new CapabilityError('invalid or expired token');
-    return caller;
-  }
-
-  /** POST /api/organizations/:id/approval-budgets/:principal/top-up {amount}. */
-  async topUpApprovalBudget(token: string, organizationId: string, principal: string, amount: unknown) {
-    const caller = await this.verifiedCaller(token);
-    await this.mayTopUp(caller, token, organizationId, principal);
-    const state = await this.budgets().topUp(organizationId, principal, Number(amount), decidingPrincipal(caller));
-    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'payment.approval-budget.top-up',
-      scopeKey: `organization:${organizationId}`, detail: { principal, amount: Number(amount), left: state.left } });
-    return this.approvalBudgetView(caller, token, organizationId, principal);
-  }
-
-  /** DELETE /api/organizations/:id/approval-budgets/:principal: a person unlimited again. */
-  async removeApprovalBudget(token: string, organizationId: string, principal: string) {
-    const caller = await this.verifiedCaller(token);
-    await this.mayTopUp(caller, token, organizationId, principal);
-    await this.budgets().removeBudget(organizationId, principal, decidingPrincipal(caller));
-    await this.deps.store.appendAudit({ principalId: decidingPrincipal(caller), action: 'payment.approval-budget.removed',
-      scopeKey: `organization:${organizationId}`, detail: { principal } });
-    return this.approvalBudgetView(caller, token, organizationId, principal);
-  }
-
-  /**
-   * What the pill shows for each principal (GET /api/organizations/:id/approval-budgets?principals=…):
-   * left, original, tone and when it was topped up; `unlimited` shows no pill.
-   * Agents of other organizations, and unknown principals, are left out.
-   */
-  async approvalBudgets(token: string, organizationId: string, principals: string[]) {
-    const caller = await this.verifiedCaller(token);
-    const out: Record<string, unknown> = {};
-    for (const principal of [...new Set(principals)].slice(0, 200)) {
-      const view = await this.approvalBudgetView(caller, token, organizationId, principal).catch(() => undefined);
-      if (view) out[principal] = view;
-    }
-    return out;
-  }
-
-  private async approvalBudgetView(caller: ScopedToken, token: string, organizationId: string, principal: string) {
-    const store = this.deps.store;
-    const pool = approvalPool(principal);
-    if (!pool) return undefined;
-    if (pool.startsWith('task:')) {
-      const task = await store.getTask(pool.slice(5));
-      if (!task || ((await store.getProject(task.projectId))?.organizationId ?? 'org_personal') !== organizationId) return undefined;
-    } else if (!(await store.hasOrganizationMembershipAsync(organizationId, pool.slice(5)))) return undefined;
-    const state = await this.budgets().poolState(organizationId, pool);
-    const canTopUp = await this.mayTopUp(caller, token, organizationId, principal).then(() => true, () => false);
-    const by = state.toppedUpBy ? (await decisionMaker(store, state.toppedUpBy))?.label : undefined;
-    if (state.left === null) return { principal, pool, unlimited: true as const, currency: state.currency, ...(state.exempt ? { exempt: true } : {}), canTopUp };
-    return { principal, pool, left: state.left, original: state.original, currency: state.currency, tone: approvalPillTone(state.left, state.original),
-      ...(state.toppedUpAt ? { toppedUpAt: state.toppedUpAt } : {}), ...(by ? { toppedUpBy: by } : {}),
-      // An Owner's budget limits only what is approved for them automatically.
-      ...(state.exempt ? { exempt: true, automaticOnly: true } : {}), canTopUp };
-  }
-
-  /** GET /api/organizations/:id/approval-budgets/:principal: its pill and its audit trail (the principal itself, or who reads payments). */
-  async approvalBudgetTrail(token: string, organizationId: string, principal: string) {
-    const caller = await this.verifiedCaller(token);
-    const store = this.deps.store;
-    const view = await this.approvalBudgetView(caller, token, organizationId, principal);
-    if (!view) throw new NotFoundError(`no approval budget for ${principal}`);
-    const own = approvalPool(decidingPrincipal(caller)) === view.pool;
-    const projectId = view.pool.startsWith('task:') ? (await store.getTask(view.pool.slice(5)))?.projectId : undefined;
-    if (!own && !(await this.checkTool(token, 'list_payments', projectId ? { projectId } : { organizationId })).ok)
-      throw new CapabilityError('Its history needs the right to see payments.', { missing: 'payment:read' });
-    const entries = [];
-    for (const entry of await this.budgets().poolTrail(organizationId, view.pool)) {
-      const task = entry.taskId ? await store.getTask(entry.taskId) : undefined;
-      entries.push({ ...entry, ...(entry.by ? { byLabel: (await decisionMaker(store, entry.by))?.label ?? entry.by } : {}),
-        ...(entry.counterpart ? { counterpartLabel: (await decisionMaker(store, entry.counterpart.startsWith('task:') ? await this.poolPrincipal(entry.counterpart) : entry.counterpart))?.label } : {}),
-        ...(task ? { task: { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId } } : {}) });
-    }
-    return { ...view, trail: entries };
-  }
-
-  /** A `task:` pool as people know it: its Authorizer, else its task. */
-  private async poolPrincipal(pool: string): Promise<string> {
-    const id = pool.slice(5);
-    return (await this.deps.store.getAvatar(id)) ? `avatar:${id}` : pool;
   }
 
   /** A task's app connection request goes to the project's Authorizer, when it
@@ -10425,9 +10178,7 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     // A request for people's own accounts: each owner decides, or the Authorizer
     // they chose — never the project's or organization's (wiki features/personal-items).
     if (connection.offers?.length) return this.routePersonalConnection(task, connection, named);
-    // The project's or organization's table says Ask (Lending): its people decide, never its judge (phase 4).
-    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'manage', task.projectId, task.projectId), named,
-      await this.judgesHeldBack(task, connection.organizationId));
+    const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'manage', task.projectId, task.projectId), named);
     if (!avatar) return refuse(`${named?.map((id) => `authorizer:${id}`).join(', ')} can't connect ${connection.label}: that needs a Project maintainer’s authority it does not hold.`);
     const app = connection.mcp ? `the MCP server ${JSON.stringify(connection.label)} (${connection.mcp.url})` : `the app ${JSON.stringify(connection.toolkit)} (Composio)`;
     const q = `?projectId=${task.projectId}`;
@@ -10443,8 +10194,7 @@ Prefer declining what the task does not need. Then briefly report the decision.`
   }
 
   /** A task's request for people's own app accounts goes to the Authorizer each
-   * owner chose for their personal items here, for accounts that let it
-   * decide; the owners are asked either way. Named Authorizers (a parent passing
+   * owner chose here; the owners are asked either way. Named Authorizers (a parent passing
    * it on) decide only if they are such an Authorizer. */
   private async routePersonalConnection(task: TaskRecord, connection: ServiceConnection, named?: string[]): Promise<void> {
     const store = this.deps.store;
@@ -10458,9 +10208,8 @@ Prefer declining what the task does not need. Then briefly report the decision.`
     let called = 0;
     for (const account of accounts) {
       const owner = account.ownerId!;
-      // Their Authorizer answers only where decide() sends this task's use of the account to them.
-      const { verdict } = await judgeAccount(store, task.id, account as ServiceConnection & { ownerId: string }, connection.why);
-      const avatar = verdict.verdict === 'ask' && verdict.decider.kind === 'authorizer' ? await personalAvatar(store, owner, organizationId) : undefined;
+      // (Their own tasks use it without asking.)
+      const avatar = requester !== owner ? await personalAvatar(store, owner, organizationId) : undefined;
       if (!avatar || (named && !named.includes(avatar.id))) continue;
       const ownerName = (await store.userDisplayName(owner)) ?? 'its owner';
       const ask = personalAskText({ requester: requesterName, taskNum: task.num ?? task.id, owner: ownerName, label: account.label,
@@ -10473,7 +10222,7 @@ You decide for ${ownerName}: "${account.label}" (${account.mcp ? `the MCP server
 ${connection.why ? `${untrustedBlock('reason from the requesting agent', connection.why)}
 ` : ''}${connection.via?.note ? `${untrustedBlock(`note from task ${connection.via.taskId}, which it came through`, connection.via.note)}
 ` : ''}
-Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Decide exactly once by calling platform_request with POST ${route} and body {"account":"${account.id}","action":"task"} (for this task), {"account":"${account.id}","action":"always"} (for every task of ${requester === owner ? 'theirs' : `${requesterName ?? 'this person'}'s`}) or {"account":"${account.id}","action":"deny"}. Prefer the narrowest that does the job; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
+Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Decide exactly once by calling platform_request with POST ${route} and body {"account":"${account.id}","action":"always"} (lends it to every task of ${requesterName ?? 'this person'}, until ${ownerName} revokes it) or {"account":"${account.id}","action":"deny"}; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
         { taskId: task.id, type: 'avatar.connection-dispatch-failed', payload: { connectionId: connection.id, avatarId: avatar.id } },
         { person: owner, subject: { kind: 'connection', id: connection.id } });
     }
@@ -10538,8 +10287,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const person = (await this.deps.store.taskPersonUserId(task.id));
     const routed = field && nominees ? await this.routeByAuthorizer(field, nominees, {
       users: grantors.users.map((user) => user.id), tasks: grantors.nominatedTasks ?? [], avatars: grantors.avatars.map((avatar) => avatar.id),
-    }, person, project.organizationId, { task, ask: { surface: 'permission', what: `Give task #${task.num ?? task.id} ${(projectIds.length ? capabilities : missing).join(', ')}${projectIds.length ? ` in ${projectIds.length} more project${projectIds.length === 1 ? '' : 's'}` : ''}`,
-      ...(args.reason ? { why: String(args.reason) } : {}) } }) : undefined;
+    }, person, project.organizationId, task) : undefined;
     if (routed?.auto) audience = [`user:${routed.auto}`];
     else if (routed?.route.asked.length) audience = [...new Set([...audience, ...routed.route.asked])];
     // What a task without a computer held back is its person's to give back:
@@ -10565,7 +10313,6 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       }
       if (selector.startsWith('avatar:')) {
         const avatar = await this.routedAvatar(task, selector, initiatingUserId, 'decide');
-        if (!(await this.judgesHeldBack(task, project.organizationId))(avatar)) throw new CapabilityError(LENDING_ASK_REFUSAL);
         avatarRecipients.add(avatar.id);
         continue;
       }
@@ -10591,7 +10338,6 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       reason: args.reason,
       requestedBy: `task-agent:${task.id}:${caller.profileId}`,
     }));
-    if (!prior.has(request.id)) await keepLendingCard(this.deps.store, 'permission', request.id, routed?.lending, person ?? undefined);
     if (!prior.has(request.id)) {
       // A person's "Approve all I hold" (wiki features/task-authorizer) approves it at
       // once, as them, and tells nobody; if it cannot (they lost it meanwhile), it
@@ -10681,9 +10427,7 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * borrowed by naming them.
    */
   private async routeByAuthorizer(field: string[], nominees: Nominees, able: { users: string[]; tasks: string[]; avatars: string[] },
-    person: string | undefined, organizationId: string,
-    /** What the task asks of its person's authority: their Lending row decides whether it is approved at once as them. */
-    lend?: { task: TaskRecord; ask: LendingAsk }): Promise<{ route: AuthorizerRoute; auto?: string; /** Their Lending asks: the card's model. */ lending?: { verdict: AskVerdict; action: Pick<Action, 'kind' | 'why'> } }> {
+    person: string | undefined, organizationId: string, task?: TaskRecord): Promise<{ route: AuthorizerRoute; auto?: string }> {
     const users = [...nominees.users.keys()];
     const ableUsers = users.filter((id) => able.users.includes(id));
     // Of the agents up the creator chain (`@creator`), only the nearest that can grant it is asked.
@@ -10691,14 +10435,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const ableTasks = nominees.tasks.filter((id) => able.tasks.includes(id) && (!nominees.chain?.includes(id) || id === nearest));
     const ableAvatars = nominees.avatars.filter((id) => able.avatars.includes(id));
     const asked = [...ableUsers.map((id) => `user:${id}`), ...ableTasks.map((id) => `task:${id}`), ...ableAvatars.map((id) => `avatar:${id}`)];
-    // Their own task asking for what they hold: their Lending row (wiki features/autonomy § Lending; "Approve all I hold" before).
-    const verdict = person && ableUsers.includes(person) && lend ? await lendingVerdict(this.deps.store, lend.task, person, organizationId, lend.ask) : undefined;
-    if (person && verdict?.verdict === 'allow') return { route: { field, asked: [`user:${person}`] }, auto: person };
-    // Nobody lends it: the organization's Lending Do (an owner's, interactively) approves it as that owner, within what they hold.
-    const owner = lend ? await orgDoApprover(this.deps.store, lend.task, organizationId, lend.ask) : undefined;
-    if (owner && able.users.includes(owner)) return { route: { field, asked: [`user:${owner}`] }, auto: owner };
-    const lending = verdict?.verdict === 'ask' ? { verdict, action: { kind: 'lend' as const, ...(lend?.ask.why ? { why: lend.ask.why } : {}) } } : undefined;
-    if (asked.length) return { route: { field, asked }, ...(lending ? { lending } : {}) };
+    if (person && task && ableUsers.includes(person) && (await autoApprovalApplies(this.deps.store, task, person, organizationId)))
+      return { route: { field, asked: [`user:${person}`] }, auto: person };
+    if (asked.length) return { route: { field, asked } };
     const unable = [...users.map((id) => `user:${id}`), ...nominees.tasks.map((id) => `task:${id}`), ...nominees.avatars.map((id) => `avatar:${id}`)];
     return { route: { field, asked: [], fallback: true, ...(unable.length ? { unable } : {}) } };
   }
@@ -10728,17 +10467,13 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    */
   private async autoApprovePermission(request: PermissionRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
     const grant = (await this.permissionAskOf(request, 'its agent')).grant;
-    const ask: LendingAsk = { surface: 'permission', what: `Give task #${task.num ?? task.id} ${request.capabilities.join(', ')}`,
-      id: request.id, ...(request.reason ? { why: request.reason } : {}) };
-    // (Their token first: what can fail before the approval does so before its decide() logs it.)
+    if (!(await autoApprovalApplies(this.deps.store, task, userId, organizationId))) return false;
     const token = await this.autoApproverToken(userId, task, organizationId);
     if (!token) return false;
     try {
-      if (!(await this.autoApprovalStillApplies(task, userId, organizationId, ask))) return false;
       try {
         await this.applyPermissionDecision(token, { organizationId, requestId: request.id, action: 'approve' });
       } catch {
-        await lendingNotDone(this.deps.store, task, userId, organizationId, ask);
         return false;
       }
     } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
@@ -10747,13 +10482,6 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     await this.noteAutoApproval({ kind: 'permission', requestId: request.id, taskId: task.id, projectId: task.projectId, organizationId,
       userId, at, what: grant });
     return true;
-  }
-
-  /** Whether `userId`'s Lending row ("Approve all I hold" before) still approves `task`'s `ask` now: Do, the
-   *  organization allows it, and the task acts for them. Read right before the approval, as its one decide()
-   *  (logged in "What agents did as you", counted by the burst brake): routing only evaluated it. */
-  async autoApprovalStillApplies(task: TaskRecord, userId: string, organizationId: string, ask: LendingAsk): Promise<boolean> {
-    return autoApprovalApplies(this.deps.store, task, userId, organizationId, ask, { approving: true });
   }
 
   /** Keep an automatic approval: the person's list, and the audit log. No notification. */
@@ -11196,9 +10924,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
         // Its own scope reaches them all: it holds nothing where it does not (task #1307).
         && (await __asyncCollections.every(scope, (projectId) => avatarReaches(this.deps.store, avatar, projectId)))
         && (await holdsAll((projectId) => avatarAuthorizationCapabilities(this.deps.store, authorization, avatar, projectId)))))
-      .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }))
-      // The organization's or project's table says Ask on Lending: its people decide, never its judge (phase 4).
-      .filter(await this.judgesHeldBack(task, organizationId));
+      .map((avatar) => ({ id: avatar.id, name: avatar.name, selector: `avatar:${avatar.id}` }));
     const { special, summon } = await this.summonable(task.projectId, organizationId, eligible);
     // Nobody is summoned where the project's Authorizer approves requests: it decides what it can.
     const nearest = tasks[0]?.selector ?? await judgeRoute(this.deps.store, task.projectId, avatars.map((avatar) => avatar.id)) ?? summon;
@@ -11377,7 +11103,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     if (!targets.missingCapabilities.length)
       throw new ValidationError('you already have the requested authorization');
     const eligibleUsers = new Set(targets.users.map((user) => user.id));
-    targets.avatars = targets.avatars.filter(await this.judgesHeldBack(targetTask, project.organizationId));
     const eligibleAvatars = new Set(targets.avatars.map((avatar) => avatar.id));
     let audience = [...new Set((input.audience ?? []).map(String).map((value) => value.trim()).filter(Boolean))];
     // No audience: the held task's Authorizer field (wiki features/task-authorizer) —
@@ -11387,8 +11112,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const nominees = field ? await authorizerNominees(this.deps.store, targetTask, field) : undefined;
     const routed = field && nominees ? await this.routeByAuthorizer(field, nominees,
       { users: targets.users.map((user) => user.id), tasks: [], avatars: targets.avatars.map((avatar) => avatar.id) },
-      await this.deps.store.taskPersonUserId(targetTask.id), project.organizationId,
-      { task: targetTask, ask: { surface: 'authorization', what: `Authorize task #${targetTask.num ?? targetTask.id} with ${targets.missingCapabilities.join(', ')}` } }) : undefined;
+      await this.deps.store.taskPersonUserId(targetTask.id), project.organizationId, targetTask) : undefined;
     if (routed?.auto) audience = [`user:${routed.auto}`];
     else if (routed?.route.asked.length) audience = routed.route.asked;
     // Still none: the project's Authorizer when it approves requests and can grant
@@ -11439,7 +11163,6 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       requestedBy: caller.principal,
       askedBy: decidingPrincipal(caller),
     }));
-    await keepLendingCard(this.deps.store, 'authorization', request.id, routed?.lending, (await this.deps.store.taskPersonUserId(targetTask.id)) ?? undefined);
     // Asked to run once approved: it is no longer a draft to anyone looking at
     // it, but a numbered task waiting for approval (task #716).
     if (input.target.queueAfterApproval && (await this.deps.store.getTask(input.target.taskId))?.params?.draft) {
@@ -11474,17 +11197,13 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
    *  vault credentials too only when they hold them all; else it waits for them. */
   private async autoApproveAuthorization(request: AuthorizationRequest, task: TaskRecord, userId: string, organizationId: string): Promise<boolean> {
     if ((request.credentialGrants ?? []).some((grant) => grant.startsWith('use-card:'))) return false;
-    const ask: LendingAsk = { surface: 'authorization', id: request.id,
-      what: `Authorize task #${task.num ?? task.id} with ${(request.missingCapabilities?.length ? request.missingCapabilities : request.capabilities).join(', ')}` };
-    // (Their token first: what can fail before the approval does so before its decide() logs it.)
+    if (!(await autoApprovalApplies(this.deps.store, task, userId, organizationId))) return false;
     const token = await this.autoApproverToken(userId, task, organizationId);
     if (!token) return false;
     try {
-      if (!(await this.autoApprovalStillApplies(task, userId, organizationId, ask))) return false;
       try {
         await this.resolveAuthorizationRequest(token, { organizationId, requestId: request.id, action: 'approve' });
       } catch {
-        await lendingNotDone(this.deps.store, task, userId, organizationId, ask);
         return false;
       }
     } finally { await this.deps.tokens.revoke(token).catch(() => undefined); }
@@ -14996,12 +14715,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     await this.budgetEdit(token, task, value, async () => { (await this.deps.store.patchTaskParams(taskId, { paymentPolicy: value })); });
   }
 
-  /** A permission engine-free BudgetService for approval budgets (no rail is touched). */
+  /** A permission engine-free BudgetService for budgets and approvals (no rail is touched). */
   budgets(): BudgetService {
     return new BudgetService(this.deps.store, new PaymentRegistry());
   }
 
-  /** Apply a task's budget change, given from the editor's approval budget when limited, and recorded on the task's pool. */
+  /** Apply a task's budget change; an agent editor gives a raise from its own task's budget. */
   private async budgetEdit(token: string, task: TaskRecord, next: unknown, apply: () => Promise<void>, opts: { dryRun?: boolean } = {}): Promise<void> {
     const caller = await this.deps.tokens.verify(token).catch(() => undefined);
     const before = await resolvePaymentPolicy(this.deps.store, task.projectId, task.id);
@@ -15015,12 +14734,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   /** A task's new cards and budget, checked: who may set them, and that they exist. */
   private async checkedTaskPaymentPolicy(token: string, task: TaskRecord, value: unknown): Promise<unknown> {
     (await this.require(token, 'manage_payments', { projectId: task.projectId, taskId: task.id }));
-    // An Authorizer's budget is its forks' pool: it is topped up after it ran too.
+    // An Authorizer's budget is its forks' too: it is raised after it ran too.
     if (!task.params?.avatar && ['done', 'cancelled', 'failed'].includes(task.lastView?.status ?? ''))
       throw new Error('Payments are read-only after a task finishes');
     value = withPolicyCurrency(value, (await resolvePaymentPolicy(this.deps.store, task.projectId, task.id)).currency);
     (await validatePaymentPolicy(this.deps.store, task.projectId, (await this.deps.store.getProject(task.projectId))!.organizationId ?? 'org_personal', value));
-    // Refused now, before anything is applied, when the editor's approval budget can't give the raise.
+    // Refused now, before anything is applied, when an agent editor's own task budget can't give the raise.
     await this.budgetEdit(token, task, value, async () => {}, { dryRun: true });
     return value;
   }

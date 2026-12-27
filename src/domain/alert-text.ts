@@ -150,6 +150,9 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
   const type = event?.type ?? '';
   switch (kind) {
     case 'approval-requested':
+      // A site of the person's own Chrome, or an app account: lending an identity (wiki features/simple-permissions).
+      if (type === 'credential.approval-requested' && typeof payload.site === 'string')
+        return payload.site === '*' ? 'Lend your browser to {ref}' : `Lend ${payload.site.replace(/^app:/, '')} to {ref}`;
       if (type === 'credential.approval-requested')
         return payload.mode === 'reveal' ? 'Approve showing a secret to {ref}' : `Approve ${secretWord(credentialType ?? payload.itemType)} use for {ref}`;
       if (type === 'connection.requested') return `Connect ${appDisplayName(payload.toolkit) ?? 'an app'} for {ref}`;
@@ -164,8 +167,7 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
       if (type === 'environment.approval-requested') return 'Approve an environment change for {ref}';
       if (type === 'mcp.elicitation-requested') {
         const via = String(payload.connectionId ?? '');
-        if (via.startsWith('browser-site:')) return 'Allow a site in your browser for {ref}';
-        if (via.startsWith('browser-action:')) return 'Approve a browser step for {ref}';
+        if (via.startsWith('browser-signin:')) return 'Sign a model login back in for {ref}';
         return 'Answer an app for {ref}';
       }
       return 'Approve a request for {ref}';

@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { Store } from '../src/store/db.js';
 import { AttentionLedger, attentionReport, personWait } from '../src/platform/attention.js';
@@ -20,6 +20,10 @@ const postgresUrl = process.env.KARMAX_TEST_POSTGRES_URL;
 const admin = postgresUrl ? new Pool({ connectionString: postgresUrl }) : undefined;
 const BACKENDS = ['sqlite', ...(postgresUrl ? ['postgres'] : [])];
 let backend = 'sqlite';
+// Every seeded Store closes after its test, passed or failed: one left open
+// keeps its PostgreSQL backend shared with the next file's Stores (openSqlDatabase).
+const seeded: Store[] = [];
+afterEach(async () => { for (const store of seeded.splice(0)) await store.close(); });
 afterAll(async () => { await admin?.end(); });
 
 const DAY = 86_400_000;
@@ -31,6 +35,7 @@ const DEV = 'user:dev';
 async function seed() {
   if (backend === 'postgres') await admin!.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
   const store = await Store.create(backend === 'postgres' ? postgresUrl! : ':memory:', { hosted: true });
+  seeded.push(store);
   const organization = await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' } as any);
   const web = await store.createProject('Web', {}, organization.id);
   const api = await store.createProject('Backend', {}, organization.id);
@@ -119,7 +124,6 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.store.kvDelete('attention:cursor');
       await f.ledger.project();
       expect(await f.touches()).toHaveLength(1);
-      await f.store.close();
     });
 
     it("counts only a person's answer: a message from the task it reports to answers nothing (#1494)", async () => {
@@ -159,7 +163,6 @@ describe.each(BACKENDS)('%s', (name) => {
         ['question', 'asked-again', start + 500 * MIN],
       ]);
       expect(touches[1]!.verdict).toBe('avoidable');
-      await f.store.close();
     });
 
     it('counts a request a person decided, never one an Authorizer decided; the same approval again could be a policy', async () => {
@@ -194,7 +197,6 @@ describe.each(BACKENDS)('%s', (name) => {
         [c.id, 'approval', 'approve', OWNER, 'authorizer-asked', 'necessary'],
       ]);
       expect((await f.touches())[0]).toMatchObject({ raisedAt: NOW - 4 * DAY, answeredAt: NOW - 4 * DAY + 10 * MIN, id: 'req:preq_1' });
-      await f.store.close();
     });
 
     it('reads who decided a vault request from its record when the event does not say', async () => {
@@ -210,7 +212,6 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.ledger.project();
       const [touch] = await f.touches();
       expect(touch).toMatchObject({ kind: 'approval', action: 'approve', userId: OWNER, cause: 'access' });
-      await f.store.close();
     });
 
     it('folds a person’s Confirm into one Review touch, skips an agent’s, and blames an agent reviewer that did not decide (#1121)', async () => {
@@ -238,7 +239,6 @@ describe.each(BACKENDS)('%s', (name) => {
         [reviewed.id, 'review', 'confirm', 'review-fell-through', 1, OWNER],
       ]);
       expect(touches[0]).toMatchObject({ raisedAt: NOW - 4 * DAY, answeredAt: NOW - 4 * DAY + 30 * MIN, verdict: 'necessary' });
-      await f.store.close();
     });
 
     it('classes a Retry by what failed, a CI hold’s Confirm as a retry, and Open PR as a nudge', async () => {
@@ -266,7 +266,6 @@ describe.each(BACKENDS)('%s', (name) => {
         [silent.id, 'retry', 'open-pr', 'no-pr', 'avoidable'],
       ]);
       expect((await f.touches())[0]!.answeredAt - (await f.touches())[0]!.raisedAt).toBe(3 * 60 * MIN);
-      await f.store.close();
     });
 
     it('counts follow-ups nobody asked for, folds a burst into one, and leaves conversations (Ask, a co-ordinator) alone', async () => {
@@ -287,7 +286,6 @@ describe.each(BACKENDS)('%s', (name) => {
         [t.id, 'message', 'unclassified', 1],
         [ask.id, 'message', 'agent-wrong', 1],
       ]);
-      await f.store.close();
     });
 
     it('records the "you" steps people ticked', async () => {
@@ -298,7 +296,6 @@ describe.each(BACKENDS)('%s', (name) => {
         VALUES (?, 'portal', 'Add the app group in the Apple portal', 'you', 1, ?, ?, 'agent', ?, ?)`).run(t.id, OWNER, created + 90 * MIN, created, created + 90 * MIN);
       await f.ledger.project();
       expect(await f.touches()).toMatchObject([{ id: `todo:${t.id}:portal`, kind: 'todo', action: 'tick', userId: OWNER, raisedAt: created, answeredAt: created + 90 * MIN }]);
-      await f.store.close();
     });
 
     it('backfills 30 days, learning from a week before them what each task waited on', async () => {
@@ -313,7 +310,6 @@ describe.each(BACKENDS)('%s', (name) => {
       // The first answer is before the record starts; it still tells the later one apart.
       expect((await f.touches()).map((t) => [t.cause, t.answeredAt])).toEqual([['asked-again', NOW - 29 * DAY + MIN]]);
       expect((await f.ledger.coverage())?.from).toBe(NOW - 30 * DAY);
-      await f.store.close();
     });
 
     it('re-reads the touches the old "still …" rule judged, from their full words, and changes only those (#1633)', async () => {
@@ -358,7 +354,6 @@ describe.each(BACKENDS)('%s', (name) => {
       const again = await f.touches();
       expect(again.find((touch) => touch.id === id('question'))).toBeUndefined();
       expect(again.map((touch) => [touch.id, touch.judgedBy, touch.cause])).toEqual([...after.values()].map((touch) => [touch.id, touch.judgedBy, touch.cause]));
-      await f.store.close();
     });
 
     it('deletes a task’s touches with it', async () => {
@@ -369,7 +364,6 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(await f.touches()).toHaveLength(1);
       await f.store.deleteTask(t.id);
       expect(await f.touches()).toHaveLength(0);
-      await f.store.close();
     });
   });
 
@@ -417,7 +411,6 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(web.projects).toHaveLength(2);
       const dev = await attentionReport(f.store, f.organization.id, { days: 7, now: NOW, userId: DEV });
       expect(dev.totals.touches).toBe(1);
-      await f.store.close();
     });
 
     it('lets the cheap model judge what no rule could, never overriding a rule, and rests an hour when it cannot', async () => {
@@ -440,7 +433,6 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.ledger.judge(async () => { calls++; throw new JudgeUnpaid('Judging needs an OpenRouter API key'); });
       await f.ledger.judge(async () => { calls++; return '1 taste 0.5'; });
       expect(calls).toBe(1);
-      await f.store.close();
     });
 
     // #1627: one batch the model failed on every hour (newest first, the whole
@@ -482,7 +474,6 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(report.judgedBy).toEqual({ rule: 0, model: 24, none: 1 });
       expect(report.judge).toMatchObject({ gaveUp: 1, error: 'openrouter explanation API returned no text (content_filter)' });
       expect(report.judge.okAt).toBeLessThan(report.judge.failedAt!);
-      await f.store.close();
     });
 
     it('rests the organization an hour on an outage (no key, credit, rate limit, the provider down), counting it against no touch', async () => {
@@ -524,7 +515,6 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(await ledger.judge(async (_o, _p, input) => { asked.push(input); return '1 taste 0.6'; })).toBe(1);
       expect(await ledger.judge(async (_o, _p, input) => { asked.push(input); return '1 taste 0.6'; })).toBe(1);
       expect(asked.map((input) => input.split('\n').length)).toEqual([2, 1]);
-      await f.store.close();
     });
 
     it('divides by the tasks the metrics count as landed, so the page and the attentionPerTask alert agree (#1627)', async () => {
@@ -564,7 +554,6 @@ describe.each(BACKENDS)('%s', (name) => {
       expect(alert.summary).toMatch(/^Last 7 days: 1\.00 touches per landed task \(2 landed\) vs — \(0 landed\) the 7 days before \(1 more in Ask and co-ordinator chats, not counted per task\)/);
       // Both touches are follow-ups nobody judged yet: the alert says so.
       expect(alert.summary).toMatch(/; 2 of the 2 touches of the last 7 days are not judged avoidable or necessary yet \(0 the 7 days before; the model has not judged any\)$/);
-      await f.store.close();
     });
 
     it('wakes the CEO when touches stay unjudged, saying why the model failed', async () => {
@@ -585,7 +574,6 @@ describe.each(BACKENDS)('%s', (name) => {
       expect((await finding()).firing).toBe(true);
       await new AttentionLedger(f.store, { now: () => NOW + 3600_001 }).judge(async (_o, _p, input) => input.split('\n').map((_, i) => `${i + 1} direction 0.6`).join('\n'));
       expect(await finding()).toMatchObject({ firing: false, value: 0 });
-      await f.store.close();
     });
 
     it('never alerts an organization with nothing to pay the judge that never had judging, but does once judging worked (#1627)', async () => {
@@ -605,7 +593,6 @@ describe.each(BACKENDS)('%s', (name) => {
       await f.store.db.prepare(`UPDATE attention_touches SET judgedBy = 'model', cause = 'direction', verdict = 'necessary', confidence = 0.6
         WHERE detail = ?`).run('Another idea number 0');
       expect(await finding()).toMatchObject({ firing: true, value: 5 });
-      await f.store.close();
     });
   });
 });

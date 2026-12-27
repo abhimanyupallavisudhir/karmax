@@ -61,13 +61,13 @@ describe('agent authority specs', () => {
   it('validates authority values', () => {
     expect(normalizeAgentAuthority({ authorization: { level: 'viewer', scope: 'projects', projectIds: ['p', 'p'] },
       paymentPolicy: { cardIds: ['c'], budget: 500, currency: 'USD' } }))
-      .toEqual({ authorization: { level: 'viewer', scope: 'projects', projectIds: ['p'] }, paymentPolicy: { cardIds: ['c'], budget: 500, currency: 'usd' } });
+      .toEqual({ authorization: { level: 'viewer', scope: 'projects', projectIds: ['p'] }, paymentPolicy: { cardIds: ['c'] } });
     expect(() => normalizeAgentAuthority({ capabilities: ['*'] })).toThrow(/unknown/);
     expect(() => normalizeAgentAuthority({ credentialGrants: ['task:create'] })).toThrow(/use-credential/);
     expect(() => normalizeAgentAuthority({ credentialGrants: ['use-credential:*'] })).toThrow(/use-credential/);
     expect(normalizeAgentAuthority({ credentialGrants: ['vi_abc', 'use-credential:item:vi_abc'] }))
       .toEqual({ credentialGrants: ['use-credential:item:vi_abc'] });
-    expect(() => normalizeAgentAuthority({ paymentPolicy: { budget: -1 } })).toThrow(/budget/);
+    expect(() => normalizeAgentAuthority({ paymentPolicy: { cardIds: 'c' } })).toThrow(/cardIds/);
   });
 
   it('keeps authority and fork sources through task assembly', () => {
@@ -140,7 +140,8 @@ describe('per-agent authorization', () => {
       expect(resolved).toMatchObject({ status: 'granted', queued: true });
       const task = (await f.store.getTask(draft.id))!;
       expect(entries(task).responder).toMatchObject({ level: 'maintainer', profileAttenuated: false,
-        principal: 'user:owner', paymentPolicy: { budget: 100 } });
+        principal: 'user:owner' });
+      expect(entries(task).responder).not.toHaveProperty('paymentPolicy');
       expect(entries(task).responder.capabilities).toContain('review:approve');
       expect((task.params._authorization as any).level).toBe('developer');
       expect(task.params.draft).toBe(false);
@@ -186,9 +187,11 @@ describe('per-agent authorization', () => {
       const token = await f.tokenFor('owner');
       const task = await f.api.createTask(token, { projectId: f.project.id, params: { prompt: 'Running' } });
       expect(task.params.draft).toBe(false);
+      // An agent's own budget is gone (one budget per task): an old client's is dropped, its cards kept.
       const set = await f.api.setAgentAuthority(token, task.id, 'agent-1', { authorization: f.viewer,
-        paymentPolicy: { budget: 300, currency: 'usd' } });
-      expect(entries(set)['agent-1']).toMatchObject({ level: 'viewer', paymentPolicy: { budget: 300, currency: 'usd' } });
+        paymentPolicy: { cardIds: ['card_a'], budget: 300, currency: 'usd' } as never });
+      expect(entries(set)['agent-1']).toMatchObject({ level: 'viewer', paymentPolicy: { cardIds: ['card_a'] } });
+      expect(entries(set)['agent-1'].paymentPolicy).not.toHaveProperty('budget');
       await expect(f.api.setAgentAuthority(token, task.id, 'do', { authorization: f.viewer })).rejects.toThrow(/main agent/);
       await expect(f.api.setAgentAuthority(token, task.id, 'agent-x', { authorization: f.viewer })).rejects.toThrow(/participant/);
       const cleared = await f.api.setAgentAuthority(token, task.id, 'agent-1', undefined);

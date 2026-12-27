@@ -24,8 +24,6 @@ export interface DecidePersonal {
   /** The item's owner. */
   owner: string;
   organizationId: string;
-  /** Whether the item lets the owner's Authorizer decide (its sharing's `decides`). Default: it does. */
-  avatarDecides?: boolean;
   /** The item, for words: "their “GitHub” login". */
   label?: string;
   /** What is decided, for words: "use of" (default), "payments on". */
@@ -59,8 +57,6 @@ export async function judgePersonal(store: PersonalDeciderStore, principal: Pick
   const params = principal.taskId ? (await store.getTask(principal.taskId))?.params as Record<string, any> | undefined : undefined;
   if (params?._avatarRole !== 'decide' || params?._authorization?.calledFor !== owner)
     return { ...refused([step('owner.avatar.fork', false, `this fork of {avatar:${avatarId}} was not started by tavya to decide for ${who}`)], missing, [`user:${owner}`]), summary: headline };
-  if (action.avatarDecides === false)
-    return { ...refused([step('owner.avatar.allowed', false, `${item} is decided by ${who} alone, not their Authorizer`)], missing, [`user:${owner}`]), summary: headline };
   return { ...allowed(step('owner.avatar', true, `{avatar:${avatarId}} decides ${item} for ${who}, who chose it`)), decider: 'avatar' };
 }
 

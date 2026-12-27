@@ -17,8 +17,6 @@ import { ServiceConnections, type ConnectionBackend, type ServiceConnection } fr
 import { CONNECTION_PREFIX } from '../src/integrations/connection-requests.js';
 import { setPersonalAvatar } from '../src/platform/personal-owner.js';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
-import { autonomyFor } from '../src/platform/autonomy/index.js';
-import { AUTONOMY_PHASE2_KEY, migrateAutonomyPhase2 } from '../src/platform/autonomy/migration-phase2.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 
 /**
@@ -98,46 +96,33 @@ async function account(ownerId: string, extra: Partial<ServiceConnection> = {}, 
     status: 'active', accountId: `ca_${id}`, sessionId: `s_${id}`, createdAt: Date.now(), updatedAt: Date.now(), sharing: { ...DEFAULT_SHARING }, ...extra }));
   return id;
 }
-/** Accounts stored with old Sharing, as the phase 2 migration puts them on their owners' tables (wiki features/autonomy § Migration). */
-async function migrate() { await store.kvDelete(AUTONOMY_PHASE2_KEY); await migrateAutonomyPhase2(store, autonomyFor(store).deps.tables); }
 const ask = (token: string, body: Record<string, unknown> = { toolkit: 'gmail' }) => call(token, 'POST', '/api/connections/request', { why: 'Read the mail', ...body });
 const run = (token: string, id: string) => call(token, 'POST', `/api/connections/${id}/execute`, { tool: 'GMAIL_FETCH_EMAILS', arguments: {} });
 const sharing = async (id: string) => (JSON.parse((await store.kvGet(CONNECTION_PREFIX + id))!) as ServiceConnection).sharing;
 
 describe('a person’s own app account', () => {
-  it('a new one is visible and allowed to its owner’s tasks; one connected before keeps how it worked', async () => {
+  it('a new one is visible and allowed to its owner’s tasks; one connected before stays private, used by its owner’s tasks', async () => {
     // Signing in makes a person's account, shared as new accounts are.
     const request = await service.request(org, 'gmail', await task('abhi'), 'do', 'mail');
     await service.connect(org, 'abhi', { id: request.id });
     await service.refresh(org, request.id);
     expect(await sharing(request.id)).toEqual(DEFAULT_SHARING);
-    // One from before: private, its owner's tasks ask, they decide.
+    // One from before: private; its owner's tasks use it (an owner's own identity never asks: wiki features/simple-permissions).
     const legacy = await account('jane', { sharing: undefined });
-    await migrate();
     const mine = await agent(await task('jane'), 'jane');
-    const asked = await ask(mine);
-    expect(asked.body).toMatchObject({ status: 'needs_connection', connection: { offers: [legacy] } });
+    expect((await ask(mine)).body).toMatchObject({ status: 'connected', connection: { id: legacy } });
     expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id: request.id } });
     // Jane's old account is offered to nobody else.
     const other = (await call(await agent(await task('admin'), 'admin'), 'GET', '/api/connections')).body;
     expect(other.map((c: any) => c.id)).not.toContain(legacy);
   });
 
-  it('its owner’s own tasks use it at once (live), or ask when they say so', async () => {
+  it('its owner’s own tasks use it at once (live)', async () => {
     const id = await account('abhi');
     const mine = await agent(await task('abhi'), 'abhi');
     const got = await ask(mine);
     expect(got.body).toMatchObject({ status: 'connected', connection: { id, owner: { kind: 'person', userId: 'abhi', name: 'Abhimanyu', you: true } } });
     expect((await run(mine, id)).status).toBe(200);
-    // Ask: the same task's next call is refused, and a request asks Abhi himself.
-    await service.setSharing(org, id, 'abhi', { ...DEFAULT_SHARING, ownTasks: 'ask' });
-    expect((await run(mine, id)).status).toBe(403);
-    const asked = await ask(await agent(await task('abhi'), 'abhi'));
-    expect(asked.body).toMatchObject({ status: 'needs_connection', connection: { offers: [id], audience: ['user:abhi'] } });
-    const card = asked.body.connection.id;
-    const todo = (await api.listTodos(await person('abhi', shop.id), asked.body.connection.taskId)).items
-      .find((item: any) => item.kind && String(item.id).includes(card));
-    expect(todo).toMatchObject({ title: expect.stringMatching(/^Let your task #\d+ use your abhi mail account\?$/), mayDecide: true });
   });
 
   it('visible: another member’s task may ask for it, and only its owner allows it — not admins, Super-administrators or the organization’s Authorizer', async () => {
@@ -168,8 +153,8 @@ describe('a person’s own app account', () => {
     const allowed = await call(await person('abhi'), 'POST', `/api/connections/${card}/allow?organizationId=${org}`, { account: id });
     expect(allowed.body).toMatchObject({ status: 'active', grantedConnectionId: id, grantedBy: 'user:abhi' });
     expect((await run(asker, card)).status).toBe(200);
-    // Only for that task: Jane's next task asks again.
-    expect((await ask(await agent(await task('jane'), 'jane'))).body.status).toBe('needs_connection');
+    // A yes lends it to Jane's tasks until Abhi takes it back (wiki features/simple-permissions): her next task uses it at once.
+    expect((await ask(await agent(await task('jane'), 'jane'))).body).toMatchObject({ status: 'connected', connection: { id } });
   });
 
   it('“always for this person” lets their tasks use it at once; a decline closes a request asking only it', async () => {
@@ -198,9 +183,8 @@ describe('a person’s own app account', () => {
     expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id } });
   });
 
-  it('the Authorizer its owner chose decides when the account lets it, never the project’s or organization’s', async () => {
-    const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
-    await migrate();
+  it('the Authorizer its owner chose decides, never the project’s or organization’s', async () => {
+    const id = await account('abhi');
     const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     const called = vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
     // Not chosen yet: nobody is called, and its fork may not decide.
@@ -296,16 +280,14 @@ describe('review fixes', () => {
     expect((await ask(await agent(await task('admin'), 'admin'), { reconnect: id, why: 'x' })).status).toBe(403);
   });
 
-  it('the first account usable now wins over an earlier one that would ask: an older account of one’s own does not hide the project’s', async () => {
+  it('an account of one’s own comes before the project’s, and the project’s before anyone else’s', async () => {
     const legacy = await account('abhi', { sharing: undefined, createdAt: 5 });
-    await migrate();
     await store.kvSet(CONNECTION_PREFIX + 'conn_project', JSON.stringify({ id: 'conn_project', organizationId: org, ownerProjectId: shop.id,
       toolkit: 'gmail', label: 'Shop mail', projectIds: [shop.id], status: 'active', accountId: 'ca_p', sessionId: 's_p', createdAt: 1, updatedAt: 1 }));
-    expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id: 'conn_project' } });
-    // Nothing usable: the earliest that would ask is offered — his own, not anyone else's.
-    await store.kvDelete(CONNECTION_PREFIX + 'conn_project');
     await account('jane');
-    expect((await ask(await agent(await task('abhi'), 'abhi'))).body.connection.offers).toEqual([legacy]);
+    expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id: legacy } });
+    await store.kvDelete(CONNECTION_PREFIX + legacy);
+    expect((await ask(await agent(await task('abhi'), 'abhi'))).body).toMatchObject({ status: 'connected', connection: { id: 'conn_project' } });
   });
 
   it('another person’s task is told nothing of the account’s sharing, projects or who allowed it', async () => {
@@ -322,8 +304,8 @@ describe('review fixes', () => {
     const listed = (await call(await agent(adasTask, 'jane'), 'GET', '/api/connections')).body.find((c: any) => c.id === card);
     expect(listed).toMatchObject({ id: card, usable: true, owner: { kind: 'person', userId: 'abhi' } });
     for (const field of ['sharing', 'projectIds', 'grantedBy']) expect(listed).not.toHaveProperty(field);
-    // Abhi's own task sees his own account's sharing.
-    expect((await ask(await agent(await task('abhi'), 'abhi'))).body.connection.sharing).toEqual(DEFAULT_SHARING);
+    // Abhi's own task sees his own account's sharing: lent to Jane's tasks by his yes.
+    expect((await ask(await agent(await task('abhi'), 'abhi'))).body.connection.sharing).toEqual({ ...DEFAULT_SHARING, people: { jane: 'use' } });
   });
 
   it('after its owner leaves, a grant of the account lists as not usable', async () => {
@@ -333,7 +315,7 @@ describe('review fixes', () => {
     await allow(await person('abhi'), card, { account: id });
     const listed = async () => (await call(await agent(janes, 'jane'), 'GET', '/api/connections')).body as any[];
     expect((await listed()).find((c) => c.id === card)).toMatchObject({ usable: true });
-    expect((await listed()).find((c) => c.id === id)).toMatchObject({ usable: false });
+    expect((await listed()).find((c) => c.id === id)).toMatchObject({ usable: true });
     await store.removeOrganizationMembership(org, 'abhi');
     // The grant stays the task's record, unusable; his account is no longer offered at all.
     expect(await listed()).toEqual([expect.objectContaining({ id: card, usable: false })]);
@@ -341,13 +323,12 @@ describe('review fixes', () => {
   });
 
   it('the owner’s Authorizer cannot allow an account its owner has since made Only my tasks', async () => {
-    const id = await account('abhi', { sharing: { ...DEFAULT_SHARING, decides: 'avatar' } });
-    await migrate();
+    const id = await account('abhi');
     const avatar = await task('abhi', 'Abhi’s Authorizer', { avatar: { callableBy: [], roles: ['confirm'] } });
     await setPersonalAvatar(store, 'abhi', org, avatar);
     vi.spyOn(api as any, 'callAvatar').mockResolvedValue(true);
     const card = (await ask(await agent(await task('jane'), 'jane'))).body.connection.id;
-    await service.setSharing(org, id, 'abhi', { ...DEFAULT_SHARING, decides: 'avatar', visibility: 'private' });
+    await service.setSharing(org, id, 'abhi', { ...DEFAULT_SHARING, visibility: 'private' });
     const fork = await agent(await task('abhi', 'decide'), 'abhi', `avatar:${avatar}`);
     const refused = await allow(fork, card, { account: id });
     expect(refused.status).toBe(403);

@@ -1,14 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BARRIER_TASK, BrowserHub, type BrowserConnection } from '../src/gateway/browser-hub.js';
+import { BrowserHub, type BrowserConnection } from '../src/gateway/browser-hub.js';
 import { addBrowserEvents, browserCloseOf, browserLogLine, lastDrop, BROWSER_EVENTS_LIMIT, type BrowserEvent } from '../src/domain/browser-connections.js';
 
-/**
- * The hub's policy versions (wiki features/autonomy § Old extensions): a browser holds a policy
- * only once it says so — a decide-protocol extension's `policy-ack` for that very version, an
- * older one's answer to the barrier command sent right behind the policy. Silence (a barrier that
- * times out, a disconnect) is never an acknowledgement: until one comes, its actions ask.
- */
 class FakeSocket extends EventEmitter {
   readyState = 1;
   sent: Record<string, any>[] = [];
@@ -23,55 +17,26 @@ class FakeSocket extends EventEmitter {
   from(message: Record<string, unknown>) { this.emit('message', Buffer.from(JSON.stringify(message))); }
 }
 
-async function connect(decides: boolean) {
+async function connect() {
   let connection!: BrowserConnection;
   const hub = new BrowserHub({ hello: async (c) => { connection = c; }, message: async () => {}, grantLive: async () => true });
   const ws = new FakeSocket();
   hub.accept(ws as never, { id: 'grant_1', userId: 'ada' });
-  ws.from({ type: 'hello', device: { id: 'd1', browser: 'Chrome', version: '1' }, ...(decides ? { policy: { decide: 1 } } : {}) });
+  ws.from({ type: 'hello', device: { id: 'd1', browser: 'Chrome', version: '1' }, policy: { identity: 1 } });
   await vi.waitFor(() => expect(connection).toBeDefined());
   return { hub, ws, connection };
 }
 
-describe('policy acknowledgements', () => {
-  afterEach(() => { vi.useRealTimers(); });
-
-  it('an older extension: its barrier timing out is no acknowledgement; its answer is', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const { hub, ws, connection } = await connect(false);
-    const version = hub.pushPolicy(connection, { otherSites: 'ask' });
-    const barrier = ws.sent.find((m) => m.type === 'command' && m.task?.id === BARRIER_TASK)!;
-    expect(barrier).toBeDefined();
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(connection.policy.acked).toBeLessThan(version);
-    expect(await hub.policyHeld(connection, 0)).toBe(false);
-    // A newer policy; its barrier answered (even with a refusal: the browser read the policy before it).
-    const next = hub.pushPolicy(connection, { otherSites: 'allow' });
-    const second = ws.sent.filter((m) => m.type === 'command' && m.task?.id === BARRIER_TASK).at(-1)!;
-    ws.from({ type: 'result', id: second.id, ok: false, error: 'no pages', code: 'bad_request' });
-    await vi.waitFor(() => expect(connection.policy.acked).toBe(next));
-  });
-
-  it('an older extension that disconnects before answering never held it', async () => {
-    const { hub, ws, connection } = await connect(false);
-    const version = hub.pushPolicy(connection, { otherSites: 'ask' });
-    ws.close();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(connection.policy.acked).toBeLessThan(version);
-  });
-
-  it('a decide-protocol extension: only its policy-ack for that version counts; no barrier is sent', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const { hub, ws, connection } = await connect(true);
-    const version = hub.pushPolicy(connection, { otherSites: 'ask' });
+/** The policy (which sites are lent; wiki features/simple-permissions) goes to the browser when it changes, and only then. */
+describe('policy', () => {
+  it('is sent once per change, with no command behind it', async () => {
+    const { hub, ws, connection } = await connect();
+    const first = hub.pushPolicy(connection, { identity: 1, sites: {} });
+    expect(hub.pushPolicy(connection, { identity: 1, sites: {} })).toBe(first);
+    const next = hub.pushPolicy(connection, { identity: 1, sites: { 'github.com': { access: 'allowed' } } });
+    expect(next).toBe(first + 1);
+    expect(ws.sent.filter((m) => m.type === 'policy').map((m) => m.policy.policyVersion)).toEqual([first, next]);
     expect(ws.sent.some((m) => m.type === 'command')).toBe(false);
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(connection.policy.acked).toBeLessThan(version);
-    ws.from({ type: 'policy-ack', version: version + 1 });
-    ws.from({ type: 'policy-ack' });
-    expect(connection.policy.acked).toBeLessThan(version);
-    ws.from({ type: 'policy-ack', version });
-    expect(connection.policy.acked).toBe(version);
   });
 });
 
@@ -174,15 +139,8 @@ describe('connections', () => {
     expect(await none).toBeUndefined();
   });
 
-  it('a close ends a wait for its policy-ack at once, and tavya restarting closes with 1012 (#1648)', async () => {
+  it('tavya restarting closes with 1012 (#1648)', async () => {
     const { hub, open, closes } = hubWith();
-    const { ws, connection } = await open();
-    connection.policy.version = connection.policy.acked + 1;
-    const started = Date.now();
-    const held = hub.policyHeld(connection, 10_000);
-    ws.close(1006);
-    expect(await held).toBe(false);
-    expect(Date.now() - started).toBeLessThan(1_000);
     await open();
     await hub.close();
     expect(closes.at(-1)).toMatchObject({ code: 1012, endedBy: 'restarting' });
@@ -199,6 +157,27 @@ describe('connections', () => {
     await open();
     await hub.close();
     expect(closes.at(-1)).toMatchObject({ endedBy: 'restarting' });
+  });
+
+  it('a browser that just left is out at once, and closesWritten waits until its close is in the history', async () => {
+    let release!: () => void;
+    const written: string[] = [];
+    const hellos: BrowserConnection[] = [];
+    const hub = new BrowserHub({ hello: async (c) => { hellos.push(c); }, message: async () => {}, grantLive: async () => true,
+      closed: async (_c, close) => { await new Promise<void>((resolve) => { release = resolve; }); written.push(close.reason); } });
+    const ws = new Socket();
+    hub.accept(ws as never, { id: 'grant_1', userId: 'ada' });
+    ws.from({ type: 'hello', device: { id: 'p1', browser: 'Chrome', version: '1.5.0' } });
+    await vi.waitFor(() => expect(hellos).toHaveLength(1));
+    ws.close(1000, 'closed by the person');
+    expect(hub.online('ada')).toEqual([]);
+    let settled = false;
+    const waiting = hub.closesWritten().then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    release();
+    await waiting;
+    expect(written).toEqual(['closed by the person']);
   });
 
   it('a socket that never says hello is not a browser: nothing recorded', async () => {

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { askTimeLimit, CODE_FIELD_MINUTES, looksLikeOneTimeCode, parseForm } from '../src/domain/message-forms.js';
 import { louder, passedLoudness } from '../src/domain/ask-loudness.js';
 import { platformToolHandlers, TOOL_SCHEMAS } from '../src/agent/tools.js';
-import { approvedAccountFlow, FLOW_GAP_MS, FLOW_MAX_MS, intentKey, openAccountFlow } from '../src/platform/autonomy/intents.js';
 import { Store } from '../src/store/db.js';
 import { AuthorizationService, organizationScope, projectScope } from '../src/platform/authorization.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -16,8 +15,8 @@ import type { TaskView } from '../src/domain/types.js';
  * it on with no urgency; nothing rang, and each click in Google's
  * verification dialog then waited on its own approval card until the code
  * lapsed. Now a code (or any ask that lapses in minutes) goes straight to
- * the task's person at critical, an escalate passing one on keeps it loud, and
- * one Allow covers the rest of an account flow on that site.
+ * the task's person at critical, and an escalate passing one on keeps it loud.
+ * (Its clicks in the dialog no longer ask at all: wiki features/simple-permissions.)
  */
 
 /** #1519's own form, word for word. */
@@ -115,36 +114,6 @@ describe('pause: a time-limited ask goes to the person, critical, never through 
     expect(expires('pause').description).toMatch(/one-time code.*critical.*"code"/si);
     // Described once (both count against Antigravity's tool budget, ANTIGRAVITY_TOOL_BYTES).
     expect(expires('escalate_to_human')).toEqual({ type: 'number', description: 'As on pause.' });
-  });
-});
-
-describe('one Allow per account flow (person_browser)', () => {
-  const kv = () => {
-    const map = new Map<string, string>();
-    return { map, kvGet: async (k: string) => map.get(k), kvSet: async (k: string, v: string) => { map.set(k, v); },
-      kvDelete: async (k: string) => { map.delete(k); }, kvCompareAndSet: async (k: string, old: string | undefined, v: string) => {
-        if (map.get(k) !== old) return false; map.set(k, v); return true; }, taskSpendRequests: async () => [] } as any;
-  };
-
-  it('covers the next steps on that site for that task while they follow within 15 minutes, an hour at most', async () => {
-    const store = kv();
-    const t0 = 1_000_000;
-    expect(await approvedAccountFlow(store, 'ada', 'task_1', 'accounts.google.com', t0)).toBeUndefined();
-    await openAccountFlow(store, 'ada', 'task_1', 'accounts.google.com', t0);
-    expect(store.map.has(intentKey('ada', 'task_1', 'google.com', 'account'))).toBe(true);
-    // #1519: the Confirm 11 minutes after the Allow, on the same registrable site.
-    expect(await approvedAccountFlow(store, 'ada', 'task_1', 'google.com', t0 + 11 * 60_000)).toEqual({});
-    // Not another task's, nor another site's.
-    expect(await approvedAccountFlow(store, 'ada', 'task_2', 'google.com', t0 + 12 * 60_000)).toBeUndefined();
-    expect(await approvedAccountFlow(store, 'ada', 'task_1', 'github.com', t0 + 12 * 60_000)).toBeUndefined();
-    // Each step slides it, never past the hour.
-    let at = t0 + 11 * 60_000;
-    while (at + FLOW_GAP_MS - 1 < t0 + FLOW_MAX_MS) { at += FLOW_GAP_MS - 60_000; if (at - t0 < FLOW_MAX_MS) expect(await approvedAccountFlow(store, 'ada', 'task_1', 'google.com', at)).toEqual({}); }
-    expect(await approvedAccountFlow(store, 'ada', 'task_1', 'google.com', t0 + FLOW_MAX_MS)).toBeUndefined();
-    // A gap closes it: #1519's last click came 36 minutes later.
-    await openAccountFlow(store, 'ada', 'task_1', 'google.com', t0);
-    expect(await approvedAccountFlow(store, 'ada', 'task_1', 'google.com', t0 + 36 * 60_000)).toBeUndefined();
-    expect(store.map.size).toBe(0);
   });
 });
 

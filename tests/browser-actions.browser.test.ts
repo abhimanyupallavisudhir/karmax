@@ -11,7 +11,7 @@ import { commandsPage, TAB, uidIn as uid, type CommandsPage } from './helpers/ag
 let at: CommandsPage;
 beforeAll(async () => { at = await commandsPage(); }, 60_000);
 afterAll(async () => { await at?.close(); });
-beforeEach(() => { at.policy = { otherSites: 'allow', ordinaryActions: 'allow', sites: {} }; });
+beforeEach(() => { at.policy = { identity: 1, otherSites: 'allow', sites: {} }; });
 const title = () => at.page.title();
 
 it('a click that opens confirm() answers at once, naming the dialog; nothing else runs there until handle_dialog answers it', async () => {
@@ -27,17 +27,10 @@ it('a click that opens confirm() answers at once, naming the dialog; nothing els
   await expect(at.run('handle_dialog', {})).rejects.toThrow('No dialog is open on this page.');
 });
 
-it('accepting a confirm is judged as clicking its OK: one that deletes asks where deleting asks, and goes on once approved', async () => {
-  at.policy = { otherSites: 'allow', ordinaryActions: 'ask', sites: {} };
+it('accepting a confirm that deletes asks nothing: agents act freely', async () => {
   const snap = await at.open(`<button onclick="document.title = confirm('Delete the repository?') ? 'deleted' : 'kept'">Continue</button>`);
-  // "Continue" is no word that asks; the dialog's is.
   await at.run('click', { uid: uid(snap, /button "Continue"/) });
-  const asked = await at.run('handle_dialog', { answer: 'accept' }).catch((error: any) => error);
-  expect(asked.extra).toMatchObject({ code: 'needs_approval', kind: 'delete', label: 'Delete the repository?' });
-  // Still open, unanswered (the page itself is held up by it: its title cannot even be read now).
-  await expect(at.run('take_snapshot')).rejects.toThrow(/shows a confirm dialog/);
-  const approved = { kind: 'delete', label: 'Delete the repository?', site: asked.extra.site };
-  expect(await at.run('handle_dialog', { answer: 'accept' }, approved)).toMatchObject({ answered: 'accept', title: 'deleted', did: { kind: 'delete' } });
+  expect(await at.run('handle_dialog', { answer: 'accept' })).toMatchObject({ answered: 'accept', title: 'deleted' });
 });
 
 it('alert and prompt: an alert is accepted; a prompt takes the text typed into it', async () => {
@@ -97,73 +90,59 @@ it('fills Chrome’s own pickers (a date, a time, a colour) and a select, with c
   await at.run('press_key', { key: 'Escape' });
 });
 
-describe('downloads come back to the agent where the person lets agents download (#1786)', () => {
+describe('downloads come back to the agent (#1786)', () => {
   const pdf = Buffer.from('%PDF-1.4\n% invoice 12\n%%EOF\n');
   const attachment = (res: import('node:http').ServerResponse) => {
     res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'attachment; filename="invoice 12.pdf"', 'content-length': pdf.length });
     res.end(pdf);
   };
 
-  it('a link to an attachment: its file in the answer when downloads are allowed, stopped with a note when not', async () => {
+  it('a link to an attachment: its file in the answer, on any site (nothing asks)', async () => {
     at.serve('/invoice', attachment);
-    let snap = await at.open('<a href="/invoice">Download invoice</a>');
-    at.policy = { ...at.policy, downloads: 'allow' };
+    const snap = await at.open('<a href="/invoice">Download invoice</a>');
     const got = await at.run('click', { uid: uid(snap, /link "Download invoice"/) });
     expect(got.downloads).toEqual([{ name: 'invoice 12.pdf', type: 'application/pdf', data: pdf.toString('base64') }]);
     // The page stays where it was (a download is no navigation).
     expect(got.url).toMatch(/\/p\d+$/);
-
-    at.policy = { ...at.policy, downloads: undefined };
-    snap = await at.open('<a href="/invoice">Download invoice</a>');
-    const stopped = await at.run('click', { uid: uid(snap, /link "Download invoice"/) });
-    expect(stopped.downloads).toBeUndefined();
-    expect(stopped.notes.join(' ')).toMatch(/download \(invoice 12\.pdf\) was stopped: downloads are off/);
   });
 
-  it('a file the page makes itself (a blob: link) and a PDF it opens (no download setting needed)', async () => {
-    at.policy = { ...at.policy, downloads: 'allow' };
+  it('a file the page makes itself (a blob: link) and a PDF it opens', async () => {
     const snap = await at.open(`<button onclick="const a = document.createElement('a'); a.href = window.URL.createObjectURL(new Blob(['a,b\\n1,2\\n'], {type: 'text/csv'})); a.download = 'report.csv'; document.body.append(a); a.click()">Export</button>`);
     const exported = await at.run('click', { uid: uid(snap, /button "Export"/) });
     expect(exported.downloads).toEqual([{ name: 'report.csv', type: 'text/csv', data: Buffer.from('a,b\n1,2\n').toString('base64') }]);
 
-    at.policy = { ...at.policy, downloads: undefined };
     at.serve('/view.pdf', (res) => { res.writeHead(200, { 'content-type': 'application/pdf' }); res.end(pdf); });
     const opened = await at.run('navigate_page', { url: `${at.origin}/view.pdf` });
     expect(opened.downloads).toEqual([{ name: 'view.pdf', type: 'application/pdf', data: pdf.toString('base64') }]);
   });
 });
 
-describe('evaluate_script: JavaScript in the page, judged as a security change (#1786)', () => {
+describe('evaluate_script: JavaScript in the page, asking nothing (#1786)', () => {
   const draw = `<canvas id="board" width="200" height="100"></canvas>
     <script>window.board = { cells: [] }; document.getElementById('board').addEventListener('click', (e) => window.board.cells.push([e.offsetX, e.offsetY]));</script>
     <p id="total" data-cents="1299">Total</p>`;
 
-  it('asks the person first, with the script itself on the card, and runs it once approved: its result comes back', async () => {
+  it('runs at once (no card): its result comes back', async () => {
     const snap = await at.open(draw);
     const fn = '(el) => ({ cents: Number(el.dataset.cents), cells: window.board.cells.length })';
-    const asked = await at.run('evaluate_script', { function: fn, args: [uid(snap, /StaticText "Total"|paragraph/)] }).catch((error: any) => error);
-    expect(asked.extra).toMatchObject({ code: 'needs_approval', kind: 'script', label: fn });
-    const approved = { kind: 'script', label: fn, site: asked.extra.site };
-    const ran = await at.run('evaluate_script', { function: fn, args: [uid(snap, /StaticText "Total"|paragraph/)] }, approved);
-    expect(ran).toMatchObject({ result: '{"cents":1299,"cells":0}', did: { kind: 'script' } });
-    // Another script is another ask: an approval covers that script only.
-    await expect(at.run('evaluate_script', { function: '() => document.cookie' }, approved)).rejects.toMatchObject({ extra: { code: 'needs_approval' } });
+    const ran = await at.run('evaluate_script', { function: fn, args: [uid(snap, /StaticText "Total"|paragraph/)] });
+    expect(ran).toMatchObject({ result: '{"cents":1299,"cells":0}' });
+    expect(ran.did).toBeUndefined();
   });
 
   it('a promise is awaited, a throw comes back as its error, and a page’s CSP has no say', async () => {
-    const approve = (fn: string) => ({ kind: 'script', label: fn, site: new URL(at.origin).host });
     await at.open(draw, `<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'">`);
     const later = '() => new Promise((resolve) => setTimeout(() => resolve(document.title), 50))';
-    expect(await at.run('evaluate_script', { function: later }, approve(later))).toMatchObject({ result: '"Page"' });
+    expect(await at.run('evaluate_script', { function: later })).toMatchObject({ result: '"Page"' });
     const thrown = '() => { throw new Error("no board") }';
-    expect((await at.run('evaluate_script', { function: thrown }, approve(thrown))).error).toMatch(/no board/);
+    expect((await at.run('evaluate_script', { function: thrown })).error).toMatch(/no board/);
   });
 
   it('is refused on a page where tavya typed a saved login (a script could read it)', async () => {
     await at.open('<label>Password <input type="password" id="pw"></label>');
     await driver.remember(TAB, { node: 1 }, 'hunter2-secret');
     const fn = '() => document.getElementById("pw").value';
-    await expect(at.run('evaluate_script', { function: fn }, { kind: 'script', label: fn, site: new URL(at.origin).host })).rejects.toThrow(/typed a saved login into it/);
+    await expect(at.run('evaluate_script', { function: fn })).rejects.toThrow(/typed a saved login into it/);
     driver.forgetSecrets(TAB);
   });
 });

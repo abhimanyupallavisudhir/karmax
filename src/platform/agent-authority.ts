@@ -129,15 +129,10 @@ export function normalizeAgentAuthority(raw: unknown, label = 'agent'): AgentAut
   if (value.paymentPolicy !== undefined) {
     const p = value.paymentPolicy as Record<string, unknown>;
     if (!p || typeof p !== 'object' || Array.isArray(p)
-      || (p.cardIds !== undefined && (!Array.isArray(p.cardIds) || p.cardIds.some((id) => typeof id !== 'string')))
-      || (p.budget !== undefined && p.budget !== null && (!Number.isSafeInteger(p.budget) || (p.budget as number) < 0))
-      || (p.currency !== undefined && (typeof p.currency !== 'string' || !/^[a-z]{3}$/i.test(p.currency))))
-      throw new ValidationError(`the ${label}'s paymentPolicy must be {cardIds?, budget?, currency?} with a non-negative whole budget`);
-    out.paymentPolicy = {
-      ...(Array.isArray(p.cardIds) ? { cardIds: [...new Set(p.cardIds as string[])] } : {}),
-      ...(p.budget !== undefined ? { budget: p.budget as number | null } : {}),
-      ...(typeof p.currency === 'string' ? { currency: p.currency.toLowerCase() } : {}),
-    };
+      || (p.cardIds !== undefined && (!Array.isArray(p.cardIds) || p.cardIds.some((id) => typeof id !== 'string'))))
+      throw new ValidationError(`the ${label}'s paymentPolicy must be {cardIds?}`);
+    // Its own `budget` and `currency` are gone (#1796: one budget per task); a client from before still sends them.
+    if (Array.isArray(p.cardIds)) out.paymentPolicy = { cardIds: [...new Set(p.cardIds as string[])] };
   }
   return out;
 }

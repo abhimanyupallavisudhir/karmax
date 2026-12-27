@@ -65,13 +65,8 @@ export async function organizationRunsItself(store: Pick<Store, 'kvGet'> & Parti
   try { return !!raw && (JSON.parse(raw) as { scope?: string }).scope === 'organization'; } catch { return false; }
 }
 
-/**
- * Whether a project runs itself: its Autonomy table is Full (phase 4: an autonomous project is its table's Full preset,
- * wiki features/autonomous-projects). Before the migration stores its table, its record (kv autonomy:project:<id>) says.
- */
+/** Whether a project runs itself: its autonomous-project record (kv autonomy:project:<id>, wiki features/autonomous-projects). */
 export async function runsItself(store: Pick<Store, 'kvGet'>, projectId: string): Promise<boolean> {
-  const table = await store.kvGet(`autonomy-table:project:${projectId}`);
-  if (table !== undefined) { try { const value = JSON.parse(table) as { preset?: string; inherit?: boolean }; return value.preset === 'full' && !value.inherit; } catch { return false; } }
   return !!(await store.kvGet(AUTONOMY_KEY(projectId)));
 }
 

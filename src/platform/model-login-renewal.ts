@@ -22,7 +22,6 @@ import type { McpElicitations } from './mcp-elicitations.js';
 import type { LoginResult, LoginOptions, SignInOutcome } from '../autonomy/login.js';
 import type { Provider } from '../domain/types.js';
 import type { PersonBrowser, BrowserAnswer } from './person-browser.js';
-import { access } from './person-browser.js';
 import { possessive } from '../domain/personal-items.js';
 import { MODEL_LOGIN_PREFIX } from '../autonomy/model-logins.js';
 import { RENEWAL_MS, RENEWAL_SITES, claudeAccountLabel, parseRenewal, renewalKey, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
@@ -139,15 +138,7 @@ export class ModelLoginRenewals {
     expect: { accountId: string; organizationId: string }; email?: string; label: string; input: { taskId: string; role: string; token: string; signal?: AbortSignal } }): Promise<RenewAnswer> {
     const { store, browser } = this.deps;
     // The consent page's site, for this renewal's pages only: put back when it ends.
-    const settings = await browser.settings(s.owner);
-    const allowed: string[] = [];
-    for (const site of RENEWAL_SITES) {
-      const verdict = access(settings, `https://${site}/`, this.deps.consoleHosts());
-      if (verdict.access === 'blocked')
-        return refused('blocked', `${s.ownerName} blocked ${site} for agents in their browser: they can sign ${s.account} in themselves in Settings → Agents.`);
-      // Allowed already or not: a sign-in site may ask on its own row, and the card stands for that too.
-      allowed.push(site);
-    }
+    const allowed = [...RENEWAL_SITES];
     const started = await this.deps.login.connect(s.provider, s.account,
       { force: true, expect: s.expect, by: `user:${s.owner}`, ...(s.email ? { email: s.email } : {}) }, s.organizationId);
     if (started.status !== 'awaiting_oauth' || !started.loginUrl) {

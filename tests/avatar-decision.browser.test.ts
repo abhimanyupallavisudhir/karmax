@@ -23,8 +23,6 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
         <main class="shot-main"><div class="msg agent"><div class="role">Agent</div><div class="md"><p>I need to sign in to App Store Connect to upload the build; I’ve asked for the Apple ID.</p></div></div><div id="app"></div></main>
         <aside class="tp-rail shot-rail" id="rail"></aside></div><div id="modal-root"></div><div id="toast"></div></body>` });
       if (url.pathname.startsWith('/fonts/')) return route.fulfill({ body: fs.readFileSync(`web${url.pathname}`) });
-      // The Authorizer's money pill (wiki features/approval-budgets): none set, so none shows.
-      if (url.pathname.endsWith('/approval-budgets')) return route.fulfill({ contentType: 'application/json', body: '{}' });
       throw new Error(`Unexpected request: ${url}`);
     });
     await page.goto('http://avatar.test/');
@@ -74,7 +72,7 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
     expect(await chip.getAttribute('href')).toBe('/acme/ceo/tasks/16');
     expect(await chip.getAttribute('title')).toBe('#16 is deciding. You can still answer.');
     // The person may still answer it themself.
-    expect(await card.locator('[data-vreq-act="task"]').isVisible()).toBe(true);
+    expect(await card.locator('[data-vreq-act="always"]').isVisible()).toBe(true);
     const todo = page.locator('#task-status .todo-item[data-todo-id="credential:vreq"] .avatar-decision.compact[data-state="deciding"]');
     expect(await todo.textContent()).toBe('✦Authorizer deciding…');
     // Compact: one line beside the title, never a paragraph.
@@ -84,9 +82,9 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
     // ── Approved ────────────────────────────────────────────────────────────
     await render(approved, true);
     const decided = page.locator('.approval-history-row .avatar-decision[data-state="approved"]');
-    // Its row says how far already ("Allowed for this task"): the chip does not repeat it.
+    // Its row says what it did ("Lent"): the chip does not repeat it.
     expect(await decided.locator('a.avatar-decision-link').textContent()).toBe('✦Approved by the Authorizer');
-    expect(await page.locator('.approval-history-row').textContent()).toContain('Allowed for this task');
+    expect(await page.locator('.approval-history-row').textContent()).toContain('Lent');
     expect(await decided.locator('a.avatar-decision-link').getAttribute('href')).toBe('/acme/ceo/tasks/16');
     const why = decided.locator('.info-dot');
     expect(await why.getAttribute('title')).toBe(approved.reason);

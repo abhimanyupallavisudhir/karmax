@@ -1,10 +1,10 @@
 // The popup: who is signed in, which agents are here (their tab groups), one
-// Stop, this site's permission, the sites list and the activity log.
-import { approxSite, hostOf, refusedSignIn } from './lib/policy.js';
+// Stop, the sites lent to agents (each revocable) and the activity log.
+import { hostOf, refusedSignIn } from './lib/policy.js';
 
 const $ = (id) => document.getElementById(id);
 let sitesList;
-const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json()).catch(() => ({}));
+const sitesJson = () => sitesList ??= fetch(chrome.runtime.getURL('lib/sites.json')).then((r) => r.json()).catch(() => ({}));
 const ask = async (message) => {
   const answer = await chrome.runtime.sendMessage(message);
   if (answer?.error) throw new Error(answer.error);
@@ -15,7 +15,7 @@ const showError = (error) => { $('error').textContent = error ? String(error.mes
 
 const ACTIONS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
   type_text: 'typed', take_screenshot: 'screenshot', list_console_messages: 'console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages', stop: 'stopped',
-  give_sign_in: 'gave sign-in', take_back_sign_in: 'took back sign-in', show_tab: 'showed a tab' };
+  give_sign_in: 'gave sign-in', take_back_sign_in: 'took back sign-in', show_tab: 'showed a tab', revoke_site: 'revoked' };
 
 async function currentTab() {
   // activeTab: the popup may read the address of the tab it was opened over, and nothing else.
@@ -57,50 +57,34 @@ async function render() {
   $('resume').hidden = !state.stopped;
 
   const here = state.here;
-  $('here').hidden = !here?.site || here.category === 'tavya';
+  $('here').hidden = !here?.site || here.tavya;
   if (here?.site) {
     $('here-site').textContent = here.site;
     $('here-site').title = here.site;
-    $('here-access').value = here.access === 'allowed' ? 'allowed' : 'blocked';
-    if (here.access === 'ask') $('here-access').value = '';
-    $('here-access').dataset.site = here.site;
-    $('here-access').dataset.sensitive = here.category ? '1' : '';
-    $('here-hint').textContent = here.category && here.access === 'ask' ? `${here.label} site: agents ask you first.` : '';
+    $('here-lent').hidden = !here.lent;
+    $('here-revoke').dataset.site = here.site;
+    $('here-revoke').setAttribute('aria-label', `Revoke ${here.site}`);
   }
 
   // Giving a sign-in needs a web site and tavya on the line.
-  $('give-open').hidden = !state.online || !here?.site || here.category === 'tavya' || !$('give').hidden || !/^https?:/.test(url ?? '');
+  $('give-open').hidden = !state.online || !here?.site || here.tavya || !$('give').hidden || !/^https?:/.test(url ?? '');
   if (state.online && !givenLoaded) { givenLoaded = true; void loadGiven(); }
 
-  $('other-sites').value = state.policy.otherSites === 'ask' ? 'ask' : 'allow';
-  const sites = Object.entries(state.policy.sites ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const sites = state.lent ?? [];
   $('sites-count').textContent = sites.length ? String(sites.length) : '';
   const list = $('sites');
   list.replaceChildren();
-  if (!sites.length) list.append(text('div', 'No sites yet. An agent asks you on its task when it needs one.', 'empty'));
-  for (const [site, rule] of sites) {
+  if (!sites.length) list.append(text('div', 'No sites lent yet.', 'empty'));
+  for (const site of sites) {
     const row = document.createElement('div');
-    row.className = 'row';
+    row.className = 'row lent-row';
     const name = text('span', site, 'site mono'); name.title = site;
-    const access = document.createElement('select');
-    access.setAttribute('aria-label', `Agents on ${site}`);
-    // `ask`: tavya's settings ask there (for at least one task in this browser).
-    for (const [value, label] of [['allowed', 'Allowed'], ...(rule.access === 'ask' ? [['ask', 'Asks']] : []), ['blocked', 'Blocked']])
-      access.append(new Option(label, value, false, rule.access === value));
-    access.onchange = () => save(site, { ...rule, access: access.value });
-    const toggle = (key, glyph, tip) => {
-      const button = text('button', glyph, 'toggle');
-      button.type = 'button';
-      button.title = tip;
-      button.setAttribute('aria-label', tip);
-      button.setAttribute('aria-pressed', String(key === 'approvals' ? rule.approvals === 'avatar' : rule[key] === true));
-      button.onclick = () => save(site, { ...rule, [key]: key === 'approvals' ? (rule.approvals === 'avatar' ? 'me' : 'avatar') : !rule[key] });
-      return button;
-    };
-    row.append(name, access,
-      toggle('approvals', 'A', 'Your Authorizer approves actions here (never payments)'),
-      toggle('downloads', '↓', 'Allow downloads from this site'),
-      toggle('uploads', '↑', 'Allow agents to upload files here without asking'));
+    const revoke = text('button', '✕', 'toggle');
+    revoke.type = 'button';
+    revoke.title = 'Revoke: agents ask again';
+    revoke.setAttribute('aria-label', `Revoke ${site}`);
+    revoke.onclick = () => revokeSite(site, revoke);
+    row.append(name, revoke);
     list.append(row);
   }
 
@@ -159,7 +143,7 @@ $('give-open').onclick = async () => {
   $('give-done').className = 'give-done';
   givingTab = await currentTab();
   // Google's sign-in is never given: say why, before anything is asked or copied (the server refuses it too).
-  const refused = refusedSignIn(await sensitiveSites(), hostOf(givingTab?.url ?? ''));
+  const refused = refusedSignIn(await sitesJson(), hostOf(givingTab?.url ?? ''));
   if (refused) return showRefused(hostOf(givingTab.url), refused);
   try { options = await ask({ type: 'handover-options', url: givingTab?.url }); }
   catch (error) { return showError(error); }
@@ -194,18 +178,10 @@ function showRefused(site, reason) {
   $('give-refused').hidden = false;
   $('give-fields').hidden = true;
   $('give-go').hidden = true;
-  // The site, not a sign-in page under it (accounts.google.com is still asked about on its own).
-  const here = $('here-access').dataset;
-  $('give-use-here').dataset.site = here.site && !here.sensitive ? here.site : approxSite(site);
   $('give').hidden = false;
   $('give-open').hidden = true;
-  $('give-use-here').focus();
+  $('give-cancel').focus();
 }
-
-$('give-use-here').onclick = async () => {
-  await save($('give-use-here').dataset.site, { access: 'allowed' });
-  $('give').hidden = true;
-};
 
 $('give-cancel').onclick = () => { $('give').hidden = true; void render(); };
 
@@ -242,8 +218,11 @@ $('give').onsubmit = async (event) => {
   await loadGiven();
 };
 
-async function save(site, rule) {
-  try { await ask({ type: 'set-site', site, rule }); setTimeout(render, 250); } catch (error) { showError(error); }
+/** Take a lent site back from agents (for all their tasks). */
+async function revokeSite(site, button) {
+  if (button) button.disabled = true;
+  try { await ask({ type: 'revoke-site', site }); } catch (error) { showError(error); if (button) button.disabled = false; return; }
+  await render().catch(showError);
 }
 
 $('sign-in').onclick = async () => {
@@ -256,12 +235,6 @@ $('sign-in').onclick = async () => {
 $('sign-out').onclick = async () => { await ask({ type: 'sign-out' }).catch(showError); await render(); };
 $('stop').onclick = async () => { await ask({ type: 'stop' }).catch(showError); await render(); };
 $('resume').onclick = async () => { await ask({ type: 'resume' }).catch(showError); await render(); };
-$('here-access').onchange = (event) => {
-  const site = event.target.dataset.site;
-  void save(site, { access: event.target.value });
-};
-$('other-sites').onchange = async (event) => {
-  try { await ask({ type: 'set-other-sites', value: event.target.value }); setTimeout(render, 250); } catch (error) { showError(error); }
-};
+$('here-revoke').onclick = (event) => { void revokeSite(event.currentTarget.dataset.site, event.currentTarget); };
 chrome.storage.onChanged.addListener(() => { void render(); });
 void render().catch(showError);

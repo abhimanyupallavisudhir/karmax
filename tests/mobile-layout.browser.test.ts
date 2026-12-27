@@ -218,7 +218,7 @@ const VIEWS: Record<string, (page: Page) => Promise<void>> = {
   'organization-settings': (page) => go(page, `/${DEMO.slug}/settings`, '.settings-layout'),
   profile: (page) => go(page, '/profile', '.settings-layout'),
   'profile-vault': (page) => go(page, '/profile#vault', '.settings-layout'),
-  'profile-autonomy': (page) => go(page, '/profile#autonomy', '.authorizer-row:not(.authorizer-head)'),
+  'profile-agents': (page) => go(page, '/profile#agents', '.authorizer-row:not(.authorizer-head)'),
   toast: async (page) => {
     // An error long enough to wrap, from a request that fails.
     await page.context().route('**/api/organization-directory', (route) => route.fulfill({ status: 503,
@@ -253,7 +253,7 @@ const settled = (page: Page, view: string) => TRANSIENT.has(view) ? page.waitFor
 
 /** The views CI checks for page-level horizontal scroll at 360 px. */
 const MAIN_VIEWS = ['for-me', 'task-list', 'task-conversation', 'task-review', 'task-status', 'task-form', 'model-picker',
-  'files-list', 'project-settings', 'organization-settings', 'profile', 'profile-vault', 'profile-autonomy', 'organization-switcher'];
+  'files-list', 'project-settings', 'organization-settings', 'profile', 'profile-vault', 'profile-agents', 'organization-switcher'];
 
 interface Finding { kind: 'page-overflow' | 'cut-off' | 'ellipsis' | 'covered' | 'small-target'; element: string; text?: string; detail: string }
 

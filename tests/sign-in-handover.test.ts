@@ -157,7 +157,7 @@ describe('who gives, uses, sees and takes back a sign-in', () => {
     expect(told).toEqual([[mine.id, expect.stringContaining('use_session {"domain": "shop.example"}')]]);
 
     const item = (await VaultItems.personal(store, broker, 'ada').list())[0]!;
-    expect(item).toMatchObject({ type: 'session', ownerUserId: 'ada', sharing: { visibility: 'private', ownTasks: 'allow' }, policy: { use: 'auto', reveal: 'never' },
+    expect(item).toMatchObject({ type: 'session', ownerUserId: 'ada', sharing: { visibility: 'private' }, policy: { use: 'auto', reveal: 'never' },
       handover: { site: 'shop.example', taskId: mine.id, sealed: { kid } } });
     const reach = (taskId: string) => new VaultItems(store, broker, dirs[0], org, undefined, undefined, { taskId });
     expect((await reach(mine.id).findByDomain('shop.example')).map((i) => i.id)).toEqual([item.id]);
@@ -260,7 +260,7 @@ describe('who gives, uses, sees and takes back a sign-in', () => {
     const { store, handovers } = await setup();
     expect(await handovers.risk('mail.google.com')).toMatchObject({ learned: false });
     expect(await handovers.risk('chase.com')).toMatchObject({ learned: false });
-    expect(await handovers.risk('mybank.example')).toMatchObject({ learned: false });
+    expect(await handovers.risk('paypal.com')).toMatchObject({ learned: false });
     expect(await handovers.risk('shop.example')).toBeUndefined();
     await store.kvSet('handover:site:shop.example', JSON.stringify({ held: 0, rejected: 1 }));
     expect(await handovers.risk('shop.example')).toMatchObject({ learned: true });
