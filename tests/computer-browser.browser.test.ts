@@ -531,7 +531,9 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(await personBrowser(token, { action: 'wait_for', text: 'Frame got logo.zip: the packaged extension', page_id: pageId })).toMatchObject({ status: 'done' });
   });
 
-  it('a 220 MB package reaches the person’s computer in checked chunks, and a file input and a drop zone get it from disk (#1815)', async () => {
+  // KARMAX_LARGE_UPLOAD_MB sizes the package (default 220; #1815 ran it once at 2100 to prove 2 GB).
+  const LARGE_MB = Number(process.env.KARMAX_LARGE_UPLOAD_MB) || 220;
+  it(`a ${LARGE_MB} MB package reaches the person’s computer in checked chunks, and a file input and a drop zone get it from disk (#1815)`, async () => {
     const own = await task(ABHI, 'Submit the Store package');
     const token = await agentToken(own.id, ABHI);
     await (gateway as any).personBrowser.setSite(ABHI, 'store.example', { access: 'allowed' }, `user:${ABHI}`);
@@ -542,7 +544,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
 
     // The package, in the agent's world.
     const file = path.join(directory, 'tavya-1.3.2-x64.appx');
-    const size = 220 * 1024 * 1024 + 4321;
+    const size = LARGE_MB * 1024 * 1024 + 4321;
     const hash = crypto.createHash('sha256');
     let fnv = 0x811c9dc5;
     const out = fs.openSync(file, 'w');
@@ -583,7 +585,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     const uploads = await stage();
     const viaInput = await upload(uidOf(snap, /Package file/)!, uploads);
     expect(viaInput, JSON.stringify(viaInput)).toMatchObject({ status: 'done', uploaded: 'tavya-1.3.2-x64.appx', via: 'input' });
-    const seen = await personBrowser(token, { action: 'wait_for', text: `input tavya-1.3.2-x64.appx ${size} ${checksum}`, page_id: pageId, timeout_ms: 30_000 });
+    const seen = await personBrowser(token, { action: 'wait_for', text: `input tavya-1.3.2-x64.appx ${size} ${checksum}`, page_id: pageId, timeout_ms: 30_000 * Math.ceil(LARGE_MB / 220) });
     expect(seen, JSON.stringify(seen)).toMatchObject({ status: 'done' });
     // It arrived in the relay's own folder, under its own name; tavya's staged copy is gone; it counted once against the person's day.
     const received = path.join(`${path.join(config, 'browser', new URL(server.url).host.replace(/[^A-Za-z0-9.-]/g, '_'), ABHI)}-uploads`, sha256, 'tavya-1.3.2-x64.appx');
@@ -599,13 +601,13 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(again).toEqual(uploads);
     const viaDrop = await upload(uidOf(snap, /region "Drop your packages here"/)!, again);
     expect(viaDrop, JSON.stringify(viaDrop)).toMatchObject({ status: 'done', via: 'drop' });
-    const dropped = await personBrowser(token, { action: 'wait_for', text: `drop tavya-1.3.2-x64.appx ${size} ${checksum}`, page_id: pageId, timeout_ms: 30_000 });
+    const dropped = await personBrowser(token, { action: 'wait_for', text: `drop tavya-1.3.2-x64.appx ${size} ${checksum}`, page_id: pageId, timeout_ms: 30_000 * Math.ceil(LARGE_MB / 220) });
     expect(dropped, JSON.stringify(dropped)).toMatchObject({ status: 'done' });
     expect((await service.today(ABHI)).used).toBe(size);
     // Its tab closed: the file goes from their computer.
     expect(await personBrowser(token, { action: 'close_page', page_id: pageId })).toMatchObject({ status: 'done' });
     await until(() => !fs.existsSync(received), 5_000, 'the received file to be deleted');
-  }, 240_000);
+  }, 240_000 * Math.ceil(LARGE_MB / 220));
 
   it('another site’s frame is read and driven like the page: snapshot, fill, click, wait_for, the key it gets; a blocked site’s frame is left out', async () => {
     const own = await task(ABHI, 'Register as a developer');
