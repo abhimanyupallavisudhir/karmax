@@ -188,6 +188,9 @@ export interface TurnInput {
    *  stays the task's `none` world, which is what its tools see; the CLI is
    *  offered only tavya's platform tools (wiki features/computerless-tasks). */
   harnessWorld?: World;
+  /** The `desktop` tool also reaches the screen of the person the task acts for (wiki features/person-computer-use):
+   *  computer use on people's screens is rolled out to its organization. */
+  personScreen?: boolean;
   /** Assembled system prompt (role template + bindings + instructions), snapshotted upstream. */
   systemPrompt: string;
   role: AgentRole;

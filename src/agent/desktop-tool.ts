@@ -26,33 +26,54 @@ export const SETTLE_MS = 500;
 const MAX_WAIT_SECONDS = 30;
 const MAX_TEXT = 4000;
 
-export const DESKTOP_TOOL_SCHEMA: ToolSchema = {
-  name: DESKTOP_TOOL_NAME,
-  description:
-    'See and control this computer\'s screen: any app on it (LibreOffice, GIMP, a terminal, an emulator, a game…). '
-    + 'Each call does one action and returns a fresh screenshot of the whole screen. x and y are pixels of the latest '
-    + 'screenshot (it may be smaller than the screen). Start with screenshot. For web pages prefer your browser tools '
-    + '(chrome-devtools): they read the page instead of guessing from pixels. People can watch this screen live.',
-  parameters: {
-    type: 'object',
-    properties: {
-      action: { type: 'string', enum: [...DESKTOP_ACTIONS],
-        description: 'screenshot; click / double_click / triple_click / right_click / middle_click at x,y; move to x,y; '
-          + 'drag from x,y to to_x,to_y; scroll at x,y; type text; key (a key or chord); wait seconds.' },
-      x: { type: 'integer', description: 'Screenshot pixel, from the left.' },
-      y: { type: 'integer', description: 'Screenshot pixel, from the top.' },
-      to_x: { type: 'integer', description: 'drag: where to release.' },
-      to_y: { type: 'integer', description: 'drag: where to release.' },
-      direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'scroll: which way.' },
-      amount: { type: 'integer', description: 'scroll: wheel clicks (default 3).' },
-      text: { type: 'string', description: 'type: the text, typed as keystrokes (\\n presses Enter).' },
-      key: { type: 'string', description: 'key: e.g. enter, ctrl+s, alt+tab, ctrl+shift+t, F5, escape.' },
-      seconds: { type: 'number', description: `wait: how long (default 1, at most ${MAX_WAIT_SECONDS}).` },
-      screenshot: { type: 'boolean', description: 'false: no screenshot after the action (saves cost when several actions follow).' },
+const ACTION_PROPERTIES = {
+  x: { type: 'integer', description: 'Screenshot pixel, from the left.' },
+  y: { type: 'integer', description: 'Screenshot pixel, from the top.' },
+  to_x: { type: 'integer', description: 'drag: where to release.' },
+  to_y: { type: 'integer', description: 'drag: where to release.' },
+  direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'scroll: which way.' },
+  amount: { type: 'integer', description: 'scroll: wheel clicks (default 3).' },
+  text: { type: 'string', description: 'type: the text, typed as keystrokes (\\n presses Enter).' },
+  key: { type: 'string', description: 'key: e.g. enter, ctrl+s, alt+tab, ctrl+shift+t, F5, escape.' },
+  seconds: { type: 'number', description: `wait: how long (default 1, at most ${MAX_WAIT_SECONDS}).` },
+  screenshot: { type: 'boolean', description: 'false: no screenshot after the action (saves cost when several actions follow).' },
+} as const;
+const ACTION_WORDS = 'screenshot; click / double_click / triple_click / right_click / middle_click at x,y; move to x,y; '
+  + 'drag from x,y to to_x,to_y; scroll at x,y; type text; key (a key or chord); wait seconds.';
+const PERSON_WORDS = 'screen "person": the screen of the person this task acts for, on their own computer, through the tavya app '
+  + '(when they turned on “Let agents use this screen”). Its browser windows are hidden: use person_browser for sites. Apps holding their '
+  + 'sign-ins (mail, banking, passwords) are lent once on request; tavya’s own windows, system password prompts and password fields are never '
+  + 'yours to touch. Touching their mouse or keyboard pauses you. ask_person (with why) asks them to turn it on when it is not connected.';
+
+/** The tool's schema: this computer's own screen, the person's (wiki features/person-computer-use), or both. */
+export function desktopToolSchema(screens: { own: boolean; person: boolean }): ToolSchema {
+  const own = 'See and control this computer\'s screen: any app on it (LibreOffice, GIMP, a terminal, an emulator, a game…). ';
+  const person = 'See and control the screen of the person this task acts for, on their own computer: any app on it. ';
+  return {
+    name: DESKTOP_TOOL_NAME,
+    description: (screens.own ? own : person)
+      + 'Each call does one action and returns a fresh screenshot of the whole screen. x and y are pixels of the latest '
+      + 'screenshot (it may be smaller than the screen). Start with screenshot. For web pages prefer your browser tools '
+      + `(chrome-devtools, person_browser): they read the page instead of guessing from pixels.${screens.own ? ' People can watch this screen live.' : ''}`
+      + (screens.own && screens.person ? ` ${PERSON_WORDS}` : screens.person ? ` ${PERSON_WORDS.replace(/^screen "person": [^.]*\. /, '')}` : ''),
+    parameters: {
+      type: 'object',
+      properties: {
+        ...(screens.person ? { screen: screens.own
+          ? { type: 'string', enum: ['own', 'person'], description: 'own (default): this computer; person: the person’s own screen.' }
+          : { type: 'string', enum: ['person'], description: 'person: the person’s own screen.' } } : {}),
+        action: { type: 'string', enum: [...DESKTOP_ACTIONS, ...(screens.person ? ['ask_person'] : [])],
+          description: ACTION_WORDS + (screens.person ? ' ask_person (screen person): ask them to lend their screen.' : '') },
+        ...ACTION_PROPERTIES,
+        ...(screens.person ? { why: { type: 'string', description: 'screen person: why you need it (shown to them when they are asked).' } } : {}),
+      },
+      required: screens.person && !screens.own ? ['screen', 'action'] : ['action'],
     },
-    required: ['action'],
-  },
-};
+  };
+}
+
+/** This computer's screen only (a Desktop computer, its person's screen not offered). */
+export const DESKTOP_TOOL_SCHEMA: ToolSchema = desktopToolSchema({ own: true, person: false });
 
 const quoted = (text: string, max = 60) => {
   const one = text.replace(/\s+/g, ' ');
@@ -61,8 +82,14 @@ const quoted = (text: string, max = 60) => {
 
 /** The timeline's words for one call (src/agent/activity.ts uses it on every rail). */
 export function desktopActionTitle(input: any): string {
+  const title = desktopWords(input);
+  return input?.screen === 'person' ? title.replace(/^Desktop/, 'Person’s screen') : title;
+}
+
+function desktopWords(input: any): string {
   const at = Number.isFinite(Number(input?.x)) && Number.isFinite(Number(input?.y)) ? ` (${Number(input.x)}, ${Number(input.y)})` : '';
   switch (input?.action) {
+    case 'ask_person': return 'Desktop · Asked to use the screen';
     case 'screenshot': return 'Desktop · Looked at the screen';
     case 'click': return `Desktop · Clicked${at}`;
     case 'double_click': return `Desktop · Double-clicked${at}`;
@@ -91,9 +118,41 @@ export function worldHasDesktop(world: World | undefined): boolean {
   return world?.handle?.meta?.environmentFlavor === 'desktop' && typeof world.desktop === 'function';
 }
 
-/** The schemas a turn in this world offers: the desktop tool only on a desktop world. */
-export function forWorld<T extends { name: string }>(world: World | undefined, schemas: T[]): T[] {
-  return worldHasDesktop(world) ? schemas : schemas.filter((schema) => schema.name !== DESKTOP_TOOL_NAME);
+/**
+ * The schemas a turn offers: the desktop tool on a desktop world (its own screen), and wherever the person's screen
+ * is offered (`personScreen`: the organization has computer use on people's screens), with `screen: "person"`.
+ * Each schema list's own shape is kept (Messages API `input_schema`, Responses `parameters`).
+ */
+export function forWorld<T extends { name: string }>(world: World | undefined, schemas: T[], opts: { personScreen?: boolean } = {}): T[] {
+  const own = worldHasDesktop(world);
+  if (!own && !opts.personScreen) return schemas.filter((schema) => schema.name !== DESKTOP_TOOL_NAME);
+  if (!opts.personScreen) return schemas;
+  const wanted = desktopToolSchema({ own, person: true });
+  return schemas.map((schema) => {
+    if (schema.name !== DESKTOP_TOOL_NAME) return schema;
+    const o = schema as Record<string, unknown>;
+    // Each rail's shape: `parameters` (ToolSchema, Responses), `input_schema` (Messages API), `inputSchema` (Codex's dynamic tools).
+    const key = 'input_schema' in o ? 'input_schema' : 'inputSchema' in o ? 'inputSchema' : 'parameters';
+    return { ...schema, description: wanted.description, [key]: wanted.parameters };
+  });
+}
+
+/**
+ * The handler of `screen: "person"`: tavya carries the call to the person's tavya app (src/platform/person-screen.ts),
+ * and its screenshot comes back as an image beside words carrying PERSON_SCREEN_MARK (removed from the session when
+ * the turn ends).
+ */
+export function personScreenHandler(platformRequest: (method: string, path: string, body?: unknown) => Promise<unknown>): (args: any) => Promise<ToolOutput> {
+  return async (args: any) => {
+    const { screen: _screen, ...rest } = (args ?? {}) as Record<string, unknown>;
+    const answer = await platformRequest('POST', '/api/person-screen', rest) as Record<string, unknown>;
+    const image = answer?.image as { data?: string; mimeType?: string } | undefined;
+    if (answer?.status !== 'done' || !image?.data) {
+      const { image: _image, ...words } = answer ?? {};
+      return JSON.stringify(answer?.status === 'done' ? words.result ?? words : words);
+    }
+    return { text: JSON.stringify(answer.result ?? {}), images: [{ data: image.data, mimeType: image.mimeType ?? 'image/png' }] };
+  };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

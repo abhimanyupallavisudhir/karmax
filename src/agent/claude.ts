@@ -165,7 +165,7 @@ export class ClaudeAdapter implements AgentAdapter {
     const toolset = computerless ? new AskToolset(computerlessToolHandlers(input.world, ctx)) : undefined;
     const handlers: ToolHandlers = toolset ? toolset.asHandlers()
       : { ...turnToolHandlers(input.world, ctx, () => workEnvironment(input)), ...mcp.handlers };
-    const staticTools = [...forWorld(input.world, MESSAGES_API_TOOLS), ...mcp.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))];
+    const staticTools = [...forWorld(input.world, MESSAGES_API_TOOLS, { personScreen: input.personScreen }), ...mcp.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))];
     const tools = () => toolset ? toolset.schemas().map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) : staticTools;
 
     // The conversation the agent had (wiki features/messages-api-sessions):
@@ -558,7 +558,7 @@ export class ClaudeAdapter implements AgentAdapter {
     // A remote CLI cannot launch the control plane's absolute stdio-MCP path.
     // Keep every platform/control tool in the SDK host process instead; the
     // Claude wire protocol already supports SDK MCP servers across custom spawn.
-    const controls = controlMcpServer(zod, handlers, forWorld(input.world, surface.controls));
+    const controls = controlMcpServer(zod, handlers, forWorld(input.world, surface.controls, { personScreen: input.personScreen }));
     const configuredMcp = input.profile.mcpConnections === undefined && !platformOnly ? configHomeMcpServers(input.resolvedAuth?.configHome) : {};
     if (input.profile.mcpConnections !== undefined) {
       delete configuredMcp['chrome-devtools']; delete configuredMcp.playwright;
