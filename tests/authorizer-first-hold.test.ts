@@ -135,4 +135,32 @@ describe.each(storeBackends)('Authorizer first: the hold ($name)', ({ open }) =>
     expect(Object.values(await asked())).toEqual([['approval-requested']]);
     expect((await deliveries()).length).toBe(before);
   });
+
+  // #1573 (2026-12-27): a vault reveal asked of the Authorizer alone, which it left to the owner (the phone number
+  // goes public on the App Store). No person had a row to release, so the owner's For you had only a mention
+  // and no Approve card: the request is raised for the people who decide it now.
+  it('a vault request asked of its Authorizer alone, left to people: they are asked it now', async () => {
+    const { store, task, asked, listed } = await setup();
+    await store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: Date.now() - 10_000,
+      payload: { requestId: 'vreq_1', status: 'approval-needed', mode: 'reveal', kind: 'access', itemId: 'vi_contact', itemType: 'note',
+        audience: ['avatar:task_judge'] } });
+    expect(await asked()).toEqual({});
+    await store.appendEvent({ taskId: task.id, type: 'avatar.decision-missing', ts: Date.now(),
+      payload: { subject: { kind: 'credential', id: 'vreq_1' }, avatarId: 'task_judge', ended: 'deferred', deferred: true,
+        reason: 'It makes your phone public on the store, so you should decide.' } });
+    expect(await asked()).toEqual({ [task.id]: ['approval-requested'] });
+    expect(await listed()).toEqual(['approval-requested']);
+    // Decided, it leaves.
+    await store.appendEvent({ taskId: task.id, type: 'credential.approval-resolved', ts: Date.now(),
+      payload: { requestId: 'vreq_1', itemId: 'vi_contact', action: 'task', resumed: true } });
+    expect(await asked()).toEqual({});
+  });
+
+  it('a request that asked people besides its Authorizer is not raised again when it is left to them', async () => {
+    const { store, task, raise, organization } = await setup();
+    await raise('preq_1', {}, Date.now() - 10_000);
+    await store.appendEvent({ taskId: task.id, ts: Date.now(), type: 'avatar.decision-missing',
+      payload: { subject: { kind: 'permission', id: 'preq_1' }, avatarId: 'task_judge', ended: 'done', deferred: true } });
+    expect((await store.listInbox('owner', organization.id)).map((item) => item.kind)).toEqual(['approval-requested']);
+  });
 });

@@ -10849,7 +10849,7 @@ function runSubRow(r) {
   const v = r.lastView || {};
   return `
     <div class="task-row run-row" data-id="${r.id}">
-      ${statusHtml('', statusTone(v), { className: 'task-lead' })}
+      ${statusHtml('', taskStatus(v).tone, { className: 'task-lead' })}
       <div class="task-main">
         <div class="task-title">${esc(r.title)}</div>
       </div>
@@ -10974,7 +10974,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${viewStatusHtml(v, needs)}</div>
-      <div class="task-right">${label.human && !S.publicView ? showTabHtml(t.id) : ''}${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
+      <div class="task-right">${label.human && !S.publicView ? showTabHtml(t.id) : ''}${pipeline(v, needs)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
 }
@@ -11076,9 +11076,12 @@ function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
   // A question or Review shows the evidence it was asked with (read from the task's Status asks).
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) ? rowRequestsHtml(t) : '');
+  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '');
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
+// A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
+// brought the task to the reader (#1573: listed by a mention, its Approve card was only on the task page).
+function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.needs?.[t.id])?.open > 0; }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
@@ -11175,7 +11178,7 @@ async function loadRowDecisions(t) {
   const load = { key };
   const promise = (async () => {
     // A row asking only a question or a Review reads only its Status asks (their evidence).
-    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested');
+    const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested') || rowNeedsRequests(t);
     const none = async () => [];
     const [credential, permission, authorization, repository, connections, status] = await Promise.all([
       requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
@@ -11404,9 +11407,26 @@ function stoppedHold(v) {
 }
 
 /** A task's status as every list, header and For you row shows it: its label
- * and its tone, derived once (stageLabel, statusTone). */
-function taskStatus(v) {
-  return { label: stageLabel(v || {}), tone: statusTone(v) };
+ * and its tone, derived once (stageLabel, statusTone). An open ask to a person
+ * (`needs`: a request, a question, a Status step) outranks what the task waits
+ * for by itself (a timer, a job, quota): it reads as needing them, and when it
+ * resumes without them is its tooltip (the owner, 2026-12-27: tasks waiting
+ * for his answers read "Waiting until …"). */
+function taskStatus(v, needs = v?.needs) {
+  const label = stageLabel(v || {});
+  const tone = statusTone(v);
+  const ask = tone === 'waiting' && v?.status === 'waiting' ? needsLabel(needs) : '';
+  if (ask) return { label: ask, tone: 'human', title: resumesTip(v.waitingFor) || label };
+  // A paused agent's own ask: when it carries on without an answer.
+  if (tone === 'human' && v?.status === 'waiting' && v.waitingFor?.kind === 'human' && !v.waitingFor.reason) {
+    const tip = resumesTip(v.waitingFor);
+    if (tip) return { label, tone, title: tip };
+  }
+  return { label, tone };
+}
+/** When a wait ends by itself, if it says (a timed pause, an ask with minutes): "Resumes by itself Mon 09:00". */
+function resumesTip(w) {
+  return ['timer', 'human'].includes(w?.kind) && Number.isFinite(w.until) && !w.summary ? `Resumes by itself ${waitDeadline(w.until)}` : '';
 }
 
 // Human-facing pipeline label. Keep this stable while the immediate wait changes:
@@ -11566,16 +11586,18 @@ function heldOnly(v, needs = v?.needs) {
   return v?.status === 'waiting' && v.waitingFor?.kind === 'human' && needs?.held > 0 && needs.held >= needs.open && needs.heldUntil > Date.now();
 }
 const AUTHORIZER_DECIDING_TIP = 'Its Authorizer is deciding a request. You’re told only if it needs you.';
-/** What a task needs from people, in words: an open request, else a Status step, else nothing. */
+/** What a task needs from people, in words: an open request (not one its Authorizer is still deciding), else a question, else a Status step, else nothing. */
 function needsLabel(needs) {
-  return needs?.open ? 'Needs you: approval' : needs?.kinds?.includes('step') ? 'Needs you: a step' : '';
+  const held = needs?.held > 0 && needs.heldUntil > Date.now() ? needs.held : 0;
+  return (needs?.open || 0) > held ? 'Needs you: approval' : needs?.kinds?.includes('question') ? 'Needs you: an answer'
+    : needs?.kinds?.includes('step') ? 'Needs you: a step' : '';
 }
 /** The parts of a task's status: [{ label, tone, title }], each said once, and the urgency to show (high or louder). */
 function taskLabel(view, needs = view?.needs) {
   const v = view || {};
   const w = v.waitingFor;
-  const status = taskStatus(v);
-  const first = { label: status.label, tone: status.tone, title: waitTitle(v) };
+  const status = taskStatus(v, needs);
+  const first = { label: status.label, tone: status.tone, title: status.title || waitTitle(v) };
   // A hold on a person that says no more than its kind (waitingFor.reason): its few words.
   const hold = v.status === 'waiting' && w?.kind === 'human' && !String(w.summary || '').trim() && {
     error: ['Failed', 'Stopped on an error — needs you'],
@@ -11592,10 +11614,11 @@ function taskLabel(view, needs = view?.needs) {
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
   else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
   const parts = [first];
-  const ask = held ? '' : needsLabel(needs);
+  // A question beside a hold on a person is that hold's own: said once.
+  const ask = held || (first.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
   // A generic hold on a person that is really this ask says so; otherwise the
   // ask is a second status beside what the task is doing.
-  if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
+  if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { ...first, label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
   else if (ask && first.label !== ask) parts.push({ label: ask, tone: 'human' });
   // The loudest of its requests and of the question it waits on (0 low … 3 critical).
   const levels = ['low', 'normal', 'high', 'critical'];
@@ -11693,7 +11716,8 @@ function stageIndexOf(stages, stage, v) {
   return 0;
 }
 
-function pipeline(v) {
+function pipeline(v, needs = v.needs) {
+  const status = taskStatus(v, needs);
   const stages = stagesFor(v.workflow);
   // 'escalated' is a blocked, awaiting-human state — NOT a pipeline position. Don't
   // pin it to a stage (it used to mis-map onto Merge); flag the whole track instead.
@@ -11707,7 +11731,7 @@ function pipeline(v) {
     const n = stages[i];
     let cls = 'seg';
     if (i < idx) cls += ' done';
-    if (i === idx && !done) cls += ' current ' + statusTone(v);
+    if (i === idx && !done) cls += ' current ' + status.tone;
     if (merged && ponrIdx >= 0 && i >= ponrIdx) cls += ' merged';
     if (n.ponr) {
       segs += `<span class="ponr ${merged ? 'passed' : i === idx ? 'current' : ''}" title="point of no return"></span>`;
@@ -11715,7 +11739,7 @@ function pipeline(v) {
     segs += `<span class="${cls}"></span>`;
   }
   // The row's status chip says the stage in words; the bar names it to a screen reader and on hover.
-  const label = stageLabel(v);
+  const label = status.label;
   return `<div class="pipeline${escalated ? ' escalated' : ''}" role="img" aria-label="${esc(label)}" title="${esc(`${label}. ${conceptText('stage')}`)}">${segs}</div>`;
 }
 
@@ -11970,7 +11994,7 @@ function openTaskPicker({ title, hint, mode = 'task', defaults = ['run'], query 
 
   const rowHtml = (t) => {
     const v = t.lastView || {};
-    const status = taskStatus(v);
+    const status = taskStatus(v, v.needs || result?.needs?.[t.id]);
     const tone = awaitingApproval(t) ? 'human' : t.params?.draft ? 'draft' : t.params?.triggerState === 'armed' ? 'waiting' : status.tone;
     const chipLabel = awaitingApproval(t) ? 'Waiting for approval' : t.params?.draft ? 'Draft' : t.params?.triggerState === 'armed' ? 'Waiting for trigger' : status.label;
     const open = expanded.has(t.id);
@@ -21929,15 +21953,22 @@ function conversationPresence(v, t) {
   if (v.agentTurn?.role === t.role) {
     return v.agentTurn.state === 'running'
       ? { label: 'Working now', tone: 'working' }
-      : { label: v.waitingFor ? waitingText(v.waitingFor) : 'Starting agent', tone: 'waiting' };
+      : { label: v.waitingFor ? presenceWaitText(v) : 'Starting agent', tone: 'waiting' };
   }
   // Route through waitingText(), never the raw discriminant: `kind` values are
   // internal enums (mergeSlot/agentSlot/account) and this pane is exactly where
   // a user watches for progress — it used to read "Waiting for mergeSlot".
-  if (t.role === liveRoleFor(v) && v.waitingFor) return { label: waitingText(v.waitingFor), tone: 'waiting' };
+  if (t.role === liveRoleFor(v) && v.waitingFor) return { label: presenceWaitText(v), tone: 'waiting' };
   if (v.status === 'failed') return { label: 'Failed', tone: 'failed' };
   if (v.status === 'done') return { label: 'Finished', tone: 'done' };
   return { label: 'Idle', tone: 'idle' };
+}
+
+// The agent's own wait, beside a task that needs a person (taskStatus): when it
+// resumes by itself, never "Waiting until …", which reads as nobody's move.
+function presenceWaitText(v) {
+  const asked = v.stage === 'do' && v.status === 'waiting' && v.waitingFor?.kind === 'timer' && !!needsLabel(v.needs);
+  return (asked && resumesTip(v.waitingFor)) || waitingText(v.waitingFor);
 }
 
 // What a wait's short label leaves out: why an account or a host slot is
@@ -22632,7 +22663,8 @@ function waitingText(w) {
     if (summary) return needsYou(summary.slice(0, 72));
   }
   // A paused agent's ask carries the time it carries on without an answer.
-  if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs you: an answer until ${waitDeadline(w.until)}` : 'Needs you: an answer';
+  // (When it carries on without one is its tooltip: taskStatus.)
+  if (w?.kind === 'human') return 'Needs you: an answer';
   // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Confirm steps in for.
   if (w?.kind === 'confirm' && w.reviewerTask && typeof w.detail === 'string' && w.detail.trim()) return w.detail.trim().slice(0, 72);
   // A CI failure the target shares: who is fixing it.
@@ -23550,8 +23582,10 @@ function statusNow(v) {
   const state = `${v.stage || ''}/${v.status || ''}/${v.waitingFor?.kind || ''}`;
   const own = v.todos?.now;
   const running = v.agentTurn?.state === 'running';
+  // An open ask to a person outranks a timer or job the task waits on (taskStatus).
+  const asked = v.status === 'waiting' && statusTone(v) === 'waiting' && taskStatus(v).tone === 'human';
   const tone = ['done'].includes(v.status) ? 'done' : ['failed', 'blocked'].includes(v.status) ? 'blocked'
-    : running ? 'working' : heldOnly(v) ? 'idle' : v.status === 'waiting' && ['human', 'parent', 'confirm', 'responder'].includes(v.waitingFor?.kind) ? 'you' : 'idle';
+    : running ? 'working' : heldOnly(v) ? 'idle' : asked || (v.status === 'waiting' && ['human', 'parent', 'confirm', 'responder'].includes(v.waitingFor?.kind)) ? 'you' : 'idle';
   if (own?.text && own.state === state) return { text: own.text, tone, own: true, at: own.at };
   let text;
   if (v.status === 'done') text = 'Done';
@@ -23559,6 +23593,7 @@ function statusNow(v) {
   else if (v.status === 'failed') text = 'Stopped on an error';
   else if (v.stage === 'review' && v.status === 'waiting') text = (v.todos?.reviewsForYou || []).length ? 'Waiting for your review' : 'In review';
   else if (heldOnly(v)) text = 'Authorizer deciding';
+  else if (asked) text = taskStatus(v).label;
   else if (v.waitingFor && v.status !== 'active') text = v.waitingFor.summary || stageLabel(v);
   else if (running) text = 'Working';
   else text = stageLabel(v);
@@ -36482,9 +36517,15 @@ async function hydrateScopeAutonomy(kind, id) {
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
-// question, or the organization's CEO.
-const ASK_CEO_TIP = 'Goes to the organization’s CEO: it can do any work and remembers every Ask.';
-const ASK_TARGET_TIP = 'CEO: it can do any work and remembers every Ask. Quick task: it starts in seconds.';
+// question, or the organization's CEO. The setting's ⓘ is its own words, not the
+// glossary's `ask` (which points back here): what the button does, then each choice.
+// A quick task can start tasks: create_task is one of its own tools (ASK_TOOL_NAMES).
+const ASK_CEO_TIP = 'Goes to your organization’s CEO, its long-running coordinator. It remembers every Ask.';
+const askTargetTip = () => [
+  `Where the Ask ${siteName()} button sends what you type.`,
+  'CEO: your organization’s long-running coordinator. It can do any work and remembers every Ask.',
+  'Quick task: a fast, cheap assistant that answers and can start tasks for you.',
+].join('\n');
 async function hydrateAskTarget(organizationId) {
   const box = $('#organization-ask');
   if (!box) return;
@@ -36492,7 +36533,7 @@ async function hydrateAskTarget(organizationId) {
   try {
     const ask = await api(url);
     if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${conceptTip('ask', ASK_TARGET_TIP)}</span>
+    box.innerHTML = `<div class="setting-row"><span class="setting-label">Ask ${policyTip(askTargetTip())}</span>
       <span class="setting-value"><select id="ask-target" aria-label="Where Ask goes" ${ask.canManage ? '' : 'disabled'}>
         <option value="ceo" ${ask.target === 'ceo' ? 'selected' : ''}>CEO</option>
         <option value="task" ${ask.target === 'task' ? 'selected' : ''}>Quick task</option></select></span></div>`;
