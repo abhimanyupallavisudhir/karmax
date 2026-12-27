@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.4.0
+
+**Let agents use this screen (Linux, early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this computer, as you would: a click, typing, a key. A thin amber frame and a pill at the top show when one is at work and what it does; move your mouse or press a key and it waits for you; **Esc** (or **Stop** on the pill) stops it until you resume. Browsers are hidden from agents (they use your browser through tavya instead), tavya’s own windows, password prompts and password fields are never touched, and an app with your accounts in it (mail, messages, password managers, banking) asks you once before agents use it. Linux on X11 first; Wayland, the Mac and Windows follow.
+
 ## 1.3.1
 
 **Payment and sign-in boxes inside pages, in tavya’s browser.** Agents can now see and use a box another site shows inside a page (such as Google’s payment form), and a window it opens (“Verify it’s you”) shows up for them instead of staying out of reach.

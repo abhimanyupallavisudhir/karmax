@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Store } from '../src/store/db.js';
 import { BrowserHub } from '../src/gateway/browser-hub.js';
@@ -198,7 +200,7 @@ async function fixture(options: { flag?: boolean; lent?: string[]; borrow?: Scre
     for (let i = 0; i < 100 && !hub.online('ada', 'screen').some((c) => c.helloAt !== undefined); i++) await new Promise((r) => setTimeout(r, 10));
     return ws;
   };
-  return { store, task, service, hub, devices, woke, lent, borrowed, commands, app, answer: (fn: typeof answer) => { answer = fn; } };
+  return { store, task, service, hub, devices, woke, lent, borrowed, commands, app, port, answer: (fn: typeof answer) => { answer = fn; } };
 }
 
 describe('the person’s screen over the tavya app', () => {
@@ -308,4 +310,60 @@ describe('the person’s screen over the tavya app', () => {
       reason: expect.stringContaining(`task #${a.num}`) });
     expect(BUSY_MS).toBe(30_000);
   });
+});
+
+/**
+ * The real app's side on a real screen: desktop/src/plugins/screen.cjs (the switch's socket, as the tavya app runs it)
+ * with the X11 backend on an Xvfb of its own, against tavya's screen service — the whole path an agent's call takes,
+ * but the model and the Electron window. Skipped where Xvfb, openbox or xterm is missing.
+ */
+const hasBin = (bin: string) => spawnSync('sh', ['-c', `command -v ${bin}`]).status === 0;
+const x11Missing = process.platform !== 'linux' ? 'Linux' : ['Xvfb', 'openbox', 'xterm'].find((bin) => !hasBin(bin));
+describe.skipIf(!!x11Missing)('the tavya app’s screen switch on a real X11 screen', () => {
+  it('an agent’s click lands in an ordinary app and comes back with a screenshot; a browser is refused; an identity app is borrowed', async () => {
+    const require = createRequire(import.meta.url);
+    const { createScreen, createSharedScreen } = require('../desktop/src/plugins/screen.cjs');
+    const { LinuxX11Screen } = require('../desktop/src/screen/linux-x11.cjs');
+    const children: ChildProcess[] = [];
+    cleanups.push(() => { for (const child of children) child.kill('SIGKILL'); });
+    let display = '';
+    for (let n = 150; n < 200; n++) if (!fs.existsSync(`/tmp/.X11-unix/X${n}`) && !fs.existsSync(`/tmp/.X${n}-lock`)) { display = `:${n}`; break; }
+    const run = (bin: string, args: string[]) => { children.push(spawn(bin, args, { env: { ...process.env, DISPLAY: display }, stdio: 'ignore' })); };
+    run('Xvfb', [display, '-screen', '0', '1280x800x24', '-nolisten', 'tcp']);
+    for (let i = 0; i < 300 && !fs.existsSync(`/tmp/.X11-unix/X${display.slice(1)}`); i++) await new Promise((r) => setTimeout(r, 50));
+    run('openbox', []);
+    await new Promise((r) => setTimeout(r, 800));
+    run('xterm', ['-geometry', '80x24+0+0', '-title', 'Notes', '-e', 'sleep', '120']);
+    run('xterm', ['-geometry', '40x10+700+0', '-name', 'chromium', '-class', 'Chromium', '-title', 'Bank — Chromium', '-e', 'sleep', '120']);
+    run('xterm', ['-geometry', '40x10+700+400', '-name', 'thunderbird', '-class', 'thunderbird', '-title', 'Inbox', '-e', 'sleep', '120']);
+
+    const f = await fixture();
+    const shared = createSharedScreen({ settleMs: 100, open: async () => {
+      const screen = await LinuxX11Screen.open({ display, self: 0, a11y: false });
+      for (let i = 0; i < 300 && (await screen.windows()).length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+      return screen;
+    } });
+    const values: Record<string, any> = {};
+    const app = createScreen({ origin: `http://127.0.0.1:${f.port}`, version: '1.4.0', label: 'ThinkPad', account: () => ({ id: 'ada' }),
+      settings: { get: (k: string, d: unknown) => values[k] ?? d, set: (k: string, v: unknown) => { values[k] = v; } },
+      deviceToken: { has: () => true, secure: () => true, accessToken: async () => 'tva_ada' }, shared, unavailable: () => undefined, onChange: () => {} });
+    cleanups.push(() => app.stop());
+    await app.set({ enabled: true });
+    for (let i = 0; i < 200 && !f.hub.online('ada', 'screen').some((c) => c.helloAt !== undefined); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(app.view()).toMatchObject({ status: 'online', checked: true });
+    const t = await f.task('ada');
+
+    const clicked = await f.service.run({ taskId: t.id, args: { action: 'click', x: 100, y: 200 } }) as any;
+    expect(clicked).toMatchObject({ status: 'done', result: { done: 'click at (100, 200)', window: { title: 'Notes' }, hidden: expect.stringMatching(/^Hidden from you: (?=.*Chromium)(?=.*Thunderbird)/),
+      of: PERSON_SCREEN_MARK, screen: 'Ada’s screen (ThinkPad)' }, image: { mimeType: 'image/png' } });
+    expect(Buffer.from(clicked.image.data, 'base64').subarray(1, 4).toString()).toBe('PNG');
+    expect(JSON.stringify(clicked.result)).not.toContain('Bank');
+
+    expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 900, y: 60 } })).toMatchObject({ status: 'refused', code: 'browser',
+      reason: expect.stringContaining('person_browser') });
+    expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 900, y: 460, why: 'file the receipts' } })).toMatchObject({ status: 'waiting', requestId: 'vreq_1' });
+    expect(f.borrowed).toEqual([expect.objectContaining({ owner: 'ada', app: { key: 'thunderbird', name: 'Thunderbird' }, why: 'file the receipts' })]);
+    f.lent.add(appSite('thunderbird'));
+    expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 900, y: 460 } })).toMatchObject({ status: 'done', result: { window: { app: 'Thunderbird', title: 'Inbox' } } });
+  }, 60_000);
 });

@@ -27,6 +27,9 @@ const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme, SCHEME: OFFLINE_SCHEME } = require('./plugins/offline-files.cjs');
 const { createRelays, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
 const { createBrowsers, browserTrayItem } = require('./plugins/tavya-browser.cjs');
+const { createScreens, createSharedScreen, screenTrayItems } = require('./plugins/screen.cjs');
+const { openScreen, screenUnavailable, SCREEN_ELSEWHERE } = require('./screen/open.cjs');
+const { createOverlay } = require('./screen/overlay.cjs');
 const { ownedSync } = require('./plugins/owned-sync.cjs');
 const { Accounts } = require('./accounts.cjs');
 const { routeLink } = require('./link-route.cjs');
@@ -355,6 +358,20 @@ function start() {
     // A computer that wakes (or a screen unlocked after a night) reconnects its browsers now, not at the next check.
     for (const event of ['resume', 'unlock-screen']) powerMonitor.on(event, () => browsers.nudgeAll());
 
+    // ── this screen for agents (wiki features/person-computer-use): a switch per account, one screen for all ──
+    const sharedScreen = createSharedScreen({ log, open: () => openScreen(),
+      locked: () => { try { return powerMonitor.getSystemIdleState(1) === 'locked'; } catch { return false; } },
+      overlay: ({ onStop, onResume }) => createOverlay({ BrowserWindow, screen: require('electron').screen, onStop, onResume }) });
+    const screens = createScreens({ origin: ORIGIN, settings, version: app.getVersion(), log, shared: sharedScreen,
+      unavailable: () => screenUnavailable(), onChange: () => refreshMenus() });
+    sharedScreen.listeners.add(() => refreshMenus());
+    const screenOf = (id) => screens.ensure(id, { deviceToken: slot(id).deviceToken, account: () => {
+      const accountId = accounts.accountOf(id);
+      return accountId && accounts.state.accounts[accountId] ? { id: accountId } : null;
+    } });
+    app.on('before-quit', () => { void screens.stopAll(); });
+    for (const event of ['resume', 'unlock-screen']) powerMonitor.on(event, () => screens.nudgeAll());
+
     // ── the accounts: what each page is told, and what follows when they change ──
     function emitAccounts() {
       for (const [id, view] of views) bridge.emit(view.webContents, 'TavyaAccounts', 'accounts', accounts.list(id));
@@ -367,6 +384,7 @@ function start() {
       accounts.signedOut(id);
       relays.get(id)?.stop();
       void browsers.get(id)?.stop();
+      void screens.get(id)?.stop();
       log('signed out', accounts.accountOf(id));
       emitAccounts();
     }
@@ -378,6 +396,7 @@ function start() {
       slots.delete(id);
       relays.drop(id);
       void browsers.drop(id);
+      void screens.drop(id);
       accounts.forMe.delete(id);
       if (view) { win?.contentView.removeChildView(view); if (!view.webContents.isDestroyed()) view.webContents.close(); }
       for (const other of BrowserWindow.getAllWindows()) if (other.webContents.session.getStoragePath() === entry.storage) other.destroy();
@@ -467,7 +486,7 @@ function start() {
           try { return await attempt.promise; } finally { if (signIn === attempt) signIn = null; }
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
-        ...(keychain ? { saveDeviceToken: async ({ token }, id) => { await slot(id).deviceToken.save(token); relays.get(id)?.reconnect(); browsers.get(id)?.signedIn(); } } : {}),
+        ...(keychain ? { saveDeviceToken: async ({ token }, id) => { await slot(id).deviceToken.save(token); relays.get(id)?.reconnect(); browsers.get(id)?.signedIn(); screens.get(id)?.signedIn(); } } : {}),
         // Signing out also takes this account's projects out of Finder / File Explorer (unregistering their sync
         // roots) and revokes their tokens; the other accounts' stay.
         clearDeviceToken: async (_options, id) => {
@@ -491,8 +510,8 @@ function start() {
             await plugin?.methods.remove({ projectId }).catch((error) => log('removing a project of an account gone', error.message));
           if (use) showSlot(accounts.slotOf(use));
           for (const gone of drop) await dropSlot(gone);
-          if (known.id && !use) { relayOf(id).resume(); browserOf(id).resume(); }
-          if (!known.id) { relays.get(id)?.stop(); void browsers.get(id)?.stop(); }
+          if (known.id && !use) { relayOf(id).resume(); browserOf(id).resume(); screenOf(id).resume(); }
+          if (!known.id) { relays.get(id)?.stop(); void browsers.get(id)?.stop(); void screens.get(id)?.stop(); }
           emitAccounts();
           return use ? { use } : {};
         },
@@ -602,6 +621,10 @@ function start() {
         ...relayItems,
         browserTrayItem(signedIn.map((account) => { const id = accounts.slotOf(account); return [id, browserOf(id).view(), accountName(id)]; }),
           (id, enabled) => { void browserOf(id).set({ enabled }).catch((error) => log('tavya’s browser', error.message)); }),
+        // Only where this system's screen can be lent (Linux now): elsewhere it would be a switch that does nothing.
+        ...(screenUnavailable() === SCREEN_ELSEWHERE ? [] : screenTrayItems(signedIn.map((account) => { const id = accounts.slotOf(account); return [id, screenOf(id).view(), accountName(id)]; }),
+          (id, enabled) => { void screenOf(id).set({ enabled }).catch((error) => log('screen', error.message)); },
+          { stopped: sharedScreen.stopped, resume: () => sharedScreen.resume() })),
         { type: 'separator' },
         { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin.get(), click: (item) => { void Promise.resolve(launchAtLogin.set(item.checked)).finally(refreshMenus); } },
         ...(update ? [update] : []),
@@ -681,7 +704,7 @@ function start() {
       const adding = accounts.cancelAdd();
       void dropSlot(adding).catch((error) => log('dropping a slot', error.message));
     }
-    for (const account of accounts.signedIn()) { relayOf(accounts.slotOf(account)).resume(); browserOf(accounts.slotOf(account)).resume(); }
+    for (const account of accounts.signedIn()) { relayOf(accounts.slotOf(account)).resume(); browserOf(accounts.slotOf(account)).resume(); screenOf(accounts.slotOf(account)).resume(); }
     if (!MAC) tray.on('click', () => showWindow());
     // The Store's copy learns its startup task's state from Windows (the menu shows it once known).
     void launchAtLogin.refresh().then(refreshMenus, () => {});
@@ -697,6 +720,7 @@ function start() {
       relay: () => relays.get(shownSlot)?.view() ?? { enabled: false, status: 'stopped' },
       relays: () => Object.fromEntries(relays.entries().map(([id, relay]) => [accounts.accountOf(id) ?? id, relay.view()])),
       browsers: () => Object.fromEntries(browsers.entries().map(([id, browser]) => [accounts.accountOf(id) ?? id, browser.view()])),
+      screens: () => Object.fromEntries(screens.entries().map(([id, screen]) => [accounts.accountOf(id) ?? id, screen.view()])),
       /** The tray's menu shown in the window, for a screen recording (a bare X server has no tray to click). */
       popupTray: () => { trayPopup = trayMenu(); trayPopup.popup({ window: win, x: 430, y: 8 }); },
       closeTrayPopup: () => { trayPopup?.closePopup(win); trayPopup = null; },

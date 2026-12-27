@@ -56,9 +56,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'tests/person-screen.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'tests/person-screen.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/classify.js', 'browser-extension/lib/sites.json']
 
 permissions:
   contents: read
@@ -176,8 +176,14 @@ jobs:
       - uses: ./.github/actions/apt-sources
       - name: Display
         run: |
-          .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -q && sudo apt-get install -y -q xvfb xdotool dbus-x11 gnome-keyring'
+          .github/actions/apt-sources/retry.sh bash -c 'sudo apt-get update -q && sudo apt-get install -y -q xvfb xdotool dbus-x11 gnome-keyring openbox xterm zenity at-spi2-core'
           sudo apt-get install -y -q libfuse2t64 || sudo apt-get install -y -q libfuse2
+      # Agents on a person's screen: the X11 backend on an Xvfb of its own (a window manager, a terminal, a password
+      # dialog over accessibility), then the app's switch against tavya's screen service.
+      - name: The screen on X11 (Xvfb, openbox, accessibility)
+        run: |
+          (cd desktop && dbus-run-session -- node --test test/screen-x11.test.cjs)
+          npx vitest run tests/person-screen.test.ts
       - name: The app, end to end (Xvfb, against a local gateway)
         run: xvfb-run -a npx vitest run tests/desktop-app.electron.test.ts tests/desktop-accounts.electron.test.ts tests/offline-files.electron.test.ts tests/stylesheet-heal.electron.test.ts
       # tavya's browser opened by the app (the runner's Google Chrome, a keychain of its own), driven by an agent, beside `tavya relay`.

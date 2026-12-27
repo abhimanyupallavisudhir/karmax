@@ -98,7 +98,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
     expect(bridge.ua.match(/tavya-app/g)).toHaveLength(1);
     const tray = await app.evaluate(() => (globalThis as any).tavyaDesktop.tray());
     expect(tray).toEqual({ tooltip: 'tavya', forMe: 0, items: ['Open tavya', 'Ask tavya', 'For me', 'separator', 'Route agents’ browsing through this computer', 'Open tavya’s browser',
-      'separator', 'Launch at login', 'separator', 'Quit tavya'] });
+      ...(process.platform === 'linux' ? ['Let agents use this screen'] : []), 'separator', 'Launch at login', 'separator', 'Quit tavya'] });
   });
 
   it('opens a console page in a new tab (a tapped Shift, a Ctrl-click) as another tavya window, with the bridge', async () => {
