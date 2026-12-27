@@ -219,6 +219,8 @@ try {
   await page.goto(`${base}/${org.slug}/settings#settings-payments`);
   await page.locator('#onboarding-minimize').click();
   const row = page.locator('[data-conn="pass-git"]');
+  // Stores live inside the vault card's Import row, closed on every load.
+  const openImport = () => page.locator('#vault-card details.vault-import:not([open]) > summary').click();
   const connectFromBrowser = async () => {
     await row.locator('[data-git-pass-connect]').click();
     const form = page.locator('[data-git-pass-root]');
@@ -238,6 +240,7 @@ try {
     await page.locator('[data-git-pass-save]').click();
     return await connected;
   };
+  await openImport();
   const refused = await connectFromBrowser();
   assert.equal(refused.status(), 400);
   assert.match(await refused.text(), /hosted Git password stores need a GitHub, GitLab or Bitbucket URL/);
@@ -246,6 +249,7 @@ try {
   await hostedGateway.close();
   await harness.startGateway({ hosted: false, identity, port });
   await page.reload();
+  await openImport();
   const connection = await connectFromBrowser();
   assert.equal(connection.status(), 200, await connection.text());
   const checks = (await connection.json()).connector.checks;
@@ -325,6 +329,9 @@ try {
   assert(JSON.stringify(reveal.body).includes('first line'));
   fs.rmSync(rejectHook);
   await page.reload();
+  // The closed row says which store needs a look; its Retry is inside.
+  await page.locator('.vault-import-state .chip', { hasText: 'check' }).waitFor({ state: 'visible' });
+  await openImport();
   await row.locator('[data-conn-retry]').waitFor({ state: 'visible' });
   const retried = page.waitForResponse((r) => r.url().includes('/connectors/pass-git/retry-writes'));
   await row.locator('[data-conn-retry]').click();
@@ -373,6 +380,7 @@ try {
   await page.locator('.toast.err').filter({ hasText: 'external writes failed' }).waitFor({ state: 'visible' });
   fs.rmSync(rejectHook);
   await page.reload();
+  await openImport();
   await row.locator('[data-conn-retry]').click();
   await row.locator('[data-conn-retry]').waitFor({ state: 'detached' });
   {
@@ -383,6 +391,7 @@ try {
   const rejected = await api('/api/vault/items'+oq, { id: rootItem.id, type: 'login', secrets: { totp: seed } });
   assert(rejected.body.propagated?.error);
   await page.reload();
+  await openImport();
   await page.locator(`[data-write-retry="${rootItem.id}"]`).waitFor();
   fs.rmSync(hook);
   const retried = page.waitForResponse(response => response.url().includes('/retry-write-back'));

@@ -4,7 +4,7 @@ import { launchChromium, openConsole, signIn } from './helpers/browser.js';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
-/** Profile → Personal → Cards (wiki features/personal-items § Cards): register
+/** Profile → Vault & payments → Saved cards (wiki features/personal-items § Cards): register
  * a card you hold, share it, change its limit and remove it, on the page. */
 let f: AppGrantFixture;
 let browser: Browser;
@@ -24,8 +24,8 @@ it('registers, shares, limits and removes a card of your own', async () => {
   const { page } = console;
   try {
     await signIn(console.context, f.g.url, f.user.email, f.password);
-    await page.goto(`${f.g.url}/profile`);
-    const section = page.locator('#profile-personal [data-personal="cards"]');
+    await page.goto(`${f.g.url}/profile#vault`);
+    const section = page.locator('.profile-page [data-personal="cards"]');
     await console.step('shows the empty section with its Add form', async () => {
       await section.locator('.personal-cards', { hasText: 'None yet.' }).waitFor();
       await section.locator('.personal-card-add summary').click();
@@ -42,7 +42,8 @@ it('registers, shares, limits and removes a card of your own', async () => {
       expect(await form.locator('.pc-number').inputValue()).toBe('');
     });
     const row = section.locator('.personal-row', { hasText: 'Visa' });
-    expect(await row.innerText()).toContain('•••• 4242');
+    expect(await row.locator('summary').innerText()).toMatch(/•••• 4242[\s\S]*\$50\.00 of \$50\.00 left/);
+    await row.locator('summary').click();
     expect(await row.locator('.personal-limit').inputValue()).toBe('50.00');
     if (process.env.KARMAX_SCREENSHOT_DIR) await section.screenshot({ path: `${process.env.KARMAX_SCREENSHOT_DIR}/personal-cards.png` });
     await console.step('shares it with only your tasks (who decides is Profile → Autonomy\'s: no own-tasks or decides select here)', async () => {
@@ -80,7 +81,8 @@ it('notes an organization’s card and limits its merchants in Settings → Paym
   try {
     await signIn(console.context, f.g.url, f.user.email, f.password);
     await page.goto(`${f.g.url}/${f.organization.slug}/settings#settings-payments`);
-    const row = page.locator('.cards-list .queue-item', { hasText: 'Company' });
+    const row = page.locator('.cards-list .card-row', { hasText: 'Company' });
+    await row.locator('summary').click();
     await row.locator('.card-note-input').waitFor();
     await row.locator('.card-note-input').fill('Compute only');
     await row.locator('.card-note-input').dispatchEvent('change');
@@ -88,8 +90,8 @@ it('notes an organization’s card and limits its merchants in Settings → Paym
     await row.locator('.card-lock-input').fill('hetzner.com, cloud.google.com');
     await row.locator('.card-lock-input').dispatchEvent('change');
     await expect.poll(async () => (await f.g.store.getCard(card.body.id)).merchantLock).toEqual(['hetzner.com', 'cloud.google.com']);
-    await page.locator('.cards-list .queue-item', { hasText: 'Company' }).locator('.card-lock-input:not([disabled])').waitFor();
-    expect(await page.locator('.cards-list .queue-item', { hasText: 'Company' }).locator('.card-note-input').inputValue()).toBe('Compute only');
+    await row.locator('.card-lock-input:not([disabled])').waitFor();
+    expect(await row.locator('.card-note-input').inputValue()).toBe('Compute only');
     if (process.env.KARMAX_SCREENSHOT_DIR) await page.waitForTimeout(4_000).then(() => page.locator('.cards-list').screenshot({ path: `${process.env.KARMAX_SCREENSHOT_DIR}/org-card-note.png` }));
   } finally { await console.context.close(); }
 });

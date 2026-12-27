@@ -5,6 +5,7 @@ const source = fs.readFileSync(`${__dirname}/app.js`, 'utf8');
 const editor = source.slice(source.indexOf('async function openMcpEditor('), source.indexOf('async function finishMcpCallback('));
 const picker = source.slice(source.indexOf('function mcpPickerHtml('), source.indexOf('async function openMcpEditor('));
 const actions = source.slice(source.indexOf('function connectionRows('), source.indexOf('async function wireInstallationComposioCard('));
+const folds = source.slice(source.indexOf('function foldRow('), source.indexOf('\n', source.indexOf('const settingLine = ')));
 const panel = source.slice(source.indexOf('async function hydrateNativeConnections('), source.indexOf('function passwordsCard('));
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -43,13 +44,14 @@ const panel = source.slice(source.indexOf('async function hydrateNativeConnectio
         if (options.method === 'POST') { const data=JSON.parse(options.body); saved=[{...data,id:'mcp_fixture',connected:false,canManage:true}]; return saved[0]; }
         return saved;
       }
+      ${folds}
       ${editor}
       ${panel}
       ${picker}
       ${actions}
       hydrateNativeConnections('org');
     ` });
-    await page.getByRole('combobox',{name:'Search apps'}).fill('Example');
+    await page.getByRole('combobox',{name:'Connect an app'}).fill('Example');
     await page.locator('[data-registry]').click();
     assert.match(await page.locator('.mcp-editor').innerText(), /shared with this organization/);
     assert.equal(await page.locator('.mcp-auth').inputValue(), 'oauth');

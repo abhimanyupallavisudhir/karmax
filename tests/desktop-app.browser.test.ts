@@ -119,13 +119,14 @@ it('signs the desktop app in through the system browser to a loopback listener, 
     });
 
     await step('Profile → Apps and tokens lists it as the desktop', async () => {
-      await page.goto(`${g.url}/profile`);
+      await page.goto(`${g.url}/profile#access`);
       const row = page.locator('.app-grant-row', { hasText: 'tavya on' });
       await row.waitFor();
       expect(await row.innerText()).toMatch(/Desktop[\s\S]*This one/);
     });
 
     await step('signing out clears the shell\'s device token', async () => {
+      await page.locator('.settings-nav a[href="#account"]').click();
       await page.locator('#profile-logout').click();
       await page.locator('#app-sign-in').waitFor();
       expect(await page.evaluate(`localStorage.getItem('fake-token-cleared')`)).toBe('1');
@@ -165,7 +166,7 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
       await page.goto(`${g.url}/profile#notifications`);
       await toggle.waitFor();
       expect(await toggle.isChecked()).toBe(true);
-      expect(await page.locator('#notifications [data-notify="critical:notify"]').count()).toBe(1);
+      expect(await page.locator('#notifications-card [data-notify="critical:notify"]').count()).toBe(1);
       expect((await g.store.listPushSubscriptions(user.id)).map((device) => device.kind)).toEqual(['desktop']);
       expect((await g.store.listPushSubscriptions(user.id))[0]!.label).toMatch(/^tavya on (Mac|Linux)$/);
       await page.unroute('**/api/user/push-subscriptions');
@@ -226,8 +227,8 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
       await page.keyboard.press('Escape');
     });
 
-    await step('Profile → This app: Ask shortcut, open at login, version and updates', async () => {
-      await page.goto(`${g.url}/profile`);
+    await step('Profile → Preferences → This app: Ask shortcut, open at login, version and updates', async () => {
+      await page.goto(`${g.url}/profile#preferences`);
       const card = page.locator('#this-app');
       await card.waitFor();
       expect(await card.innerText()).toMatch(/Ctrl\+Alt\+Space|Control\+Alt\+Space/);

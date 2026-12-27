@@ -208,6 +208,7 @@ import { LooseningRefused } from '../platform/autonomy/tables.js';
 import { brakeCardOpen, brakeCards, brakeDecided, brakeReleased } from '../platform/autonomy/cards.js';
 import { offeredOwners, personalRequestTitle } from '../platform/task-asks.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
+import { appDisplayName } from '../domain/app-catalogue.js';
 import { slug } from '../cli/ref-syntax.js';
 import { TOOL_CAPABILITY, CAPABILITY_GROUPS, OWN_TASK_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, type Capability, type KnownCapability } from '../platform/capabilities.js';
 import { engineFor, type Decision, type Principal } from '../platform/authz/index.js';
@@ -10777,7 +10778,7 @@ export class Gateway {
             const may = this.routeFlags(req, authRecord);
             return this.json(res, 200, await Promise.all((await connections.list(projectId)).map(async (c) => {
               const owner = c.projectId ? `?projectId=${encodeURIComponent(c.projectId)}` : `?organizationId=${encodeURIComponent(organizationId)}`;
-              return { ...c,
+              return { ...c, ...('url' in c.transport ? { appName: appDisplayName({ toolkit: 'mcp', label: c.label, mcp: { url: c.transport.url } }) } : {}),
                 connected: c.auth === 'none' || (c.auth === 'secrets' ? c.secretNames.length > 0 : !!(await connections.secret(c)).tokens?.access_token),
                 canManage: await may('POST', `/api/mcp${owner}`) && await may('DELETE', `/api/mcp/${c.id}${owner}`) };
             })));
@@ -11206,7 +11207,11 @@ export class Gateway {
                 ? (c.ownerId && !c.ownerProjectId ? legacyAnswerPolicy(await this.autonomy.deps.tables.get({ kind: 'user', id: c.ownerId }), c) : await elicitationPolicy(store, c.id)).policy : undefined;
               // An Authorizer called in to decide it (avatar-decisions.ts), for its card.
               const decision = c.taskId ? await avatarDecision(store, { taskId: c.taskId, requestId: c.id }, { open: OPEN_CONNECTION.includes(c.status), declined: c.status === 'denied' }) : undefined;
-              return { ...c, canManage, ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
+              // For a person: the app's own name, and which task an account given to one is with (if they may read it).
+              const user = c.grantedConnectionId && c.taskId && !callerTaskId ? await store.getTask(c.taskId) : undefined;
+              const usedBy = user && (await this.authz.check(token, 'task:read', { projectId: user.projectId, organizationId: org })).ok
+                ? { id: user.id, num: user.num, title: user.title, projectId: user.projectId } : undefined;
+              return { ...c, canManage, ...(callerTaskId ? {} : { appName: appDisplayName(c) }), ...(usedBy ? { task: usedBy } : {}), ...(mayConnect === undefined ? {} : { mayConnect }), ...(waitingOn ? { waitingOn } : {}), ...(answers ? { elicitationPolicy: answers } : {}),
                 ...(decision ? { avatarDecision: decision } : {}),
                 // Whose it is, as an agent is told (wiki features/personal-items § Resolution).
                 ...(callerTaskId ? { owner: await this.connectionOwnerView(c, callerTaskId),
@@ -11706,7 +11711,7 @@ export class Gateway {
           const powersOf = (owner: string | undefined) => powers.get(owner ?? '') ?? powers.set(owner ?? '', (async () => ({
             canManage: await ownerPower(owner, 'manage'), canReveal: await ownerPower(owner, 'reveal') }))()).get(owner ?? '')!;
           // A person's item says here whose it is, never whom else they let use it
-          // (that is theirs to see, on Profile → Personal).
+          // (that is theirs to see, on their profile).
           const unshared = (item: VaultItem): VaultItem => item.ownerUserId && item.sharing?.people
             ? { ...item, sharing: { ...item.sharing, people: undefined } } : item;
           return this.json(res, 200, await Promise.all((await vault.listForSelection()).map(async (item) => ({ ...unshared(item), ...(await powersOf(item.ownerProjectId)) }))));
@@ -12647,7 +12652,7 @@ export class Gateway {
         // counted against it, so the surface cannot claim more than the cap.
         // Whether the reader may raise its limit or revoke it: those routes' own decisions (the gate, and the card
         // being this organization's), so the console shows a button only where it works. A person's card is theirs
-        // to manage from Profile → Personal.
+        // to manage from their profile.
         const may = this.routeFlags(req, authRecord!);
         const orgQuery = cardOrg ? `?organizationId=${encodeURIComponent(cardOrg)}` : '';
         const cardAction = async (card: import('../autonomy/payments.js').Card, method: string, action: string) =>
@@ -15800,7 +15805,7 @@ export class Gateway {
   /**
    * `GET /api/user/connections` and `PATCH /api/user/connections/:id`: a
    * person's own app accounts in every organization they belong to (Profile →
-   * Personal), and who reaches each (wiki features/personal-items § App
+   * Vault & payments), and who reaches each (wiki features/personal-items § App
    * connections). Each stays connected within its organization. An agent
    * acting for the person may narrow one, never widen it.
    */
@@ -15818,7 +15823,7 @@ export class Gateway {
     // Its old Sharing fields as the person's table says them (their Read and Lending rows at its app; wiki features/autonomy § Personal items).
     const table = await this.autonomy.deps.tables.get({ kind: 'user', id: userId });
     const shown = async (c: Awaited<ReturnType<ServiceConnections['personalAccounts']>>[number]) => ({
-      id: c.id, label: c.label, toolkit: c.toolkit, ...(c.mcp ? { mcp: { type: c.mcp.type, url: c.mcp.url } } : {}), status: c.status,
+      id: c.id, label: c.label, appName: appDisplayName(c), toolkit: c.toolkit, ...(c.mcp ? { mcp: { type: c.mcp.type, url: c.mcp.url } } : {}), status: c.status,
       organizationId: c.organizationId, organizationName: (await store.getOrganization(c.organizationId))?.name ?? c.organizationId,
       projectIds: c.projectIds, sharing: legacySharing(table, itemPlace(c.id), 'read', accountSharing(c)), createdAt: c.createdAt,
       ...(Object.keys(c.sharing.people ?? {}).length ? { peopleNames: await names(c.sharing.people) } : {}) });
@@ -18639,7 +18644,7 @@ export class Gateway {
   }
 
   /** Whether `/api/cards/:id` (revoke, raise its limit) reaches `card` from `organizationId`: the organization's own
-   * cards and its projects' (the legacy global card in the personal one); never a person's (Profile → Personal). */
+   * cards and its projects' (the legacy global card in the personal one); never a person's (Profile → Vault & payments). */
   private async cardInOrganization(card: import('../autonomy/payments.js').Card, organizationId: string): Promise<boolean> {
     if (card.scope === 'organization') return card.scopeId === organizationId;
     if (card.scope === 'project') return Boolean(card.scopeId && (await this.deps.store.getProject(card.scopeId))?.organizationId === organizationId);

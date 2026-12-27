@@ -157,7 +157,7 @@ async function settingsVault(browser, viewport = { width: 1200, height: 800 }) {
       await context.close();
     }
 
-    // ── Profile → Personal: a person's own items ──
+    // ── Profile → Vault & payments: a person's own items ──
     {
       const project = { id: 'p', organizationId: 'o', name: 'Website', config: {} };
       const personal = [
@@ -174,8 +174,8 @@ async function settingsVault(browser, viewport = { width: 1200, height: 800 }) {
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      await page.goto('http://console.test/profile');
-      const row = page.locator('#profile-personal .personal-row[data-pi="vi_mine"]');
+      await page.goto('http://console.test/profile#vault');
+      const row = page.locator('.profile-page .personal-row[data-pi="vi_mine"]');
       await row.waitFor();
       assert.deepEqual(await chips(row), [['vi_mine', 'Vault item id', 'vi_mine'], ['op://Personal/Bank', '1Password', 'op://Personal/Bank']]);
       await row.locator('[data-copy-place="op://Personal/Bank"]').click();

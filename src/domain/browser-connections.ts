@@ -22,7 +22,7 @@ export interface BrowserEvent {
   kind?: 'computer';
   /** `online`: it said hello; `closed`: its socket closed. */
   event: 'online' | 'closed';
-  /** The sign-in it connected with (one per browser profile: Profile → Browser's rows). */
+  /** The sign-in it connected with (one per browser profile: Profile → Browser & computer's rows). */
   grant: string;
   /** The extension's own id for its profile (chrome.storage of that profile). */
   device: string;

@@ -1083,7 +1083,7 @@ describe.each(BROWSER_KINDS)('sensitive sites ask the person (personal-website #
     await f.service.setSite('ada', 'google.com', { access: 'blocked' }, 'user:ada');
     const refused = await f.run(f.own.id, 'navigate_page', { url: SIGN_IN }) as any;
     expect(refused).toMatchObject({ status: 'refused', code: 'blocked' });
-    expect(refused.reason).toBe('Ada blocked google.com for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser); '
+    expect(refused.reason).toBe('Ada blocked google.com for agents in their browser. Only they can allow it again (in the tavya extension, or Profile → Browser & computer); '
       + 'don’t retry unless they tell you they have. Never tell them tavya forbids it.');
     expect(await f.elicitations.records(f.own.id)).toEqual([]);
     // The same words when the extension is the one that refuses (the page went there).

@@ -239,7 +239,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
     expect(await (await fetch(back)).text()).toMatch(/Signed in/);
     await expect(fetch(back)).rejects.toThrow();
     await page.locator('.rail').first().waitFor();
-    await page.goto(`${g.url}/profile`);
+    await page.goto(`${g.url}/profile#access`);
     const row = page.locator('.app-grant-row', { hasText: 'tavya on' });
     await row.waitFor();
     expect(await row.innerText()).toMatch(/Desktop[\s\S]*This one/);
@@ -251,7 +251,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
 
   it('routes agents’ browsing through this computer from This app, says so in the tray, and stops at once', async () => {
     // Signed in above, in the window (Xvfb has no keychain, so no device token: the relay uses the window's session).
-    await page.goto(`${g.url}/profile`);
+    await page.goto(`${g.url}/profile#preferences`);
     const toggle = page.locator('#app-relay');
     await toggle.waitFor();
     expect(await page.locator('#app-relay-row .info-dot').getAttribute('title')).toBe('Sites will see your home IP for agents’ browsing, so their actions look like yours.');
@@ -263,7 +263,7 @@ describe.skipIf(!runnable)('the desktop app', () => {
     await expect.poll(async () => (await relayView()).relay.online).toBe(true);
     expect((await relayView()).relay.version).toMatch(/^desktop /);
     expect((await app.evaluate(() => (globalThis as any).tavyaDesktop.tray())).items).toEqual(expect.arrayContaining(['Route agents’ browsing through this computer', 'Ready for your agents’ browsing']));
-    await page.locator('#profile-personal [data-personal="relay"] .relay-dot.on').waitFor();
+    await page.locator('[data-personal="relay"] .relay-dot.on').waitFor({ state: 'attached' }); // Browser & computer, beside it
     await page.locator('#app-relay-row').scrollIntoViewIfNeeded();
     await shot('relay-on');
     await toggle.uncheck();
