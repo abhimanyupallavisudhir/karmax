@@ -23,7 +23,11 @@ const PRICES: [RegExp, TokenPrice][] = [
   [/sonnet-5-[56]/, { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }],
   [/sonnet-5/, { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 }],
   [/sonnet/, { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }],
+  // Haiku 5.5 for prompts up to 100K tokens (over it, five times this: per-turn counters cannot tell, so a
+  // turn of long requests reads low). Haiku 4.5 and older at $1 / $5.
+  [/haiku-5-[5-9]/, { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }],
   [/haiku/, { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 }],
+  [/gpt-6(\.\d+)?-luna/, { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 }],
   [/gpt|codex|^o\d/, { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 0 }],
 ];
 const DEFAULT_PRICE: TokenPrice = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
