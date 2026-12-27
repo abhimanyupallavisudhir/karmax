@@ -12,7 +12,7 @@
  * Pure: no Node imports (workflows, activities, the gateway and tests share it).
  */
 
-export type FormFieldType = 'text' | 'paragraph' | 'number' | 'date' | 'email' | 'url' | 'choice' | 'toggle' | 'secret'
+export type FormFieldType = 'text' | 'paragraph' | 'number' | 'date' | 'email' | 'url' | 'choice' | 'toggle' | 'secret' | 'code'
   | 'file' | 'voice' | 'spot' | 'draft';
 /**
  * `media`: a file of the asking task's world (saved when the question is
@@ -33,9 +33,11 @@ export interface FormField {
 /** Shown between fields, answering nothing: Markdown, its images (`![caption](path or https URL)`) drawn as media. `at`: how many fields come before it. */
 export interface FormBlock { at: number; markdown: string }
 export interface FormSave { method: string; path: string; body: Record<string, unknown> }
-export interface MessageForm { title?: string; fields: FormField[]; blocks?: FormBlock[]; submit: string; save?: FormSave; quick: boolean }
+export interface MessageForm { title?: string; fields: FormField[]; blocks?: FormBlock[]; submit: string; save?: FormSave; quick: boolean;
+  /** A time-limited ask (wiki features/time-limited-asks): what it asks for lapses this many minutes after it is asked. */
+  expiresInMinutes?: number }
 
-const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'file', 'voice', 'spot', 'draft'];
+const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'code', 'file', 'voice', 'spot', 'draft'];
 /**
  * What one form may hold (wiki features/form-media § Limits): fields,
  * options per field, characters of a label, display blocks and their text, a
@@ -51,6 +53,28 @@ export const FORM_MEDIA_BYTES = 25 * 1024 * 1024;
 export const FORM_MEDIA_TOTAL_BYTES = 60 * 1024 * 1024;
 const ACCEPTS: readonly FormAccept[] = ['image', 'video', 'audio', 'pdf', 'any'];
 const clip = (value: unknown, max: number = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
+/** How long a one-time code lasts when its form says nothing (SMS and authenticator codes: 5–10 minutes). */
+export const CODE_FIELD_MINUTES = 10;
+/** The longest time limit an ask may name: beyond an hour it is an ordinary ask. */
+export const MAX_ASK_MINUTES = 60;
+/** A form's or a tool's `expiresInMinutes` → whole minutes in 1…MAX_ASK_MINUTES, else undefined. */
+export function askMinutes(value: unknown): number | undefined {
+  const minutes = Math.round(Number(value));
+  return value !== null && value !== '' && value !== undefined && Number.isFinite(minutes) && minutes >= 1 ? Math.min(minutes, MAX_ASK_MINUTES) : undefined;
+}
+/**
+ * A text field that asks for a one-time code (an SMS, authenticator or e-mail
+ * code), by its words: "code" with a word that makes it one ("verification",
+ * "6-digit", "SMS"…), or "OTP"/"passcode". Not a zip, postal, promo or country
+ * code. Such a field is drawn and treated as `code` even when the agent wrote
+ * `text` (#1519: "6-digit code from Google's text").
+ */
+export function looksLikeOneTimeCode(field: { name?: unknown; label?: unknown; placeholder?: unknown; hint?: unknown }): boolean {
+  const words = [field.name, field.label, field.placeholder, field.hint].map((part) => String(part ?? '').replace(/[_-]+/g, ' ')).join(' ');
+  if (/\b(?:otp|totp|passcode|one time (?:pass ?)?code)\b/i.test(words)) return true;
+  return /\bcodes?\b/i.test(words)
+    && /\b(?:verification|verify|security|confirmation|sign ?in|log ?in|login|auth\w*|2fa|mfa|two factor|sms|text(?:ed)?|\d+ ?digits?)\b/i.test(words);
+}
 function humanize(name: string): string {
   const words = String(name).replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, (_, a: string, b: string) => `${a} ${b.toLowerCase()}`).trim();
   return words ? words[0]!.toUpperCase() + words.slice(1) : '';
@@ -79,7 +103,7 @@ const accepted = (raw: unknown, type: string): FormAccept => {
   return ACCEPTS.includes(said as FormAccept) ? said as FormAccept : 'any';
 };
 const TYPE_ALIASES: Record<string, FormFieldType> = { boolean: 'toggle', checkbox: 'toggle', textarea: 'paragraph', password: 'secret',
-  photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot' };
+  photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot', otp: 'code', 'one-time-code': 'code' };
 
 /** A path in the asking task's world or an https URL; anything else is why not. */
 export function mediaRefProblem(ref: string): string | undefined {
@@ -151,6 +175,7 @@ export function parseForm(source: string): Parsed {
     let type: FormFieldType = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice'
       : TYPE_ALIASES[String(field.type)] ?? 'text';
     if (type === 'choice' && !options.length) type = 'text';
+    if (type === 'text' && looksLikeOneTimeCode(field)) type = 'code';
     const bound = (value: unknown) => type === 'number' && Number.isFinite(Number(value)) && value !== null && value !== '';
     const media = typeof field.media === 'string' && field.media.trim() ? field.media.trim() : undefined;
     const label = clip(field.label ?? (raw.options ? '' : humanize(name)));
@@ -195,8 +220,9 @@ export function parseForm(source: string): Parsed {
   if (save && fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot'))
     return refuse('it saves to settings but asks for a file, a recording or a mark: those come back in the answer only, so ask for them in a form without "save"');
   const quick = !save && fields.length === 1 && fields[0]!.type === 'choice' && !fields[0]!.multiple && fields[0]!.options!.length <= 6;
+  const expiresInMinutes = askMinutes(raw.expiresInMinutes) ?? (fields.some((field) => field.type === 'code') ? CODE_FIELD_MINUTES : undefined);
   return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, ...(blocks.length ? { blocks } : {}),
-    submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
+    submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick, ...(expiresInMinutes ? { expiresInMinutes } : {}) } };
 }
 
 // ── where a form may save ────────────────────────────────────────────────────
@@ -334,6 +360,23 @@ export function formFences(text: string): Array<{ index: number; length: number;
 /** A message holding a form asks something: whoever reads it answers with the form. */
 export function asksWithForm(text: string | undefined): boolean {
   return !!text && formFences(text.replace(/\r\n?/g, '\n')).length > 0;
+}
+
+/**
+ * How many minutes what a message asks for lasts, when it is a time-limited ask
+ * (wiki features/time-limited-asks): `explicit` (a tool's expires_in_minutes),
+ * else the shortest of its forms' (`expiresInMinutes`, or a one-time code
+ * field's default). Undefined: an ordinary ask.
+ */
+export function askTimeLimit(text: string | undefined, explicit?: unknown): number | undefined {
+  const given = askMinutes(explicit);
+  if (given) return given;
+  let shortest: number | undefined;
+  for (const fence of formFences(String(text ?? '').replace(/\r\n?/g, '\n'))) {
+    const minutes = parseForm(fence.source).form?.expiresInMinutes;
+    if (minutes && (!shortest || minutes < shortest)) shortest = minutes;
+  }
+  return shortest;
 }
 
 /** The problems of a message's forms, each as the agent should read it ("form 2: …; allowed: …"). */

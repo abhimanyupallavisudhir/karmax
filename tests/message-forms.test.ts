@@ -130,6 +130,10 @@ describe('message forms: the shared validator', () => {
       '{"fields":[{"name":"k","type":"secret"}]}',
       ...['DELETE', 'GET'].map((method) => JSON.stringify({ fields: [{ name: 'a' }], save: { method, path: '/api/x' } })),
       ...['https://evil.example/api/x', '/api/../x', '/login', '/api/a b'].map((p) => JSON.stringify({ fields: [{ name: 'a' }], save: { path: p } })),
+      // One-time codes (wiki features/time-limited-asks): by type, alias, words; a form's own limit.
+      JSON.stringify({ fields: [{ name: 'code', type: 'code' }, { name: 'otp', type: 'otp' }, { name: 'c', label: "6-digit code from Google's text", type: 'text' }, { name: 'zip', label: 'Zip code' }] }),
+      JSON.stringify({ expiresInMinutes: 3, fields: [{ name: 'done', options: ['Approved on my phone'] }] }),
+      JSON.stringify({ expiresInMinutes: 'soon', fields: [{ name: 'a' }] }), JSON.stringify({ expiresInMinutes: 900, fields: [{ name: 'a', type: 'code' }] }),
       JSON.stringify({ title: 'x'.repeat(300), fields: Array.from({ length: 25 }, (_, i) => ({ name: `f${i}`, options: Array.from({ length: 60 }, (_, j) => `o${j}`) })) }),
       ...MEDIA_FORMS.map((spec) => JSON.stringify(spec)),
     ];

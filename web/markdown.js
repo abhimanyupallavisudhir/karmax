@@ -453,20 +453,34 @@
   //   {"options": ["Postgres", "SQLite"]}                      one click answers
   //   {"title"?, "fields": [{name, label?, type?, options?, multiple?, optional?,
   //     placeholder?, default?, hint?, min?, max?, accept?, media?} | "Markdown"], "submit"?, "save"?}
-  // Types: text, paragraph, number, date, email, url, choice, toggle, secret,
+  // Types: text, paragraph, number, date, email, url, choice, toggle, secret, code (a one-time code),
   // file (photo: accept image), voice, spot (a mark on `media`), draft (its
   // text in `default`, approved or edited). An option may show `media` (a path
   // in the task's world or an https URL, saved when asked) and be
   // `recommended`; a string between fields is shown as Markdown, its images as
-  // media. `save` ({method, path, body}) is an API request the person's own browser
+  // media. `expiresInMinutes` (1–60; a code field's default 10): a time-limited ask.
+  // `save` ({method, path, body}) is an API request the person's own browser
   // makes on submit, with {{name}} in the body replaced by that field's value:
   // how a secret field reaches settings without ever entering the conversation.
   // Mirrors src/domain/message-forms.ts parseForm (tests hold them equal).
-  const FORM_TYPES = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'file', 'voice', 'spot', 'draft'];
+  const FORM_TYPES = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'code', 'file', 'voice', 'spot', 'draft'];
   const FORM_LIMITS = { fields: 20, options: 50, text: 200, blocks: 10, blockText: 4000, draft: 20000, media: 12, files: 5, marks: 5 };
   const ACCEPTS = ['image', 'video', 'audio', 'pdf', 'any'];
   const TYPE_ALIASES = { boolean: 'toggle', checkbox: 'toggle', textarea: 'paragraph', password: 'secret',
-    photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot' };
+    photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot', otp: 'code', 'one-time-code': 'code' };
+  const CODE_FIELD_MINUTES = 10;
+  const MAX_ASK_MINUTES = 60;
+  // Mirrors src/domain/message-forms.ts askMinutes / looksLikeOneTimeCode.
+  function askMinutes(value) {
+    const minutes = Math.round(Number(value));
+    return value !== null && value !== '' && value !== undefined && Number.isFinite(minutes) && minutes >= 1 ? Math.min(minutes, MAX_ASK_MINUTES) : undefined;
+  }
+  function looksLikeOneTimeCode(field) {
+    const words = [field.name, field.label, field.placeholder, field.hint].map((part) => String(part ?? '').replace(/[_-]+/g, ' ')).join(' ');
+    if (/\b(?:otp|totp|passcode|one time (?:pass ?)?code)\b/i.test(words)) return true;
+    return /\bcodes?\b/i.test(words)
+      && /\b(?:verification|verify|security|confirmation|sign ?in|log ?in|login|auth\w*|2fa|mfa|two factor|sms|text(?:ed)?|\d+ ?digits?)\b/i.test(words);
+  }
   const clip = (value, max = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
   function humanize(name) {
     const words = String(name).replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, (_, a, b) => `${a} ${b.toLowerCase()}`).trim();
@@ -550,6 +564,7 @@
       const options = Array.isArray(field.options) ? field.options.slice(0, FORM_LIMITS.options).map(formOption).filter(Boolean) : [];
       let type = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice' : TYPE_ALIASES[String(field.type)] ?? 'text';
       if (type === 'choice' && !options.length) type = 'text';
+      if (type === 'text' && looksLikeOneTimeCode(field)) type = 'code';
       const media = typeof field.media === 'string' && field.media.trim() ? field.media.trim() : undefined;
       const label = clip(field.label ?? (raw.options ? '' : humanize(name)));
       if (type === 'spot' && (!media || formMediaKind(media) !== 'image')) return refuse(`field "${label || name}" (spot) needs "media": the image to mark`);
@@ -590,8 +605,9 @@
     if (save && fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot'))
       return refuse('it saves to settings but asks for a file, a recording or a mark: those come back in the answer only, so ask for them in a form without "save"');
     const quick = !save && fields.length === 1 && fields[0].type === 'choice' && !fields[0].multiple && fields[0].options.length <= 6;
+    const expiresInMinutes = askMinutes(raw.expiresInMinutes) ?? (fields.some((field) => field.type === 'code') ? CODE_FIELD_MINUTES : undefined);
     return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, ...(blocks.length ? { blocks } : {}),
-      submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
+      submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick, ...(expiresInMinutes ? { expiresInMinutes } : {}) } };
   }
 
   // ── Drawing a form ──
@@ -720,6 +736,11 @@
           <textarea class="ask-input ask-draft-text" id="${fid}" name="${name}" rows="8"${described(field)}${required}${off}>${esc(text)}</textarea>
           ${lone ? '' : `<button type="button" class="btn sm ask-draft-edit" data-draft="edit"${off}>${FORM_ICON.pen}<span>Edit</span></button>`}</div>`;
       }
+      if (field.type === 'code') {
+        // A one-time code: the phone offers the code it just received (autocomplete one-time-code), digits on a number pad.
+        const digits = /\bdigits?\b|^\d+$/i.test(`${field.label} ${field.placeholder ?? ''} ${field.hint ?? ''}`);
+        return `${label(field, true)}${hint(field)}<input class="ask-input ask-code" id="${fid}" name="${name}" type="text" autocomplete="one-time-code" inputmode="${digits ? 'numeric' : 'text'}" autocapitalize="off" spellcheck="false"${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${current != null ? ` value="${esc(current)}"` : ''}${described(field)}${required}${off}>`;
+      }
       const type = { number: 'number', date: 'date', email: 'email', url: 'url', secret: 'password' }[field.type] || 'text';
       return `${label(field, true)}${hint(field)}<input class="ask-input${field.type === 'secret' ? ' ask-secret' : ''}" id="${fid}" name="${name}" type="${type}"${field.type === 'secret' ? ' autocomplete="off" spellcheck="false" data-secret' : ''}${type === 'text' ? ' autocomplete="off"' : ''}${field.min !== undefined ? ` min="${field.min}"` : ''}${field.max !== undefined ? ` max="${field.max}"` : ''}${field.type === 'number' ? ' step="any"' : ''}${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${current != null && field.type !== 'secret' ? ` value="${esc(current)}"` : ''}${described(field)}${required}${off}>`;
     };
@@ -727,7 +748,9 @@
     const actions = lone?.type === 'draft'
       ? `<button type="button" class="btn ask-draft-edit" data-draft="edit"${off}>${FORM_ICON.pen}<span>Edit</span></button><button type="submit" class="btn primary ask-submit ask-approve" name="${esc(lone.name)}.approved" value="1"${off}>${FORM_ICON.check}<span>Looks good</span></button><button type="submit" class="btn primary ask-submit ask-send-edit"${off}>${esc(form.submit)}</button>`
       : `<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button>`;
-    return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}${lone?.type === 'draft' ? ' draft-only' : ''}" data-form="${esc(key)}" novalidate>${form.title && !headless ? `<div class="ask-title">${esc(form.title)}</div>` : ''}
+    // A time-limited ask says so beside its title, briefly; the tooltip says how long.
+    const limit = form.expiresInMinutes ? `<span class="ask-limit" title="Lapses about ${form.expiresInMinutes} min after it was asked: answer now">Time-limited</span>` : '';
+    return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}${limit ? ' time-limited' : ''}${lone?.type === 'draft' ? ' draft-only' : ''}" data-form="${esc(key)}" novalidate>${(form.title && !headless) || limit ? `<div class="ask-title">${esc(headless ? '' : form.title || '')}${limit}</div>` : ''}
       ${form.fields.map((field, index) => `${blocks(index)}<div class="ask-field" data-name="${esc(field.name)}" data-type="${field.type}">${control(field, index)}</div>`).join('')}${blocks(Infinity)}
       ${error ? `<div class="ask-error" role="alert">${esc(error)}</div>` : ''}
       <div class="ask-actions">${note ? `<span class="ask-note">${note}</span>` : ''}${actions}</div></form>`;

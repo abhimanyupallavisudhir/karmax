@@ -15,9 +15,15 @@ export function extensionIdFromKey(publicKeyBase64: string): string {
   return [...hex].map((digit) => String.fromCharCode(97 + parseInt(digit, 16))).join('');
 }
 
-/** The listed copies' IDs (wiki ops/chrome-web-store): the store assigns one when the item is first uploaded. */
+/**
+ * The listed copies' IDs (wiki ops/chrome-web-store): the store assigns one when the item is first uploaded.
+ * `chrome` is the listing tavya.io links to (publisher tavya, under the owner's Google account, since
+ * 2026-12-27); `chromeLegacy` is the first listing, unavailable since about 2026-12-21, whose installed
+ * copies still sign in.
+ */
 export const STORE_EXTENSION_IDS = {
-  chrome: 'mhonfehplnhlolcnadgcpiablgmdiclc',
+  chrome: 'bpldfmjddhjgnpkhceagkkcnlpkgnjpg',
+  chromeLegacy: 'mhonfehplnhlolcnadgcpiablgmdiclc',
 } as const;
 
 let bundled: string | undefined | null = null;
