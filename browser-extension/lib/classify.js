@@ -16,6 +16,7 @@ export const CONSEQUENCES = {
   account: 'changes account or security settings',
   post: 'posts publicly',
   upload: 'uploads a file',
+  script: 'runs the agent’s JavaScript in the page, which can do anything you can do there',
 };
 
 /**
@@ -23,7 +24,7 @@ export const CONSEQUENCES = {
  * adds the site): money (the step that commits it), security (identity and access), or an
  * ordinary action (sending, posting, deleting, uploading) — sensitive on a sensitive site.
  */
-export const ROWS = { purchase: 'money', account: 'security', send: 'ordinary', post: 'ordinary', delete: 'ordinary', upload: 'ordinary' };
+export const ROWS = { purchase: 'money', account: 'security', send: 'ordinary', post: 'ordinary', delete: 'ordinary', upload: 'ordinary', script: 'security' };
 
 /** The version of these rules an extension reports with `needs_approval`: tavya re-judges older extensions' verdicts by them (`judgeReported`). */
 export const RULES = 2;
@@ -137,6 +138,7 @@ export function judgeReported({ kind, label = '', why = '' }) {
     case 'Ctrl/⌘+Enter in a message box': case 'a message form': return { kind: 'send', label: name, why };
     case 'a delete link': return { kind: 'delete', label: name, why };
     case 'saves settings': case 'invites someone': return { kind: 'account', label: name, why };
+    case 'a script the agent runs': return { kind: 'script', label: String(label).trim(), why };
     // It could not tell a sign-up's password (and its confirmation) from a change of one: only words that say so ask.
     case 'a password field': case 'a form that changes a password':
       return /\b(current|old|existing|change|new) password\b/i.test(name) || words?.kind === 'account' ? { kind: 'account', label: name, why } : undefined;

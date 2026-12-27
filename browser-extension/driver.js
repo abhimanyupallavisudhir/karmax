@@ -2,6 +2,8 @@
 // drives (wiki features/browser-extension § Mechanism). Only ever called with a
 // tab the extension opened for a task: background.js checks that first.
 
+import { ARM_PICKER, DROP_FILES, FILE_INPUT_OF, FILES_OF, SET_FILES, withFiles } from './lib/page-files.js';
+
 /**
  * How CDP reaches a tab: `chrome.debugger` in the extension; in tavya's browser on a person's computer
  * (src/relay/local-browser.mjs), the relay's own pipe to that Chrome. Same calls, same tab ids.
@@ -17,7 +19,7 @@ export const send = (tabId, method, params = {}, session) => debuggerOf().sendCo
 export const tabs = new Map();
 export function state(tabId) {
   let entry = tabs.get(tabId);
-  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [], choosers: [], dialog: undefined, downloads: [], capturing: 0 });
   return entry;
 }
 
@@ -136,8 +138,10 @@ export async function attach(tabId) {
   await send(tabId, 'DOM.enable');
   // A file input opens no dialog on the person's screen: upload_file sets files instead.
   await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
-  // Every document request of the page pauses here first, so a blocked site never loads in it.
-  await send(tabId, 'Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }] });
+  // Every document request of the page pauses here first, so a blocked site never loads in it; and its response, so
+  // a file it downloads (or a PDF it opens) reaches the agent too when the person lets agents download there.
+  await send(tabId, 'Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' },
+    { urlPattern: '*', resourceType: 'Document', requestStage: 'Response' }] });
   entry.mainFrameId = (await send(tabId, 'Page.getFrameTree')).frameTree.frame.id;
   // Other sites' frames (§ Other sites' frames): those already there are attached before this answers.
   entry.children = new Map();
@@ -449,6 +453,50 @@ export async function writeSecret(tabId, ref, domains, value, mask) {
  * each <iframe> on the way up (in its parent's) is added.
  */
 export async function click(tabId, ref, clickCount = 1) {
+  const { x, y } = await pointOf(tabId, ref);
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  for (let i = 1; i <= clickCount; i++) {
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: i });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: i });
+  }
+}
+
+/** The mouse over the node's centre (a menu that opens on hover). */
+export async function hover(tabId, ref) {
+  const { x, y } = await pointOf(tabId, ref);
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+}
+
+/**
+ * Drag a node onto another, as a person's mouse does: pressed on the first, moved in steps, released on the second.
+ * An HTML drag (draggable="true") is caught as Chrome starts it (Input.setInterceptDrags) and dropped with its own
+ * data (dragenter, dragover, drop); a drag a page makes of mouse or pointer events (a sortable list, a board) gets
+ * the moves themselves.
+ */
+export async function drag(tabId, from, to) {
+  const entry = state(tabId);
+  const a = await pointOf(tabId, from);
+  const b = await pointOf(tabId, to);
+  await send(tabId, 'Input.setInterceptDrags', { enabled: true }).catch(() => {});
+  try {
+    const intercepted = new Promise((resolve) => { entry.dragged = resolve; setTimeout(() => resolve(undefined), 600); });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', clickCount: 1 });
+    for (let i = 1; i <= 10; i++) {
+      await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x + ((b.x - a.x) * i) / 10, y: a.y + ((b.y - a.y) * i) / 10, button: 'left', buttons: 1 });
+    }
+    const data = await intercepted;
+    if (data) for (const type of ['dragEnter', 'dragOver', 'drop']) await send(tabId, 'Input.dispatchDragEvent', { type, x: b.x, y: b.y, data });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', clickCount: 1 });
+    return { html: !!data };
+  } finally {
+    entry.dragged = undefined;
+    await send(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
+  }
+}
+
+/** Where a node's centre is on the tab's screen (scrolled into view first), through the frames it is in. */
+export async function pointOf(tabId, ref) {
   const entry = state(tabId);
   const { node, session } = refOf(ref);
   const owners = [];
@@ -468,17 +516,15 @@ export async function click(tabId, ref, clickCount = 1) {
     const { model } = await send(tabId, 'DOM.getBoxModel', { backendNodeId: owner.node }, owner.session);
     x += model.content[0]; y += model.content[1];
   }
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-  for (let i = 1; i <= clickCount; i++) {
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: i });
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: i });
-  }
+  return { x, y };
 }
 
 const KEYS = {
   Enter: [13, 'Enter', '\r'], Tab: [9, 'Tab'], Escape: [27, 'Escape'], Backspace: [8, 'Backspace'], Delete: [46, 'Delete'],
   ArrowUp: [38, 'ArrowUp'], ArrowDown: [40, 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft'], ArrowRight: [39, 'ArrowRight'],
   Home: [36, 'Home'], End: [35, 'End'], PageUp: [33, 'PageUp'], PageDown: [34, 'PageDown'], Space: [32, 'Space', ' '],
+  Insert: [45, 'Insert'], Esc: [27, 'Escape'], ContextMenu: [93, 'ContextMenu'],
+  ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, [112 + i, `F${i + 1}`]])),
 };
 const MODIFIERS = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 
@@ -497,23 +543,40 @@ export async function press(tabId, combo) {
   const named = KEYS[key];
   const single = !named && [...key].length === 1;
   if (!named && !single) throw new Error(`Unknown key ${key}`);
-  const code = named ? named[1] : /[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : /\d/.test(key) ? `Digit${key}` : '';
+  const code = named ? named[1] : /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /\d/.test(key) ? `Digit${key}` : '';
   const keyCode = named ? named[0] : key.toUpperCase().charCodeAt(0);
   const text = bits & (MODIFIERS.Control | MODIFIERS.Meta | MODIFIERS.Alt) ? undefined : named ? named[2] : key;
-  const base = { key: named ? (key === 'Space' ? ' ' : key) : key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers: bits };
+  const base = { key: named ? (key === 'Space' ? ' ' : key === 'Esc' ? 'Escape' : key) : key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers: bits };
   await send(tabId, 'Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', ...base, ...(text ? { text, unmodifiedText: text } : {}) });
   await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
 }
 
 /** Set a field (a ref): a select's option, a checkbox's state, else its text (selected and replaced, as typing does). */
 export async function fill(tabId, ref, value) {
+  // A part of Chrome's own date or time field (its “Month” spinbutton is in the input's own shadow tree): the field itself.
+  ref = (await nodeFrom(tabId, ref, function () {
+    const root = Node.prototype.getRootNode.call(this);
+    return root instanceof ShadowRoot && root.host instanceof HTMLInputElement ? root.host : this;
+  }).catch(() => undefined)) ?? ref;
   const kind = await callOn(tabId, ref, function () {
     // instanceof, not tagName/nodeType: a <form>'s fields can shadow those (DESCRIBE).
     const el = this instanceof Element ? this : this.parentElement;
     if (el instanceof HTMLSelectElement) return 'select';
     if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return 'check';
+    // Chrome's own pickers (a date, a time, a colour, a slider): no text to type, a value to set.
+    if (el instanceof HTMLInputElement && /^(date|time|datetime-local|month|week|color|range)$/.test(el.type)) return 'value';
     return 'text';
   });
+  if (kind === 'value') {
+    const set = await callOn(tabId, ref, function (wanted) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(this, wanted);
+      if (this.value !== wanted) return false;
+      this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); this.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }, [String(value)]);
+    if (!set) throw new Error(`“${value}” is not a value that field takes (a date is 2026-12-31, a time 14:30, a colour #ff0000)`);
+    return;
+  }
   if (kind === 'select') {
     const ok = await callOn(tabId, ref, function (wanted) {
       const option = [...this.options].find((o) => o.value === wanted || o.label.trim() === wanted || o.text.trim() === wanted);
@@ -540,20 +603,84 @@ export async function fill(tabId, ref, value) {
   else await send(tabId, 'Input.insertText', { text: String(value) });
 }
 
-/** Put a file into a file input (a ref; no dialog: the page sees an ordinary choice). */
-export async function upload(tabId, ref, name, type, base64) {
-  return callOn(tabId, ref, function (data, fileName, mime) {
-    if (!(this instanceof HTMLInputElement) || this.type !== 'file') throw new Error('That element is not a file input');
-    const binary = atob(data);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([bytes], fileName, { type: mime || 'application/octet-stream' }));
-    this.files = transfer.files;
-    this.dispatchEvent(new Event('input', { bubbles: true }));
-    this.dispatchEvent(new Event('change', { bubbles: true }));
-    return this.files.length;
-  }, [base64, name, type]);
+// ── files (upload_file) ───────────────────────────────────────────────────
+// The page-side functions are lib/page-files.js's: tavya's cloud browser answers its pickers with the same ones.
+export { ARM_PICKER, DROP_FILES, FILE_INPUT_OF, FILES_OF, SET_FILES };
+
+/** Call `fn` on a node (a ref) in its frame's isolated world; the node it returns, as a ref of the same frame, or undefined. */
+export async function nodeFrom(tabId, ref, fn, args = []) {
+  const { node, frame, session } = refOf(ref);
+  const contextId = await isolated(tabId, frame, session);
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: node, executionContextId: contextId }, session);
+  const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: fn.toString(),
+    arguments: args.map((value) => ({ value })), returnByValue: false }, session);
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'the page refused');
+  if (!result.result?.objectId || result.result.subtype !== 'node') return undefined;
+  const { node: found } = await send(tabId, 'DOM.describeNode', { objectId: result.result.objectId }, session);
+  return { node: found.backendNodeId, ...(frame ? { frame } : {}), ...(session ? { session } : {}) };
+}
+
+/** The file input behind a node of the last snapshot (FILE_INPUT_OF), as a ref, or undefined. */
+export const fileInputOf = (tabId, ref) => nodeFrom(tabId, ref, FILE_INPUT_OF);
+
+/** Set the files of a file input (a ref): {count, accept, multiple} or {error}. */
+export const setFiles = (tabId, ref, files) => callOn(tabId, ref, withFiles(SET_FILES), [files]);
+
+/** Drop the files on a node (a ref): {took, count}. */
+export const dropFiles = (tabId, ref, files) => callOn(tabId, ref, withFiles(DROP_FILES), [files]);
+
+/** Arm showOpenFilePicker in the node's own window for `ms` (ARM_PICKER): the remote object to read with pickerUsed. */
+export async function armPicker(tabId, ref, files, ms) {
+  const { node, session } = refOf(ref);
+  // No executionContextId: the node in its frame's own (main) world, where the page's showOpenFilePicker lives.
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: node }, session);
+  const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: withFiles(ARM_PICKER),
+    arguments: [{ value: files }, { value: ms }], returnByValue: false }, session);
+  if (result.exceptionDetails || !result.result?.objectId) return undefined;
+  return { objectId: result.result.objectId, session };
+}
+
+/** What the page did with an armed picker: {used, error}; `disarm` puts its own function back now. */
+export async function pickerUsed(tabId, armed, disarm = false) {
+  if (!armed) return { used: false };
+  const result = await send(tabId, 'Runtime.callFunctionOn', { objectId: armed.objectId, returnByValue: true, arguments: [{ value: disarm }],
+    functionDeclaration: 'function (disarm) { if (disarm) this.restore?.(); return { used: this.used, done: this.done, error: this.error }; }' }, armed.session).catch(() => undefined);
+  return result?.result?.value ?? { used: false };
+}
+
+/** A blob: or data: address a frame's page made (a file it built itself), read in that frame: {data: base64, type}. */
+/**
+ * evaluate_script: the agent's function, in the page's own (main) world of its top frame, called with the elements
+ * `refs` (of that frame) and with a user gesture, as chrome-devtools-mcp does; its JSON-able result, awaited for at
+ * most `ms`. The page's CSP has no say (no eval in the page: a function declaration through the debugger).
+ */
+export async function script(tabId, fn, refs = [], ms = 10_000) {
+  const objects = [];
+  for (const ref of refs) {
+    const { node, session } = refOf(ref);
+    if (session || ref.frame) throw new Error('an element in another frame: a script gets only elements of the page itself');
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: node });
+    objects.push({ objectId: object.objectId });
+  }
+  const { result: global } = await send(tabId, 'Runtime.evaluate', { expression: 'globalThis' });
+  const call = send(tabId, 'Runtime.callFunctionOn', { objectId: global.objectId, functionDeclaration: fn, arguments: objects,
+    returnByValue: true, awaitPromise: true, userGesture: true });
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve({ late: true }), ms); });
+  const out = await Promise.race([call, late]).finally(() => clearTimeout(timer));
+  if (out.late) return { late: true };
+  if (out.exceptionDetails) return { error: String(out.exceptionDetails.exception?.description ?? out.exceptionDetails.text ?? 'it threw').slice(0, 2000) };
+  return { value: out.result?.value, type: out.result?.type };
+}
+
+export async function readBlob(tabId, url, where = {}) {
+  return evaluate(tabId, `(async () => {
+    const blob = await (await fetch(${JSON.stringify(String(url))})).blob();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return { data: btoa(binary), type: blob.type };
+  })()`, where);
 }
 
 export async function screenshot(tabId, fullPage) {

@@ -2,6 +2,12 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.4.0
+
+**Agents can choose files for you in tavya’s browser.** A site’s “Select file” or “Browse” button (whose real file field is often hidden), a drop zone, or a page that asks through its own file picker now gets the file an agent gives it, without a file dialog on your screen. Your Autonomy settings decide uploads as before.
+
+**Pop-ups no longer stop agents.** An “Are you sure?” box, an alert or a “Leave site?” question used to freeze the page for agents; they now see it and answer it, and an OK that deletes or pays asks you first. Agents can also open menus that show on hover, drag cards and sliders, fill date and time pickers, and bring back a file a page downloads (where you let agents download there).
+
 ## 1.3.1
 
 **Payment and sign-in boxes inside pages, in tavya’s browser.** Agents can now see and use a box another site shows inside a page (such as Google’s payment form), and a window it opens (“Verify it’s you”) shows up for them instead of staying out of reach.
