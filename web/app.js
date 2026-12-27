@@ -660,6 +660,7 @@ function ordinaryProjectForOrganization(organizationId) {
 }
 // What a project's name field says, wherever one is typed (New project, Project settings).
 const PROJECT_PATH_HINT = 'Use slash / for folders, e.g. research/math/p_v_np';
+const CEO_ROW_TIP = 'Your organization’s CEO';
 const COORDINATOR_PROJECT_TIP = 'The organization’s own project, where its CEO and what you Ask live. It can’t be renamed, moved or deleted.';
 // Resolve a URL slug back to a project, optionally scoped to one organization
 // (project slugs need only be unique within their org). Matches the slugified name
@@ -1467,7 +1468,13 @@ function hereOrigin() {
   return path ? { path, top: Math.round(pageScroller()?.scrollTop || 0) } : null;
 }
 // The origin a link hands on: only one in the page's own content does.
-function linkOrigin(a) { return a?.closest?.('#main') ? hereOrigin() : null; }
+// A link may name its own (data-origin): the sidebar's CEO opens the CEO task
+// with its project behind it, so ← leads to the CEO project's list.
+function linkOrigin(a) {
+  const named = a?.dataset?.origin && originPath(a.dataset.origin);
+  if (named) return { path: named };
+  return a?.closest?.('#main') ? hereOrigin() : null;
+}
 // A task's address for a new tab or window, told where it was opened from.
 function originHref(href, from = hereOrigin()) {
   if (!from || !href) return href;
@@ -9386,6 +9393,12 @@ function inSidebarOrder(projects) {
 // Nesting is the --depth custom property, not DOM structure: the rail stays a
 // flat list the drag logic can walk. A collapsed folder still shows the open
 // project, so navigating into a tucked-away project never blanks the selection.
+// The sidebar's CEO opens the organization's CEO itself (`project.ceo`, from
+// GET /api/projects), its project behind it: ← leads to the CEO project's list.
+// With no CEO recorded (a moment after one is retired), the project's list.
+function ceoTarget(project) {
+  return project.ceo ? taskAddress(projectBase(project.id), project.ceo) : projectRoute(project.id);
+}
 function railProjectRows(projectScoped) {
   const query = (S.projectSearch || '').trim().toLocaleLowerCase();
   const matching = S.projects.filter((p) => (!S.organizationId || p.organizationId === S.organizationId)
@@ -9413,7 +9426,7 @@ function railProjectRows(projectScoped) {
     return header(child, depth, false) + (active ? row(active, depth + 1) : '');
   }).join('');
   const ceoRow = ceo ? `<div class="proj project-row ceo-project ${projectScoped && ceo.id === S.projectId ? 'active' : ''}" data-id="${ceo.id}" style="--depth:0" draggable="false">
-          <a class="project-link" data-spa href="${projectRoute(ceo.id)}" data-project="${ceo.id}" tabindex="0" title="${esc(COORDINATOR_PROJECT_TIP)}"><span class="glyph">${ICON.ceo}</span><span class="rail-name">${esc(ceo.name)}</span>${forMeCountHtml(ceo.id)}</a>
+          <a class="project-link" data-spa href="${ceoTarget(ceo)}" data-project="${ceo.id}"${ceo.ceo ? ` data-origin="${esc(projectRoute(ceo.id, 'tasks', DEFAULT_LIST_QUERY))}"` : ''} tabindex="0" title="${esc(ceo.ceo ? CEO_ROW_TIP : COORDINATOR_PROJECT_TIP)}"><span class="glyph">${ICON.ceo}</span><span class="rail-name">${esc(ceo.name)}</span>${forMeCountHtml(ceo.id)}</a>
         </div>` : '';
   return (ceoRow + walk(root, 0)) || (query ? '<div class="rail-search-empty" role="status">No matching projects</div>' : '');
 }
