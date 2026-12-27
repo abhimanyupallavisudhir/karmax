@@ -1,6 +1,7 @@
 import { parseProjectFileRefs } from '../domain/project-file-ref.js';
 import { prepareRelaySession, relayBrowser, relayPromptNote } from '../agent/relay-session.js';
 import { askReachNoticeKey } from '../domain/alert-reach.js';
+import { proseAskedPause, proseAskNotice } from '../platform/prose-ask-pause.js';
 import { installGithubGateway } from '../world/github-gateway-config.js';
 import { DatabaseCapacityError, DatabaseQueueTimeoutError, DatabaseUnavailableError } from '../store/async-sql.js';
 import { SignInHandovers } from '../platform/sign-in-handover.js';
@@ -252,8 +253,8 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { SESSION_RENEWED_TITLES, keepsNotes, longRunningOn, notesAgent } from '../domain/long-running.js';
-import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter } from './long-running.js';
+import { FORK_BRIEFED_TITLES, FORK_REPLAY_MAX_CHARS, SESSION_RENEWED_TITLES, forkBriefingText, keepsNotes, longRunningOn, notesAgent, rolloverReason, type ForkBriefReason } from '../domain/long-running.js';
+import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter, statusText } from './long-running.js';
 
 /** How often staging records its progress as a task event. */
 const STAGING_PROGRESS_EVERY_MS = 5_000;
@@ -4383,6 +4384,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // is told which task it now is, so it works here instead of acting as the
       // source (which once opened yet another task for its own follow-up).
       let forkNotice: string | undefined;
+      // A fork of another task's agent that starts from that agent's memory
+      // (forkBriefingText) rather than its session or whole conversation: set
+      // here when those cannot be carried whole; `briefFork` builds it again
+      // if the provider refuses what was carried (#1802).
+      let forkBriefing: string | undefined;
+      let briefFork: ((reason: ForkBriefReason) => Promise<string>) | undefined;
       if (!session && spec?.resumeFrom) {
         const srcRole = forkSourceRole(spec.resumeFrom, args.role); // a task has many agents; pick the source's
         // A task fork reads the source's conversation, native session and world.
@@ -4546,8 +4553,52 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             throw ApplicationFailure.create({ type: 'agent-error', nonRetryable: true,
               message: 'The message this task forks from is no longer in its source conversation. Choose another message to fork from.' });
           }
+          // The source agent's conversation as it read it, cut where this fork forks.
+          const sourceId = spec.resumeFrom.taskId;
+          const sourceTask = await store.getTask(sourceId);
+          const sourceView = sourceTask?.lastView;
+          const sourceLongRunning = longRunningOn(sourceTask?.params);
+          const sourceMessages = (): Message[] => withPlatformNotices(cut
+            ? (conversation!.agent === srcRole ? conversationFor(withPlatformNotices(cut.kept), srcRole) : cut.kept)
+            : (sourceView?.participants?.length && sourceView.messages ? conversationFor(withPlatformNotices(sourceView.messages), srcRole) : undefined) ??
+            sourceView?.transcripts?.find((t) => t.role === srcRole)?.messages ??
+            (srcRole === 'do' ? sourceView?.messages : undefined) ??
+            []);
+          // What the source agent keeps of its work, as its own next fresh
+          // session would read it (wiki features/long-running § Forks): its
+          // working memory and Status card as they are now (not for a fork at a
+          // message: they hold what came after it), its task's prompt and its
+          // last exchanges. Never more than a few tens of thousands of tokens.
+          briefFork = async (reason) => {
+            const page = !cut && sourceTask && sourceLongRunning && keepsNotes(srcRole)
+              ? await notesPinFor(store, deps.contentDir ?? paths().content, sourceTask.id, sourceTask.projectId).catch(() => undefined) : undefined;
+            const notes = page ? (await page.read().catch(() => undefined))?.body ?? '' : undefined;
+            const status = !cut && sourceTask ? statusText(await store.todoRows(sourceTask.id)) : undefined;
+            return forkBriefingText({ source: `#${sourceTask?.num ?? sourceId}`, reason, messages: sourceMessages(),
+              agent: participantLabel(srcRole, sourceView?.participants?.map((p) => p.key)),
+              prompt: String(sourceTask?.params.prompt ?? ''),
+              ...(notes !== undefined ? { notes } : {}), ...(status !== undefined ? { status } : {}) });
+          };
+          const brief = async (reason: ForkBriefReason, extra: Record<string, unknown> = {}) => {
+            forkBriefing = await briefFork!(reason);
+            prepared = true;
+            (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, native: false, briefed: reason,
+              briefingChars: forkBriefing.length, ...(at ? { at } : {}), ...extra }));
+            (await record(args.taskId, 'agent.activity', { id: 'fork-briefed', kind: 'status', phase: 'completed', title: FORK_BRIEFED_TITLES[reason],
+              detail: `It starts from task #${sourceTask?.num ?? sourceId}'s working memory, Status card and last exchanges (${Math.round(forkBriefing.length / 1000)}k characters) instead of its whole conversation; it can read the rest with read_history.`,
+              role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+              ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          };
+          // Its last session was refused (the workflow starts it afresh): never
+          // the source's session or whole conversation again. Else, as long-running
+          // mode decides for the source's own next turn: a session it would
+          // replace (large, idle past its cache, compacted) is not forked whole.
+          const sourceMeter = !cut && sourceLongRunning && srcSession ? await readMeter(store, sourceId, srcRole).catch(() => undefined) : undefined;
+          const rolled = sourceMeter ? rolloverReason(sourceMeter, srcSession, Date.now()) : undefined;
+          if (args.freshSessionCause) await brief('refused');
+          else if (rolled) await brief(rolled, sourceMeter?.contextTokens !== undefined ? { sourceTokens: sourceMeter.contextTokens } : {});
           let uncut: string | undefined;
-          if (cut?.last) {
+          if (cut?.last && !prepared) {
             const end = await readTurnEnd(store, spec.resumeFrom.taskId, srcRole, cut.last);
             if (end?.session !== srcSession) await restoreHistory(end?.session);
             const turnProvider = (end?.provider ?? srcProvider ?? profile.provider) as typeof profile.provider;
@@ -4581,7 +4632,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               } finally { fs.rmSync(directory, { recursive: true, force: true }); }
             } else uncut = `${turnProvider} sessions continue only in ${turnProvider}`;
           }
-          if (!cut && srcSession && (!srcProvider || srcProvider === profile.provider)) {
+          if (!cut && !prepared && srcSession && (!srcProvider || srcProvider === profile.provider)) {
             let forkedSession = srcSession;
             // OpenCode sessions live inside the harness's isolated XDG data home.
             // A native fork must start in the SOURCE home; otherwise account
@@ -4644,20 +4695,25 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome });
               // A session its agent started this turn (a long-running renewal, a
               // first turn) is only in the agent's own computer until the turn
-              // ends. The one it last finished is on this host: fork that, never
-              // the whole conversation as text, which a long-running agent's
-              // outgrows (tavya-error e3bd1d135d18dce3, 2026-12-27: the CEO's
-              // 2199 messages, "Prompt is too long").
+              // ends. The one it last finished is on this host: fork that, or,
+              // when the source's own next turn would replace it (a renewal's
+              // usual reason), brief the fork as #1802 does; never the whole
+              // conversation as text (tavya-error e3bd1d135d18dce3, 2026-12-27).
               if (!prepared) {
-                const finished = (await readMeter(store, spec.resumeFrom.taskId, srcRole).catch(() => undefined))?.session;
-                if (finished && finished !== srcSession && materializeFork({ provider: profile.provider, session: finished,
-                  forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome })) {
-                  prepared = true;
-                  forkedSession = finished;
+                const finishedMeter = await readMeter(store, sourceId, srcRole).catch(() => undefined);
+                const finished = finishedMeter?.session;
+                if (finished && finished !== srcSession) {
+                  const replaced = sourceLongRunning ? rolloverReason(finishedMeter, finished, Date.now()) : undefined;
+                  if (replaced) await brief(replaced, { finished: true, ...(finishedMeter?.contextTokens !== undefined ? { sourceTokens: finishedMeter.contextTokens } : {}) });
+                  else if (materializeFork({ provider: profile.provider, session: finished,
+                    forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome })) {
+                    prepared = true;
+                    forkedSession = finished;
+                  }
                 }
               }
             }
-            if (prepared) {
+            if (prepared && forkBriefing === undefined) {
               session = forkedSession;
               fork = true; // adapter branches a NEW session id from it (native fork)
               (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: forkedSession, native: true,
@@ -4694,17 +4750,19 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // Degraded fallback (no real source session file — e.g. the mock adapter,
             // a cleaned source, or a cross-provider jump): replay the source transcript
             // as context. NOT a native fork — flagged `native: false`.
-            const srcView = (await store.getTask(spec.resumeFrom.taskId))?.lastView;
-            const srcMsgs = withPlatformNotices(cut
-              ? (conversation!.agent === srcRole ? conversationFor(withPlatformNotices(cut.kept), srcRole) : cut.kept)
-              : (srcView?.participants?.length && srcView.messages ? conversationFor(withPlatformNotices(srcView.messages), srcRole) : undefined) ??
-              srcView?.transcripts?.find((t) => t.role === srcRole)?.messages ??
-              (srcRole === 'do' ? srcView?.messages : undefined) ??
-              []);
+            const srcMsgs = sourceMessages();
             // A source that never ran (an Avatar saved without running) has
             // no conversation yet: forking it starts from its prompt.
-            const source = srcMsgs.length || srcRole !== 'do' ? undefined : (await store.getTask(spec.resumeFrom.taskId));
-            const seed = source && !source.lastView && String(source.params.prompt ?? '').trim()
+            const source = srcMsgs.length || srcRole !== 'do' ? undefined : sourceTask;
+            // A long-running agent's memory is its working memory, not its
+            // transcript (ceo #2's ran to thousands of messages): its fork is
+            // briefed as its own fresh sessions are. Any other transcript is
+            // replayed while it fits (#1802).
+            const replayChars = srcMsgs.reduce((sum, message) => sum + message.text.length, 0);
+            const briefReason: ForkBriefReason | undefined = source ? undefined
+              : sourceLongRunning && !cut && srcMsgs.length ? 'long-running' : replayChars > FORK_REPLAY_MAX_CHARS ? 'too-large' : undefined;
+            if (briefReason) await brief(briefReason, { messages: srcMsgs.length, replayChars, ...(uncut ? { reason: uncut } : {}) });
+            const seed = briefReason ? [] : source && !source.lastView && String(source.params.prompt ?? '').trim()
               ? [{ id: `${source.id}:prompt`, role: 'user' as const, text: String(source.params.prompt), ts: source.createdAt,
                 ...((source.params.files as FileRef[] | undefined)?.length ? { files: source.params.files as FileRef[] } : {}),
                 ...((source.params.images as ImageRef[] | undefined)?.length ? { images: source.params.images as ImageRef[] } : {}) }]
@@ -5619,6 +5677,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           messages: turnMessages,
           session,
           deliveredMessages,
+          // A briefed fork: its source agent's memory, then all of this task's messages.
+          ...(forkBriefing !== undefined ? { briefing: forkBriefing, deliveredMessages: 0 } : {}),
           // Only on the model the provider failed it on: another model may take it.
           ...(stuckFrom && (!stuckFrom.model || stuckFrom.model === profile.model) ? { stuckContext: stuckFrom.context } : {}),
           fork,
@@ -5884,7 +5944,31 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           pinnedText ??= notesPin.section(await notesPin.read());
           turnInput.systemPrompt = withNotes(turnInput.systemPrompt, pinnedText);
         }
-        result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
+        try {
+          result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
+        } catch (error) {
+          // A fork whose source session or conversation the provider refuses
+          // (larger than the model's context, or than it accepts) starts once
+          // more, at once, from that agent's memory instead of stopping its task
+          // for a person (#1802: "Prompt is too long"). Refused again, it fails
+          // as any refused session does.
+          if (!briefFork || turnInput.briefing !== undefined || signal?.aborted
+            || !isUnsendableSession(error instanceof Error ? error.message : String(error))) throw error;
+          // Only this task's own messages follow the briefing: never the replayed source.
+          turnInput.messages = turnInput.messages.slice(Math.max(0, turnInput.messages.length - ownView.length));
+          turnInput.session = undefined;
+          turnInput.fork = false;
+          turnInput.deliveredMessages = 0;
+          turnInput.briefing = await briefFork('refused');
+          finalActivity = undefined;
+          (await record(args.taskId, 'session.forked', { from: spec?.resumeFrom, role: args.role, native: false, briefed: 'refused',
+            briefingChars: turnInput.briefing.length, retried: true, refusal: (error instanceof Error ? error.message : String(error)).slice(0, 300) }));
+          (await record(args.taskId, 'agent.activity', { id: 'fork-briefed', kind: 'status', phase: 'completed', title: FORK_BRIEFED_TITLES.refused,
+            detail: `${(error instanceof Error ? error.message : String(error)).slice(0, 300)} — it starts again from the source agent's working memory, Status card and last exchanges.`,
+            role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
+        }
         if (priorUsage) result = { ...result, usage: addUsage(priorUsage, result.usage) };
         if (notesPin && pinnedText !== undefined && result.session)
           await pinNotes(store, conversationTaskId, speaker, result.session, pinnedText).catch(() => undefined);
@@ -5899,6 +5983,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (checked.problems.length) result = { ...result, output: checked.text };
         }
         if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
+        // A pause that asks no one, ending a reply that asks a person for something: made an ask with
+        // the same deadline, so it reaches them (wiki features/task-status § Waits nobody could see).
+        // Here, not in the workflow: the judgement goes to history with the result, so replays agree.
+        const asked = await proseAskedPause(store, args.taskId, result);
+        if (asked) {
+          result = { ...result, wait: { ...result.wait!, needsInput: {} }, proseAsk: asked };
+          const key = askReachNoticeKey(args.taskId, speaker);
+          const earlier = await store.kvGet(key).catch(() => undefined);
+          await store.kvSet(key, [earlier, proseAskNotice(asked, result.wait!.minutes)].filter(Boolean).join('\n\n')).catch(() => undefined);
+        }
         if (result.output?.trim() && finalActivity) result.finalActivity = answerActivity(finalActivity, result.outputActivities);
         if (resultKey) {
           await store.kvSet(resultKey, JSON.stringify({ result, admissionId: usageAdmissionId }));
@@ -6201,6 +6295,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // How a turn with no text handed over, so silent turns can be counted (#1114).
         ...(result.openPrRequested ? { openPr: true } : {}),
         ...(result.wait ? { paused: true } : {}),
+        ...(result.proseAsk ? { proseAsk: result.proseAsk } : {}),
         ...(result.raise ? { raised: true } : {}),
         output: result.output.slice(0, 2000),
       }));

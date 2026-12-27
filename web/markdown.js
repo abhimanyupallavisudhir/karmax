@@ -453,11 +453,25 @@
   //   {"options": ["Postgres", "SQLite"]}                      one click answers
   //   {"title"?, "fields": [{name, label?, type?, options?, multiple?, optional?,
   //     placeholder?, default?, hint?, min?, max?}], "submit"?, "save"?}
-  // Types: text, paragraph, number, date, email, url, choice, toggle, secret.
+  // Types: text, paragraph, number, date, email, url, choice, toggle, secret, code (a one-time code).
+  // `expiresInMinutes` (1–60; a code field's default 10): a time-limited ask.
   // `save` ({method, path, body}) is an API request the person's own browser
   // makes on submit, with {{name}} in the body replaced by that field's value:
   // how a secret field reaches settings without ever entering the conversation.
-  const FORM_TYPES = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret'];
+  const FORM_TYPES = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'code'];
+  const CODE_FIELD_MINUTES = 10;
+  const MAX_ASK_MINUTES = 60;
+  // Mirrors src/domain/message-forms.ts askMinutes / looksLikeOneTimeCode.
+  function askMinutes(value) {
+    const minutes = Math.round(Number(value));
+    return value !== null && value !== '' && value !== undefined && Number.isFinite(minutes) && minutes >= 1 ? Math.min(minutes, MAX_ASK_MINUTES) : undefined;
+  }
+  function looksLikeOneTimeCode(field) {
+    const words = [field.name, field.label, field.placeholder, field.hint].map((part) => String(part ?? '').replace(/[_-]+/g, ' ')).join(' ');
+    if (/\b(?:otp|totp|passcode|one time (?:pass ?)?code)\b/i.test(words)) return true;
+    return /\bcodes?\b/i.test(words)
+      && /\b(?:verification|verify|security|confirmation|sign ?in|log ?in|login|auth\w*|2fa|mfa|two factor|sms|text(?:ed)?|\d+ ?digits?)\b/i.test(words);
+  }
   const FORM_LIMITS = { fields: 20, options: 50, text: 200 };
   const clip = (value, max = FORM_LIMITS.text) => String(value ?? '').slice(0, max);
   function humanize(name) {
@@ -488,8 +502,10 @@
       while (seen.has(name)) name += '_';
       seen.add(name);
       const options = Array.isArray(field.options) ? field.options.slice(0, FORM_LIMITS.options).map(formOption).filter(Boolean) : [];
-      let type = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice' : field.type === 'boolean' || field.type === 'checkbox' ? 'toggle' : field.type === 'textarea' ? 'paragraph' : field.type === 'password' ? 'secret' : 'text';
+      let type = FORM_TYPES.includes(field.type) ? field.type : options.length ? 'choice' : field.type === 'boolean' || field.type === 'checkbox' ? 'toggle' : field.type === 'textarea' ? 'paragraph' : field.type === 'password' ? 'secret'
+        : field.type === 'otp' || field.type === 'one-time-code' ? 'code' : 'text';
       if (type === 'choice' && !options.length) type = 'text';
+      if (type === 'text' && looksLikeOneTimeCode(field)) type = 'code';
       fields.push({
         name, type, label: clip(field.label ?? (raw.options ? '' : humanize(name))),
         ...(field.hint ? { hint: clip(field.hint) } : {}),
@@ -513,7 +529,9 @@
     if (fields.some((field) => field.type === 'secret') && !save)
       return { error: 'This form asks for a secret without saying where it is kept, so it was not shown.' };
     const quick = !save && fields.length === 1 && fields[0].type === 'choice' && !fields[0].multiple && fields[0].options.length <= 6;
-    return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick } };
+    const expiresInMinutes = askMinutes(raw.expiresInMinutes) ?? (fields.some((field) => field.type === 'code') ? CODE_FIELD_MINUTES : undefined);
+    return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick,
+      ...(expiresInMinutes ? { expiresInMinutes } : {}) } };
   }
   /**
    * A form's markup. `key` names it (unique on the page); a form that is not
@@ -552,10 +570,17 @@
         return `${label(field, false)}${hint(field)}<div class="ask-options" role="${field.multiple ? 'group' : 'radiogroup'}"${field.label ? ` aria-labelledby="${fid}-label"` : ''}>${field.options.map((option, n) =>
           `<label class="ask-option"><input type="${field.multiple ? 'checkbox' : 'radio'}" name="${name}" value="${esc(option.value)}"${chosen.has(option.value) ? ' checked' : ''}${!field.multiple && !field.optional && n === 0 ? required : ''}${off}><span>${esc(option.label)}${option.hint ? `<small>${esc(option.hint)}</small>` : ''}</span></label>`).join('')}</div>`;
       }
+      if (field.type === 'code') {
+        // A one-time code: the phone offers the code it just received (autocomplete one-time-code), digits on a number pad.
+        const digits = /\bdigits?\b|^\d+$/i.test(`${field.label} ${field.placeholder ?? ''} ${field.hint ?? ''}`);
+        return `${label(field, true)}${hint(field)}<input class="ask-input ask-code" id="${fid}" name="${name}" type="text" autocomplete="one-time-code" inputmode="${digits ? 'numeric' : 'text'}" autocapitalize="off" spellcheck="false"${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${current != null ? ` value="${esc(current)}"` : ''}${described(field)}${required}${off}>`;
+      }
       const type = { number: 'number', date: 'date', email: 'email', url: 'url', secret: 'password' }[field.type] || 'text';
       return `${label(field, true)}${hint(field)}<input class="ask-input${field.type === 'secret' ? ' ask-secret' : ''}" id="${fid}" name="${name}" type="${type}"${field.type === 'secret' ? ' autocomplete="off" spellcheck="false" data-secret' : ''}${type === 'text' ? ' autocomplete="off"' : ''}${field.min !== undefined ? ` min="${field.min}"` : ''}${field.max !== undefined ? ` max="${field.max}"` : ''}${field.type === 'number' ? ' step="any"' : ''}${field.placeholder ? ` placeholder="${esc(field.placeholder)}"` : ''}${current != null && field.type !== 'secret' ? ` value="${esc(current)}"` : ''}${described(field)}${required}${off}>`;
     };
-    return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}" data-form="${esc(key)}" novalidate>${form.title ? `<div class="ask-title">${esc(form.title)}</div>` : ''}
+    // A time-limited ask says so beside its title, briefly; the tooltip says how long.
+    const limit = form.expiresInMinutes ? `<span class="ask-limit" title="Lapses about ${form.expiresInMinutes} min after it was asked: answer now">Time-limited</span>` : '';
+    return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}${limit ? ' time-limited' : ''}" data-form="${esc(key)}" novalidate>${form.title || limit ? `<div class="ask-title">${esc(form.title || '')}${limit}</div>` : ''}
       ${form.fields.map((field) => `<div class="ask-field" data-name="${esc(field.name)}" data-type="${field.type}">${control(field)}</div>`).join('')}
       ${error ? `<div class="ask-error" role="alert">${esc(error)}</div>` : ''}
       <div class="ask-actions">${note ? `<span class="ask-note">${note}</span>` : ''}<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button></div></form>`;
