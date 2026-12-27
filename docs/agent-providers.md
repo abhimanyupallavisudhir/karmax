@@ -390,6 +390,33 @@ binaries. Ran every `-c` key tavya sends through both binaries.
   - `live-providers`, `live-agent` and `claude-permission` gave the same results on 0.180.0 as on master with 0.177.3: 9 passed, 2 skipped, and the native-fork test failing the way it does whenever `ANTHROPIC_API_KEY` is set. Without that key (the ambient login): 8 passed, 3 skipped, on both. The Codex tests among them were the Responses API turn, a whole `live-agent` task, the app-server turns on GPT-5.5 and GPT-6.3 Astra, and `turn/steer`.
   - panagent's tests, with its native Codex tests on 0.180.0 (pinned and current: each reads and resumes a generated rollout).
   - The watcher's `--dry-run`, which now says "Codex 0.180.0: current".
+- Live check after landing (the merge 733fd920 deployed by Promote #1924,
+  smoke check passed 06:20 UTC on December 27): nothing newly fails. The run
+  promoted the merge itself, logged `Update complete at 733fd920…` and
+  replayed all 599 running workflows. Its smoke check passed, including a
+  real task. Live `claude` #53 (`claude-permission`, 2 passed) and `agent`
+  #54 (1 passed) matched #49–#50. `e2b` #55 passed 10 with 1 skipped but
+  failed `ready-image-live`, because cloudflared gave no quick-tunnel URL
+  (the trycloudflare flake, not this upgrade). The next dispatch, #56, passed
+  10 plus `ready-image-live` 1, as #52 did. A production Codex turn on
+  `gpt-6.3-astra` (task #1785, E2B, stale template) ran app-server
+  `codex-cli 0.180.0` from `~/.npm/_npx/…/codex-linux-x64/…/codex`, while the
+  template's `/usr/local/bin/codex` stays at 0.153.4. Its argv carries
+  tavya's `-c mcp_servers=…` and `-c features.apps=false` overrides. Since
+  0.180.0 app-server exits on an unknown key, a turn that starts proves they
+  are accepted on a real world. `karmax_control` (`my_authorization`) and the
+  browser MCP (`new_page`, `evaluate_script` on example.com) worked.
+  example.com no longer has an `h1`; its title is still `Example Domain`.
+  The second turn ran in a new app-server process and resumed the same
+  thread: the `do` session id stayed `01a2b62b-7ebb-…` and the agent recalled
+  a word from turn 1. Turn 2's export holds turn 1's 46 records unchanged
+  except its `session_meta` header (the export id), plus 26 new ones. Both
+  exports convert in panagent and in the vendored copy (identical sources)
+  with only `codex_world_state_not_represented` and
+  `codex_turn_context_target_specific`. Their top-level record types
+  (`session_meta`, `turn_context`, `world_state`, `token_usage_record`,
+  `response_item`, `event_msg`) are 0.177.3's, and `configuration_update` is
+  among the response items, as on 0.177.3's app-server turns.
 
 ## December 22, 2026 Claude Code upgrade audit
 
