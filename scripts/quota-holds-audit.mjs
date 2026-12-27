@@ -15,6 +15,9 @@
 // minutes: a held turn is replanned within 10). Weekly use at the time is not in
 // the history: compare with GET /api/accounts/usage, or rebuild it from
 // usage_events (agent.tokens by metadata.account) over the learned capacity.
+// Turns let through a hold for the live flow they continue (#1811, wiki
+// features/quota-scheduling § Live flows) are the plans' grants that carry
+// `liveFlow`; live turns no login could run are `quota` holds with `live`.
 const { Connection, Client } = await import(process.env.TEMPORAL_CLIENT ?? '/app/node_modules/@temporalio/client/lib/index.js');
 const days = Number(process.argv.slice(2).find((a) => /^\d+(\.\d+)?$/.test(a)) ?? 30);
 const list = process.argv.includes('--list');
@@ -24,7 +27,7 @@ const client = new Client({ connection, namespace: process.env.KARMAX_TEMPORAL_N
 const since = Date.now() - days * 86_400_000;
 const ms = (time) => Number(time.seconds) * 1000 + Math.floor((time.nanos ?? 0) / 1e6);
 const decode = (payload) => { try { return JSON.parse(Buffer.from(payload.data).toString()); } catch { return undefined; } };
-const plans = [];
+const plans = [], letThrough = {}, liveQuota = new Set();
 for await (const run of client.workflow.list({ query: `WorkflowId = 'account-coordinator'` })) {
   if (run.closeTime && run.closeTime.getTime() < since) continue;
   const scheduled = new Map();
@@ -36,6 +39,8 @@ for await (const run of client.workflow.list({ query: `WorkflowId = 'account-coo
     if (!plan || plan.at < since) continue;
     const result = decode(done.result.payloads[0]);
     const provider = new Map((plan.input?.queue ?? []).map((q) => [`${q.taskId} ${q.turnId}`, q.provider ?? '?']));
+    for (const g of result?.grants ?? []) if (g.liveFlow) letThrough[g.liveFlow] = (letThrough[g.liveFlow] ?? 0) + 1;
+    for (const h of result?.holds ?? []) if (h.status === 'quota' && h.live) liveQuota.add(`${h.taskId} ${h.turnId}`);
     plans.push({ at: plan.at, held: (result?.holds ?? []).filter((h) => h.status === 'held')
       .map((h) => ({ taskId: h.taskId, provider: provider.get(`${h.taskId} ${h.turnId}`) ?? '?', until: h.until })) });
   }
@@ -55,7 +60,7 @@ const live = await client.workflow.getHandle('account-coordinator').query('accou
 const round = (x) => Math.round(x * 10) / 10;
 console.log(JSON.stringify({ days, plans: plans.length,
   heldTaskHours: Object.fromEntries(Object.entries(byProvider).map(([p, h]) => [p, round(h)])),
-  heldTasks: byTask.size,
+  heldTasks: byTask.size, letThrough, liveTurnsOutOfQuota: liveQuota.size,
   heldNow: (live.holds ?? []).filter((h) => h.status === 'held').map((h) => ({ taskId: h.taskId, until: h.until && new Date(h.until).toISOString() })),
   queuedNow: live.queue?.length ?? 0, runningNow: live.granted?.length ?? 0 }, null, 1));
 if (list) for (const [taskId, t] of [...byTask].sort((a, b) => b[1].hours - a[1].hours))

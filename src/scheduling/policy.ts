@@ -109,6 +109,10 @@ export interface TurnRequest {
   /** The login holding this agent's session (its last turn ran there): its
    *  prompt cache is warm there and its context needs no carrying over. */
   sessionLogin?: string;
+  /** It continues a flow that is live now (live-flow.ts: a person just answered, a code is out, the
+   *  person's browser is in use): never kept back for better work, and served first. It still waits
+   *  for a slot and never runs past a limit, and what it spends counts as any turn's. */
+  live?: boolean;
 }
 
 export interface Forecast {
@@ -145,6 +149,10 @@ export interface QueueEntry {
   untilReset?: true;
   /** Its rank was moved by a person's order. */
   placed?: boolean;
+  /** A live-flow request (TurnRequest.live). */
+  live?: boolean;
+  /** Admitted although every login it may use would have kept its quota for better work: let through for its live flow. */
+  lifted?: boolean;
 }
 
 export interface Admission { requestId: string; loginId: string }
@@ -359,8 +367,9 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const adjusted = adjustRanks(local, order);
     for (const r of own) within.set(r.id, adjusted.get(r.taskId ?? r.id) ?? 1);
   }
+  // Live flows first: a person is waiting on them now, and they are short.
   const requests = input.requests.filter((r) => trees.has(r.treeId)).sort((a, b) =>
-    ranks.get(b.treeId)! - ranks.get(a.treeId)! || (a.treeId === b.treeId ? within.get(b.id)! - within.get(a.id)! : 0)
+    Number(!!b.live) - Number(!!a.live) || ranks.get(b.treeId)! - ranks.get(a.treeId)! || (a.treeId === b.treeId ? within.get(b.id)! - within.get(a.id)! : 0)
     || a.requestedAt - b.requestedAt);
 
   const admissions: Admission[] = [];
@@ -372,7 +381,7 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const allowed = request.logins.map((id) => byLogin.get(id)).filter((l): l is LoginState => !!l);
     const withQuota = allowed.filter((l) => hasQuota(l, now));
     const entry: QueueEntry = { requestId: request.id, treeId: tree.id, rank, status: 'quota',
-      ...(placed.has(tree.id) || placed.has(request.taskId ?? '') ? { placed: true } : {}) };
+      ...(placed.has(tree.id) || placed.has(request.taskId ?? '') ? { placed: true } : {}), ...(request.live ? { live: true } : {}) };
     // Out of quota now: when each login it may use comes back by itself.
     const outOfQuota = allowed.filter((l) => !withQuota.includes(l))
       .map((login) => ({ login, back: quotaBackAt(login, now) }))
@@ -383,7 +392,11 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
       queue.push(entry);
       continue;
     }
-    const affordable = tree.runNow ? withQuota : withQuota.filter((l) => rank >= priceOf(l, rank).session);
+    // Run now, or a live flow: never kept back for better work (a priority hold), only for a slot or a limit.
+    const affords = (l: LoginState) => rank >= priceOf(l, rank).session;
+    const affordable = tree.runNow || request.live ? withQuota : withQuota.filter(affords);
+    // Let through only because of its live flow: priced out of every login it may use.
+    const lifted = !!request.live && !tree.runNow && !withQuota.some(affords);
     const open = affordable.filter((l) => l.running < (l.maxConcurrent ?? params.maxConcurrent));
     if (open.length) {
       const sessionEnd = (l: LoginState) => { const w = windowOf(l, 'session'); return w ? expiry(w, now) : Infinity; };
@@ -399,7 +412,7 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
         || sessionEnd(a) - sessionEnd(b));
       const login = open[0]!;
       admissions.push({ requestId: request.id, loginId: login.id });
-      queue.push({ ...entry, status: 'admit', loginId: login.id });
+      queue.push({ ...entry, status: 'admit', loginId: login.id, ...(lifted ? { lifted: true } : {}) });
       login.running += 1;
       login.committed += tree.turnCost;
       for (const w of login.windows) if (w.resetAt === undefined && w.kind === 'session') w.resetAt = now + w.length;

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { storeBackends } from './helpers/store-backends.js';
-import { LOGIN_WAIT_ALERT_DELAY_MS } from '../src/domain/account-wait.js';
+import { LIVE_QUOTA_DETAIL, LOGIN_WAIT_ALERT_DELAY_MS } from '../src/domain/account-wait.js';
 import { AuthorizationService, organizationScope } from '../src/platform/authorization.js';
 
 /**
@@ -257,6 +257,17 @@ describe.each(storeBackends)('attention asks ($name)', ({ open }) => {
       await view(flash.id, { status: 'active', waitingFor: undefined }, 1_000_500);
       expect(await deliveries(flash.id)).toEqual([]);
       expect(await asked('member')).toEqual({});
+    });
+
+    it('a live flow out of quota (the person is mid sign-in) asks them and alerts at once, as no ordinary quota wait does', async () => {
+      const { make, view, asked, deliveries } = await setup();
+      const live = await make('Sign-in', { kind: 'user', userId: 'owner' });
+      await view(live.id, { status: 'waiting', waitingFor: { kind: 'account', provider: 'codex', earliestResetAt: 2_000_000 + 3_600_000,
+        detail: LIVE_QUOTA_DETAIL } }, 2_000_000);
+      expect(await asked('owner')).toEqual({ [live.id]: ['escalated'] });
+      const queued = await deliveries(live.id);
+      expect(queued.length).toBeGreaterThan(0);
+      for (const delivery of queued) expect(Number(delivery.nextAt) - Number(delivery.createdAt)).toBe(0);
     });
 
     it('a sub-task acting for a person asks that person', async () => {
