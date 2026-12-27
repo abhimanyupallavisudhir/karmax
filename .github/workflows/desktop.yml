@@ -148,6 +148,9 @@ jobs:
           userdel -r ubuntu 2>/dev/null || true
           useradd -m -u 1000 person
           chown -R 1000:1000 "$GITHUB_WORKSPACE"
+          # Installing systemd made /run/systemd/seats, which tells GNOME Shell that logind runs; nothing runs it in a
+          # container, so the Shell would die asking it. Without the directory it uses its no-logind fallback.
+          rm -rf /run/systemd/seats
           mkdir -p /run/dbus /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
           dbus-daemon --system --fork
       - name: The screen on GNOME (headless Shell, the extension, input and stop)
