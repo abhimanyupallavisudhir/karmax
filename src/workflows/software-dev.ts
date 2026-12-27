@@ -537,6 +537,13 @@ const MAINTAINER_CONFIRMS_NOTE = 'software-dev-maintainer-confirms-note-v1';
 const ESCALATED_MERGE_MESSAGE_TO_DO = 'software-dev-escalated-merge-message-to-do-v1';
 /** Open PR's checks wake a parked world, and wait out one that cannot wake (pramana#56). */
 const OPEN_PR_WAITS_FOR_WORLD = 'software-dev-open-pr-waits-for-world-v1';
+/** A refusal of the leased login (its sign-in or subscription: a plan that
+ * ended, a payment past due) that the host could not confirm: the task asks
+ * that login no more and runs the same turn on the next allowed one at once;
+ * it asks a person only once every allowed login has refused it (#1803).
+ * Before, such a failure was retried on the same login until the resolve
+ * attempts ran out. */
+const TASK_SCOPED_REFUSAL_ROTATES = 'software-dev-task-scoped-refusal-rotates-v1';
 /** Saving and publishing resources wait for a machine the provider cannot
  * start yet instead of escalating (pramana#79). */
 const RESOURCES_WAIT_FOR_WORLD = 'resources-wait-for-world-v1';
@@ -872,6 +879,18 @@ const BACK_TO_DO = Symbol('back to Do');
 /** No usable credential for a turn — every allowed login/key needs human action
  *  (funding, re-auth, or re-enable). Escalates straight to a human (SPEC §5.2, #5). */
 class CredentialDenied extends Error {}
+
+/** A credential's name as people know it: `login:org_x:claude:mats` → `mats`. */
+function credentialLabel(id: string): string {
+  return id.split(':').pop() || id;
+}
+
+/** What a login that refused a turn needs, in the provider's words when it gave them. */
+function refusalNeed(limit: { kind?: string; diagnostic?: { message?: string; code?: string } }): string {
+  return limit.diagnostic?.message
+    ?? (limit.kind === 'credential' ? 'its sign-in was refused' : 'its billing or plan is unavailable')
+      + (limit.diagnostic?.code ? ` (${limit.diagnostic.code})` : '');
+}
 
 /**
  * The software-development workflow (SPEC §5): Setup → Do/wait → explicit PR
@@ -1581,6 +1600,9 @@ async function softwareDevImpl(
   // task goes on elsewhere instead of sleeping until one login's reset.
   let taskScopedLimitAccount: string | undefined;
   const avoidedAccounts = new Map<string, number>();
+  /** The logins that refused this task (TASK_SCOPED_REFUSAL_ROTATES), each with
+   * what it needs in the provider's words; avoided until a person's Retry. */
+  const refusedAccounts = new Map<string, string>();
   let turnSeq = 0;
   let accountPool = continued?.accountPool ?? 0; // populated after setup; 0 ⇒ no leasing (zero behavior change)
   // Mid-turn cancel (SPEC §5.6): the running turn's cancellation scope, so a cancel
@@ -3065,6 +3087,7 @@ async function softwareDevImpl(
   setHandler(retrySignal, () => {
     retryRequested = true;
     avoidedAccounts.clear();
+    refusedAccounts.clear();
     if (responsiveHumanHold && humanPauseActive)
       humanPauseWake = { kind: 'retry' };
   });
@@ -3599,6 +3622,16 @@ async function softwareDevImpl(
               // quota or a sign-in, not a failed attempt (task 381 escalated after
               // two early quota retries).
               if (providerLimit && limitReportedToCoordinator && patched('software-dev-provider-limit-wait-v1')) attempt--;
+              // The login refused this task and the host could not confirm it:
+              // nothing shared changes (AD-7), but this task leaves that login
+              // and runs the turn again at once on the next one (#1803).
+              if (providerLimit?.taskScoped && providerLimit.hard && taskScopedLimitAccount
+                && patched(TASK_SCOPED_REFUSAL_ROTATES)) {
+                attempt--;
+                refusedAccounts.set(taskScopedLimitAccount, refusalNeed(providerLimit));
+                avoidedAccounts.set(taskScopedLimitAccount, Number.MAX_SAFE_INTEGER);
+                continue;
+              }
               // An unconfirmed limit from inside a sandbox parks nothing shared, so
               // this task waits for the reported reset itself (audit R-4). A person's
               // Retry or a cancel ends the wait early.
@@ -3881,6 +3914,13 @@ async function softwareDevImpl(
     if (!avoidedAccounts.size || (list && !list.length)) return list;
     const rest = list?.filter((id) => !avoidedAccounts.has(id));
     if (rest?.length) return rest;
+    // Every allowed login refused this task: nothing recovers by itself, so a
+    // person is asked, told which login needs what (TASK_SCOPED_REFUSAL_ROTATES).
+    const refused = (list ?? [...avoidedAccounts.keys()]).filter((id) => refusedAccounts.has(id));
+    if (refused.length && refused.length === (list ?? [...avoidedAccounts.keys()]).length)
+      throw new CredentialDenied(`No usable ${provider} credential — every login this task may use refused it: `
+        + refused.map((id) => `${credentialLabel(id)}: ${refusedAccounts.get(id)}`).join('; ')
+        + '. Renew its plan or sign it in again in Settings → Agents, then Retry.');
     const until = Math.min(...(list ?? [...avoidedAccounts.keys()]).map((id) => avoidedAccounts.get(id) ?? Infinity));
     const resumeStatus = status;
     status = 'waiting';
