@@ -29,7 +29,7 @@ Chrome Web Store: **Productivity → Workflow & Planning**, English. Edge: **Pro
 ### Graphics
 
 - Icon: `browser-extension/icons/128.png` (128×128).
-- Screenshots (1280×800, in this order): `store/screenshots/1-agent-tab-group.png` (the agent's tab group and the popup), `2-allow-site.png` (a new site asks first), `3-ask-before-buying.png` (a purchase waits for "Allow once"), `4-sites-and-activity.png` (sites, activity, Stop). Small promo tile: `store/screenshots/promo-tile-440x280.png`. Re-shoot: `tests/extension-store-screens.browser.test.ts` (its header has the command).
+- Screenshots (1280×800, in this order): `store/screenshots/1-agent-tab-group.png` (the agent's tab group and the popup), `2-lend-site.png` (a site Chrome is signed in to asks once), `3-sites-and-activity.png` (the browser and what agents did there). Small promo tile: `store/screenshots/promo-tile-440x280.png`. Re-shoot: `tests/extension-store-screens.browser.test.ts` (its header has the command).
 
 ### URLs
 

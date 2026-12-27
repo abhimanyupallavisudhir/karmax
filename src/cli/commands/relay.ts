@@ -20,7 +20,7 @@ export const RELAY_HELP = `  relay                                  Route your a
         [--allow-lan <host[:port]>]…     … also reach this LAN host (refused otherwise, like every private address)
         [--max-connections N] [--max-mbps N] [--daily-gb N]   … limits (${DEFAULT_CAPS.maxConnections}, ${DEFAULT_CAPS.mbps} Mbit/s, ${DEFAULT_CAPS.dailyGb} GB a day)
                                          It also opens tavya’s browser here: a Chrome of its own per account that agents drive (person_browser
-                                         browser "computer"), each action as your Autonomy settings say. Closing its window stops it
+                                         browser "computer"): they act there freely, never asking. Closing its window stops it
         [--no-tavya-browser]             … route browsing only
   relay --install [--account …] [--name …] [--allow-lan …]   Keep it running on this computer as a service (systemd, launchd): for an
                                          always-on machine. Laptops sleep with the lid shut; with both on, a task keeps the computer it began on
