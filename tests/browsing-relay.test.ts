@@ -207,10 +207,9 @@ describe('whose relay serves a task', () => {
     const always = { ...own, sharing: { ...own.sharing, people: { bob: 'use' as const } } };
     expect(chooseRelay({ person: 'bob', candidates: [always, bobOff] })).toEqual({ owner: 'ada', via: 'always-for', others: [] });
   });
-  it('an owner who asks before their own tasks use it must approve each task', () => {
-    const asking = { ...own, sharing: { ...own.sharing, ownTasks: 'ask' as const } };
-    expect(chooseRelay({ person: 'ada', candidates: [asking] })).toMatchObject({ refusal: 'not-allowed', owner: 'ada' });
-    expect(chooseRelay({ person: 'ada', candidates: [asking], grantedOwner: 'ada' })).toEqual({ owner: 'ada', via: 'granted', others: [] });
+  it('an owner\'s own tasks always use their relay: an old "ask" setting is ignored (wiki features/simple-permissions)', () => {
+    const asking = { ...own, sharing: { ...own.sharing, ownTasks: 'ask' } as typeof own.sharing };
+    expect(chooseRelay({ person: 'ada', candidates: [asking] })).toEqual({ owner: 'ada', via: 'own', others: [] });
   });
 });
 

@@ -15,7 +15,6 @@ import { AUTONOMY_WIKI_PATH, autonomyJudgeTitle, autonomyWikiPage } from '../src
 import { BRAND } from '../src/domain/brand.js';
 import { avatarCallKey } from '../src/domain/avatar-calls.js';
 import { AUTHORIZER_PAGES_MIGRATION_KEY, AUTHORIZER_TITLES_MIGRATION_KEY, inFormerWord, renameAuthorizerTitles, renameAuthorizerWikiPages } from '../src/platform/authorizer-migration.js';
-import { decider } from '../src/cli/commands/personal.js';
 import { explainQuery } from '../src/domain/authorization-explain.js';
 
 /**
@@ -93,10 +92,6 @@ describe('the route forms', () => {
     expect(explainQuery({ authorized_agent_id: 'task_1' })).toBe('avatar=task_1');
     expect(explainQuery({ avatar_id: 'task_1', task_id: 'task_2' })).toBe('avatar=task_1&task=task_2');
     expect(explainQuery({ method: 'GET' })).toBeUndefined();
-  });
-
-  it('the CLI takes --decides authorizer (and the old authorized-agent and avatar) as the API\'s avatar', () => {
-    expect([decider('authorizer'), decider('authorized-agent'), decider('avatar'), decider('me')]).toEqual(['avatar', 'avatar', 'avatar', 'me']);
   });
 });
 

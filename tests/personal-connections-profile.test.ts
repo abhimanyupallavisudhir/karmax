@@ -64,7 +64,7 @@ describe('a person’s own app accounts', () => {
     expect((await f.call('PATCH', `/api/user/connections/${there}`, { cookie: f.cookie }, { sharing: { visibility: 'organization' } })).body.sharing)
       .toMatchObject({ visibility: 'organization' });
     expect((await f.call('PATCH', '/api/user/connections/conn_bob', { cookie: f.cookie }, { sharing: { visibility: 'private' } })).status).toBe(404);
-    expect((await f.call('PATCH', `/api/user/connections/${there}`, { cookie: f.cookie }, { sharing: { ownTasks: 'never' } })).status).toBe(400);
+    expect((await f.call('PATCH', `/api/user/connections/${there}`, { cookie: f.cookie }, { sharing: { visibility: 'never' } })).status).toBe(400);
   });
 });
 
@@ -82,13 +82,13 @@ describe('tavya personal apps (the CLI signed in as the person)', () => {
     });
     const listed = await tavya(['personal', 'apps']);
     expect(listed.code, listed.stderr).toBe(0);
-    expect(listed.stdout).toMatch(/Acme mail\s+Acme\s+organization\s+allow\s+me/);
+    expect(listed.stdout).toMatch(/Acme mail\s+Acme\s+organization/);
     expect(listed.stdout).toMatch(/Lab mail\s+Lab/);
-    const shared = await tavya(['personal', 'apps', 'share', here, '--visible', 'private', '--own', 'ask', '--decides', 'avatar']);
+    const shared = await tavya(['personal', 'apps', 'share', here, '--visible', 'private']);
     expect(shared.code, shared.stderr).toBe(0);
-    expect(shared.stdout).toMatch(/Acme mail \(Acme\): only your tasks, your tasks ask, your Authorizer decides/);
+    expect(shared.stdout).toMatch(/Acme mail \(Acme\): only your tasks/);
     expect((await tavya(['personal', 'apps', '--json'])).stdout).toContain('"visibility": "private"');
-    expect((await tavya(['personal', 'apps', 'share', here, '--visible', 'org', '--own', 'allow', '--decides', 'me'])).code).toBe(0);
+    expect((await tavya(['personal', 'apps', 'share', here, '--visible', 'org'])).code).toBe(0);
     expect((await tavya(['personal', 'apps', 'share'])).code).not.toBe(0);
   });
 });

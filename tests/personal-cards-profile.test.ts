@@ -115,7 +115,7 @@ describe('tavya personal cards (the CLI signed in as the person)', () => {
     const card = JSON.parse(added.stdout);
     expect(card).toMatchObject({ label: 'Travel', cap: 5_000, last4: '4242', sharing: { visibility: 'private' } });
     expect((await tavya(['personal', 'cards'])).stdout).toMatch(/Travel\s+•••• 4242\s+50\.00 USD\s+50\.00 USD\s+only mine/);
-    expect((await tavya(['personal', 'cards', 'share', card.id, '--visible', 'org', '--own', 'ask'])).stdout).toMatch(/visible to your organizations, your tasks ask/);
+    expect((await tavya(['personal', 'cards', 'share', card.id, '--visible', 'org'])).stdout).toMatch(/visible to your organizations/);
     expect((await tavya(['personal', 'cards', 'limit', card.id, '80'])).stdout).toMatch(/limit 80\.00 USD, 80\.00 USD left/);
 
     // One of Ada's own tasks asks (her tasks ask, as she chose); she approves from the CLI.

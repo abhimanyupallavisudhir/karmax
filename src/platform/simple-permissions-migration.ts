@@ -10,8 +10,8 @@
  * - Budgets (one per task): an agent's own `budget`/`currency` inside a task (`_agentAuthorization`, an agent field's
  *   `authority`) dropped, its cards kept; people's approval budgets and their trail (`approval_budgets`,
  *   `approval_budget_ledger` rows) deleted.
- * - Then every table, card model, brake, pause, intent and site marker goes (`autonomy-table:*`, `autonomy:*`,
- *   `autonomy-card:*`, `person-browser:site-ok|lent|intent|spend-used:*`), with the tables' change history
+ * - Then every table, card model, brake, pause, intent and site marker goes (`autonomy-table:*`, `autonomy:brake|breaches|money-used|paused:*`,
+ *   `autonomy-card:*`, `autonomy-shortcut:*`, `person-browser:site-ok|lent|intent|spend-used:*`), with the tables' change history
  *   (`autonomy_changes` rows; the table itself stays: the schema only grows within a data epoch).
  *
  * Pending cards that only asked about an action are answered by `settleActionCards` (they need the gateway's cards).
@@ -26,7 +26,9 @@ import type { McpElicitation, McpElicitations } from './mcp-elicitations.js';
 export const SIMPLE_PERMISSIONS_MIGRATION_KEY = 'migration:simple-permissions:v1';
 export const ACTION_CARDS_MIGRATION_KEY = 'migration:simple-permissions:cards:v1';
 const USED_LATELY_MS = 30 * 24 * 3600_000;
-const OLD_PREFIXES = ['autonomy-table:', 'autonomy:', 'autonomy-card:', 'person-browser:site-ok:', 'person-browser:lent:',
+/** Autonomy's own keys only: `autonomy:project:*` is an autonomous project's record (a different feature), and stays. */
+const OLD_PREFIXES = ['autonomy-table:', 'autonomy:brake:', 'autonomy:breaches', 'autonomy:money-used:', 'autonomy:paused:', 'autonomy-card:',
+  'autonomy-shortcut:', 'person-browser:site-ok:', 'person-browser:lent:',
   'person-browser:intent:', 'person-browser:spend-used:', 'person-browser:grant:', 'person-browser:asked:', 'person-browser:authorizer:'];
 
 export interface SimplePermissionsReport {

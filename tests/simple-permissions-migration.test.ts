@@ -1,3 +1,4 @@
+import { runsItself } from '../src/platform/elicitation-policy.js';
 import { describe, expect, it } from 'vitest';
 import { lentSites, siteLent } from '../src/platform/lent.js';
 import { kvPersonalItems } from '../src/autonomy/vault-items.js';
@@ -49,6 +50,10 @@ describe.each(storeBackends)('simple-permissions migration ($name)', ({ open }) 
     await store.kvSet('person-browser:log:ada:4', JSON.stringify({ ts: now - DAY, site: 'refused.example', outcome: 'denied' }));
     // Old records that go.
     await store.kvSet('autonomy:brake:ada', '{}');
+    await store.kvSet('autonomy:paused:task_1', '{}');
+    await store.kvSet('autonomy-table:project:proj_auto', JSON.stringify({ preset: 'full' }));
+    // An autonomous project's record (another feature, wiki features/autonomous-projects): it stays.
+    await store.kvSet('autonomy:project:proj_auto', JSON.stringify({ scope: 'project', avatarTaskId: 'task_judge' }));
     await store.kvSet('autonomy-card:el_1', '{}');
     await store.kvSet('person-browser:intent:ada:task_1', '{}');
     // An agent's own budget inside a task, and its agent field's.
@@ -102,8 +107,11 @@ describe.each(storeBackends)('simple-permissions migration ($name)', ({ open }) 
     expect(report!.agentBudgets).toEqual([{ taskId: task.id, agent: 'confirm', budget: 0 }, { taskId: task.id, agent: 'agent-2', budget: 300 }]);
     expect(report!.approvalBudgets).toEqual({ budgets: 2, ledger: 1 });
     // The old records are gone.
-    for (const prefix of ['autonomy-table:', 'autonomy:', 'autonomy-card:', 'person-browser:site-ok:', 'person-browser:intent:'])
+    for (const prefix of ['autonomy-table:', 'autonomy:brake:', 'autonomy:paused:', 'autonomy-card:', 'person-browser:site-ok:', 'person-browser:intent:'])
       expect(await store.kvEntries(prefix)).toEqual([]);
+    // …but an autonomous project still runs itself.
+    expect((await store.kvEntries('autonomy:')).map((e) => e.key)).toEqual(['autonomy:project:proj_auto']);
+    expect(await runsItself(store, 'proj_auto')).toBe(true);
     await store.close();
   });
 

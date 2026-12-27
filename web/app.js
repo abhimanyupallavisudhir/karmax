@@ -11063,7 +11063,7 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(id);
     if (!live || !t) return;
     if (mainPointerDown) { bgRenderQueued = true; return; }
-    // An open Always ▾ is the person's: the row is drawn again once it closes.
+    // An open menu (Show tab ▾) is the person's: the row is drawn again once it closes.
     const open = live.querySelector('details.ask-always[open]');
     if (open) {
       if (!open.redrawQueued) {
@@ -16649,7 +16649,7 @@ function morphStatusNode(old, next) {
   }
   // An open reply box is the person's: its text, caret and composition stay as they are.
   if (old.classList.contains('status-reply-box') && old.dataset.replyTo === next.dataset.replyTo) return old;
-  // So is an open Always ▾: a live update never closes it under the person (or undoes an armed Switch).
+  // So is an open menu (Show tab ▾): a live update never closes it under the person.
   if (old.matches('details.ask-always[open]') && next.matches('details.ask-always')) return old;
   syncAttributes(old, next);
   const fresh = [...next.childNodes];
@@ -24355,7 +24355,7 @@ function wireTodos() {
   if (card && S.view) wireStatusAttachments(S.view, card);
   wireStatusReplyBoxes(card);
   wireStatusKeys(card);
-  // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
+  // Its own listeners, wired once.
   if (!card || card.todoWired) return;
   card.todoWired = true;
   card.addEventListener('change', (event) => {
@@ -39907,7 +39907,7 @@ globalThis.document?.addEventListener('click', (event) => {
   const linked = link && !event.metaKey && !event.ctrlKey && !event.shiftKey ? showTabLinkTarget(link) : null;
   if (linked) { event.preventDefault(); event.stopPropagation(); void showTab(linked.taskId, linked.page); }
 }, true);
-// Its menu sits over the list it is in (fixed, as Always ▾'s).
+// Its menu sits over the list it is in (fixed, as a row's menu).
 globalThis.document?.addEventListener('toggle', (event) => {
   if (event.target instanceof Element && event.target.matches('details.show-tab-menu')) placeAskMenu(event.target);
 }, true);
@@ -39961,7 +39961,7 @@ function placeAskMenu(details) {
   if (!menu || !details.open) return;
   const at = details.querySelector('summary').getBoundingClientRect();
   const width = menu.offsetWidth;
-  // Under its button's right edge (Always ▾ ends a row), or its left one (Show tab starts one).
+  // Under its button's right edge (a menu ending a row), or its left one (Show tab starts one).
   const left = details.classList.contains('show-tab-menu') ? at.left : at.right - width;
   menu.style.left = `${Math.max(8, Math.min(left, innerWidth - width - 8))}px`;
   const below = at.bottom + 4;
