@@ -92,7 +92,7 @@ class LinuxGnomeScreen {
 
   async focused(windows) { return (windows ?? await this.windows()).find((w) => w.focus); }
 
-  async passwordFocused(window) { return !!window?.pid && !!(await this.a11y?.passwordFocused(window.pid)); }
+  async focusedRole(window) { return window?.pid ? this.a11y?.focusedRole(window.pid) : undefined; }
 
   // ── Input ────────────────────────────────────────────────────────────────
 

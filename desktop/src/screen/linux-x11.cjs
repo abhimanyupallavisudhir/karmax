@@ -16,7 +16,7 @@ const OWN_INPUT_MS = 300;
 
 /** What /proc says of a process: its executable's name, its app ids (Flatpak, Snap, launcher), its parent. */
 function processInfo(pid) {
-  if (!pid) return {};
+  if (!pid) return { ids: [] }; // a window that names no process (dmenu, an override-redirect popup)
   const read = (file) => { try { return fs.readFileSync(`/proc/${pid}/${file}`); } catch { return undefined; } };
   const environ = (read('environ')?.toString('utf8') ?? '').split('\0');
   const env = (name) => environ.find((line) => line.startsWith(`${name}=`))?.slice(name.length + 1);
@@ -58,8 +58,8 @@ class LinuxX11Screen {
     this.a11y = options.a11y;
   }
 
-  /** Whether the keyboard focus in `window` is on a password field (false where accessibility cannot tell). */
-  async passwordFocused(window) { return !!window?.pid && !!(await this.a11y?.passwordFocused(window.pid)); }
+  /** What the focused element in `window` is: 'password', 'terminal' or undefined (also where accessibility cannot tell). */
+  async focusedRole(window) { return window?.pid ? this.a11y?.focusedRole(window.pid) : undefined; }
 
   async size() { return { width: this.x.width, height: this.x.height }; }
 

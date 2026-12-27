@@ -112,6 +112,17 @@ describe('GNOME on Wayland', { skip: process.env.TAVYA_GNOME_TEST !== '1' && 'ne
     await until(async () => (await screen.windows()).find((w) => w.title === 'Left')?.focus, 5000, 'Left focused by the click');
   });
 
+  test('Alt+F2’s run dialog has the keys and no window the focus: typing is refused, Esc still leaves it', async () => {
+    await controller.run({ args: { action: 'key', key: 'alt+f2', screenshot: false } });
+    await until(async () => !(await screen.windows()).some((w) => w.focus), 5000, 'the run dialog (no window focused)');
+    const refused = await refusal(controller.run({ args: { action: 'type', text: 'gnome-terminal' } }));
+    assert.equal(refused.code, 'blocked');
+    assert.match(refused.message, /No window has the keyboard focus/);
+    assert.equal((await refusal(controller.run({ args: { action: 'key', key: 'enter' } }))).code, 'blocked');
+    await controller.run({ args: { action: 'key', key: 'escape', screenshot: false } });
+    await until(async () => (await screen.windows()).some((w) => w.focus), 5000, 'a window focused again');
+  });
+
   test('the person’s own pointer and keys (another input than this app’s) pause agents; their Esc stops them', async () => {
     // Mutter's own remote desktop stands for the person's hand: input that is not the extension's.
     const { DBus } = require('../src/screen/dbus.cjs');

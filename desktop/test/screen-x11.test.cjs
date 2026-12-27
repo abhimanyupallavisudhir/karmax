@@ -62,13 +62,15 @@ describe('a real X11 screen', { skip: missing && `needs ${missing}` }, () => {
     assert.equal((await screen.windowAt(work.rect.x + 20, work.rect.y + 40))?.title, 'Work');
   });
 
-  test('the browser window is hidden from screenshots and refused; the terminal is typed into', async () => {
+  test('the browser window is hidden from screenshots and refused; the terminal is the Terminal, typed into once lent', async () => {
     const windows = await screen.windows();
     const browser = windows.find((w) => w.title === 'Private page');
     const work = windows.find((w) => w.title === 'Work');
     const clicked = await refusal(controller.run({ args: { action: 'click', x: browser.rect.x + browser.rect.width - 20, y: browser.rect.y + browser.rect.height - 20 } }));
     assert.equal(clicked.code, 'browser');
-    const shot = await controller.run({ args: { action: 'click', x: work.rect.x + 30, y: work.rect.y + 60 } });
+    const asked = await refusal(controller.run({ args: { action: 'click', x: work.rect.x + 30, y: work.rect.y + 60 } }));
+    assert.deepEqual([asked.code, asked.app], ['needs_app', { key: 'terminal', name: 'Terminal' }]);
+    const shot = await controller.run({ args: { action: 'click', x: work.rect.x + 30, y: work.rect.y + 60 }, lent: ['app:terminal'] });
     assert.equal(shot.window.title, 'Work');
     assert.equal(shot.hidden, 'Hidden from you: firefox');
     // The red window is not in the picture: its pixels are tavya's grey hatch.
@@ -81,10 +83,40 @@ describe('a real X11 screen', { skip: missing && `needs ${missing}` }, () => {
     const { pixelAt } = pngReader(png);
     const [r, g, b] = pixelAt(...px);
     assert.ok(r < 0x50 && g < 0x50 && b < 0x50, `hidden, got ${[r, g, b]}`);
-    const typed = await controller.run({ args: { action: 'type', text: 'Hello, World! <tavya> ~é\n' } });
+    assert.equal((await refusal(controller.run({ args: { action: 'type', text: 'echo' } }))).code, 'needs_app');
+    const typed = await controller.run({ args: { action: 'type', text: 'Hello, World! <tavya> ~é\n' }, lent: ['app:terminal'] });
     assert.equal(typed.done, 'typed 25 characters');
     await until(() => fs.existsSync(out) && fs.readFileSync(out, 'utf8').length > 0, 10_000, 'the typed line');
     assert.equal(fs.readFileSync(out, 'utf8'), 'Hello, World! <tavya> ~é');
+  });
+
+  test('a launcher drawn over everything (dmenu, rofi: override-redirect, no focus taken) is the Terminal', async () => {
+    // A dmenu-like window of this test's own: override-redirect, WM_CLASS dmenu, mapped at the top.
+    const probe = await X11.connect({ display });
+    const wid = probe.idBase | 1;
+    const create = Buffer.alloc(36);
+    create.writeUInt32LE(wid, 0); create.writeUInt32LE(probe.root, 4); create.writeInt16LE(0, 8); create.writeInt16LE(0, 10);
+    create.writeUInt16LE(1280, 12); create.writeUInt16LE(24, 14); create.writeUInt16LE(0, 16); create.writeUInt16LE(1, 18); // InputOutput
+    create.writeUInt32LE(0, 20); create.writeUInt32LE(0x2 | 0x200, 24); create.writeUInt32LE(0x203040, 28); create.writeUInt32LE(1, 32);
+    await probe.request(1, 0, create, false); // CreateWindow
+    const wmClass = Buffer.from('dmenu\0dmenu\0', 'latin1');
+    const change = Buffer.alloc(20 + wmClass.length);
+    change.writeUInt32LE(wid, 0); change.writeUInt32LE(await probe.atom('WM_CLASS'), 4); change.writeUInt32LE(await probe.atom('STRING'), 8);
+    change[12] = 8; change.writeUInt32LE(wmClass.length, 16); wmClass.copy(change, 20);
+    await probe.request(18, 0, change, false); // ChangeProperty (Replace)
+    const map = Buffer.alloc(4); map.writeUInt32LE(wid, 0);
+    await probe.request(8, 0, map, false); // MapWindow
+    await until(async () => (await screen.windows()).some((w) => w.ids.includes('dmenu')), 5000, 'the launcher');
+    // The focus stays on a window that is not a terminal (the browser): the keys would go to the launcher all the same.
+    const browser = (await screen.windows()).find((w) => w.title === 'Private page');
+    const focus = Buffer.alloc(8); focus.writeUInt32LE(browser.client ?? browser.id, 0);
+    await probe.request(42, 1, focus, false); // SetInputFocus, revert to PointerRoot
+    await until(async () => (await screen.focused())?.title === 'Private page', 5000, 'the browser focused');
+    const refused = await refusal(controller.run({ args: { action: 'type', text: 'sh -c id' } }));
+    assert.deepEqual([refused.code, refused.app?.key], ['needs_app', 'terminal']);
+    await probe.request(4, 0, map, false); // DestroyWindow
+    await probe.sync();
+    probe.close();
   });
 
   test('the person moving their mouse pauses agents', async () => {
@@ -102,7 +134,7 @@ describe('a real X11 screen', { skip: missing && `needs ${missing}` }, () => {
   test('a password field is never typed into', { skip: !(process.env.DBUS_SESSION_BUS_ADDRESS && has('zenity')) && 'needs a D-Bus session and zenity' }, async () => {
     run('zenity', ['--password', '--title', 'Unlock'], { GTK_A11Y: 'atspi' });
     await until(async () => (await screen.focused())?.title === 'Unlock', 15_000, 'the password dialog');
-    await until(async () => screen.passwordFocused(await screen.focused()), 10_000, 'accessibility to see the field');
+    await until(async () => (await screen.focusedRole(await screen.focused())) === 'password', 10_000, 'accessibility to see the field');
     const refused = await refusal(controller.run({ args: { action: 'type', text: 'hunter2' } }));
     assert.equal(refused.code, 'blocked');
     assert.match(refused.message, /password field/);

@@ -19,15 +19,18 @@ import { deviceAsideText, deviceMeanwhileText, deviceName } from '../domain/pers
 import { possessive } from '../domain/personal-items.js';
 import { DESKTOP_ACTIONS } from '../agent/desktop-tool.js';
 import {
-  PERSON_SCREEN_FLAG, PERSON_SCREEN_MARK, appSite, refusalText, type ScreenApp, type ScreenRefusal,
+  PERSON_SCREEN_FLAG, PERSON_SCREEN_MARK, TERMINAL_LEND_NOTE, appSite, personOnlyApp, refusalText, type ScreenApp, type ScreenRefusal,
 } from '../domain/person-screen.js';
 
 /** How the tavya app's identity apps are borrowed: #1796's one identity request (wiki features/simple-permissions). */
 export interface ScreenIdentity {
   /** The `app:<key>` subjects lent to agents by this person. */
   lent(owner: string): Promise<string[]>;
-  /** Ask to borrow one (Authorizer first, then the person); lent already → granted. */
-  borrow(args: { taskId: string; projectId: string; owner: string; app: ScreenApp; why?: string }):
+  /**
+   * Ask to borrow one (Authorizer first, then the person); lent already → granted. `personOnly` (the Terminal): only
+   * the person decides, never an Authorizer or an automatic approval; `note` is the ask's line saying why.
+   */
+  borrow(args: { taskId: string; projectId: string; owner: string; app: ScreenApp; why?: string; personOnly?: boolean; note?: string }):
     Promise<{ status: 'granted' } | { status: 'denied' } | { status: 'needs_approval'; requestId: string } | { status: 'unavailable'; reason: string }>;
 }
 
@@ -118,13 +121,17 @@ export class PersonScreen {
         const app = result.app as ScreenApp | undefined;
         if (!app?.key) return refused('bad_request', 'The tavya app named no app.');
         const name = String(app.name || app.key).slice(0, 80);
-        const asked = await this.deps.identity.borrow({ taskId: task.id, projectId: task.projectId, owner, app: { key: String(app.key), name },
-          ...(typeof why === 'string' && why.trim() ? { why: why.trim().slice(0, 500) } : {}) });
+        const key = String(app.key);
+        const onlyThem = personOnlyApp(key);
+        const asked = await this.deps.identity.borrow({ taskId: task.id, projectId: task.projectId, owner, app: { key, name },
+          ...(typeof why === 'string' && why.trim() ? { why: why.trim().slice(0, 500) } : {}),
+          ...(onlyThem ? { personOnly: true, note: TERMINAL_LEND_NOTE } : {}) });
         if (asked.status === 'granted') continue;
         if (asked.status === 'unavailable') return refused('unavailable', asked.reason, { app: name });
         if (asked.status === 'denied') return refused('declined', `${ownerName} did not lend ${name} to agents. Continue without it, and don’t ask again unless they tell you to.`, { app: name });
         return { status: 'waiting', requestId: asked.requestId,
-          reason: `${name} holds ${possessive(ownerName)} signed-in identity: asked them (or their Authorizer) to lend it to agents. Pause; you are woken when they answer.` };
+          reason: `${name} holds ${possessive(ownerName)} signed-in identity: asked ${onlyThem ? `${ownerName} (only they can lend it)` : 'them (or their Authorizer)'} to lend it to agents. `
+            + 'Pause; you are woken when they answer.' };
       }
       const resumeIn = Number(result.resume_in);
       return refused(code || 'failed', refusalText(code, { ownerName, ...(result.error ? { error: String(result.error) } : {}),

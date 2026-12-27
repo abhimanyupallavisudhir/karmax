@@ -6,6 +6,9 @@
 //   - browser: a web browser's window is hidden and refused; agents use person_browser, which knows each site;
 //   - identity: an app holding the person's signed-in identity (mail and messages, banking and wallets, password
 //     managers) works once the person lent it to agents (one request, once per app: #1796's identity request).
+//     Terminals and command launchers are one such app, "Terminal" (CEO, 2026-12-27, amending the first rule): a
+//     shell reads the keyring the session unlocked, the person's tavya sign-in with it, so lending it lends all
+//     their account can do there. Only the person may lend it (the server routes that ask to them alone).
 // Everything else is ordinary, Files apps included (CEO). Unknown apps are ordinary, as unknown sites are.
 // Password fields are a fourth rule, judged on the focused element (accessibility), not here.
 'use strict';
@@ -20,6 +23,21 @@ const BROWSERS = [
   'org.kde.konqueror', 'midori', 'qutebrowser', 'org.qutebrowser.qutebrowser', 'yandex-browser', 'thorium-browser', 'ungoogled-chromium',
   'io.github.ungoogled_software.ungoogled_chromium', 'mullvad-browser', 'com.apple.safari', 'safari', 'arc', 'company.thebrowser.browser',
 ];
+
+/** Terminals and command launchers, by the same kinds of ids: one identity app, `terminal` ("Terminal"). */
+const TERMINALS = [
+  'gnome-terminal', 'gnome-terminal-server', 'org.gnome.terminal', 'ptyxis', 'org.gnome.ptyxis', 'kgx', 'org.gnome.console', 'konsole',
+  'org.kde.konsole', 'xterm', 'uxterm', 'rxvt', 'urxvt', 'rxvt-unicode', 'urxvtc', 'aterm', 'eterm', 'kitty', 'alacritty', 'org.alacritty.alacritty',
+  'wezterm', 'wezterm-gui', 'org.wezfurlong.wezterm', 'foot', 'footclient', 'tilix', 'com.gexperts.tilix', 'terminator', 'xfce4-terminal',
+  'mate-terminal', 'lxterminal', 'qterminal', 'terminology', 'blackbox', 'com.raggesilver.blackbox', 'st', 'st-256color', 'warp', 'warp-terminal',
+  'dev.warp.warp', 'tabby', 'hyper', 'ghostty', 'com.mitchellh.ghostty', 'contour', 'rio', 'cool-retro-term', 'sakura', 'deepin-terminal',
+  'io.elementary.terminal', 'guake', 'tilda', 'yakuake', 'org.kde.yakuake', 'extraterm', 'termius', 'waveterm', 'cosmic-term', 'com.system76.cosmicterm',
+  // Command launchers: what they are given runs as the person.
+  'krunner', 'org.kde.krunner', 'xfce4-appfinder', 'rofi', 'dmenu', 'ulauncher', 'albert', 'synapse', 'kupfer', 'gmrun', 'grun', 'wofi', 'fuzzel',
+  'bemenu', 'tofi', 'lxpanel-run', 'mate-panel-run', 'xdg-terminal-exec', 'com.apple.terminal', 'com.googlecode.iterm2', 'windowsterminal.exe',
+  'cmd.exe', 'powershell.exe', 'pwsh.exe', 'conhost.exe',
+];
+const TERMINAL = { key: 'terminal', name: 'Terminal' };
 
 /** Apps holding the person's identity: the key the request names, and the words people see. */
 const IDENTITY = [
@@ -93,6 +111,7 @@ function judgeWindow({ ids = [], name, title = '', own = false, prompt = false }
   const identity = keys.find((k) => IDENTITY_BY_KEY.has(k));
   // One key per app whatever its packaging (a .deb's thunderbird, a Flatpak's org.mozilla.Thunderbird): a person lends it once.
   if (identity) return { kind: 'identity', key: slug(IDENTITY_BY_KEY.get(identity)), name: IDENTITY_BY_KEY.get(identity) };
+  if (keys.some((k) => TERMINALS.includes(k))) return { kind: 'identity', ...TERMINAL };
   if (IDENTITY_WORDS.test(name || '') || keys.some((k) => IDENTITY_WORDS.test(k.replace(/[._-]+/g, ' ')))) return { kind: 'identity', key, name: shown };
   return { kind: 'ordinary', key, name: shown };
 }
@@ -100,4 +119,4 @@ function judgeWindow({ ids = [], name, title = '', own = false, prompt = false }
 /** The identity request's subject for an app (the server's appSite). */
 const appSite = (key) => `app:${norm(key)}`;
 
-module.exports = { BROWSERS, IDENTITY, SYSTEM_PROMPTS, CONSOLE_TITLE, judgeWindow, appSite, norm };
+module.exports = { BROWSERS, TERMINALS, TERMINAL, IDENTITY, SYSTEM_PROMPTS, CONSOLE_TITLE, judgeWindow, appSite, norm };
