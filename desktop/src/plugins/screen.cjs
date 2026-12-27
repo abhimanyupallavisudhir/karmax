@@ -23,9 +23,9 @@ const ON = new Set(['connecting', 'online', 'offline', 'stopped']);
 /**
  * The screen all accounts share: its backend opened on first use, one controller, the overlay, Stop and Resume.
  * @param {{ open: () => Promise<object>, overlay?: (hooks: {onStop: Function, onResume: Function}) => object,
- *   locked?: () => boolean, log?: Function, settleMs?: number }} options
+ *   locked?: () => boolean, settleMs?: number }} options
  */
-function createSharedScreen({ open, overlay: makeOverlay, locked = () => false, log = () => {}, settleMs }) {
+function createSharedScreen({ open, overlay: makeOverlay, locked = () => false, settleMs }) {
   let controller;
   let opening;
   let overlay;

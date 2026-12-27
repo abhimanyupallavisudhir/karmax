@@ -21,7 +21,6 @@ describe('GNOME on Wayland', { skip: process.env.TAVYA_GNOME_TEST !== '1' && 'ne
   const { ScreenController, PAUSE_MS } = require('../src/screen/controller.cjs');
   const children = [];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-gnome-'));
-  const out = path.join(dir, 'typed.txt');
   let screen, controller, now = 1e9;
   const run = (bin, args) => { const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GDK_BACKEND: 'wayland' } }); children.push(child); return child; };
 

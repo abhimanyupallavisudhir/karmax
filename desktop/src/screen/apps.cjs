@@ -81,7 +81,7 @@ function judgeWindow({ ids = [], name, title = '', own = false, prompt = false }
   const key = keys[0] ?? norm(name) ?? '';
   const shown = name || title || key || 'this window';
   if (own) return { kind: 'blocked', key, name: 'tavya', why: 'That is tavya’s own window' };
-  if (prompt || keys.some((k) => SYSTEM_PROMPTS.includes(k) || /^pinentry/.test(k) || /askpass$/.test(k) || /polkit.*agent/.test(k)))
+  if (prompt || keys.some((k) => SYSTEM_PROMPTS.includes(k) || k.startsWith('pinentry') || k.endsWith('askpass') || /polkit.*agent/.test(k)))
     return { kind: 'blocked', key, name: shown, why: 'That is a system permission or password prompt' };
   if (keys.some((k) => BROWSERS.includes(k))) return { kind: 'browser', key, name: shown };
   const identity = keys.find((k) => IDENTITY_BY_KEY.has(k));

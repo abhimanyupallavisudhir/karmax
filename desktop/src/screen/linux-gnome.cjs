@@ -50,7 +50,7 @@ class LinuxGnomeScreen {
 
   call(member, signature = '', body = []) {
     return this.bus.call({ destination: BUS_NAME, path: PATH, interface: IFACE, member, signature, body, timeoutMs: 10_000 }).catch((error) => {
-      if (/\.Locked$/.test(error.dbusName ?? '')) throw Object.assign(new Error('The screen is locked'), { extra: { code: 'locked' } });
+      if ((error.dbusName ?? '').endsWith('.Locked')) throw Object.assign(new Error('The screen is locked'), { extra: { code: 'locked' } });
       throw error;
     });
   }

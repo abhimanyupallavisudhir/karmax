@@ -359,7 +359,7 @@ function start() {
     for (const event of ['resume', 'unlock-screen']) powerMonitor.on(event, () => browsers.nudgeAll());
 
     // ── this screen for agents (wiki features/person-computer-use): a switch per account, one screen for all ──
-    const sharedScreen = createSharedScreen({ log, open: () => openScreen(),
+    const sharedScreen = createSharedScreen({ open: () => openScreen(),
       locked: () => { try { return powerMonitor.getSystemIdleState(1) === 'locked'; } catch { return false; } },
       overlay: ({ onStop, onResume }) => createOverlay({ BrowserWindow, screen: require('electron').screen, onStop, onResume }) });
     const screens = createScreens({ origin: ORIGIN, settings, version: app.getVersion(), log, shared: sharedScreen,

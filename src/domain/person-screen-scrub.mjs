@@ -11,7 +11,7 @@ export const SCRUBBED_TEXT = '[screenshot of the person’s screen removed when 
 
 const IMAGE_TYPES = new Set(['image', 'input_image', 'image_url']);
 const isImagePart = (part) => !!part && typeof part === 'object' && !Array.isArray(part)
-  && ((typeof part.type === 'string' && IMAGE_TYPES.has(part.type)) || (typeof part.mimeType === 'string' && /^image\//.test(part.mimeType) && 'data' in part));
+  && ((typeof part.type === 'string' && IMAGE_TYPES.has(part.type)) || (typeof part.mimeType === 'string' && part.mimeType.startsWith('image/') && 'data' in part));
 const mentionsMark = (part) => typeof part === 'string' ? part.includes(PERSON_SCREEN_MARK)
   : !!part && typeof part === 'object' && !Array.isArray(part)
     && ['text', 'content', 'output'].some((k) => typeof part[k] === 'string' && part[k].includes(PERSON_SCREEN_MARK));
