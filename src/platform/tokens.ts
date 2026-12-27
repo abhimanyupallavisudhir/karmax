@@ -128,6 +128,21 @@ export function connectLiveAuthority(tokens: TokenAuthority, authorization: Auth
  * MCP client, personal token) acting as them — never an agent's or a
  * delegation's: whose user it is, else undefined.
  */
+/** Whether a token's sign-in is an app grant (CLI login, MCP client, personal token, a desktop or phone app's device sign-in). */
+export function isAppGrantSession(identitySessionId: string | undefined): boolean {
+  return !!identitySessionId?.startsWith('grant_');
+}
+
+/**
+ * Whether `record` may decide what only its person decides: their own browser sign-in, or tavya carrying out a
+ * choice they made there; never an app grant's token, an agent's or a delegation's (#1816). Checked again here
+ * so a token can never decide through an app grant, however it was minted.
+ */
+export function tokenDecides(record: ScopedToken): boolean {
+  return record.decides === true && record.kind === 'human' && !record.delegationId && !record.personBound
+    && !isAppGrantSession(record.identitySessionId) && record.actor?.kind === 'interactive-human';
+}
+
 export function personSessionUser(record: ScopedToken): string | undefined {
   // A session: a sign-in or an app grant. A person's token minted without one (a kept message continued as its
   // sender, "Approve all I hold") holds only what it was minted with, wherever it acts.
@@ -186,6 +201,14 @@ export interface HumanDelegationArgs {
  */
 export interface ScopedToken {
   identitySessionId?: string;
+  /**
+   * May decide what only its person decides (wiki features/permission-engine § Who may decide): a request of
+   * theirs (a spend, a vault item, an account, their computer, a permission), and loosening what agents may do for
+   * them without asking. Set only on a person's token minted for their own browser sign-in, or by tavya itself to
+   * carry out a choice they made there ("Approve all I hold"); never on one bound to an app grant (the CLI, an MCP
+   * client, a personal token, the desktop app's device sign-in), which an agent can hold (`mintPrincipal`).
+   */
+  decides?: true;
   id: string;
   taskId: string;
   profileId: string;
@@ -731,12 +754,18 @@ export class TokenAuthority {
     return (await this.issue(record));
   }
 
-  /** Mint a token for a (non-task) principal such as a logged-in user. */
+  /**
+   * Mint a token for a (non-task) principal such as a logged-in user. A person's token decides for them
+   * (`ScopedToken.decides`) unless `decides: false`, and never when it stands for an app grant
+   * (`identitySessionId` `grant_…`): every token a person's credential can be traded for outside a browser
+   * is one, so nothing an agent can obtain decides, whatever its caller asks (#1816).
+   */
   async mintPrincipal(principal: string, caps: Capability[], projectId?: string, ttlMs = 12 * 60 * 60 * 1000, organizationId?: string, identitySessionId?: string,
-    options: { shares?: Capability[] } = {}): Promise<{ token: string; record: ScopedToken }> {
+    options: { shares?: Capability[]; decides?: boolean } = {}): Promise<{ token: string; record: ScopedToken }> {
     const id = `tok_${crypto.randomBytes(12).toString('hex')}`;
     const userId = principal.startsWith('user:') && principal.length > 5 ? principal.slice(5) : undefined;
     const system = principal.startsWith('system:');
+    const decides = !!userId && options.decides !== false && !isAppGrantSession(identitySessionId);
     const record: ScopedToken = {
       id,
       taskId: '*',
@@ -755,6 +784,7 @@ export class TokenAuthority {
         : userId ? { kind: 'interactive-human', userId }
         : { kind: 'autonomous', principal },
       ...(userId ? { humanSubject: { kind: 'user' as const, userId, presence: 'interactive' as const } } : {}),
+      ...(decides ? { decides: true as const } : {}),
     };
     return (await this.issue(record));
   }

@@ -5,8 +5,9 @@
  * it reaches:
  *
  * - `person`: a person's own session, app grant (CLI, MCP client, personal
- *   token) or browser. `interactive` only when it is their live presence —
- *   owner-only decisions need it.
+ *   token) or browser. `interactive` when it is theirs, not an agent's acting
+ *   for them; `decides` only when it is their browser sign-in (or tavya carrying
+ *   out a choice they made there) — what only they decide needs it (#1816).
  * - `task-agent`: one of a task's agents acting for a person through the task's
  *   human delegation (`person` is that person; `delegationId` its link).
  * - `avatar`: a fork of an Authorizer, acting with the Authorizer's authority. A fork
@@ -27,7 +28,7 @@
  */
 import type { Store } from '../../store/db.js';
 import { actorPrincipal, legacyActor } from '../identity.js';
-import type { ScopedToken } from '../tokens.js';
+import { tokenDecides, type ScopedToken } from '../tokens.js';
 
 export type PrincipalKind = 'person' | 'task-agent' | 'avatar' | 'no-person-task' | 'system';
 
@@ -39,6 +40,8 @@ export interface Principal {
   person?: string;
   /** A person's own live presence (session or app grant), never an agent acting for them. */
   interactive: boolean;
+  /** It may decide what only its person decides (`tokenDecides`): their browser sign-in, never a token an agent can hold. */
+  decides?: boolean;
   taskId?: string;
   participant?: string;
   avatarId?: string;
@@ -83,7 +86,8 @@ export async function resolvePrincipal(store: PrincipalStore | undefined, token:
   if (token.kind === 'human') {
     const person = speakingPerson(token) ?? token.humanSubject?.userId;
     return { ...base, kind: person ? 'person' : 'system', ...(person ? { person } : {}),
-      interactive: !!person && token.humanSubject?.presence !== 'delegated' && token.actor?.kind !== 'autonomous' };
+      interactive: !!person && token.humanSubject?.presence !== 'delegated' && token.actor?.kind !== 'autonomous',
+      decides: !!person && tokenDecides(token) };
   }
   if (token.kind === 'system' || !token.taskId || token.taskId === '*')
     return { ...base, kind: token.principal.startsWith('avatar:') ? 'avatar' : 'system', interactive: false,

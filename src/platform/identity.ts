@@ -1,19 +1,26 @@
-import type { ScopedToken, TokenActor, VerifiedHumanSubject } from './tokens.js';
+import { tokenDecides, type ScopedToken, type TokenActor, type VerifiedHumanSubject } from './tokens.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT } from './authz/presence.js';
 
-export type IdentityRequirement = 'capability' | 'human-subject' | 'interactive-human';
+export type IdentityRequirement = 'capability' | 'human-subject' | 'interactive-human' | 'deciding-person';
 
 export interface CallerIdentity {
   actor: TokenActor;
   humanSubject?: VerifiedHumanSubject;
   externalIdentities?: ScopedToken['externalIdentities'];
+  /** The person's browser sign-in (`ScopedToken.decides`): only it decides for them (`personDecides`). */
+  decides?: true;
 }
 
 export class IdentityRequirementError extends Error {
   status: number;
-  constructor(public requirement: Exclude<IdentityRequirement, 'capability'>) {
-    super(requirement === 'interactive-human'
+  /** `deciding-person`: `DECIDE_IN_BROWSER`, for the caller (the CLI opens the page). */
+  code?: string;
+  constructor(public requirement: Exclude<IdentityRequirement, 'capability'>, message?: string) {
+    super(message ?? (requirement === 'interactive-human'
       ? 'an interactive human session is required'
-      : 'a verified human subject is required');
+      : requirement === 'deciding-person' ? DECIDE_IN_BROWSER_TEXT
+      : 'a verified human subject is required'));
+    if (requirement === 'deciding-person') { this.code = DECIDE_IN_BROWSER; this.status = 403; return; }
     // A valid bearer without a delegated subject is authenticated but forbidden.
     // A route requiring live browser presence retains the established HTTP
     // authentication challenge semantics: agent credentials are not an
@@ -31,7 +38,8 @@ export function resolveCallerIdentity(record: ScopedToken, sessionUserId?: strin
     if (!sessionUserId || actor.userId !== sessionUserId || humanSubject?.userId !== sessionUserId)
       return { actor: { kind: 'autonomous', principal: record.principal } };
   }
-  return { actor, humanSubject, externalIdentities: record.externalIdentities };
+  return { actor, humanSubject, externalIdentities: record.externalIdentities,
+    ...(actor.kind === 'interactive-human' && tokenDecides(record) ? { decides: true as const } : {}) };
 }
 
 export function legacyActor(record: Pick<ScopedToken, 'kind' | 'taskId' | 'profileId' | 'role' | 'principal'>): TokenActor {
@@ -59,6 +67,28 @@ export function requireInteractiveHuman(identity: CallerIdentity): VerifiedHuman
   if (identity.actor.kind !== 'interactive-human' || !subject || subject.presence !== 'interactive')
     throw new IdentityRequirementError('interactive-human');
   return subject;
+}
+
+/**
+ * Whether the caller is the person themself, present: their browser sign-in (wiki features/permission-engine
+ * § Who may decide). What only they decide — a request of theirs, loosening what agents may do for them
+ * without asking, revealing their secret — needs it; a token standing for them (the CLI, an MCP client, a
+ * personal token an agent made) may still do everything else, and tighten (#1816).
+ */
+export function personDecides(identity: CallerIdentity): boolean {
+  return identity.actor.kind === 'interactive-human' && identity.decides === true
+    && identity.humanSubject?.userId === identity.actor.userId && identity.humanSubject.presence === 'interactive';
+}
+
+/** `personDecides`, thrown as a 403 `DECIDE_IN_BROWSER` ("Only you can <what>, from tavya in your browser"). */
+export function requirePersonDecides(identity: CallerIdentity, what?: string): VerifiedHumanSubject {
+  if (!personDecides(identity)) throw new IdentityRequirementError('deciding-person', what ? onlyYouText(what) : undefined);
+  return identity.humanSubject!;
+}
+
+/** "Only you can raise its limit, from tavya in your browser; a token or an agent acting for you can't." */
+export function onlyYouText(what: string): string {
+  return `Only you can ${what}, from tavya in your browser; a token (the CLI, an app, or one an agent made) or an agent acting for you can’t.`;
 }
 
 export function actorPrincipal(actor: TokenActor): string {

@@ -21,6 +21,7 @@ import { CapabilityError } from '../errors.js';
 import type { FenceCause, ScopedToken, TokenAuthority } from '../tokens.js';
 import { allowed, refused, step, type Decision } from './decision.js';
 import { isPublicPrincipal, resolvePrincipal, type AnyPrincipal, type Principal } from './principal.js';
+import { DECIDE_IN_BROWSER, DECIDING_ACTIONS, presenceRefusal, refusedForPresence, undecidingPerson } from './presence.js';
 import { PUBLIC_READ, publicReadRule } from './rules/public.js';
 import { recordShadow, type ShadowOutcome } from './shadow.js';
 
@@ -96,6 +97,8 @@ export class AuthorizationEngine {
       if (isPublicPrincipal(resolved)) return refused([step('principal', false, 'anyone not signed in may only read what is public')],
         { text: 'a sign-in' });
       if (typeof action === 'string') return await this.capability(resolved, action, scope);
+      // What only a person decides, a token standing for them never does: only their browser (presence.ts, #1816).
+      if (DECIDING_ACTIONS.has(action.kind) && undecidingPerson(resolved)) return presenceRefusal(resolved);
       const rule = this.rules.get(action.kind);
       if (!rule) throw new Error(`no authorization rule for ${action.kind}`);
       return await rule(this, resolved, action, { scope });
@@ -110,7 +113,7 @@ export class AuthorizationEngine {
   /** `authorize`, thrown as a 403 when refused; the verified token when allowed. */
   async require(principal: AnyPrincipal | string, action: Capability | { kind: string }, scope: Scope = {}): Promise<Decision> {
     const decision = await this.authorize(principal, action, scope);
-    if (!decision.allow) throw new CapabilityError(refusalText(decision));
+    if (!decision.allow) throw new CapabilityError(refusalText(decision), refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
     return decision;
   }
 
@@ -242,7 +245,7 @@ export class AuthorizationEngine {
 export function describePrincipal(principal: AnyPrincipal): string {
   switch (principal.kind) {
     case 'public': return 'anyone (not signed in, or without access)';
-    case 'person': return `{user:${principal.person}}${principal.interactive ? '' : ' (through an agent)'}`;
+    case 'person': return `{user:${principal.person}}${!principal.interactive ? ' (through an agent)' : principal.decides ? '' : ' (through a token)'}`;
     case 'task-agent': return `{task:${principal.taskId}}'s ${principal.participant && principal.participant !== 'do' ? principal.participant : 'agent'} acts for {user:${principal.person}}`;
     case 'avatar': return principal.taskId
       ? `{task:${principal.taskId}} is a fork of {avatar:${principal.avatarId}}${principal.calledFor ? ` called for {user:${principal.calledFor}}` : ''}`

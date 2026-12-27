@@ -497,7 +497,7 @@ async function confirmation(engine: AuthorizationEngine, principal: Principal, a
     ? { ...(principal.taskId ? { taskId: principal.taskId } : {}), reviewer: await may(engine, principal, 'review:approve', scope) }
     : undefined;
   const signals = await may(engine, principal, 'task:signal', scope);
-  // A person's own session or app grant, never an agent acting for them: its review:approve, however held.
+  // A person's own browser (a token never reaches here: presence.ts), never an agent acting for them: its review:approve, however held.
   const maintains = !agent && principal.kind === 'person' && await may(engine, principal, 'review:approve', scope);
   const shown = action.request.waitingFor ? { ...task, lastView: { ...task.lastView!, waitingFor: action.request.waitingFor } } : task;
   const organizationId = action.organizationId;
