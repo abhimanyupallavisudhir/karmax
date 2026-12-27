@@ -4582,6 +4582,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             } else uncut = `${turnProvider} sessions continue only in ${turnProvider}`;
           }
           if (!cut && srcSession && (!srcProvider || srcProvider === profile.provider)) {
+            let forkedSession = srcSession;
             // OpenCode sessions live inside the harness's isolated XDG data home.
             // A native fork must start in the SOURCE home; otherwise account
             // rotation can hand session/fork to a different empty store. The
@@ -4641,11 +4642,26 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               }
               if (!prepared) prepared = materializeFork({ provider: profile.provider, session: srcSession,
                 forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome });
+              // A session its agent started this turn (a long-running renewal, a
+              // first turn) is only in the agent's own computer until the turn
+              // ends. The one it last finished is on this host: fork that, never
+              // the whole conversation as text, which a long-running agent's
+              // outgrows (tavya-error e3bd1d135d18dce3, 2026-12-27: the CEO's
+              // 2199 messages, "Prompt is too long").
+              if (!prepared) {
+                const finished = (await readMeter(store, spec.resumeFrom.taskId, srcRole).catch(() => undefined))?.session;
+                if (finished && finished !== srcSession && materializeFork({ provider: profile.provider, session: finished,
+                  forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome })) {
+                  prepared = true;
+                  forkedSession = finished;
+                }
+              }
             }
             if (prepared) {
-              session = srcSession;
+              session = forkedSession;
               fork = true; // adapter branches a NEW session id from it (native fork)
-              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: srcSession, native: true }));
+              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: forkedSession, native: true,
+                ...(forkedSession !== srcSession ? { finished: true } : {}) }));
             }
           }
           // When the selected destination agent differs, panagent translates the

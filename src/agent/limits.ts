@@ -99,6 +99,22 @@ export class ProviderStreamError extends Error {
   }
 }
 
+/**
+ * A failed turn in the words of the agent's harness or its model provider
+ * ("Claude Agent SDK turn failed (error_during_execution): No conversation
+ * found…", "Claude provider invalid_request: Prompt is too long"), passed on
+ * by the adapter's one throw site for each kind. Its error reports are told
+ * apart by those words (error-reports.ts RELAYED), or every refusal Claude
+ * Code relays is one bug (tavya-error e3bd1d135d18dce3 counted a fork's
+ * "Prompt is too long" as a lost session). Classified like any other error.
+ */
+export class HarnessError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HarnessError';
+  }
+}
+
 /** A provider failure a remote sandbox reported. The sandbox controls those bytes
  * (AD-7), so the report may end the turn but only a host-side check can let it
  * change a shared login's availability (`confirmSandboxFailure`). */
