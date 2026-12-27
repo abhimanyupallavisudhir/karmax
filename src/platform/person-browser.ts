@@ -21,6 +21,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { getDomain } from 'tldts';
+import { siteMatches } from '../domain/site-domains.js';
 import type { Store } from '../store/db.js';
 import type { BrowserConnection, BrowserHub, BrowserKind, BrowserResult } from '../gateway/browser-hub.js';
 import type { AutonomyCard, McpElicitation, McpElicitations } from './mcp-elicitations.js';
@@ -829,7 +830,15 @@ export class PersonBrowser {
         }
         // The field is fillable (checked without the value): now the value is resolved, and sent to be written.
         if (result.ok && credential && command.name === 'fill_credential' && result.data.checked === true && command.args.value === undefined) {
-          command = { name: command.name, args: { ...command.args, value: await credential.resolve() } };
+          // The browser matched the field's frame by suffix; tavya keeps it inside the one registrable domain the item
+          // names (never across a shared suffix under it), and the write may land only on the host just checked.
+          let host = '';
+          try { host = new URL(String(result.data.origin)).hostname; } catch { /* refused below */ }
+          if (!host || !credential.domains.some((domain) => siteMatches(host, domain))) {
+            return refused('origin_mismatch', `Refused: the field is on ${String(result.data.origin || 'another page')}, which is not one of the credential's sites (${credential.domains.join(', ')}).`,
+              { origin: String(result.data.origin ?? '') });
+          }
+          command = { name: command.name, args: { ...command.args, domains: [host], value: await credential.resolve() } };
           continue;
         }
         if (result.ok) {

@@ -4,6 +4,7 @@ This page lists what is new in tavya, newest first: the features, providers, pla
 
 ## December 2026
 
+- **Raise limit and pay** — a payment larger than what is left of a saved card's limit now says which card and by how much ("Raise ••8390's limit by $1.91 to pay $6.85 at tello.com") and whether it is already approved. If you manage payments, one click raises the limit and pays.
 - **Your account, one topic at a time** — Profile now has a menu and a search: Account, Preferences, Notifications, Autonomy, Vault & payments, Browser & computer, Plans & billing, Apps and tokens. There and in Settings → Vault & payments, each app, login and card is one line that opens for its details; an app shows once however many tasks use it.
 - **tavya’s browser on your computer** — `tavya relay` (CLI 1.9.0) also opens a Chrome window of its own that your agents drive, for sites that turn cloud computers away and pages no extension may touch, such as the Chrome Web Store. Your Autonomy settings decide every action, as in your own browser; closing the window stops it.
 - **Personal tokens: Never expires, and one organization** — a personal token (**Profile → Apps and tokens → New token**, or `tavya token create --expires never`) can now be set to never expire; it works until you revoke it. A new token is limited to the organization you are in unless you choose another, or **All my organizations**.

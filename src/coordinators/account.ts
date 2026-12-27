@@ -30,6 +30,7 @@ import {
   QRY_ACCOUNT_QUEUE,
   SIG_REPLAN_ACCOUNTS,
   CREDENTIAL_POLICY_UNAVAILABLE,
+  LIVE_QUOTA_DETAIL,
 } from './names.js';
 import type { PlanHold, PlanInput, PlanOutput } from '../scheduling/planner.js';
 import type { AccountWaitReason } from '../workflows/contract.js';
@@ -213,6 +214,20 @@ export function missingCredential(allowed: readonly string[] | undefined): { pro
   }
   return undefined;
 }
+/** Why a turn waits when every login it may use needs a person: each one, and
+ * what it needs in its provider's words when a refusal gave them (#1803). Only
+ * a query reads it, so its wording may change freely. */
+export function needsAttentionDetail(accounts: readonly Pick<AccountState, 'id' | 'status' | 'lastTransition'>[]): string {
+  const needs = accounts.filter((a) => a.status === 'needs-attention').map((a) => {
+    const said = (a.lastTransition?.diagnostic?.message ?? a.lastTransition?.diagnostic?.code)?.trim().replace(/[.\s]+$/, '');
+    return `${a.id.split(':').pop() || a.id}${said ? ` — ${said}` : ''}`;
+  });
+  const said = needs.filter((need) => need.includes(' — '));
+  return said.length
+    ? `Every allowed credential needs attention — ${needs.join('; ')}. This task goes on by itself once one is fixed`
+    : 'Every allowed credential needs attention — sign in again or add one';
+}
+
 export const accountLeaseQuery = defineQuery<AccountLeaseAnswer, [{ taskId: string; turnId?: string }]>(QRY_ACCOUNT_LEASE);
 export const accountTaskLeasesQuery = defineQuery<string[], [string]>(QRY_ACCOUNT_TASK_LEASES);
 export interface AccountQueueView {
@@ -555,7 +570,9 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
     // The scheduler reads every allowed login's windows as used up (its readings
     // and what was spent since), although none has been refused yet: that is a
     // wait for quota, not for a credential.
-    if (hold?.status === 'quota') return { waiting: true, reason: 'quota', detail: 'Out of quota until a login resets',
+    // A turn that continues a live flow (a person just answered, a code is out, their browser is in use)
+    // is never held for better work, so this is the real reason it waits: the person must hear it now.
+    if (hold?.status === 'quota') return { waiting: true, reason: 'quota', detail: hold.live ? LIVE_QUOTA_DETAIL : 'Out of quota until a login resets',
       ...(hold.until ? { earliestResetAt: hold.until } : {}) };
     if (compatible.some((a) => a.status === 'available'))
       return { waiting: true, reason: 'slot', detail: 'Every allowed login is running all it may' };
@@ -577,7 +594,7 @@ export async function accountCoordinator(input: { state?: AccountCoordinatorStat
       return { waiting: true, reason: 'login', ...(need ? { need } : {}),
         detail: `No ${need?.provider ?? req.provider ?? 'allowed'} credential — add one, or stop this agent` };
     }
-    return { waiting: true, reason: 'login', detail: 'Every allowed credential needs attention — sign in again or add one' };
+    return { waiting: true, reason: 'login', detail: needsAttentionDetail(compatible) };
   });
   // Every turn of `taskId` this coordinator still owes something for — queued
   // requests AND granted leases. Shape stays `string[]` of turnIds so the caller

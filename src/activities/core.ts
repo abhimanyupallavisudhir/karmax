@@ -62,8 +62,8 @@ import { SetupClock } from '../world/setup-clock.js';
 import { SAME_SETUP_FAILURE_LIMIT, SETUP_REPEATED, clearSetupFailures, countsAsRepeatable, noteSetupFailure, repeatedSetupLine } from '../world/setup-repeats.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
-import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification } from '../agent/limits.js';
-import { cacheUsageReading, cappedModelLogins, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
+import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification, type LoginAccess } from '../agent/limits.js';
+import { cacheUsageReading, cappedModelLogins, probeClaudeAccess, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor, type RestartCause, type RestartFailure } from '../domain/turn-admission.js';
 import { attemptRestart, recordAttemptFailure } from './attempt-process.js';
@@ -588,6 +588,9 @@ export interface CoreActivityDeps {
   /** Host-side usage reading of a leased login, which decides whether a limit a
    * sandbox reported may park it (defaults to the native usage probes; tests). */
   probeUsage?: (login: { provider: Provider; configHome: string }) => Promise<UsageResult | undefined>;
+  /** The host's own request with a leased login, asked when a sandbox says the
+   * provider refused it (defaults to `probeClaudeAccess`; none for Codex; tests). */
+  probeAccess?: (login: { provider: Provider; configHome: string }) => Promise<LoginAccess | undefined>;
 }
 
 /** What the PR stage puts on the pull request it opens for the task. */
@@ -4633,6 +4636,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             } else uncut = `${turnProvider} sessions continue only in ${turnProvider}`;
           }
           if (!cut && !prepared && srcSession && (!srcProvider || srcProvider === profile.provider)) {
+            let forkedSession = srcSession;
             // OpenCode sessions live inside the harness's isolated XDG data home.
             // A native fork must start in the SOURCE home; otherwise account
             // rotation can hand session/fork to a different empty store. The
@@ -4692,11 +4696,31 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               }
               if (!prepared) prepared = materializeFork({ provider: profile.provider, session: srcSession,
                 forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome });
+              // A session its agent started this turn (a long-running renewal, a
+              // first turn) is only in the agent's own computer until the turn
+              // ends. The one it last finished is on this host: fork that, or,
+              // when the source's own next turn would replace it (a renewal's
+              // usual reason), brief the fork as #1802 does; never the whole
+              // conversation as text (tavya-error e3bd1d135d18dce3, 2026-12-27).
+              if (!prepared) {
+                const finishedMeter = await readMeter(store, sourceId, srcRole).catch(() => undefined);
+                const finished = finishedMeter?.session;
+                if (finished && finished !== srcSession) {
+                  const replaced = sourceLongRunning ? rolloverReason(finishedMeter, finished, Date.now()) : undefined;
+                  if (replaced) await brief(replaced, { finished: true, ...(finishedMeter?.contextTokens !== undefined ? { sourceTokens: finishedMeter.contextTokens } : {}) });
+                  else if (materializeFork({ provider: profile.provider, session: finished,
+                    forkHome, worldPath: worldWorkingDirectory(world.handle), srcHome })) {
+                    prepared = true;
+                    forkedSession = finished;
+                  }
+                }
+              }
             }
-            if (prepared) {
-              session = srcSession;
+            if (prepared && forkBriefing === undefined) {
+              session = forkedSession;
               fork = true; // adapter branches a NEW session id from it (native fork)
-              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: srcSession, native: true }));
+              (await record(args.taskId, 'session.forked', { from: spec.resumeFrom, role: args.role, session: forkedSession, native: true,
+                ...(forkedSession !== srcSession ? { finished: true } : {}) }));
             }
           }
           // When the selected destination agent differs, panagent translates the
@@ -5811,6 +5835,13 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   // A person's card asks its owner (or their Authorizer); an organization's or project's
                   // card, the task's Authorizers who may approve it: the gateway routes it (wiki
                   // features/personal-items § Cards, features/task-authorizer).
+                  // Its card short (wiki features/payments § A card's limit too low): whoever may raise the limit is
+                  // asked, and the agent reads which card, by how much and who may raise it.
+                  if (outcome.status === 'needs_funding' && outcome.requestId && outcome.cardId && token) {
+                    const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { reason?: string } | undefined;
+                    if (routed?.reason) return { ...outcome, reason: routed.reason };
+                  }
                   if (outcome.status === 'needs_approval' && outcome.requestId && token) {
                     const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
                       .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { approvedAutomatically?: boolean; result?: Partial<typeof outcome> & { status?: string } } | undefined;
@@ -6072,8 +6103,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           // The reading is the freshest there is: every task's next lease reads
           // it (resolveCredentialOrder skips a login whose cap covers its model).
           const account = schedulingAccount;
+          const access = deps.probeAccess ?? (({ provider, configHome }) => provider === 'claude'
+            ? probeClaudeAccess({ configHome }) : Promise.resolve(undefined));
           turnError = await confirmSandboxFailure(err, async () => (login ? probe(login) : undefined), Date.now(),
-            profile.model ?? defaultModel(profile.provider), account ? (reading) => cacheUsageReading(store, account, reading) : undefined);
+            profile.model ?? defaultModel(profile.provider), account ? (reading) => cacheUsageReading(store, account, reading) : undefined,
+            async () => (login ? access(login) : undefined));
         }
         // On the credit, a turn that stopped because the credit ran out (its
         // OpenRouter key's limit, or the gateway proxy's refusal) waits for

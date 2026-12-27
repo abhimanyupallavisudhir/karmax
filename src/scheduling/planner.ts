@@ -3,6 +3,7 @@ import { loadModel, schedulingPriority, type ModelSource, type SchedulingModel }
 import { pruneOrders, type OrderConstraint } from './order.js';
 import { DEFAULT_SCHEDULING, schedule, type Forecast, type LoginState, type QueueStatus, type TreeState, type TurnRequest } from './policy.js';
 import { SizeModel } from './size-model.js';
+import { liveFlow, type LiveFlow, type LiveFlowFacts, type LiveFlowReason } from './live-flow.js';
 import { meterKey, type SessionMeter } from '../domain/long-running.js';
 import { MAIN_AGENT } from '../domain/participants.js';
 import { kvJson, kvUpdate, loginWindows, orderKey, queueKey, runNowKey, treeKey, type RunNow, type TreeLedger } from './state.js';
@@ -32,9 +33,12 @@ export interface PlanInput {
 }
 export interface PlanHold { taskId: string; turnId: string; status: Exclude<QueueStatus, 'admit'>; until?: number;
   /** Held, and `until` is when a login out of quota now resets: it can start there then. */
-  untilReset?: true }
+  untilReset?: true;
+  /** It continues a live flow (live-flow.ts), so it is never `held`: out of quota or a free slot, a person waits on it. */
+  live?: LiveFlowReason }
 export interface PlanOutput {
-  grants: { taskId: string; turnId: string; accountId: string }[];
+  /** `liveFlow`: let through for a live flow it continues, which every login it may use would otherwise have held. */
+  grants: { taskId: string; turnId: string; accountId: string; liveFlow?: LiveFlowReason }[];
   holds: PlanHold[];
   /** Plan again after this long even if nothing changes (prices fall as resets near). */
   recheckMs: number;
@@ -52,13 +56,27 @@ export interface QueueSnapshot {
   at: number;
   running: { taskId: string; turnId: string; root: string; accountId: string; grantedAt?: number }[];
   waiting: { taskId: string; turnId: string; root: string; status: QueueStatus; until?: number; untilReset?: true; accountId?: string;
-    placed?: boolean; runNow?: boolean; priority: string }[];
+    placed?: boolean; runNow?: boolean; priority: string; live?: LiveFlowReason }[];
   prices: Record<string, { session: number; week: number }>;
 }
 
 export interface PlannerStore extends ModelSource {
   taskTree(taskId: string): Promise<{ root: string; priority: number; organizationId: string; createdAt: number } | undefined>;
   endedTasks(ids: string[]): Promise<Set<string>>;
+}
+
+/** What tavya recorded of a task's live flow (a person's answers, its code asks, its use of their devices): src/platform/live-flow-facts.ts. */
+export type LiveFlowFactsReader = (taskId: string, nowMs: number) => Promise<LiveFlowFacts | undefined>;
+
+/** The live flow each task continues now (live-flow.ts); a failed read is none (the turn is planned as before). */
+async function liveFlows(facts: LiveFlowFactsReader | undefined, taskIds: Iterable<string>, nowMs: number): Promise<Map<string, LiveFlow>> {
+  const out = new Map<string, LiveFlow>();
+  if (!facts) return out;
+  for (const id of new Set(taskIds)) {
+    const live = liveFlow(await facts(id, nowMs).catch(() => undefined), nowMs);
+    if (live) out.set(id, live);
+  }
+  return out;
 }
 
 /** People's orders and run-now marks, less those on tasks that are gone (deleted, done, cancelled). */
@@ -80,7 +98,7 @@ const TURN_MINUTES = new SizeModel({ mu: 0.64, sigma: 1.71 });
 const TURN_CAP = 120;
 const MIN_RECHECK = 60_000, MAX_RECHECK = 10 * 60_000;
 
-export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = Date.now()): Promise<PlanOutput> {
+export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = Date.now(), facts?: LiveFlowFactsReader): Promise<PlanOutput> {
   const now = nowMs / 60_000;
   const tasks = new Map<string, Awaited<ReturnType<PlannerStore['taskTree']>>>();
   for (const id of new Set([...input.queue.map((q) => q.taskId), ...input.granted.map((g) => g.taskId)])) {
@@ -101,7 +119,7 @@ export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = 
     if (!part.queue.length && !part.granted.length) continue;
     let model: SchedulingModel | undefined;
     try { model = await loadModel(store, org, nowMs); } catch { model = undefined; }
-    const result = await planOrganization(store, org, part, accounts, tasks, model, nowMs, now);
+    const result = await planOrganization(store, org, part, accounts, tasks, model, nowMs, now, facts);
     output.grants.push(...result.grants);
     output.holds.push(...result.holds);
     output.yields!.push(...(result.yields ?? []));
@@ -112,7 +130,7 @@ export async function planGrants(store: PlannerStore, input: PlanInput, nowMs = 
 
 async function planOrganization(store: PlannerStore, org: string, part: { queue: PlanInput['queue']; granted: PlanInput['granted'] },
   accounts: Map<string, PlanAccount>, tasks: Map<string, Awaited<ReturnType<PlannerStore['taskTree']>>>,
-  model: SchedulingModel | undefined, nowMs: number, now: number): Promise<PlanOutput> {
+  model: SchedulingModel | undefined, nowMs: number, now: number, facts?: LiveFlowFactsReader): Promise<PlanOutput> {
   const size = new SizeModel(model?.size ?? { mu: Math.log(36) - 1.53 ** 2 / 2, sigma: 1.53 });
   const defaultBurn = model?.burn ?? 0.48;
   const meanTurn = TURN_MINUTES.expectedMin(TURN_CAP);
@@ -170,10 +188,14 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   const sessionLogins = new Map<string, string | undefined>();
   for (const id of new Set(part.queue.map((q) => q.taskId)))
     sessionLogins.set(id, (await kvJson<Pick<SessionMeter, 'login'>>(store, meterKey(id, MAIN_AGENT)).catch(() => undefined))?.login);
+  // Turns that continue a flow live now (a person just answered, a code is out, their browser is in use):
+  // never held for better work, and running ones never asked to yield.
+  const live = await liveFlows(facts, part.queue.map((q) => q.taskId), nowMs);
   const requests: TurnRequest[] = part.queue.map((q, i) => {
     const sessionLogin = sessionLogins.get(q.taskId);
     return { id: `${q.taskId}\u0000${q.turnId}`, treeId: root(q.taskId), taskId: q.taskId,
-      requestedAt: now - (part.queue.length - i) * 1e-6, logins: allowedFor(q), ...(sessionLogin ? { sessionLogin } : {}) };
+      requestedAt: now - (part.queue.length - i) * 1e-6, logins: allowedFor(q), ...(sessionLogin ? { sessionLogin } : {}),
+      ...(live.has(q.taskId) ? { live: true } : {}) };
   });
   const { order, runNow } = await manualChoices(store, org);
   for (const tree of trees) if (runNow.has(tree.id)) tree.runNow = true;
@@ -188,18 +210,26 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
   const result = schedule({ now, logins, trees, requests, forecast, order, params: DEFAULT_SCHEDULING, seed: Math.floor(nowMs / 60_000) });
 
   const split = (id: string) => { const [taskId, turnId] = id.split('\u0000') as [string, string]; return { taskId, turnId }; };
-  const grants = result.admissions.map((a) => ({ ...split(a.requestId), accountId: a.loginId }));
+  const liveOf = (requestId: string) => live.get(split(requestId).taskId)?.reason;
+  const lifted = new Set(result.queue.filter((e) => e.lifted).map((e) => e.requestId));
+  const grants = result.admissions.map((a) => ({ ...split(a.requestId), accountId: a.loginId,
+    ...(lifted.has(a.requestId) ? { liveFlow: liveOf(a.requestId)! } : {}) }));
   const holds: PlanHold[] = result.queue.filter((e) => e.status !== 'admit')
     .map((e) => ({ ...split(e.requestId), status: e.status as PlanHold['status'], ...(e.until !== undefined ? { until: Math.round(e.until * 60_000) } : {}),
-      ...(e.untilReset ? { untilReset: true as const } : {}) }));
+      ...(e.untilReset ? { untilReset: true as const } : {}), ...(e.live ? { live: liveOf(e.requestId)! } : {}) }));
   // Ask the least important long-running turns to pause for far more important blocked work.
   const yields: { taskId: string; turnId: string }[] = [];
   const asked = new Set<string>();
   const runningTurns = part.granted.map((g) => ({ ...g, rank: result.ranks[root(g.taskId)] ?? Infinity }))
     .filter((g) => g.grantedAt !== undefined && nowMs - g.grantedAt >= YIELD_AFTER_MS).sort((a, b) => a.rank - b.rank);
-  for (const entry of result.queue.filter((e) => e.status === 'held' || e.status === 'next').sort((a, b) => b.rank - a.rank)) {
+  const blocked = result.queue.filter((e) => e.status === 'held' || e.status === 'next').sort((a, b) => b.rank - a.rank);
+  // Running turns that could be asked: those in a live flow never are (the person is waiting on them).
+  if (blocked.length) for (const [id, flow] of await liveFlows(facts, runningTurns.map((g) => g.taskId).filter((id) => !live.has(id)), nowMs))
+    live.set(id, flow);
+  for (const entry of blocked) {
     const request = requests.find((r) => r.id === entry.requestId)!;
-    const victim = runningTurns.find((g) => !asked.has(`${g.taskId}:${g.turnId}`) && request.logins.includes(g.accountId)
+    // A turn in a live flow is never asked to pause mid-flow: the person is waiting on it.
+    const victim = runningTurns.find((g) => !asked.has(`${g.taskId}:${g.turnId}`) && !live.has(g.taskId) && request.logins.includes(g.accountId)
       && g.rank * YIELD_RATIO <= entry.rank && root(g.taskId) !== entry.treeId);
     if (!victim) continue;
     asked.add(`${victim.taskId}:${victim.turnId}`);
@@ -216,7 +246,7 @@ async function planOrganization(store: PlannerStore, org: string, part: { queue:
       priority: trees.find((t) => t.id === e.treeId)!.priority,
       ...(e.until !== undefined ? { until: Math.round(e.until * 60_000) } : {}), ...(e.untilReset ? { untilReset: true as const } : {}),
       ...(e.loginId ? { accountId: e.loginId } : {}),
-      ...(e.placed ? { placed: true } : {}), ...(runNow.has(e.treeId) ? { runNow: true } : {}) })),
+      ...(e.placed ? { placed: true } : {}), ...(runNow.has(e.treeId) ? { runNow: true } : {}), ...(e.live ? { live: liveOf(e.requestId)! } : {}) })),
     prices: result.prices,
   };
   await store.kvSet(queueKey(org), JSON.stringify(snapshot));

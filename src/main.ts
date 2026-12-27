@@ -1,4 +1,5 @@
 import { buildVersionedBundle } from './packages/bundle.js';
+import { personActed } from './platform/live-flow-facts.js';
 import { reportError } from './platform/error-reports.js';
 import { authHosts } from './auth/origins.js';
 import { temporalConnectionFromEnv } from './temporal/connection-env.js';
@@ -853,6 +854,10 @@ async function main() {
     metricsNudge.unref();
   });
   startupJobs.push(async () => { void metricsTimer.run(); });
+  // A person answered or decided something of a task whose turn waits for a model login: that turn may
+  // continue a live flow now (wiki features/quota-scheduling § Live flows), so the quota scheduler plans again
+  // at once instead of at its next recheck (up to 10 min).
+  bus.onAny((event) => { if (personActed(event)) void api.replanForLiveFlow(event.taskId).catch(() => undefined); });
   // What each task waits on from people, read again from its requests' records (wiki features/task-status § One label):
   // a request an older build closed without an event (#1566's) leaves For me, and every list says what its page says.
   startupJobs.push(async () => {
@@ -1025,12 +1030,14 @@ async function main() {
   // The same moment starts the `model_login.*` event in the CEO project (the store
   // automation "Sign back in to Claude before it expires"): a timer wakes the sweep
   // at the next sign-in's warning or deadline, so it starts then, not up to an hour late.
-  const { notifyCredentialAttention } = await import('./agent/credential-health.js');
+  const { notifyCredentialAttention, coordinatorAccounts } = await import('./agent/credential-health.js');
   let credentialWake: NodeJS.Timeout | undefined;
   const credentialAttention = async () => {
     // Accounts not known yet (a login signed in before tavya recorded them): from Anthropic while its token is valid.
     await modelLoginAccounts.fill(undefined, { signers: false }).catch((error) => console.warn('  • model logins: could not fill in accounts:', error instanceof Error ? error.message : String(error)));
     const { next } = await notifyCredentialAttention({ store, configHomes,
+      // Logins a provider refused (#1803), as the account coordinator holds them.
+      accounts: () => coordinatorAccounts(client),
       events: { emit: (organizationId, events) => api.recordModelLoginEvents(organizationId, events) } });
     if (credentialWake) clearTimeout(credentialWake);
     credentialWake = undefined;

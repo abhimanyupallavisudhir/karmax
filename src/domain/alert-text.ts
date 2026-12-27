@@ -155,7 +155,9 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
       if (type === 'connection.requested') return `Connect ${appDisplayName(payload.toolkit) ?? 'an app'} for {ref}`;
       if (type === 'relay.approval-requested') return 'Approve browsing for {ref}';
       // A payment its agent reported failed asks whether the card was charged, not for an approval.
-      if (type.startsWith('spend.')) return payload.fillReport ? 'Was a payment for {ref} charged?' : 'Approve a payment for {ref}';
+      if (type.startsWith('spend.')) return payload.fillReport ? 'Was a payment for {ref} charged?'
+        // A card too low (wiki features/payments § A card's limit too low): what to do, not an approval.
+        : payload.funding === 'limit' ? 'Raise a card’s limit for {ref}' : payload.funding ? 'Add funds for a payment of {ref}' : 'Approve a payment for {ref}';
       if (type === 'permission.approval-requested') return 'Approve a permission for {ref}';
       if (type === 'authorization.approval-requested') return 'Approve access for {ref}';
       if (type === 'repository-access.approval-requested') return 'Approve repository access for {ref}';
@@ -192,6 +194,9 @@ function noticeText(subject: Record<string, unknown>, organization: string): Ale
     case 'credential': {
       const provider = PROVIDERS[String(subject.provider ?? '').toLowerCase()] ?? (appDisplayName(subject.provider) || 'model');
       const account = scrubTaskTitle(subject.account);
+      // A login its provider refused (#1803): renew its plan when that is the fix, else sign in again.
+      if (subject.reason === 'refused') return { title: subject.link ? `Renew the ${provider} plan` : `${provider} refused a login`,
+        body: account ? `${account} · ${organization}` : organization };
       return { title: subject.reason === 'signed-out' ? `Sign in to ${provider} again` : `Renew the ${provider} sign-in`,
         body: account ? `${account} · ${organization}` : organization };
     }

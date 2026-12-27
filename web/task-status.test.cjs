@@ -21,8 +21,8 @@ function fn(name) {
 const ctx = vm.createContext({ esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'), ACCOUNT_PROVIDER_LABELS: { claude: 'Claude' },
   // The fixes a wait links (tests/setup-fix-ui.test.ts); none here.
   setupFixHtml: () => '', setupFixes: () => [], fixesHtml: () => '', addLoginFix: () => ({}) });
-vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0],
-  ...['stoppedHold', 'taskStatus', 'resumesTip', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'stageIndicator', 'stagePickerHtml', 'conversationWaitNotice'].map(fn)].join('\n'), ctx);
+vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0], src.match(/const LIVE_QUOTA_DETAIL = [^\n]*/)[0], src.match(/const LET_THROUGH_TIPS = [^\n]*/)[0],
+  ...['stoppedHold', 'taskStatus', 'resumesTip', 'accountWaitReason', 'accountWaitLive', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'stageIndicator', 'stagePickerHtml', 'conversationWaitNotice'].map(fn)].join('\n'), ctx);
 const label = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 
 test('the colour says who has the ball', () => {

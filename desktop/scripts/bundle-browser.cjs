@@ -1,6 +1,6 @@
 // tavya's browser for the desktop app (src/plugins/tavya-browser.cjs): the repository's own launcher,
 // src/relay/local-browser.mjs, with the extension's command code it runs (browser-extension/driver.js,
-// lib/commands.js, policy.js, classify.js, sites.json), bundled into one dependency-free module inside the
+// lib/commands.js, policy.js, classify.js, keep-masked.js, sites.json), bundled into one dependency-free module inside the
 // package, as scripts/build-cli.mjs bundles it into the tavya CLI. One source for both, never a copy:
 // the output is ignored by Git and made again before every dist:* build (and the unit tests).
 'use strict';
