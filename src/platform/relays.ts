@@ -11,7 +11,7 @@ import type { Store } from '../store/db.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
 import { addRelayEvents, boundRelayEvents, RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayBinding, type RelayDropCause, type RelayEvent, type RelayLogEntry } from '../domain/browsing-relay.js';
 import { markPersonDeviceUse } from '../scheduling/live-flow.js';
-import { CapabilityError, ValidationError } from './errors.js';
+import { CapabilityError } from './errors.js';
 import { DECIDE_IN_BROWSER } from './authz/presence.js';
 
 type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
