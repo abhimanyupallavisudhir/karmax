@@ -70,6 +70,8 @@ export interface HubEvents<K extends string = BrowserKind> {
   request?(connection: BrowserConnection<K>, message: Record<string, unknown>): Promise<unknown>;
   /** What a browser holds of a task changed (a page opened, closed or went elsewhere): its person's Show tab keeps it (BrowserPages). */
   pagesChanged?(connection: BrowserConnection<K>, taskId: string): Promise<void>;
+  /** It ran a command for a task (answered ok): that task is working in the person's browser now (its turns are a live flow). */
+  used?(connection: BrowserConnection<K>, taskId: string): Promise<void>;
   /** A connection that had said hello closed: its code, its words, and tavya's own reason when tavya ended it (the history). */
   closed?(connection: BrowserConnection<K>, close: { code: number; reason: string; endedBy?: string }): Promise<void>;
 }
@@ -316,6 +318,8 @@ export class BrowserHub<K extends string = BrowserKind> {
       connection.pending.set(id, { resolve, timer });
       this.send(connection, { type: 'command', id, ...message });
     });
+    if (result.ok && command.taskId !== BARRIER_TASK)
+      void this.events.used?.(connection, command.taskId).catch((error) => console.warn('[browser] use not kept:', error?.message ?? error));
     const data = result.ok ? result.data : undefined;
     const seen = (page: { page_id?: unknown; url?: unknown; title?: unknown }) => {
       if (typeof page.page_id !== 'number') return;

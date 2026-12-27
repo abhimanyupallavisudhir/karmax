@@ -18,6 +18,7 @@ import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
 import { relayOnlineTitle } from '../domain/browsing-relay.js';
 import { formatMinorUnits, minorUnitDigits } from '../util/currency.js';
+import { shortfallAsk } from '../domain/card-shortfall.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -36,7 +37,7 @@ export type RawRequest =
   | { kind: 'environment'; request: EnvironmentChange };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
-export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'fillRoute'>>;
+export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'fillRoute' | 'line'>>;
 
 /**
  * A task's requests of people, every kind of task #1093's catalogue
@@ -158,15 +159,20 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const person = request.resolvedBy && !String(request.resolvedBy).startsWith('system');
     if (!asked && !off && !person) continue;
     const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
-    // A person's card: whose it is, in the ask (wiki features/personal-items § Cards).
-    const card = !lean && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    // A person's card: whose it is, in the ask (wiki features/personal-items § Cards). A card too low says which
+    // card and by how much in every reader (wiki features/payments § A card's limit too low).
+    const funding = request.status === 'needs_funding' && asking;
+    const card = (!lean || funding) && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
     const cardAsk = card && asking && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
     // A payment its agent reported failed asks about the real world: was the card charged, and where
     // (the site it paid, not the checkout's processor), the agent's words under it (domain/fill-reports.ts).
     const reported = report ? fillReportAsk({ amount: money(request.amount, request.currency), merchant: request.merchant, why: request.why,
       ...(card ? { card: card.label } : {}), reason: report.reason }) : undefined;
+    const short = funding && card ? shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant,
+      shortfall: request.amount - Number(card.available ?? 0), approvedBy: await approverName(store, request.resolvedBy) }) : undefined;
     const title = reported ? reported.title
+      : short ? short.title
       : cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
       : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : spendAskTitle(request);
@@ -175,7 +181,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const why = reported ? '' : [card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String((request as { reason?: unknown }).reason ?? '') : '', request.why ?? '']
       .filter(Boolean).join(' — ');
     await push({ kind: 'spend', id: request.id, title,
-      ...(why ? { why } : {}), ...(reported ? { line: reported.line } : {}),
+      ...(why ? { why } : {}), ...(reported ? { line: reported.line } : short ? { line: short.line } : {}),
       state: asked ? 'open' : off || ['expired', 'canceled', 'reversed'].includes(request.status) ? 'closed' : 'done',
       ...(!asked && !off && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt },
@@ -272,11 +278,27 @@ const hostOf = (url: string) => { try { return new URL(url).host; } catch { retu
 /** Spend requests a person still has to approve or fund. */
 const SPEND_ASKING = new Set(['pending_approval', 'needs_funding']);
 
+/**
+ * Who approved a spend, as its ask says it ("Approved by Ada"): a person by name, an Authorizer, a task by its number.
+ * None for a release by tavya itself (`system:*`, within a budget) or nobody yet.
+ */
+export async function approverName(store: Pick<Store, 'userDisplayName' | 'getTask'>, resolvedBy: string | null | undefined): Promise<string | undefined> {
+  if (!resolvedBy || resolvedBy.startsWith('system')) return undefined;
+  if (resolvedBy.startsWith('avatar:')) return 'the Authorizer';
+  if (resolvedBy.startsWith('task:')) {
+    const num = (await store.getTask(resolvedBy.slice('task:'.length)).catch(() => undefined))?.num;
+    return num != null ? `#${num}` : 'a task';
+  }
+  const userId = resolvedBy.startsWith('user:') ? resolvedBy.slice('user:'.length) : resolvedBy.includes(':') ? undefined : resolvedBy;
+  return userId ? (await store.userDisplayName(userId).catch(() => undefined)) ?? 'a member' : 'someone';
+}
+
 /** A spend's Needs-you title, each amount in its own currency (1250 JPY is ¥1,250, never $12.50). */
 export function spendAskTitle(request: Pick<SpendRequestRow, 'amount' | 'currency' | 'merchant' | 'status' | 'cardId'>): string {
   const amount = money(request.amount, request.currency) + (request.merchant ? ` at ${request.merchant}` : '');
   if (request.status !== 'needs_funding') return `Approve ${amount}`;
-  return request.cardId ? `Fund the card for ${amount}` : `Choose a card for ${amount}`;
+  // With its card, shortfallAsk words it (which card, by how much); without, a card is still to be chosen.
+  return request.cardId ? `Make the card cover ${amount}` : `Choose a card for ${amount}`;
 }
 
 /** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts): as every ask words it. */

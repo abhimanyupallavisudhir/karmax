@@ -189,6 +189,27 @@ describe('quota scheduling policy', () => {
       .toMatchObject({ status: 'quota' });
   });
 
+  it('admits a turn that continues a live flow past a priority hold, first, and marks it lifted; never past a limit or a slot', () => {
+    const hog = tree('hog', 'low', 300), other = tree('other', 'low', 300);
+    const evening = forecast({ high: 2 }, 5);
+    const early = [login('a', { used: 120, resetAt: 4 * HOUR }, week(100, 5 * DAY))];
+    const live = { ...ask('hog', 5, ['a']), live: true };
+    expect(schedule({ now: 0, logins: early, trees: [hog], requests: [ask('hog', 0, ['a'])], forecast: evening }).queue[0])
+      .toMatchObject({ status: 'held' });
+    const run = schedule({ now: 0, logins: early, trees: [hog, other], requests: [ask('other', 0, ['a']), live], forecast: evening });
+    expect(run.admissions.map((a) => a.requestId)).toEqual(['r-hog']);
+    expect(run.queue[0]).toMatchObject({ requestId: 'r-hog', status: 'admit', live: true, lifted: true });
+    expect(run.queue[1]).toMatchObject({ requestId: 'r-other', status: 'held' });
+    // A live turn that would have run anyway (its window resets in minutes) is not "let through".
+    const free = [login('a', { used: 120, resetAt: 6 }, week(100, 5 * DAY))];
+    expect(schedule({ now: 0, logins: free, trees: [hog], requests: [live], forecast: evening }).queue[0]).not.toHaveProperty('lifted');
+    // Spent, or every slot taken: it waits like any turn.
+    const spent = [login('a', { used: 150, resetAt: 4 * HOUR }, week(100, 5 * DAY))];
+    expect(schedule({ now: 0, logins: spent, trees: [hog], requests: [live], forecast: evening }).queue[0]).toMatchObject({ status: 'quota' });
+    const full = [{ ...login('a', { used: 0 }, week(0, 6 * DAY)), running: DEFAULT_SCHEDULING.maxConcurrent }];
+    expect(schedule({ now: 0, logins: full, trees: [hog], requests: [live], forecast: evening }).admissions).toEqual([]);
+  });
+
   it('never holds work back for work ranked no higher than it', () => {
     // Plenty of medium work expected, little quota left: a fresh medium tree still starts.
     const tight = [login('a', { used: 145, resetAt: 4 * HOUR }, week(100, 5 * DAY))];

@@ -11494,7 +11494,7 @@ function statusTone(view) {
   const w = v.waitingFor;
   if (w?.kind === 'human') return w.reason === 'error' ? 'failed' : 'human';
   if (w?.kind === 'confirm') return 'human';
-  if (w?.kind === 'account') return accountWaitReason(w) === 'login' ? 'human' : 'waiting';
+  if (w?.kind === 'account') return accountWaitReason(w) === 'login' || accountWaitLive(w) ? 'human' : 'waiting';
   // A clock only when the label says what it waits for (stageLabel); a passing
   // wait inside a stage (an agent slot, CI) still reads as that stage, working.
   if (w?.kind === 'retry' || (v.stage === 'do' && PARKED_WAITS.has(w?.kind))) return 'waiting';
@@ -11619,7 +11619,11 @@ function taskLabel(view, needs = view?.needs) {
   const held = heldOnly(v, needs);
   if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
-  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = 'Add or sign in to a login in Settings → Agents';
+  else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = accountWaitLive(w)
+    ? 'You’re in the middle of this, and every login it may use is out of quota. Add one in Settings → Agents, or it goes on when one resets'
+    : 'Add or sign in to a login in Settings → Agents';
+  // Its turn would have been held for higher-priority work, but continues what you are doing now.
+  else if (v.letThrough && v.agentTurn && v.status !== 'waiting' && !first.title) first.title = LET_THROUGH_TIPS[v.letThrough] || '';
   const parts = [first];
   // A question beside a hold on a person is that hold's own: said once.
   const ask = held || (first.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
@@ -22637,6 +22641,13 @@ function waitingLabel(w) {
   }
 }
 
+/** A turn continuing a live flow that no login can run: every one it may use is out of quota (src/domain/account-wait.ts accountWaitLive). */
+const LIVE_QUOTA_DETAIL = 'Out of quota while you wait';
+function accountWaitLive(w) {
+  return (w?.kind == null || w.kind === 'account') && String(w?.detail || '').startsWith(LIVE_QUOTA_DETAIL);
+}
+/** Why a turn runs now although its quota was kept for higher-priority work (TaskView.letThrough, src/scheduling/live-flow.ts). */
+const LET_THROUGH_TIPS = { code: 'Running now: your code expires soon', device: 'Running now: it is using your browser or computer', answered: 'Running now: you just answered' };
 // Why a turn waits for a model login: the coordinator's reason, or, for a view
 // published before it gave one, what its detail says.
 // The same reading as src/domain/account-wait.ts (whose `login` puts the task in For me).
@@ -22699,7 +22710,10 @@ function waitingText(w) {
         if (w.untilReset || String(w.detail || '').startsWith('Held until a login resets'))
           return `Waiting for ${who ? `${/^[aeiou]/i.test(who) ? 'an' : 'a'} ${who}` : 'a model'} login${Number.isFinite(w.until) ? ` · ~${waitDeadline(w.until)}` : ''}`;
         return Number.isFinite(w.until) ? `Held for higher-priority work until ${waitDeadline(w.until)}` : 'Held for higher-priority work';
-      case 'quota': return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
+      case 'quota':
+        // You are in the middle of it, and no login it may use has quota left.
+        if (accountWaitLive(w)) return `Out of ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
+        return `Waiting for ${who ? `${who} ` : ''}quota${w.earliestResetAt > Date.now() ? ` until ${waitDeadline(w.earliestResetAt)}` : ''}`;
       case 'slot': return `Waiting for a free ${who ? `${who} ` : ''}login`;
       case 'planning': return who ? `Queued for ${who}` : 'Queued';
       case 'login': return (w.detail || '').startsWith("Couldn't read") ? 'Credential policy unreadable'
@@ -38943,10 +38957,21 @@ function money(minor, currency = 'usd') {
 function toMinorUnits(value, currency = 'usd') { return Math.round(Number(value) * 10 ** currencyDigits(currency)); }
 function fromMinorUnits(minor, currency = 'usd') { const digits = currencyDigits(currency); return (minor / 10 ** digits).toFixed(digits); }
 function spendRequestRow(r) {
+  // A card too low (wiki features/payments § A card's limit too low): what to do, as the Status card says it, and one click for whoever may raise it.
+  if (r.status === 'needs_funding' && r.ask) return spendShortfallRow(r);
   return `<div class="queue-item"><div style="flex:1"><b>${esc(money(r.amount, r.currency))}</b> ${r.merchant ? `at ${esc(r.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(r.status))}</span><div class="task-sub">${esc(r.why || r.reason || '')}</div>${r.status === 'pending_approval' ? deciderLineHtml(r, SPEND_DECIDER_WHY) : ''}</div>
           ${['pending_approval', 'needs_funding'].includes(r.status) ? (mayApproveRequest(r)
-    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Retry' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
+    ? `<button class="btn sm" data-payapprove="${r.id}">${r.status === 'needs_funding' ? 'Pay' : 'Approve'}</button><button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`
     : r.status === 'pending_approval' ? (requestHeld(r) ? decideYourselfHtml(r) : '') : waitingOnHtml(r)) : ''}</div>`;
+}
+function spendShortfallRow(r) {
+  const may = mayApproveRequest(r);
+  const covered = r.shortfall <= 0;
+  const buttons = !may ? (r.raisers ? `<span class="task-sub">Waiting on ${esc(r.raisers)}</span>` : waitingOnHtml(r))
+    : `${r.mayRaiseLimit ? `<button class="btn sm primary" data-payapprove="${r.id}" data-raise="1" title="${esc(r.raiseTip || '')}">Raise limit and pay</button>`
+      : covered ? `<button class="btn sm primary" data-payapprove="${r.id}">Pay</button>` : ''}<button class="btn sm danger" data-paydeny="${r.id}">Deny</button>`;
+  const line = [r.ask.line, may && !r.mayRaiseLimit && !covered && r.raisers ? `${r.raisers} can raise it` : ''].filter(Boolean).join(' · ');
+  return `<div class="queue-item"><div style="flex:1">${esc(r.ask.title)}<div class="task-sub">${esc(line)}</div>${r.why ? `<div class="task-sub">${esc(r.why)}</div>` : ''}</div>${buttons}</div>`;
 }
 // Why a spend is theirs (src/platform/authz/rules/requests.ts `spend`).
 const SPEND_DECIDER_WHY = 'Above the task’s budget, whoever manages payments here decides; a personal card, only its owner or their Authorizer.';
@@ -39181,8 +39206,10 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
         try {
-          const r = await api(`${paymentsBase}/requests/${encodeURIComponent(id)}/${op}`, { method: 'POST' });
-          toast(r.status === 'granted' ? 'Spend approved' : r.reason || 'Request updated', r.status === 'denied');
+          const r = await api(`${paymentsBase}/requests/${encodeURIComponent(id)}/${op}`, { method: 'POST',
+            ...(b.dataset.raise ? { body: JSON.stringify({ raiseLimit: true }) } : {}) });
+          toast(r.status === 'granted' ? (b.dataset.raise ? 'Limit raised · paid' : 'Spend approved')
+            : r.status === 'needs_funding' ? 'Approved · the card is still short' : r.reason || 'Request updated', r.status === 'denied');
           renderLedger();
         } catch (e) { toast(e.message, true); }
       }));
@@ -39223,6 +39250,7 @@ const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key'
 const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
 const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
+const SITES_TIP = 'A login is typed only on these sites and their subdomains. Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -41035,7 +41063,7 @@ function passwordsCard({ projectId } = {}) {
       <div class="form-row"><div style="display:flex;gap:8px;flex-wrap:wrap">
         <select class="vi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
         <input class="vi-label" placeholder="Name, e.g. GitHub" aria-label="Name" style="flex:1;min-width:140px" />
-        <input class="vi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="flex:1;min-width:140px" />
+        <span style="flex:1;min-width:140px;display:flex;gap:4px;align-items:center"><input class="vi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="flex:1;min-width:0" />${policyTip(SITES_TIP)}</span>
         <input class="vi-username" placeholder="Username" aria-label="Username" style="min-width:120px" />
         <input class="vi-envvar" placeholder="Variable name" pattern="[A-Za-z_][A-Za-z0-9_]*" spellcheck="false" autocapitalize="characters" style="min-width:140px;display:none" />
       </div></div>
@@ -44551,7 +44579,7 @@ function personalVaultCards() {
         <div class="personal-add-row">
           <select class="pi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
           <input class="pi-label" placeholder="Name, e.g. GitHub" aria-label="Name" />
-          <input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" />
+          <span style="flex:1;min-width:120px;display:flex;gap:4px;align-items:center"><input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" style="min-width:0" />${policyTip(SITES_TIP)}</span>
           <input class="pi-username" placeholder="Username" aria-label="Username" />
           <input class="pi-secret" type="password" autocomplete="new-password" placeholder="Secret" aria-label="Secret" />
           <button class="btn primary pi-add" type="button">Add</button>
