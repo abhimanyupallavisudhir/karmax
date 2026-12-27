@@ -92,9 +92,9 @@ describe('one open copy of a question (#1190)', () => {
     const open = items.filter((item) => !item.done && !item.dismissed && !item.replaced && !item.withdrawn);
     expect(open.map((item) => [item.id, item.title, !!item.wait])).toEqual([['form:ask-15:0', 'Fix the iOS profiles', true]]);
     expect(open[0]!.body).toMatch(/^\*\*iOS 1\.0\.1 to TestFlight needs one step/);
-    // The earlier copies fold as Replaced by the current one: listed after it, not answerable.
+    // The earlier copies fold as Replaced by the current one: listed after it (newest first), not answerable.
     expect(items.filter((item) => item.replaced).map((item) => [item.id, item.replaced!.by, !!item.dismissRoute, !!item.wait]))
-      .toEqual([['form:ask-9:0', 'form:ask-15:0', false, false], ['form:ask-12:0', 'form:ask-15:0', false, false]]);
+      .toEqual([['form:ask-12:0', 'form:ask-15:0', false, false], ['form:ask-9:0', 'form:ask-15:0', false, false]]);
     expect(items.indexOf(open[0]!)).toBeLessThan(items.findIndex((item) => item.replaced));
   });
 
@@ -343,7 +343,7 @@ describe('one copy of a question in the conversation too (rw-data #3)', () => {
       expect(items.filter((i) => i.replaced).map((i) => [i.id, i.replaced!.by]).sort()).toEqual([
         ['form:ask-357:0', 'form:ask-363:0'], ['form:ask-360:0', 'form:ask-363:0'], ['form:ask-366:0', 'form:ask-374:0'],
         ['form:ask-369:0', 'form:ask-374:0'], ['form:ask-418:0', 'form:ask-421:0']]);
-      expect(items.filter((i) => !i.done && !i.replaced).map((i) => i.id)).toEqual(['form:ask-430:0', 'form:ask-454:0']);
+      expect(items.filter((i) => !i.done && !i.replaced).map((i) => i.id)).toEqual(['form:ask-454:0', 'form:ask-430:0']);
       // A Replaced copy cannot be answered from the card: no Not now, not the wait.
       for (const item of items.filter((i) => i.replaced)) expect([item.dismissRoute, item.wait]).toEqual([undefined, undefined]);
     });

@@ -86,7 +86,6 @@ Tasks
   task status done|undo|rm [<task>] <id> Tick a step, untick it, or delete one you added
   task status seen|unseen [<task>] <id>… Mark seen, or new again (--all: everything new)
   task status now [<task>] <text>        Set the Now line ('' clears it)
-  task status order [<task>] <id>…       Put these first, in this order
   task status dismiss [<task>] <id>      Ignore a request, put a question or step aside, put an item away
   bookmark [<task>]                      Its bookmarked messages (shared; also under Artifacts in Files)
   bookmark show|add|rm [<task>] <message-id> [--agent <name>]  Read one in full, bookmark a message, or remove one

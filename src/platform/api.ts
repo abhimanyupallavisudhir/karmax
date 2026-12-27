@@ -6746,11 +6746,15 @@ export class KarmaxApi {
     return (await find()) ?? (await closedRequest(item, { by: OWN_AGENT, byLabel: 'Agent', at: Date.now(), reason })) ?? item;
   }
 
-  /** `PUT /api/tasks/:id/todos` {order}: put the items in this order. */
-  async orderTodos(token: string, taskId: string, order: unknown): Promise<TodoList> {
-    const { task, caller } = await this.todoTask(token, taskId, true);
-    await this.todos.order(taskId, task.projectId, caller, order);
-    return this.listTodos(token, taskId);
+  /**
+   * `PUT /api/tasks/:id/status` {order}: refused. The card lists each section
+   * newest first by its last change (wiki features/task-status § Order), so a
+   * hand-made order would hold only until the next edit; a console from before
+   * that still offers dragging, and hears why it did nothing.
+   */
+  async orderTodos(token: string, taskId: string, _order: unknown): Promise<never> {
+    await this.todoTask(token, taskId, true);
+    throw new ValidationError('The Status card lists each section newest first (what changed last is on top), so its items are not reordered by hand');
   }
 
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
