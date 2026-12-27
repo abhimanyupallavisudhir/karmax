@@ -32,10 +32,10 @@ import {
 const item = (over: Partial<TodoItem>): TodoItem => ({ id: 'x', title: 'x', section: over.owner === 'you' ? 'you' : 'work', owner: 'agent', done: false, createdBy: 'agent', createdAt: 1, updatedAt: 1, changedAt: 1, ...over });
 
 describe('to-do rules', () => {
-  it('reads "You" first, then "Agent"; open before done; oldest first', () => {
+  it('reads "You" first, then "Agent"; open before done; newest first', () => {
     const sorted = sortTodos([item({ id: 'a-done', done: true, createdAt: 1 }), item({ id: 'a2', createdAt: 3 }), item({ id: 'y', owner: 'you', createdAt: 9 }),
       item({ id: 'a1', createdAt: 2 }), item({ id: 'y-done', owner: 'you', done: true })]);
-    expect(sorted.map((entry) => entry.id)).toEqual(['y', 'y-done', 'a1', 'a2', 'a-done']);
+    expect(sorted.map((entry) => entry.id)).toEqual(['y', 'y-done', 'a2', 'a1', 'a-done']);
   });
 
   it('keeps one line, short, and ids an agent can name', () => {

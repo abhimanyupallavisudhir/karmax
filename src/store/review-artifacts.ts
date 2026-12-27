@@ -63,20 +63,12 @@ export async function unsavedReviewArtifacts(store: Store, taskId: string, info:
 export const isWebTarget = (target: string) => /^https?:\/\//i.test(target);
 
 /**
- * Save one open target's current bytes as a review artifact and return its
- * id: the one path by which Review attachments (`create_review_info`) and
- * Status item attachments (wiki features/task-status § Attachments) are kept,
- * with the same size limit, storage reservation and usage record. Its id is
- * content-derived (task, target, bytes), so saving the same bytes again
- * reuses the copy and bills nothing more, and a later change to the file
- * makes a new copy rather than altering this one.
+ * At most `maxBytes` of a file of a world, named as an agent names it (a path
+ * relative to its working directory, or absolute inside the world): never a
+ * path outside it, a link out of it, or anything but a regular file. Throws
+ * "over <n> MiB" past `maxBytes`.
  */
-export async function snapshotReviewArtifact(store: Store, objects: ObjectStore, world: World,
-  taskId: string, target: string, organizationId?: string): Promise<string> {
-  const task = (await store.getTask(taskId));
-  const project = task && (await store.getProject(task.projectId));
-  if (!project?.organizationId) throw new Error('review artifact task has no organization');
-  organizationId ??= project.organizationId;
+export async function readWorldTarget(world: World, target: string, maxBytes: number): Promise<Buffer> {
   const root = world.handle.root.replace(/\\/g, '/').replace(/\/+$/, '');
   const normalized = target.replace(/\\/g, '/');
   let relative: string;
@@ -93,12 +85,46 @@ export async function snapshotReviewArtifact(store: Store, objects: ObjectStore,
     if (!real.startsWith(realRoot + path.sep)) throw new Error('artifact path escapes world');
     const stat = await fs.promises.stat(real);
     if (!stat.isFile()) throw new Error('review artifact must be a file');
-    if (stat.size > MAX_REVIEW_ARTIFACT_BYTES) throw new Error('artifact exceeds 100 MiB');
+    if (stat.size > maxBytes) throw new Error(`over ${maxBytes / 1024 / 1024} MiB`);
   }
   // A remote world has no host path to stat: one byte past the cap tells a
   // larger artifact apart without loading it whole.
-  const data = await readWorldFilePrefix(world, relative, MAX_REVIEW_ARTIFACT_BYTES + 1);
-  if (data.length > MAX_REVIEW_ARTIFACT_BYTES) throw new Error('artifact exceeds 100 MiB');
+  const data = await readWorldFilePrefix(world, relative, maxBytes + 1);
+  if (data.length > maxBytes) throw new Error(`over ${maxBytes / 1024 / 1024} MiB`);
+  return data;
+}
+
+/**
+ * Save one open target's current bytes as a review artifact and return its
+ * id: the one path by which Review attachments (`create_review_info`) and
+ * Status item attachments (wiki features/task-status § Attachments) are kept,
+ * with the same size limit, storage reservation and usage record. Its id is
+ * content-derived (task, target, bytes), so saving the same bytes again
+ * reuses the copy and bills nothing more, and a later change to the file
+ * makes a new copy rather than altering this one.
+ */
+export async function snapshotReviewArtifact(store: Store, objects: ObjectStore, world: World,
+  taskId: string, target: string, organizationId?: string): Promise<string> {
+  const task = (await store.getTask(taskId));
+  const project = task && (await store.getProject(task.projectId));
+  if (!project?.organizationId) throw new Error('review artifact task has no organization');
+  organizationId ??= project.organizationId;
+  const data = await readWorldTarget(world, target, MAX_REVIEW_ARTIFACT_BYTES);
+  return saveArtifactBytes(store, objects, taskId, target, data, { organizationId, worldId: world.handle.id });
+}
+
+/**
+ * Save bytes as a task's review artifact named `target` (a world path, or a
+ * web address whose copy a form shows): content-derived id, the storage
+ * reservation and usage record of every saved copy.
+ */
+export async function saveArtifactBytes(store: Store, objects: ObjectStore, taskId: string, target: string, data: Buffer,
+  options: { organizationId?: string; worldId?: string; name?: string; mediaType?: string } = {}): Promise<string> {
+  const task = (await store.getTask(taskId));
+  const project = task && (await store.getProject(task.projectId));
+  if (!project?.organizationId) throw new Error('review artifact task has no organization');
+  const organizationId = options.organizationId ?? project.organizationId;
+  const normalized = target.replace(/\\/g, '/');
   const sha256 = hash(data);
   const id = `review-${hash(`${taskId}\0${target}\0${sha256}`)}`;
   if (await store.getPromotedArtifact(id)) return id;
@@ -106,8 +132,8 @@ export async function snapshotReviewArtifact(store: Store, objects: ObjectStore,
   // cleanup of one failed attempt must not erase another attempt's object.
   const uploadId = `artifact:${crypto.randomUUID()}`;
   const objectKey = `artifacts/${organizationId}/${project.id}/${taskId}/${id}/${uploadId.slice(9)}`;
-  const name = path.posix.basename(normalized);
-  const mediaType = ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
+  const name = options.name ?? path.posix.basename(normalized);
+  const mediaType = options.mediaType ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream';
   // The saved copy of an MP4/MOV has its index first, so a player shows the
   // duration and seeks from the first bytes; `id` still names the agent's bytes.
   const saved = savedMediaBytes(data, mediaType);
@@ -124,7 +150,7 @@ export async function snapshotReviewArtifact(store: Store, objects: ObjectStore,
         (await store.savePromotedArtifact({ id, organizationId, projectId: project.id,
           taskId, objectKey, sha256: saved === data ? sha256 : hash(saved), bytes: saved.length, mediaType, name, createdAt: Date.now() }));
         (await store.recordUsage({ id: `usage:artifact:${id}`, organizationId,
-          projectId: project.id, taskId, worldId: world.handle.id, provider: 'managed-object-store',
+          projectId: project.id, taskId, ...(options.worldId ? { worldId: options.worldId } : {}), provider: 'managed-object-store',
           kind: 'resource.storage', quantity: saved.length, unit: 'byte', costMicros: 0, fundingSource: 'managed',
           startedAt: Date.now(), endedAt: Date.now(), metadata: { artifactId: id, mediaType } }));
       }

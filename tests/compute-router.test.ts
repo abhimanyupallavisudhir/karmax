@@ -189,11 +189,12 @@ describe('the rule', () => {
       // Only an organization's own account can be: tavya's never is.
       expect(rankComputeOptions({}, [option('agent37', 'managed', { first: true })]).candidates[0]!.first).toBeUndefined();
       // Every other rule still holds over it: refused for room a few minutes ago, it goes last;
-      // a world's own provider in a quote goes first; one that cannot take the task is rejected.
+      // a world's own account in a quote goes first; one that cannot take the task is rejected.
       const doubted = rankComputeOptions({ cpu: 2, memoryMb: 4096 },
         [option('agent37', 'managed'), option('e2b', 'own', { first: true, doubt: 'full a few minutes ago' })], undefined, pricing);
       expect(order(doubted)).toEqual(['agent37:managed', 'e2b:own']);
-      const quoted = rankComputeOptions({ cpu: 2, memoryMb: 4096 }, [option('agent37', 'managed'), option('e2b', 'own', { first: true })], 'agent37', pricing);
+      const quoted = rankComputeOptions({ cpu: 2, memoryMb: 4096 }, [option('agent37', 'managed'), option('e2b', 'own', { first: true })],
+        { provider: 'agent37', funding: 'managed' }, pricing);
       expect(order(quoted)).toEqual(['agent37:managed', 'e2b:own']);
       expect(routeReason(quoted, quoted.candidates[0]!, [])).toBe('where it ran before');
       const desktop = rankComputeOptions({ desktop: true }, [option('e2b', 'managed'), option('fly', 'own', { first: true, region: 'eu' })], undefined, pricing);
@@ -236,7 +237,7 @@ describe('the rule', () => {
   it('tries a recently full or failing account last, and a restored world where it was first', () => {
     const options = [option('hetzner', 'managed', { doubt: 'full a few minutes ago' }), option('gcp', 'managed'), option('aws', 'managed')];
     expect(rankComputeOptions({}, options).candidates.map((candidate) => candidate.provider)).toEqual(['gcp', 'aws', 'hetzner']);
-    expect(rankComputeOptions({}, options, 'aws').candidates.map((candidate) => candidate.provider)).toEqual(['aws', 'gcp', 'hetzner']);
+    expect(rankComputeOptions({}, options, { provider: 'aws', funding: 'managed' }).candidates.map((candidate) => candidate.provider)).toEqual(['aws', 'gcp', 'hetzner']);
   });
 
   it('turns away managed compute with no room or no credit, as busy rather than unfit', () => {

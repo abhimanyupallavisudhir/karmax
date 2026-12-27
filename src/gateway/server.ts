@@ -1,3 +1,4 @@
+import { acceptsSniffed, sniffMedia } from '../domain/media-sniff.js';
 import { loopbackPorts } from '../domain/loopback.js';
 import { sharedSiteRefusal } from '../domain/site-domains.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
@@ -12,7 +13,8 @@ import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitC
 import { setZeroDataRetention, zeroDataRetention } from '../agent/openrouter-routing.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
 import { coordinatorRoleKind, ensureCeo, projectCeo, recordedCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
-import { taskPath } from '../domain/console-links.js';
+import { consoleOrigin, taskPath } from '../domain/console-links.js';
+import { ASK_IMAGE_URL_TTL_MS } from '../store/form-media.js';
 import { parseAlertReceipts } from '../domain/alert-receipts.js';
 import { inboxItemPath } from '../collaboration/delivery.js';
 import { FRESH_SIGN_IN_MS, withAccount } from '../domain/account-links.js';
@@ -2002,8 +2004,23 @@ export class Gateway {
    * copy when it has one, and the type it will be served as, which decides
    * how the viewer presents it.
    */
-  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined) {
-    if (/^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
+  /**
+   * A notification's picture of the question it asks (wiki features/form-media § Notifications): the saved
+   * copy's URL, signed for ASK_IMAGE_URL_TTL_MS so a mail client that loads it a day later still can; absolute.
+   */
+  async askImageUrl(taskId: string, artifactId: string): Promise<{ url: string; mediaType: string } | undefined> {
+    const saved = await this.deps.store.getPromotedArtifact(artifactId);
+    if (!saved || saved.taskId !== taskId || !saved.mediaType.startsWith('image/')) return undefined;
+    // A console with no public address is reached where it listens, as its own links are (start()).
+    const origin = consoleOrigin() || this.loopbackUrl;
+    if (!origin) return undefined;
+    const answer = await this.openActionAnswer(taskId, saved.name, saved, ASK_IMAGE_URL_TTL_MS);
+    return { url: new URL(answer.url, origin).toString(), mediaType: saved.mediaType };
+  }
+
+  private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined, ttlMs = ArtifactUrls.TTL_MS) {
+    // A web address is a link, unless tavya saved its copy (a form's picture: wiki features/form-media § Media).
+    if (!saved && /^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
     const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
     const mediaType = untrustedContentHeaders(saved?.mediaType
       ?? ARTIFACT_MIME[path.extname(name).toLowerCase()] ?? 'application/octet-stream', name)['content-type']!;
@@ -2015,9 +2032,9 @@ export class Gateway {
     const signed = edge && saved && headers
       ? `${edge.url}/${await signArtifactEdgeToken({ key: saved.objectKey, bytes: saved.bytes, sha256: saved.sha256,
         type: headers['content-type']!, disposition: headers['content-disposition']!.startsWith('attachment') ? 'attachment' : 'inline',
-        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ArtifactUrls.TTL_MS }, edge.key)}/${encodeURIComponent(name)}`
+        csp: headers['content-security-policy']!, name: saved.name, expiresAt: Date.now() + ttlMs }, edge.key)}/${encodeURIComponent(name)}`
       : `/api/artifact-content/${await this.artifactUrls.mint({ taskId, path: target,
-        ...(saved ? { artifact: saved.id } : {}) })}/${encodeURIComponent(name)}`;
+        ...(saved ? { artifact: saved.id } : {}) }, Date.now(), ttlMs)}/${encodeURIComponent(name)}`;
     return { kind: 'open' as const, url: signed, external: false, name, mediaType,
       ...(saved ? { bytes: saved.bytes, artifact: saved.id } : {}) };
   }
@@ -6597,7 +6614,19 @@ export class Gateway {
           const data = await this.rawBody(req, MAX_FILE_BYTES);
           let name = 'attachment';
           try { name = decodeURIComponent(String(req.headers['x-file-name'] || name)); } catch { /* use default */ }
-          const ref = this.attachments.putFile(data, name, String(req.headers['content-type'] ?? ''));
+          // A form's answer (a photo, a file, a recording: wiki features/form-media § Answers) is typed by
+          // its bytes, never by its name or the browser's word, and refused if it is not what the field takes.
+          const accept = typeof req.headers['x-file-accept'] === 'string' ? req.headers['x-file-accept'] : undefined;
+          let declared = String(req.headers['content-type'] ?? '');
+          if (accept !== undefined) {
+            if (!['image', 'video', 'audio', 'pdf', 'any'].includes(accept)) return this.json(res, 400, { error: 'x-file-accept: image, video, audio, pdf or any' });
+            const sniffed = sniffMedia(data.subarray(0, 4096));
+            if (!acceptsSniffed(accept, sniffed))
+              return this.json(res, 415, { error: `This is not ${accept === 'image' ? 'a photo' : accept === 'pdf' ? 'a PDF' : `${accept === 'audio' ? 'an' : 'a'} ${accept} file`}` });
+            declared = sniffed.mediaType;
+            if (sniffed.ext) name = `${name.replace(/\.[A-Za-z0-9]{1,8}$/, '')}.${sniffed.ext}`;
+          }
+          const ref = this.attachments.putFile(data, name, declared);
           (await store.grantAttachment(ref.id, requestedScope.projectId));
           return this.json(res, 200, ref);
         } catch (error) {

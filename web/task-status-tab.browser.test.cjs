@@ -51,7 +51,7 @@ function fixture() {
     item({ id: 'plan', section: 'info', title: 'How seen works', group: 'Design', unseen: true, position: 3, body: 'Per person; a change makes it new again.' }),
     item({ id: 'cost', section: 'info', title: 'A list read per task row', group: 'Trade-offs', unseen: true, position: 4, body: 'One query per list.' }),
     ...Array.from({ length: 12 }, (_, i) => item({ id: `a${i + 1}`, title: ['Build the Status tab', 'Render bodies as markdown', 'Answer forms in place',
-      'Drag to reorder', 'Keyboard: arrows, Enter, Space, Esc', 'Full-screen sheet on phones', 'Ignore and Not now', 'API: sections and statuses',
+      'Newest first', 'Keyboard: arrows, Enter, Space, Esc', 'Full-screen sheet on phones', 'Ignore and Not now', 'API: sections and statuses',
       'CLI: tavya task status', 'Migrate the old items', 'Tests that fail on the old code', 'Open the PR'][i], position: i + 5, status: i === 0 ? 'working' : 'todo' })),
     item({ id: 'deploy', title: 'Deploy to staging', status: 'blocked', note: 'Needs the redirect URI', waitsOn: 'redirect', position: 17,
       task: 'task_deploy', taskLink: { num: 1301, path: '/personal/tavya/tasks/1301' } }),
@@ -103,8 +103,7 @@ function fixture() {
           else if (method === 'PATCH') Object.assign(todos.items.find((entry) => entry.id === id), body,
             body.done ? { doneBy: 'user:ann', doneByLabel: 'Ann', doneAt: Date.now() } : {});
           else if (method === 'POST' && !id) todos.items.push(item({ id: `td_${todos.items.length}`, ...body, createdBy: 'user:ann', createdByLabel: 'Ann', mine: true, createdAt: Date.now() }));
-          else if (method === 'PUT') body.order.forEach((oid, index) => { todos.items.find((entry) => entry.id === oid).position = index + 1; });
-          data = method === 'PUT' ? todos : {};
+          data = {};
         } else if (p.endsWith('/signal') || p.endsWith('/messages')) {
           requests.push({ method, path: p, body });
           data = {};
@@ -325,7 +324,7 @@ function fixture() {
     await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="a3"] .status-glyph')?.title === 'Dropped');
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/a3', body: { status: 'dropped', note: 'Forms already answer in place' } });
 
-    // Keyboard on a row: ↑/↓ move, Enter opens, x ticks a step; Alt+↑/↓ moves an item (the whole keymap: web/status-keyboard.browser.test.cjs).
+    // Keyboard on a row: ↑/↓ move, Enter opens, x ticks a step (the whole keymap: web/status-keyboard.browser.test.cjs).
     await pane.locator('.todo-ov-item[data-todo-id="a4"] .todo-ov-title').focus();
     await page.keyboard.press('ArrowDown');
     assert.equal(await focusedItem(), 'a5');
@@ -339,24 +338,13 @@ function fixture() {
     await page.waitForFunction(() => /2 done/.test(document.querySelector('#status-tab [data-status-fold="seen:you"]')?.textContent || ''));
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/redirect', body: { done: true } });
 
-    // Drag to reorder: a6 by its grip onto a4 (before it); the order is saved and the card follows.
-    requests.length = 0;
-    const grip = pane.locator('.todo-ov-item[data-todo-id="a6"] .todo-grip');
-    const onto = pane.locator('.todo-ov-item[data-todo-id="a4"] .todo-ov-row');
-    // Both rows on screen (the tab scrolls with the page, under its toolbar).
-    await onto.evaluate((el) => el.scrollIntoView({ block: 'center' }));
-    await grip.hover();
-    await grip.dragTo(onto, { targetPosition: { x: 40, y: 3 } });
-    const put = await (async () => { for (let i = 0; i < 100; i++) { const found = requests.find((r) => r.method === 'PUT'); if (found) return found; await page.waitForTimeout(20); } })();
-    assert.ok(put, 'the new order was saved');
-    assert.ok(put.body.order.indexOf('a6') === put.body.order.indexOf('a4') - 1, 'a6 just before a4');
-    assert.ok(!put.body.order.some((id) => id.includes(':')), 'derived items keep their place');
-    // …and with the keyboard: Alt+↓ moves the focused item one down.
+    // No hand-made order: each section reads newest first (wiki features/task-status § Order), so no grip, and Alt+↓ moves nothing.
+    assert.equal(await pane.locator('.todo-grip, [data-draggable], [draggable="true"]').count(), 0, 'nothing to drag');
     await pane.locator('.todo-ov-item[data-todo-id="a6"] .todo-ov-title').focus();
     requests.length = 0;
     await page.keyboard.press('Alt+ArrowDown');
-    const moved = await (async () => { for (let i = 0; i < 100; i++) { const found = requests.find((r) => r.method === 'PUT'); if (found) return found; await page.waitForTimeout(20); } })();
-    assert.ok(moved.body.order.indexOf('a4') < moved.body.order.indexOf('a6'), 'Alt+↓ moved it after a4');
+    await page.waitForTimeout(150);
+    assert.ok(!requests.some((r) => r.method === 'PUT'), 'no order saved');
 
     // Add with a body (Write/Preview) to a section of one's choosing, then edit one's own title.
     await pane.locator('#todo-ov-add').click();

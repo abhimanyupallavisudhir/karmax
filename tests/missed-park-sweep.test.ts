@@ -143,6 +143,46 @@ describe.each(storeBackends)('the sweep parks a waiting task\'s world that a par
     expect(await f.store.worldState(f.handle.id)).toBe('ready');
   });
 
+  // tavya-error ac2cfcd1aee301cc: a task that published its wait before
+  // fences existed (takehomev2, waiting for a person since 2026-08-25) had its
+  // world restored on 2026-11-05, and nothing ever parked it: the sweep needed
+  // a fence that no publication would write. Ready for weeks, it also kept its
+  // own E2B account's Disconnect from finishing (worldsOnOwnConnection).
+  it('parks the idle world of a wait published before fences existed, under a fence of its own', async () => {
+    const f = await fixture({ restored: true, view: { waitingFor: { kind: 'human', audience: ['@creator'] } } as Partial<TaskView> });
+    await f.store.kvDelete(`view-lifecycle:${f.task.id}`);
+    await f.store.patchTaskParams(f.task.id, { _workflowRunId: 'the-task-run' });
+    vi.spyOn(Context, 'current').mockReturnValue({ info: { workflowExecution: { runId: 'the-sweep-run' }, activityType: 'parkWaitingWorld' },
+      cancellationSignal: new AbortController().signal, heartbeat: () => undefined } as any);
+    expect(await f.sweep()).toBe(1);
+    expect(f.parkWaiting).toHaveBeenCalledWith(f.task.id, expect.objectContaining({ status: 'waiting' }), expect.stringMatching(/^\d+:swept/),
+      { idleMs: expect.any(Number) });
+    expect(f.park).toHaveBeenCalledOnce();
+    expect(await f.store.worldState(f.handle.id)).toBe('parked');
+    expect((await f.events('world.park-swept')).map(event => event.payload)).toEqual([expect.objectContaining({ waitingFor: 'human' })]);
+  });
+
+  it('leaves a fenceless wait\'s world alone while it changed recently, and a message after the sweep\'s fence defers its park', async () => {
+    const fresh = await fixture({ view: { waitingFor: { kind: 'human', audience: ['@creator'] } } as Partial<TaskView> });
+    await fresh.store.kvDelete(`view-lifecycle:${fresh.task.id}`);
+    await fresh.store.setWorldState(fresh.handle, 'ready');
+    expect(await fresh.sweep()).toBe(0);
+    expect(await fresh.store.kvGet(`view-lifecycle:${fresh.task.id}`)).toBeUndefined();
+
+    const f = await fixture({ view: { waitingFor: { kind: 'human', audience: ['@creator'] } } as Partial<TaskView> });
+    await f.store.kvDelete(`view-lifecycle:${f.task.id}`);
+    // The park runs after a person wrote: the task's run takes it from here.
+    f.parkWaiting.mockImplementation(async (taskId: string, published: any, fence: string, swept: { idleMs: number }) => {
+      await f.store.appendEvent({ taskId, type: 'conversation.message', ts: Date.now(), payload: { from: 'person', text: 'still there?' } });
+      return f.core.parkWaitingWorld(taskId, published, fence, swept);
+    });
+    vi.spyOn(Context, 'current').mockReturnValue({ info: { workflowExecution: { runId: 'the-sweep-run' }, activityType: 'parkWaitingWorld' },
+      cancellationSignal: new AbortController().signal, heartbeat: () => undefined } as any);
+    await f.sweep();
+    expect(f.park).not.toHaveBeenCalled();
+    expect(await f.store.worldState(f.handle.id)).toBe('ready');
+  });
+
   it('leaves a world idle for less than MISSED_PARK.idleMs to the task\'s own park', async () => {
     const f = await fixture({ idleMs: MISSED_PARK.idleMs - 60_000 });
     expect(await f.sweep()).toBe(0);

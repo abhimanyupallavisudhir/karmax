@@ -45,13 +45,13 @@ describe('a browser card’s one-click answers, as For you calls them', () => {
       const asks = async (auth?: { cookie: string }) => ((await f.call('GET', `/api/tasks/${task.id}/status`, auth)).body.items as any[])
         .filter((item) => item.kind === 'elicitation');
 
-      // Ada sees each with the task page's answers; what follows the question (the warning) is its body.
+      // Ada sees each with the task page's answers (newest first, wiki features/task-status § Order); what follows the question (the warning) is its body.
       const mine = await asks();
       expect(mine.map((item) => [item.id, item.title, item.body, item.mayDecide, item.actions?.map((a: any) => a.label)])).toEqual([
-        ['elicitation:el_site', 'Let agents use accounts.google.com in your browser?', 'It is a sign-in site: agents could act as you there.', true, ['Allow once', 'Deny']],
         ['elicitation:el_send', 'Click “Send” on mail.example in your browser?', 'It sends a message.', true, ['Allow once', 'Deny']],
+        ['elicitation:el_site', 'Let agents use accounts.google.com in your browser?', 'It is a sign-in site: agents could act as you there.', true, ['Allow once', 'Deny']],
       ]);
-      const allowSite = mine[0].actions[0];
+      const allowSite = mine.find((item) => item.id === 'elicitation:el_site').actions[0];
       expect(allowSite).toEqual(expect.objectContaining({ primary: true,
         route: { method: 'POST', path: `/api/tasks/${task.id}/elicitations/el_site`, body: { action: 'accept' } } }));
 
@@ -76,9 +76,10 @@ describe('a browser card’s one-click answers, as For you calls them', () => {
       expect((await f.call('GET', '/api/user/browser')).body.sites['accounts.google.com']).toBeUndefined();
       // Answered once, it is answered everywhere: its item is done and offers nothing, and a second click changes nothing.
       expect((await asks()).map((item) => [item.id, item.done, item.actions?.length ?? 0]).sort()).toEqual([['elicitation:el_send', false, 2], ['elicitation:el_site', true, 0]]);
-      const again = await f.call('POST', mine[1].actions[1].route.path, undefined, mine[1].actions[1].route.body);
+      const send = mine.find((item) => item.id === 'elicitation:el_send');
+      const again = await f.call('POST', send.actions[1].route.path, undefined, send.actions[1].route.body);
       expect(again.status).toBe(200);
-      expect((await f.call('POST', mine[1].actions[0].route.path, undefined, mine[1].actions[0].route.body)).status).not.toBe(200);
+      expect((await f.call('POST', send.actions[0].route.path, undefined, send.actions[0].route.body)).status).not.toBe(200);
       expect((await f.call('GET', `/api/tasks/${task.id}/elicitations`)).body.find((c: any) => c.id === 'el_send')).toMatchObject({ status: 'declined' });
     } finally { await f.g.close(); }
   }, 60_000);

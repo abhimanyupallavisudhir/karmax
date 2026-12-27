@@ -127,6 +127,53 @@ describe('the preview', () => {
   });
 });
 
+describe('a task\'s world wakes on the account it is on (tavya-error ac2cfcd1aee301cc)', () => {
+  it('prefers the world\'s account, never another account of the same provider', () => {
+    const accounts = [option('e2b', 'managed'), option('hetzner', 'managed'), option('e2b', 'own')];
+    const own = rankComputeOptions({}, accounts, { provider: 'e2b', funding: 'own' }, pricing);
+    expect(own.candidates[0]).toMatchObject({ provider: 'e2b', funding: 'own' });
+    expect(previewOf(own)).toMatchObject({ provider: 'e2b', funding: 'own', reason: 'where it ran before', quote: { priceMicrosPerHour: 0 } });
+    // The world's own account takes no new computers (Disconnecting): tavya's
+    // E2B is not "where it ran before", and the cheapest that fits leads.
+    const gone = rankComputeOptions({}, accounts.filter((account) => account.funding === 'managed'), { provider: 'e2b', funding: 'own' }, pricing);
+    expect(previewOf(gone)).toMatchObject({ provider: 'hetzner', funding: 'managed', reason: 'cheapest that fits',
+      quote: { provider: 'hetzner', priceMicrosPerHour: charge('hetzner') } });
+    // A world on tavya's E2B stays there, past the organization's own.
+    expect(previewOf(rankComputeOptions({}, accounts, { provider: 'e2b', funding: 'managed' }, pricing)))
+      .toMatchObject({ provider: 'e2b', funding: 'managed', reason: 'where it ran before' });
+  });
+
+  it('quotes a task whose world is parked on a Disconnecting own E2B as a new computer would run, not at tavya\'s E2B', async () => {
+    const f = await fixture();
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'e2b', apiKey: 'e', config: {} });
+    await f.connections.save({ organizationId: MANAGED_COMPUTE, provider: 'hetzner', apiKey: 'h', config: {} });
+    await f.connections.save({ organizationId: f.organization.id, provider: 'e2b', apiKey: 'mine', config: {} });
+    const project = await f.store.createProject('Own E2B', { worldProvider: 'any' }, f.organization.id);
+    const task = await f.store.createTask({ projectId: project.id, title: 'Parked', workflow: 'just-do', workflowVersion: '1.0.0', params: { prompt: 'x' } as any });
+    // Made on the organization's own E2B: no `meta.funding`.
+    const world = await f.store.registerWorld({ id: task.id, kind: 'e2b', root: '/home/user', branch: 'b', base: 'main' } as any, project.id);
+    await f.store.setWorldState(world, 'parked');
+    const { computerRoute } = await import('../src/platform/computer-route.js');
+    const deps = { store: f.store, providerConnections: f.connections, hosted: true };
+    const config = { worldProvider: 'any', resources: { cpu: 2, memoryMb: 2048 } } as const;
+    // While the own E2B takes computers, the world wakes there: nothing from the credit.
+    expect(await computerRoute(deps, project, config, { taskId: task.id }))
+      .toMatchObject({ provider: 'e2b', funding: 'own', reason: 'where it ran before', quote: { provider: 'e2b', priceMicrosPerHour: 0 } });
+    // Disconnected with the world still on it: it drains.
+    expect(await f.connections.disconnect(f.organization.id, 'e2b', 1)).toMatchObject({ disconnecting: true });
+    const draining = await computerRoute(deps, project, config, { taskId: task.id });
+    expect(draining).toMatchObject({ provider: 'hetzner', funding: 'managed', reason: 'cheapest that fits' });
+    expect(draining.quote!.priceMicrosPerHour).toBeLessThan(charge('e2b'));
+    // A world made on tavya's E2B wakes there, before a cheaper Hetzner.
+    await f.store.updateWorldMeta(world, { funding: 'managed' });
+    expect(await computerRoute(deps, project, config, { taskId: task.id }))
+      .toMatchObject({ provider: 'e2b', funding: 'managed', reason: 'where it ran before', quote: { provider: 'e2b', priceMicrosPerHour: charge('e2b') } });
+    // Hibernated, it has no machine to wake: its restore is routed afresh.
+    await f.store.setWorldState(world, 'hibernated');
+    expect(await computerRoute(deps, project, config, { taskId: task.id })).toMatchObject({ provider: 'hetzner', reason: 'cheapest that fits' });
+  });
+});
+
 describe('the ceiling', () => {
   it('waits rather than fall over to a dearer computer, naming the way to start it now', async () => {
     const f = await fixture();
