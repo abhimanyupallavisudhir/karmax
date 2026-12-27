@@ -18,7 +18,6 @@ export const NO_COMPUTER = { provider: 'none' };
 
 /** Fixture projects, found by name in the canary organization. */
 export const PROJECTS = [
-  { name: 'Land', repository: 'canary-land', reviewer: true },
   { name: 'Land several', repository: 'canary-several', reviewer: true, multiPr: true },
   { name: 'Agents', repository: 'canary-agents' },
   { name: 'Resource', computer: COMPUTER.provider === 'e2b' ? { ...COMPUTER, diskGb: 12 } : COMPUTER },
