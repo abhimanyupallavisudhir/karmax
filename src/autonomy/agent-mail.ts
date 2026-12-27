@@ -81,7 +81,11 @@ export function cleanAddress(value: string): string {
 // rather than demanding a custom adapter from the operator.
 
 export interface InboundFields {
+  /** The To header: who the sender wrote to (shown; a forward keeps it). */
   to?: string;
+  /** The envelope recipient: the address the mail was delivered to, which
+   * routes it. Differs from `to` for forwarded, Bcc'd and list mail. */
+  recipient?: string;
   from?: string;
   subject?: string;
   text?: string;
@@ -93,19 +97,31 @@ export interface InboundFields {
 export function normalizeInbound(b: Record<string, any>): InboundFields {
   // Postmark: {To, From, Subject, TextBody, HtmlBody, ToFull:[{Email}]}
   if (b.TextBody !== undefined || b.HtmlBody !== undefined || b.ToFull || b.FromFull) {
-    return { to: b.ToFull?.[0]?.Email ?? b.To, from: b.FromFull?.Email ?? b.From, subject: b.Subject, text: b.TextBody || stripHtml(b.HtmlBody) };
+    return { to: b.ToFull?.[0]?.Email ?? b.To, recipient: b.OriginalRecipient || undefined, from: b.FromFull?.Email ?? b.From, subject: b.Subject, text: b.TextBody || stripHtml(b.HtmlBody) };
   }
   // CloudMailin: {envelope:{to,from}, headers:{subject}, plain, html}
   if (b.envelope?.to || b.plain !== undefined) {
-    return { to: b.envelope?.to, from: b.envelope?.from ?? b.headers?.from, subject: b.headers?.subject, text: b.plain || stripHtml(b.html) };
+    return { to: b.headers?.to ?? b.envelope?.to, recipient: b.envelope?.to, from: b.envelope?.from ?? b.headers?.from, subject: b.headers?.subject, text: b.plain || stripHtml(b.html) };
   }
   // Mailgun routes: {recipient, sender|from, subject, 'body-plain'|'stripped-text'}
   if (b.recipient || b['body-plain'] !== undefined) {
-    return { to: b.recipient, from: b.sender ?? b.from, subject: b.subject, text: b['stripped-text'] || b['body-plain'] || stripHtml(b['body-html']) };
+    return { to: b.To ?? b.recipient, recipient: b.recipient, from: b.sender ?? b.from, subject: b.subject, text: b['stripped-text'] || b['body-plain'] || stripHtml(b['body-html']) };
   }
-  // SendGrid Inbound Parse / our own JSON / a raw-MIME forward: {to, from, subject, text|email|raw}
+  // SendGrid Inbound Parse / our own JSON / a raw-MIME forward: {to, from, subject, text|email|raw},
+  // SendGrid's envelope a JSON string {"to":[…],"from":…}.
   const text = b.text ?? b.email ?? b.raw ?? '';
-  return { to: b.to, from: b.from, subject: b.subject, text: looksLikeMime(text) ? extractMimeText(text) : String(text) };
+  return { to: b.to, recipient: envelopeRecipient(b.envelope) ?? b.recipient, from: b.from, subject: b.subject, text: looksLikeMime(text) ? extractMimeText(text) : String(text) };
+}
+
+function envelopeRecipient(envelope: unknown): string | undefined {
+  try {
+    const parsed = typeof envelope === 'string' ? JSON.parse(envelope) : envelope;
+    const to = (parsed as { to?: unknown } | undefined)?.to;
+    const first = Array.isArray(to) ? to[0] : to;
+    return typeof first === 'string' && first ? first : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Readable text of an HTML body. A web link keeps its target beside its label
@@ -204,12 +220,13 @@ function mimeHeader(headers: string, name: string): string | undefined {
 }
 
 /** A raw RFC 5322 message, as Cloudflare Email Routing hands it to the
- * agent-mail Worker: its subject, Message-ID (deliveries are deduplicated on
+ * agent-mail Worker: its To (shown; the envelope recipient routes), subject, Message-ID (deliveries are deduplicated on
  * it, so a retried post is filed once) and readable text. */
-export function parseRawMail(raw: string): { subject?: string; messageId?: string; text: string } {
+export function parseRawMail(raw: string): { to?: string; subject?: string; messageId?: string; text: string } {
   const end = raw.search(/\r?\n\r?\n/);
   const headers = end < 0 ? raw : raw.slice(0, end);
-  return { subject: mimeHeader(headers, 'subject'), messageId: mimeHeader(headers, 'message-id'), text: extractMimeText(raw) };
+  const to = mimeHeader(headers, 'to');
+  return { ...(to ? { to: cleanAddress(to) } : {}), subject: mimeHeader(headers, 'subject'), messageId: mimeHeader(headers, 'message-id'), text: extractMimeText(raw) };
 }
 
 /**
@@ -386,10 +403,17 @@ export class AgentMail {
    * owning the recipient address. Mail for an unknown recipient is dropped —
    * a catch-all domain forwards everything, including strangers' typos — and so
    * is mail whose webhook secret belongs to a different organization (`onlyFor`).
+   *
+   * `recipient` is the address the mail was delivered to (the SMTP envelope,
+   * or the polled inbox), and routes it; `to` is its To header, which is what
+   * the agent sees. They differ for forwarded mail: a forward from
+   * hello@tavya.io keeps `To: hello@tavya.io` (tavya-error 4e7de1aa6db8ae4c).
+   * Without `recipient`, `to` routes. Messages are kept in arrival order, so a
+   * replayed or late one takes its place rather than reading as the newest.
    */
-  async ingest(msg: { from: string; to: string; subject?: string; text: string; receivedAt?: number; sourceId?: string }, onlyFor?: string): Promise<{ delivered: boolean; message?: AgentMessage }> {
+  async ingest(msg: { from: string; to: string; recipient?: string; subject?: string; text: string; receivedAt?: number; sourceId?: string }, onlyFor?: string): Promise<{ delivered: boolean; message?: AgentMessage }> {
     return this.store.transaction(async () => {
-    const organizationId = (await this.ownerOf(msg.to));
+    const organizationId = (await this.ownerOf(msg.recipient || msg.to));
     if (!organizationId || (onlyFor && organizationId !== onlyFor)) return { delivered: false };
     // The inbox is one kv value: deliveries append to it one at a time.
     (await this.store.lock?.(`kv:${kvMessages(organizationId)}`));
@@ -410,12 +434,15 @@ export class AgentMail {
       ...(extractLink(msg.text) ? { link: extractLink(msg.text) } : {}),
       receivedAt: msg.receivedAt ?? Date.now(),
     };
-    const next = [...existing, record].slice(-MAX_MESSAGES);
+    // Stable: messages of the same moment keep the order they came in.
+    const next = [...existing, record].sort((a, b) => a.receivedAt - b.receivedAt).slice(-MAX_MESSAGES);
     let bytes = Buffer.byteLength(JSON.stringify(next));
     while (bytes > 1_048_576 && next.length > 1) {
       next.shift();
       bytes = Buffer.byteLength(JSON.stringify(next));
     }
+    // Older than everything a full inbox keeps: it would be dropped at once.
+    if (!next.includes(record)) return { delivered: false };
     (await this.store.kvSet(kvMessages(organizationId), JSON.stringify(next)));
     // Mail plans cap emails per month; the operator's service-limits page reads this.
     (await this.store.countServiceUsage?.(`agentmail.received:${organizationId}`, record.receivedAt));

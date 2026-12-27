@@ -540,10 +540,13 @@ export async function fill(tabId, ref, value) {
   else await send(tabId, 'Input.insertText', { text: String(value) });
 }
 
-/** Put a file into a file input (a ref; no dialog: the page sees an ordinary choice). */
+/**
+ * Put a file into a file input (a ref; no dialog: the page sees an ordinary choice). The number of files it then holds,
+ * or `null` when the node is no file input (nothing set).
+ */
 export async function upload(tabId, ref, name, type, base64) {
   return callOn(tabId, ref, function (data, fileName, mime) {
-    if (!(this instanceof HTMLInputElement) || this.type !== 'file') throw new Error('That element is not a file input');
+    if (!(this instanceof HTMLInputElement) || Reflect.get(HTMLInputElement.prototype, 'type', this) !== 'file') return null;
     const binary = atob(data);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -554,6 +557,37 @@ export async function upload(tabId, ref, name, type, base64) {
     this.dispatchEvent(new Event('change', { bubbles: true }));
     return this.files.length;
   }, [base64, name, type]);
+}
+
+// ── file choosers ─────────────────────────────────────────────────────────
+// Every session intercepts file choosers (attach, frameAttached): none opens on the person's screen. Most sites hide
+// their <input type=file> (display:none, so no accessibility node and no uid) behind a button or a drop zone that
+// clicks it; the chooser it opens (Page.fileChooserOpened) names that input, on the session of the process its
+// document is in. tavya-error 1b1cbdb9d4a01193: the Chrome Web Store's "Add new item" dialog.
+
+/**
+ * The next file chooser the tab opens (in any of its frames), within `ms`: a ref of its input (`{node, frame, session}`),
+ * `{node: undefined}` for a chooser no input opened (showOpenFilePicker), or undefined when none opened. Armed before
+ * the click that opens it; while armed, the chooser is the waiter's, not a dismissed one (commands.js onEvent).
+ */
+export function nextFileChooser(tabId, ms) {
+  const entry = state(tabId);
+  return new Promise((resolve) => {
+    const waiter = (params, session) => {
+      clearTimeout(timer);
+      resolve({ node: params.backendNodeId, ...(params.frameId ? { frame: params.frameId } : {}), ...(session ? { session } : {}), mode: params.mode });
+    };
+    const timer = setTimeout(() => { entry.choosers = entry.choosers.filter((w) => w !== waiter); resolve(undefined); }, ms);
+    (entry.choosers ??= []).push(waiter);
+  });
+}
+
+/** A file chooser opened (Page.fileChooserOpened, heard on `session`): true when a waiter took it. */
+export function fileChooserOpened(tabId, params, session) {
+  const waiter = tabs.get(tabId)?.choosers?.shift();
+  if (!waiter) return false;
+  waiter(params, session);
+  return true;
 }
 
 export async function screenshot(tabId, fullPage) {
