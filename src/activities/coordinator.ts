@@ -4,6 +4,7 @@ import { Context } from '@temporalio/activity';
 import { queryCoordinator } from './coordinator-query.js';
 import type { ProviderNativeDiagnostic } from '../agent/limits.js';
 import type { AccountLeaseAnswer } from '../coordinators/account.js';
+import { LOGIN_NEEDS_ATTENTION_EVENT } from '../domain/model-login-sign-in.js';
 import {
   MERGE_QUEUE_WORKFLOW,
   AGENT_QUEUE_WORKFLOW,
@@ -434,12 +435,15 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       failure?: FailureTransitionInput;
     }): Promise<void> {
       const { failure, ...availability } = args;
+      const transition = args.status !== 'available' ? transitionProvenance(failure) : undefined;
       await client.workflow.getHandle(accountCoordinatorId()).executeUpdate(UPD_SET_ACCOUNT_AVAILABILITY, {
-        args: [{
-          ...availability,
-          ...(args.status !== 'available' ? { transition: transitionProvenance(failure) } : {}),
-        }],
+        args: [{ ...availability, ...(transition ? { transition } : {}) }],
       });
+      // A turn's provider refused the login: its owners hear of it now (#1803).
+      if (args.status === 'needs-attention' && failure && transition?.sourceTaskId)
+        await Promise.resolve(deps.store?.appendEvent?.({ taskId: transition.sourceTaskId, type: LOGIN_NEEDS_ATTENTION_EVENT, ts: Date.now(),
+          payload: { login: args.accountId, ...(failure.kind ? { kind: failure.kind } : {}), ...(failure.provider ? { provider: failure.provider } : {}),
+            ...(failure.diagnostic?.code ? { code: failure.diagnostic.code } : {}) } })).catch(() => undefined);
     },
     /** Full account availability view for the dashboard (empty if not running). */
     async accountsView(): Promise<{ accounts: unknown[]; waiting: number }> {
