@@ -46,6 +46,9 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** tavya's browser on a computer that tells sites nothing about automation (`capabilities: {ordinary: 1}`: no
    *  `navigator.webdriver`, src/relay/local-browser.mjs chromeArgs). Older ones are refused by Google's sign-in. */
   ordinary?: boolean;
+  /** It gives files through any door a page has (`capabilities: {files: 1}`, #1786: a button's file chooser, showOpenFilePicker,
+   *  a drop zone; several at once, as `files`). Older ones take one file (`name`, `type`, `data`) for a file input only. */
+  files?: boolean;
   /** The policy last sent (its sites lent to agents): its version and JSON. */
   policy: { version: number; json: string };
   /** Tasks attached to it (they hold pages or sent it a command). */
@@ -107,6 +110,7 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.receipts = Number(message.capabilities?.receipts) >= 1;
         connection.reveal = Number(message.capabilities?.reveal) >= 1;
         connection.ordinary = Number(message.capabilities?.ordinary) >= 1;
+        connection.files = Number(message.capabilities?.files) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);

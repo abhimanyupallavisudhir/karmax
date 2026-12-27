@@ -1813,6 +1813,9 @@ const cdpLauncherSource = () => fs.readFileSync(fileURLToPath(new URL('../autono
 /** The module the launcher imports to redact filled secrets, beside it. */
 const BROWSER_SECRETS = `${REMOTE_ROOT}/browser-secrets.mjs`;
 const browserSecretsSource = () => fs.readFileSync(fileURLToPath(new URL('../autonomy/browser-secrets.mjs', import.meta.url)), 'utf8');
+/** The page side of upload_file the launcher answers pickers and drop zones with (#1786), beside it: `.mjs`, so Node reads it as a module there. */
+const PAGE_FILES = `${REMOTE_ROOT}/page-files.mjs`;
+const pageFilesSource = () => fs.readFileSync(fileURLToPath(new URL('../../browser-extension/lib/page-files.js', import.meta.url)), 'utf8');
 /** The task computer's half of browsing through a person's computer (wiki
  * features/browsing-relay): the proxy the agent's browser goes through and the
  * tunnel module it shares with the relay, shipped beside the launcher. */
@@ -1857,7 +1860,8 @@ function browserProbeCommand(world: World, node: string, preflight = false): str
   return [node, '-e', REMOTE_BROWSER_PROBE, path.posix.join(world.handle.root, BROWSER_MARKER_FILE),
     path.posix.join(world.handle.root, CDP_LAUNCHER), JSON.stringify(BROWSER_VERSIONS),
     JSON.stringify(preflight ? { digest: launcherUnitDigest(), env: preflightEnv(world) } : null),
-    ...RELAY_FILES.map((name) => path.posix.join(world.handle.root, RELAY_DIR, name)), path.posix.join(world.handle.root, BROWSER_SECRETS)].map(quote).join(' ');
+    ...RELAY_FILES.map((name) => path.posix.join(world.handle.root, RELAY_DIR, name)), path.posix.join(world.handle.root, BROWSER_SECRETS),
+    path.posix.join(world.handle.root, PAGE_FILES)].map(quote).join(' ');
 }
 
 function parseBrowserProbe(stdout: string): BrowserProbe | undefined {
@@ -1881,7 +1885,7 @@ let unitDigest: string | undefined;
 function launcherUnitDigest(): string {
   if (unitDigest) return unitDigest;
   const hash = crypto.createHash('sha256');
-  for (const text of [cdpLauncherSource(), ...RELAY_FILES.map(relaySource), browserSecretsSource()]) hash.update(Buffer.from(text)).update('\0');
+  for (const text of [cdpLauncherSource(), ...RELAY_FILES.map(relaySource), browserSecretsSource(), pageFilesSource()]) hash.update(Buffer.from(text)).update('\0');
   return unitDigest = hash.digest('hex');
 }
 const browserProfile = (world: World) => path.posix.join(world.handle.root, REMOTE_ROOT, 'browser-profile');
@@ -1952,7 +1956,7 @@ async function readyBrowser(world: World, runtimeBin: string | undefined, probe?
   // The launcher and the relay files it starts are one unit: any of them changed or missing writes them all.
   const launcherWrite = probe?.launcher === launcherUnitDigest() ? undefined
     : Promise.all([world.writeFile(CDP_LAUNCHER, cdpLauncherSource()), ...RELAY_FILES.map((name) => world.writeFile(`${RELAY_DIR}/${name}`, relaySource(name))),
-      world.writeFile(BROWSER_SECRETS, browserSecretsSource())]);
+      world.writeFile(BROWSER_SECRETS, browserSecretsSource()), world.writeFile(PAGE_FILES, pageFilesSource())]);
   launcherWrite?.catch(() => undefined);
   onLauncher?.(launcherWrite ?? Promise.resolve());
   const tools = probe?.ready ?? await repairBrowser(world, runtimeBin, probe);

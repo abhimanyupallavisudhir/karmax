@@ -23,7 +23,7 @@ import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
-import { PERSON_BROWSER_ACTIONS } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_NEWER_ACTIONS, PERSON_BROWSER_UPLOAD_MAX_FILES } from '../domain/person-browser-tool.js';
 import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
 import { CLI_UPDATE, deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
@@ -60,7 +60,7 @@ export const RECONNECT_WAIT_MS = 60_000;
 /** A browser that dropped this recently may be on its way back (a network or VPN change): a command waits for it. Longer gone: asleep or closed. */
 const RECENT_DROP_MS = 10 * 60_000;
 /** Commands that change nothing: sent again on the browser that came back after a drop cut them off. */
-const READS = new Set(['list_pages', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for']);
+const READS = new Set(['list_pages', 'select_page', 'take_snapshot', 'take_screenshot', 'list_console_messages', 'wait_for']);
 export interface BrowserSettings { sharing: PersonalSharing }
 type StoredBrowser = { sharing: PersonalSharing } & Record<string, unknown>;
 
@@ -374,6 +374,13 @@ export class PersonBrowser {
         args.domains = credential.domains;
         args.secret = credential.secret;
       }
+      // A browser before #1786 reads one file as name, type and data (and gives it to a file input only).
+      if (action === 'upload_file' && !connection.files) {
+        const files = (args.files ?? []) as Array<{ name: string; type: string; data: string }>;
+        if (files.length > 1) throw await this.olderBrowser(context, connection, 'give several files at once');
+        if (files[0]) Object.assign(args, files[0]);
+        delete args.files;
+      }
       // tavya's own hosts are never open to agents in a person's browser.
       if ((action === 'new_page' || action === 'navigate_page') && typeof args.url === 'string' && this.tavyaItself(args.url))
         throw new Refused('blocked', TAVYA_ITSELF);
@@ -457,6 +464,12 @@ export class PersonBrowser {
             : `${site} is lent to agents now. Repeat your last call if it did not happen.`, { site });
         }
         await this.record(context, String(result.site ?? ''), code === 'blocked' ? 'refused' : 'failed');
+        // An older browser does not know this action (#1786).
+        if (PERSON_BROWSER_NEWER_ACTIONS.includes(command.name) && String(result.error ?? '').startsWith('Unknown action'))
+          throw await this.olderBrowser(context, connection, `${command.name.replace(/_/g, ' ')}`);
+        // An older browser gives a file to the file input itself only: a button or a drop zone needs a newer one.
+        if (command.name === 'upload_file' && !connection.files && /not a file input/i.test(String(result.error ?? '')))
+          throw await this.olderBrowser(context, connection, 'give a file through a button or a drop zone');
         throw new Refused(code, code === 'blocked' && typeof result.url === 'string' && this.tavyaItself(result.url) ? TAVYA_ITSELF
           : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes', 'origin']));
       }
@@ -598,15 +611,27 @@ export class PersonBrowser {
 
   private async commandArgs(action: BrowserAction, raw: Record<string, unknown>): Promise<Record<string, unknown>> {
     const out: Record<string, unknown> = {};
-    for (const key of ['url', 'type', 'uid', 'value', 'text', 'key', 'name', 'data', 'mime']) if (raw[key] !== undefined && raw[key] !== null) out[key] = raw[key];
+    for (const key of ['url', 'type', 'uid', 'value', 'text', 'key', 'name', 'data', 'mime', 'from_uid', 'to_uid', 'answer', 'prompt_text', 'function']) if (raw[key] !== undefined && raw[key] !== null) out[key] = raw[key];
     if (raw.page_id !== undefined) out.page_id = Number(raw.page_id);
     if (raw.full_page !== undefined) out.full_page = raw.full_page === true;
     if (raw.dbl_click !== undefined) out.dbl_click = raw.dbl_click === true;
     if (raw.timeout_ms !== undefined) out.timeout_ms = Math.min(Number(raw.timeout_ms) || 10_000, 60_000);
+    if (action === 'upload_file') {
+      const listed = Array.isArray(raw.files) ? raw.files : raw.data !== undefined ? [{ name: raw.name, type: raw.mime, data: raw.data }] : [];
+      out.files = listed.slice(0, PERSON_BROWSER_UPLOAD_MAX_FILES).map((file: any) => ({ name: String(file?.name ?? 'file').slice(0, 200),
+        type: String(file?.type ?? ''), data: String(file?.data ?? '') }));
+      for (const key of ['name', 'data', 'mime', 'type']) delete out[key];
+    }
+    if (Array.isArray(raw.args)) out.args = raw.args.slice(0, 20).map((e: any) => String(e?.uid ?? e ?? ''));
+    if (action === 'evaluate_script' && (typeof out.function !== 'string' || !out.function.trim())) throw new Refused('bad_request', 'evaluate_script needs function: a JavaScript function, e.g. "() => document.title"');
+    if (action === 'evaluate_script' && String(out.function).length > 20_000) throw new Refused('bad_request', 'evaluate_script: a function up to 20,000 characters');
     if (Array.isArray(raw.elements)) out.elements = raw.elements.slice(0, 50).map((e: any) => ({ uid: String(e?.uid ?? ''), value: String(e?.value ?? '') }));
     if (out.mime !== undefined) { out.type = out.mime; delete out.mime; }
     if (action === 'navigate_page' && out.type === undefined) out.type = out.url ? 'url' : 'reload';
-    if ((action === 'click' || action === 'upload_file') && !out.uid) throw new Refused('bad_request', `${action} needs a uid from take_snapshot`);
+    if ((action === 'click' || action === 'upload_file' || action === 'hover') && !out.uid) throw new Refused('bad_request', `${action} needs a uid from take_snapshot`);
+    if (action === 'drag' && (!out.from_uid || !out.to_uid)) throw new Refused('bad_request', 'drag needs from_uid and to_uid from take_snapshot');
+    if ((action === 'press_key') && !out.key) throw new Refused('bad_request', 'press_key needs a key, e.g. "Enter", "Escape", "Control+A"');
+    if (action === 'select_page' && out.page_id === undefined) throw new Refused('bad_request', 'select_page needs a page_id (list_pages)');
     // The value of a fill_credential is the vault's, added only once the field was found fillable.
     if ((action as string) === 'fill_credential') {
       for (const key of Object.keys(out)) if (!['uid', 'page_id'].includes(key)) delete out[key];
@@ -614,6 +639,15 @@ export class PersonBrowser {
     }
     if (action === 'new_page' && typeof out.url !== 'string') out.url = 'about:blank';
     return out;
+  }
+
+  /** Too old for what this command needs (#1786: an upload through a button, a dialog, hover, drag): tavya's browser on a computer waits for its update (its step says so). */
+  private async olderBrowser(context: Context, connection: BrowserConnection, what: string): Promise<Refused> {
+    if (connection.kind === 'computer') {
+      const minVersion = connection.app === 'desktop' ? FILES_VERSIONS.desktop : FILES_VERSIONS.cli;
+      await this.deps.devices.wait({ user: context.owner, kind: deviceKindOf('computer'), minVersion, feature: 'upload_file' }, context.task.id).catch(() => undefined);
+    }
+    return new Refused('update_browser', olderBrowserText(context, connection, what));
   }
 
   private async record(context: Context, site: string, outcome: BrowserLogEntry['outcome']): Promise<void> {
@@ -625,6 +659,24 @@ export class PersonBrowser {
       await recordOnce(this.deps.store, `agent-actions:site:${context.task.id}:${site}`, { personId: context.owner, taskId: context.task.id,
         organizationId: context.organizationId, surface: 'site', place: site, what: `Used ${site} in your Chrome`, via: 'lent' });
   }
+}
+
+/** The first versions with #1786: files through any door (a button, a drop zone, showOpenFilePicker), dialogs, hover, drag. */
+export const FILES_VERSIONS = { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' } as const;
+
+/** What an agent hears when the person's browser is too old to `what` (an upload before #1786), and what to do. */
+function olderBrowserText(context: Context, connection: BrowserConnection, what: string): string {
+  const version = connection.device.version ? ` (${connection.device.version})` : '';
+  const owner = context.ownerName;
+  if (connection.kind === 'extension') {
+    const upload = /file/.test(what);
+    return `${possessive(owner)} tavya extension${version} is too old to ${what}. Version ${FILES_VERSIONS.extension} can; Chrome updates it from the Chrome Web Store by itself. `
+      + `Until then, ${upload ? 'if the snapshot shows the file input itself, give upload_file its uid; else ' : ''}`
+      + 'open the page in tavya’s browser on their computer (browser: "computer"), or ask them to do that step by hand.';
+  }
+  const program = connection.app === 'desktop' ? `the tavya app (${FILES_VERSIONS.desktop} or later)` : `the tavya CLI (${FILES_VERSIONS.cli} or later: ${CLI_UPDATE}, then restart \`tavya relay\`)`;
+  return `${possessive(owner)} tavya browser${version} is too old to ${what}. It needs ${program}. `
+    + 'Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya for this step"}: they get one step to update it, and this task resumes by itself.';
 }
 
 /** What an agent may name as `browser`: their own (the extension), or tavya's browser on their computer. */

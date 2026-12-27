@@ -137,7 +137,7 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
     tabs: state,
     state(tabId: number) {
       let entry = state.get(tabId);
-      if (!entry) state.set(tabId, entry = { attached: true, mainFrameId: 'main', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [] });
+      if (!entry) state.set(tabId, entry = { attached: true, mainFrameId: 'main', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [], choosers: [], dialog: undefined, downloads: [], capturing: 0 });
       return entry;
     },
     async location(tabId: number) {
@@ -171,6 +171,7 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
     async activeNode() { return undefined; },
     nextFileChooser: async () => ({ node: 99 }),
     async upload() { return true; },
+    async hover() {}, async drag() {}, async script() { return { value: 'ok' }; }, async isSecret() { return false; },
     frameAttached() {}, frameDetached() {}, forgetSecrets() {}, fileChooserOpened() { return true; },
   };
   const host: Record<string, any> = {
@@ -348,6 +349,7 @@ describe('lib/commands.js: no command ever asks for an action’s approval', () 
           url: pick(URLS), uid, value: pick(['4242 4242 4242 4242', 'hunter2', 'hello']), elements: [{ uid, value: 'x' }], key: pick(['Enter', 'Control+Enter', 'Tab']),
           text: pick(['Order placed', 'hello']), consequence: pick(['purchase', 'account', 'send', 'delete', 'post', 'upload', undefined]), timeout_ms: 1,
           type: pick(['url', 'reload', undefined]), name: 'report.pdf', data: 'aGVsbG8=', domains: ['shop.example.com'], dbl_click: random() < 0.2,
+          from_uid: uid, to_uid: '1', function: '() => document.title', page_id: 1, action: pick(['accept', 'dismiss']),
         };
         const answer = await browser.run(action, args);
         if (answer.ok) {

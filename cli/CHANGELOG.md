@@ -3,12 +3,33 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
-## 1.12.0
+## 1.13.0
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in tavya’s
 browser on your computer asks you any more: no question before a purchase, a
 download or a click. What is signed in there is what you or the vault put there
 for agents.
+
+## 1.12.0
+
+**Agents can choose files for you in tavya’s browser.** A site’s “Select file”
+or “Browse” button (the Chrome Web Store’s “Add new item”, whose real file
+field is hidden), a drop zone, or a page that asks through its own file picker
+now gets the file an agent gives it, from the agent’s own computer, without a
+file dialog on your screen. Several files at once where the page takes several.
+Your Autonomy settings decide uploads as before.
+
+**Pop-ups no longer stop agents.** An “Are you sure?” box, an alert or a
+“Leave site?” question used to freeze the page for agents; they now see it and
+answer it, and an OK that deletes or pays asks you first, as clicking that
+button would. Agents can also open menus that show on hover, drag cards and
+sliders, fill date and time pickers, and bring back a file a page downloads
+(where you let agents download there).
+
+**tavya updates itself.** `tavya relay` fetches each new release as it comes
+out, checks it against both npm and the GitHub release before keeping it, and
+moves to it while no agent is using it; every `tavya` command then runs the new
+one. No more `npm install` by hand. `TAVYA_NO_AUTO_UPDATE=1` turns it off.
 
 ## 1.11.0
 

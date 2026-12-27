@@ -8,6 +8,10 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
 
+**Agents can choose files for you in tavya’s browser.** A site’s “Select file” or “Browse” button (whose real file field is often hidden), a drop zone, or a page that asks through its own file picker now gets the file an agent gives it, without a file dialog on your screen.
+
+**Pop-ups no longer stop agents.** An “Are you sure?” box, an alert or a “Leave site?” question used to freeze the page for agents; they now see it and answer it. Agents can also open menus that show on hover, drag cards and sliders, fill date and time pickers, and bring back a file a page downloads.
+
 ## 1.3.2
 
 **tavya in Finder on Mac.** A project's view picker (Files) offers **Add to Finder**: its files appear in Finder under Locations and download only when you open them. Links to tavya.io open in the app.

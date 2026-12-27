@@ -209,6 +209,8 @@ describe('default CDP endpoint', () => {
     expect(() => assertLoopback(WORLD_CDP_URL)).not.toThrow();
     // The agent is told so, with the port its browser tools use.
     expect(defaults.BROWSER_PORT_NOTE).toContain('port 19222 of this computer');
+    // A download in the cloud browser is saved there silently (#1786): the agent must know where to find it.
+    expect(defaults.BROWSER_PORT_NOTE).toContain('lands in ~/Downloads of this computer');
   });
 
   // One port: the fill helper, which runs in a world without importing it, connects to the same

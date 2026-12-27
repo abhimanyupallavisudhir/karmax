@@ -118,6 +118,8 @@ describe('the extension', () => {
     const background = fs.readFileSync(path.resolve('browser-extension/lib/commands.js'), 'utf8');
     for (const action of PERSON_BROWSER_ACTIONS) {
       if (PERSON_BROWSER_SERVER_ACTIONS.includes(action)) expect(background, action).not.toContain(`case '${action}':`);
+      // chrome-devtools' names for an action it has (#1786): press_key is type_text's key, fill_form is fill's elements.
+      else if (action === 'press_key' || action === 'fill_form') expect(background, action).toContain(`if (name === '${action}') name = `);
       else expect(background, action).toContain(`case '${action}':`);
     }
   });
@@ -360,7 +362,7 @@ describe('agents act freely: no action anywhere asks', () => {
     for (const answer of answers) {
       f.respondWith((command) => command.approved ? { ok: true, data: { url: 'https://shop.example.com/', site: 'example.com' } } : answer);
       for (const action of PERSON_BROWSER_ACTIONS.filter((a) => !PERSON_BROWSER_SERVER_ACTIONS.includes(a) && a !== 'upload_file' && a !== 'take_screenshot'))
-        expect(await f.run(own.id, action, { uid: '1', value: 'v', key: 'Enter', text: 't', url: 'https://shop.example.com/' }), `${action} after ${(answer as any).label}`)
+        expect(await f.run(own.id, action, { uid: '1', from_uid: '1', to_uid: '2', page_id: 1, function: '() => 1', value: 'v', key: 'Enter', text: 't', url: 'https://shop.example.com/' }), `${action} after ${(answer as any).label}`)
           .toMatchObject({ status: 'done' });
     }
     expect(await f.requests()).toEqual([]);

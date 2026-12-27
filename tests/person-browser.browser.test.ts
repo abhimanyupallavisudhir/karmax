@@ -69,6 +69,11 @@ const PAGES: Record<string, string> = {
     <button onclick="window.open('/verify', 'verify', 'popup,width=420,height=480'); state.textContent = 'Waiting for the card check'">Check my card</button>
     <p id="echo"></p><p id="state"></p>`,
   'pay.example/verify': "<!doctype html><title>Verify it's you</title><h1>Verify it's you</h1>",
+  // #1786: the Chrome Web Store's "Add new item" dialog, reduced: its real file input is hidden behind "Select file".
+  'store.example/new': `<!doctype html><title>Add new item</title><div role="dialog" aria-label="Add new item">
+    <button id="pick">Select file</button><input id="file" type="file" accept=".zip" hidden
+      onchange="file.files[0].text().then((text) => { document.title = 'Got ' + file.files[0].name + ': ' + text; })">
+    <script>pick.onclick = () => file.click();</script></div>`,
 };
 
 beforeAll(async () => {
@@ -647,6 +652,36 @@ it('reads and drives another site’s frame (a payment form) through chrome.debu
   const verify = pages.pages.find((page: any) => /Verify it's you/.test(page.title ?? ''));
   expect(verify, JSON.stringify(pages)).toMatchObject({ page_id: 2, selected: false });
   expect(JSON.stringify(clicked.notes ?? [])).toMatch(/It opened a new tab or window.*page 2 of this task/);
+  await h.client.workflow.getHandle(task.id).cancel();
+}, 240_000);
+
+it('an agent gives a file of its world to a "Select file" button whose input is hidden (the Chrome Web Store’s dialog, #1786)', async () => {
+  const repo = await h.makeRepo(newId('upload'));
+  const project = await h.store.createProject(newId('Store'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
+  const call = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+  const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Publish the extension', workflow: 'software-dev',
+    params: { 'agent:do': { provider: 'mock' }, prompt: [
+      call({ action: 'new_page', url: `http://store.example:${sitePort}/new` }), call({ action: 'take_snapshot' }), '@pause 60'].join('\n') } });
+  const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
+  const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
+  let seen = 0;
+  const turn = async (text?: string) => {
+    if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
+    await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen);
+    const all = await replies();
+    seen = all.length;
+    const lines = all.at(-1)!.split('\n');
+    const failed = lines.find((line: string) => line.startsWith('person_browser refused: '));
+    if (failed) throw new Error(failed);
+    return lines.filter((line: string) => line.startsWith('person_browser: ')).map((line: string) => JSON.parse(line.slice('person_browser: '.length)));
+  };
+  const [opened, snap] = await turn();
+  expect(opened, JSON.stringify(opened)).toMatchObject({ status: 'done' });
+  const button = snap.snapshot.split('\n').find((l: string) => /button "Select file"/.test(l))?.match(/uid=(\d+)/)?.[1];
+  expect(button, snap.snapshot).toBeTruthy();
+  const [uploaded] = await turn(['@write dist/extension.zip :: the packaged extension', call({ action: 'upload_file', uid: button, file_path: 'dist/extension.zip' })].join('\n'));
+  expect(uploaded, JSON.stringify(uploaded)).toMatchObject({ status: 'done', uploaded: 'extension.zip', via: 'chooser', title: 'Got extension.zip: the packaged extension' });
   await h.client.workflow.getHandle(task.id).cancel();
 }, 240_000);
 

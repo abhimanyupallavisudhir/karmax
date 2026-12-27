@@ -20,7 +20,7 @@ export const SERVER_HEAD_START_MS = 400;
  * run from a checkout, which never looks for updates. */
 export const PACKAGING: string | undefined = process.env.TAVYA_PACKAGING;
 
-/** The command that updates this copy of tavya. */
+/** The command that updates this copy of tavya (a released copy keeps itself current unless TAVYA_NO_AUTO_UPDATE: src/cli/self-update.ts). */
 export function updateCommand(how = PACKAGING, script = process.argv[1] ?? '', platform = process.platform): string {
   if (how === 'binary') return platform === 'win32'
     ? 'download tavya-windows-x64.exe from https://github.com/abhimanyupallavisudhir/karmax/releases/latest'
@@ -101,6 +101,8 @@ export function updateCheck(current: string, options: { now?: number; fetch?: ty
     } catch { /* an unwritable cache only means asking (and telling) again */ }
   }
   return {
+    /** The newest version, as this lookup found it (or remembered it). */
+    latest: () => latest,
     /** One line when this copy is behind, at most once a day (the line is taken as printed). */
     async notice(): Promise<string | undefined> {
       const version = await latest;
