@@ -14,9 +14,11 @@ let root: string;
 afterEach(() => { vi.unstubAllEnvs(); if (root) fs.rmSync(root, { recursive: true, force: true }); });
 
 const expired = 'Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.';
+// What a sandbox's copy gets once another turn rotated the shared login (tavya.io, 2026-12-27: #1519, #1776).
+const revoked = 'Failed to authenticate. API Error: 401 OAuth token revoked. Please log in again or contact your administrator.';
 
 describe('Claude OAuth recovery through the real SDK', () => {
-  it.each(['structured', 'text', 'preflight', 'persistent', 'revoked', 'refresh-failed', 'cancelled', 'unreadable-history'])('%s terminal credential outcome', async (mode) => {
+  it.each(['structured', 'text', 'preflight', 'persistent', 'revoked', 'rotated', 'refresh-failed', 'cancelled', 'unreadable-history'])('%s terminal credential outcome', async (mode) => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-oauth-wire-'));
     const home = path.join(root, 'canonical');
     fs.mkdirSync(home);
@@ -36,6 +38,9 @@ rl.createInterface({ input: process.stdin }).on('line', line => {
   } else if (msg.type === 'user') {
     const auth = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, '.credentials.json'))).claudeAiOauth;
     fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ auth, command: process.env.KARMAX_TEST_REMOTE_COMMAND }) + '\\n');
+    // Another turn's preflight renews the shared login while this one works.
+    if (${JSON.stringify(mode)} === 'rotated' && auth.accessToken === 'initial')
+      fs.writeFileSync(${JSON.stringify(authFile)}, JSON.stringify({ claudeAiOauth: { accessToken: 'fresh', refreshToken: 'rotated-by-another-turn', expiresAt: Date.now() + 3600000 } }));
     send({ type: 'system', subtype: 'init', session_id: 'continued-session' });
     const success = ${JSON.stringify(mode)} === 'unreadable-history' || auth.accessToken === 'fresh' && ${JSON.stringify(mode)} !== 'persistent';
     if (success) {
@@ -43,7 +48,7 @@ rl.createInterface({ input: process.stdin }).on('line', line => {
       send({ type: 'result', subtype: 'success', is_error: false, session_id: 'continued-session', result: 'RECOVERED', stop_reason: 'end_turn' });
     } else {
       send({ type: 'assistant', session_id: 'continued-session', ${mode === 'text' ? '' : "error: 'authentication_failed',"}
-        message: { content: [{ type: 'text', text: ${JSON.stringify(mode === 'revoked' ? 'API Error: 401 OAuth grant revoked' : expired)} }] } });
+        message: { content: [{ type: 'text', text: ${JSON.stringify(mode === 'revoked' ? 'API Error: 401 OAuth grant revoked' : mode === 'rotated' ? revoked : expired)} }] } });
       send({ type: 'result', subtype: 'success', is_error: true, errors: ['completed'], session_id: 'continued-session' });
     }
   }
@@ -112,7 +117,7 @@ ${mode === 'refresh-failed' ? 'process.exit(1);' : `fs.writeFileSync(${JSON.stri
       expect(attempts[0].command).toContain('--resume=original-session');
       expect(events).toContainEqual(expect.objectContaining({ id: 'claude-history-recovery', phase: 'failed',
         detail: expect.stringContaining('0x1fffffe8') }));
-    } else if (mode === 'structured' || mode === 'text' || mode === 'preflight') {
+    } else if (mode === 'structured' || mode === 'text' || mode === 'preflight' || mode === 'rotated') {
       expect(result).toMatchObject({ output: 'RECOVERED', session: 'continued-session', termination: { kind: 'success' } });
     } else expect(result).toBeInstanceOf(Error);
     expect(attempts).toHaveLength(mode === 'unreadable-history' || mode === 'revoked' || mode === 'refresh-failed' || mode === 'preflight' || mode === 'cancelled' ? 1 : 2);
@@ -122,7 +127,11 @@ ${mode === 'refresh-failed' ? 'process.exit(1);' : `fs.writeFileSync(${JSON.stri
       expect(attempts[1].command).toContain('--resume=continued-session');
       expect(attempts[1].command).not.toContain('--fork-session');
       expect(events).toContainEqual(expect.objectContaining({ id: 'claude-credential-recovery', phase: 'completed' }));
-      expect(fs.readFileSync(path.join(root, 'refreshes'), 'utf8')).toBe('refresh\n');
+      if (mode === 'rotated') {
+        // The login was fine: the resumed attempt gets the token the host now holds, and no refresh is spent.
+        expect(attempts.map((a) => a.auth.accessToken)).toEqual(['initial', 'fresh']);
+        expect(fs.existsSync(path.join(root, 'refreshes'))).toBe(false);
+      } else expect(fs.readFileSync(path.join(root, 'refreshes'), 'utf8')).toBe('refresh\n');
     }
     const projected = JSON.parse(fs.readFileSync(path.join(root, remoteAgentHomeRelative('claude', home), '.credentials.json'), 'utf8'));
     expect(projected.claudeAiOauth.refreshToken).toBeUndefined();
