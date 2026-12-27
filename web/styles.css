@@ -5689,6 +5689,9 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .computer-pick > .cf-reach[hidden], .computer-pick > .cf-none[hidden] { display: none; }
 .computer-provider .chip[title] { cursor: help; }
 .computer-provider .computer-held-toggle { font: inherit; cursor: pointer; }
+/* Its switch and buttons stay together at the end of the row, and wrap as one. */
+.computer-provider .computer-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.computer-provider .computer-first { gap: 6px; font-size: var(--fs-12); color: var(--ink-2); white-space: nowrap; cursor: pointer; }
 .computer-held { display: grid; gap: 4px; margin: -4px 0 4px 18px; }
 .computer-held-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 2px 10px; border-left: 2px solid var(--line); }
 .computer-dialog { width: min(520px, calc(100vw - 28px)); display: grid; gap: 12px; }

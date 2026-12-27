@@ -9,6 +9,8 @@ import { siteAccess, siteRule, hostOf, actionAsks } from './policy.js';
 import { classifyAction, CONSEQUENCES, RULES } from './classify.js';
 
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+/** How long upload_file waits for the file chooser a click opens (some pages open it a moment later). */
+const CHOOSER_WAIT_MS = 3000;
 
 /** A refusal: its message for the agent, and `extra` (its code, the site…) for tavya. */
 export const refuse = (message, extra = {}) => Object.assign(new Error(message), { extra });
@@ -355,16 +357,41 @@ export function agentCommands(host) {
         return { ...(await pageInfo(tabId, pageId)), found: true };
       }
       case 'upload_file': {
+        // `uid`: the file input, or what opens its file chooser (a "Select file" button, a label, a drop zone): most
+        // sites hide the input itself (display:none: no uid), and the chooser that click opens names it (driver.js § File choosers).
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
         const target = await node(tabId, args.uid);
         const name = String(args.name ?? 'file').slice(0, 200);
         if (String(args.data ?? '').length * 0.75 > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
+        const described = await describe(tabId, target);
+        const fileInput = described?.tag === 'input' && described.inputType === 'file';
+        // The click that opens the chooser is only that: one that would do something else is a click, asked as a click.
+        const clicking = fileInput ? undefined : classifyAction('click', described, undefined);
+        if (clicking && clicking.kind !== 'upload') {
+          throw refuse(`That is not a file input, and clicking it ${CONSEQUENCES[clicking.kind]} (${clicking.why}): upload_file only clicks what opens a file chooser.`, { code: 'bad_request' });
+        }
         const verdict = { kind: 'upload', label: name, why: 'a file from the agent' };
         if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
-        await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
+        let input = target;
+        if (!fileInput) {
+          const chooser = cdp.nextFileChooser(tabId, CHOOSER_WAIT_MS);
+          await cdp.click(tabId, target);
+          const opened = await chooser;
+          if (!opened) {
+            const { notes } = await outcome(tabId, pageId).catch(() => ({}));
+            throw refuse(`That is not a file input, and clicking it opened no file chooser: pass the uid of the file input or of the button that opens one (“Select file”, “Browse”, “Upload”).`,
+              { code: 'bad_request', acted: true, ...(notes ? { notes } : {}) });
+          }
+          if (!opened.node) throw refuse('Clicking it opened a file picker of the page’s own (not a file input’s), which tavya cannot fill: ask the person to choose the file there.', { code: 'bad_request', acted: true });
+          input = opened;
+        }
+        if ((await cdp.upload(tabId, input, name, String(args.type ?? ''), String(args.data ?? ''))) === null) {
+          throw refuse('That element is not a file input: take_snapshot again.', { code: 'stale_uid' });
+        }
+        const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', 'upload');
-        return { ...(await pageInfo(tabId, pageId)), uploaded: name, ...did(verdict, site) };
+        return { ...result, uploaded: name, ...did(verdict, site) };
       }
       default:
         throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
@@ -417,7 +444,8 @@ export function agentCommands(host) {
         host.blockDownload(params.url, params.guid);
       })();
     } else if (method === 'Page.fileChooserOpened') {
-      entry.notes.push('A file chooser opened and was dismissed: use upload_file with the file input’s uid.');
+      // upload_file's click opened it: its input is the one to fill. Otherwise nobody asked for it.
+      if (!cdp.fileChooserOpened(tabId, params, session)) entry.notes.push('A file chooser opened and was dismissed: use upload_file with the uid of what opened it.');
     }
   }
 

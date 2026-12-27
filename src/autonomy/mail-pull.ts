@@ -5,8 +5,10 @@ import { AsyncInterval } from '../util/async-interval.js';
 import { MailboxConfig, defaultMailboxRegistry } from './mailbox.js';
 import { extractMimeText, cleanAddress, htmlToText } from './agent-mail.js';
 
-/** A fetched message with the fields ingest needs (recipient/sender resolved). */
-export interface PulledMessage { to: string; from: string; subject?: string; text: string; sourceId?: string }
+/** A fetched message with the fields ingest needs. `recipient` is the address
+ * the mailbox received it for, and routes it; `to` is its To header, shown. A
+ * forward keeps the original To, so routing by it drops forwarded mail. */
+export interface PulledMessage { to: string; recipient?: string; from: string; subject?: string; text: string; sourceId?: string; receivedAt?: number }
 
 /**
  * Pull-based mail intake (wiki plans/PLAN-passwords §8). Unlike the webhook (push) path,
@@ -107,11 +109,15 @@ export class ImapPuller implements Puller {
       }
       const messages = new Map((wanted.length ? await conn.fetch(wanted) : []).map(m => [m.uid, m]));
       for (const m of wanted.map(uid => messages.get(uid)).filter((m): m is ImapMessage => !!m)) {
-        const to = firstDeliveredTo(m.source) ?? firstHeader(m.source, 'to');
+        // One mailbox holds several organizations' +tagged addresses (and
+        // perhaps its owner's own mail), so the address it was delivered to
+        // routes, never the To header a forward keeps.
+        const recipient = firstDeliveredTo(m.source) ?? firstHeader(m.source, 'to');
+        const to = firstHeader(m.source, 'to') ?? recipient;
         const from = firstHeader(m.source, 'from');
-        if (to) {
+        if (recipient && to) {
           const { delivered: ok } = (await this.deps.ingest({
-            to: cleanAddress(to), from: cleanAddress(from ?? 'unknown@unknown'),
+            to: cleanAddress(to), recipient: cleanAddress(recipient), from: cleanAddress(from ?? 'unknown@unknown'),
             subject: firstHeader(m.source, 'subject'), text: extractMimeText(m.source),
           }));
           if (ok) delivered++;
@@ -192,6 +198,23 @@ export async function verifyAgentMailInbox(key: string, address: string, fetcher
 }
 
 const amCursorKey = (address: string) => `agent-mail:am-cursor:${address}`;
+/** Set once the inbox is polled with inbox routing. Before it, mail whose To
+ * header was another address (a forward) was passed and dropped, so the first
+ * such poll goes back over the last `AGENTMAIL_REPLAY_MS` (tavya-error 4e7de1aa6db8ae4c).
+ * Replaying is harmless: messages already filed dedupe on their AgentMail id,
+ * and ones older than the inbox keeps are not filed again. */
+const amInboxRoutedKey = (address: string) => `agent-mail:am-inbox-routed:${address}`;
+const AGENTMAIL_REPLAY_MS = 30 * 86_400_000;
+
+/** The address of the inbox `m` is shown as sent to: the inbox's own (with its
+ * +tag) when the sender named it, else the first To — for forwarded mail, the
+ * address it was forwarded from. */
+function shownRecipient(m: any, inbox: string): string {
+  const list = (value: unknown) => (Array.isArray(value) ? value : value ? [value] : []).map((v) => cleanAddress(String(v)));
+  const base = (address: string) => address.replace(/\+[^@]*@/, '@');
+  const named = [...list(m.to), ...list(m.cc), ...list(m.bcc)];
+  return named.find((address) => base(address) === base(inbox)) ?? named[0] ?? inbox;
+}
 
 async function readMailResponse(response: Response): Promise<any> {
   if (!response.body) return response.headers.get('content-type')?.includes('json') ? response.json() : response.text();
@@ -238,22 +261,28 @@ export class AgentMailPuller implements Puller {
     const address = this.config.agentmailAddress;
     if (!await this.key() || !address) return 0;
     let delivered = 0;
-    const cursor = (await this.deps.store.kvGet(amCursorKey(address)));
+    const stored = await this.deps.store.kvGet(amCursorKey(address));
+    const routed = !!await this.deps.store.kvGet(amInboxRoutedKey(address));
+    const replay = !routed && stored !== undefined && Number.isFinite(Date.parse(stored));
+    const cursor = replay ? new Date(Date.parse(stored) - AGENTMAIL_REPLAY_MS).toISOString() : stored;
     const list = await this.api(`/inboxes/${encodeURIComponent(address)}/messages?limit=50&ascending=true${cursor ? `&after=${encodeURIComponent(cursor)}` : ''}`);
     if (!list) throw new Error(`AgentMail inbox ${address} was not found`);
     const messages: any[] = list?.messages ?? list?.data ?? (Array.isArray(list) ? list : []);
-    let newest = cursor;
+    let newest = stored;
     for (const summary of messages.slice(0, 50)) {
       const messageId = summary.message_id ?? summary.id;
       const m = (!summary.text && messageId)
         ? (await this.api(`/inboxes/${encodeURIComponent(address)}/messages/${encodeURIComponent(String(messageId))}`) ?? summary)
         : summary;
-      const to = Array.isArray(m.to) ? m.to[0] : (m.to ?? address);
       const from = m.from ?? m.sender ?? 'unknown@unknown';
       const text = m.text ?? m.extracted_text ?? m.plain ?? m.preview ?? (m.html ? htmlToText(m.html) : '');
+      const at = Date.parse(m.timestamp ?? m.created_at ?? '');
       const { delivered: ok } = (await this.deps.ingest({
         ...(messageId ? { sourceId: `agentmail:${address}:${messageId}` } : {}),
-        to: cleanAddress(to),
+        // Every message listed in this inbox was delivered to it.
+        recipient: cleanAddress(address),
+        to: shownRecipient(m, address),
+        ...(Number.isFinite(at) ? { receivedAt: Math.min(at, Date.now()) } : {}),
         from: cleanAddress(from),
         subject: m.subject,
         text: String(text),
@@ -261,7 +290,8 @@ export class AgentMailPuller implements Puller {
       if (ok) delivered++;
       newest = m.timestamp ?? m.created_at ?? newest;
     }
-    if (newest && newest !== cursor) (await this.deps.store.kvSet(amCursorKey(address), String(newest)));
+    if (newest && newest !== stored) (await this.deps.store.kvSet(amCursorKey(address), String(newest)));
+    if (!routed) await this.deps.store.kvSet(amInboxRoutedKey(address), '1');
     return delivered;
   }
 }

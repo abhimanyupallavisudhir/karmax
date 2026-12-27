@@ -157,7 +157,7 @@ export class ReviewActionRunner {
     let runnerLeaseId: string | undefined;
     if (this.worlds.get(opts.world.kind).capabilities?.remote && this.runners) {
       runnerLeaseId = (await this.runners.acquire({ project, taskId: opts.taskId, worldId: opts.world.id,
-        provider: opts.world.kind })).leaseId;
+        provider: opts.world.kind, world: opts.world })).leaseId;
     }
     const releaseRunner = async (handle: WorldHandle) => {
       if (runnerLeaseId && this.access) await this.access.releaseLeaseAndParkIfIdle(handle, runnerLeaseId);
