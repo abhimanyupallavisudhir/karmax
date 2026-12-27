@@ -39125,7 +39125,7 @@ function avatarDecisionHtml(decision, options) {
 // Who decided a settled request: the Authorizer's chip when it was the Authorizer, else "by <who>".
 function decisionHtml(request) {
   const decision = request.avatarDecision;
-  // (Its row already says how far — "Allowed for this task" — so no scope twice.)
+  // (Its row already says what it did — "Lent", "Allowed for this task" — so no scope twice.)
   return decision && (decision.state === 'approved' || decision.state === 'denied') ? avatarDecisionHtml({ ...decision, scope: undefined }) : decidedByHtml(request);
 }
 

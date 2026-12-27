@@ -72,7 +72,7 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
     expect(await chip.getAttribute('href')).toBe('/acme/ceo/tasks/16');
     expect(await chip.getAttribute('title')).toBe('#16 is deciding. You can still answer.');
     // The person may still answer it themself.
-    expect(await card.locator('[data-vreq-act="task"]').isVisible()).toBe(true);
+    expect(await card.locator('[data-vreq-act="always"]').isVisible()).toBe(true);
     const todo = page.locator('#task-status .todo-item[data-todo-id="credential:vreq"] .avatar-decision.compact[data-state="deciding"]');
     expect(await todo.textContent()).toBe('✦Authorizer deciding…');
     // Compact: one line beside the title, never a paragraph.
@@ -82,9 +82,9 @@ it('shows the Authorizer deciding, then what it decided, how far and why', async
     // ── Approved ────────────────────────────────────────────────────────────
     await render(approved, true);
     const decided = page.locator('.approval-history-row .avatar-decision[data-state="approved"]');
-    // Its row says how far already ("Allowed for this task"): the chip does not repeat it.
+    // Its row says what it did ("Lent"): the chip does not repeat it.
     expect(await decided.locator('a.avatar-decision-link').textContent()).toBe('✦Approved by the Authorizer');
-    expect(await page.locator('.approval-history-row').textContent()).toContain('Allowed for this task');
+    expect(await page.locator('.approval-history-row').textContent()).toContain('Lent');
     expect(await decided.locator('a.avatar-decision-link').getAttribute('href')).toBe('/acme/ceo/tasks/16');
     const why = decided.locator('.info-dot');
     expect(await why.getAttribute('title')).toBe(approved.reason);

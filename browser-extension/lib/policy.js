@@ -164,7 +164,7 @@ function inflateRaw(input, limit) {
     return value;
   };
   const huffman = (lengths) => {
-    const count = new Array(16).fill(0);
+    const count = Array.from({ length: 16 }, () => 0);
     for (const length of lengths) count[length]++;
     count[0] = 0;
     const offs = [0, 0];
@@ -196,10 +196,10 @@ function inflateRaw(input, limit) {
       let lencode, distcode;
       if (type === 1) {
         lencode = huffman(Array.from({ length: 288 }, (_, i) => (i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8)));
-        distcode = huffman(new Array(30).fill(5));
+        distcode = huffman(Array.from({ length: 30 }, () => 5));
       } else {
         const nlen = bits(5) + 257, ndist = bits(5) + 1, ncode = bits(4) + 4;
-        const codeLengths = new Array(19).fill(0);
+        const codeLengths = Array.from({ length: 19 }, () => 0);
         for (let i = 0; i < ncode; i++) codeLengths[ORDER[i]] = bits(3);
         const lencodes = huffman(codeLengths);
         const lengths = [];

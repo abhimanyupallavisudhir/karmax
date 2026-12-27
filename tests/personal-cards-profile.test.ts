@@ -38,8 +38,7 @@ describe('a person’s own cards', () => {
     const created = await f.call('POST', '/api/user/cards', { cookie: f.cookie }, { label: 'Visa', cap: 5_000, details: TEST_CARD });
     expect(created.status, JSON.stringify(created.body)).toBe(200);
     expect(created.body).toMatchObject({ scope: 'user', scopeId: f.user.id, label: 'Visa', cap: 5_000, last4: '4242', spent: 0, remaining: 5_000,
-      // Balanced: Money asks, so her own tasks ask for each payment (the old field reads as her table says).
-      sharing: { visibility: 'organization', ownTasks: 'ask', decides: 'me' } });
+      sharing: { visibility: 'organization' } });
     expect(JSON.stringify(created.body)).not.toContain('4242424242424242');
     const id = created.body.id as string;
     expect((await f.call('GET', '/api/user/cards')).body.map((card: any) => card.label)).toEqual(['Visa']);
@@ -51,7 +50,7 @@ describe('a person’s own cards', () => {
     expect((await f.call('POST', '/api/user/cards', { bearer }, { label: 'Agent card', cap: 100, details: TEST_CARD })).status).toBe(403);
     expect((await f.call('PATCH', `/api/user/cards/${id}`, { bearer }, { sharing: { visibility: 'private' }, cap: 4_000 })).body)
       .toMatchObject({ cap: 4_000, sharing: { visibility: 'private' } });
-    for (const widening of [{ sharing: { visibility: 'organization' } }, { cap: 9_000 }, { sharing: { decides: 'avatar' } }])
+    for (const widening of [{ sharing: { visibility: 'organization' } }, { cap: 9_000 }])
       expect((await f.call('PATCH', `/api/user/cards/${id}`, { bearer }, widening)).status).toBe(403);
     expect((await f.call('PATCH', `/api/user/cards/${id}`, { cookie: f.cookie }, { label: 'Main Visa', cap: 6_000, sharing: { visibility: 'organization' } })).body)
       .toMatchObject({ label: 'Main Visa', cap: 6_000, remaining: 6_000, sharing: { visibility: 'organization' } });

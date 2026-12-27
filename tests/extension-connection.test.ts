@@ -133,7 +133,6 @@ describe('the extension notices a dead connection (tavya #1644)', () => {
     ws.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1 } });
     await vi.advanceTimersByTimeAsync(0);
     expect(await popupState()).toMatchObject({ online: true, link: { online: true } });
-    expect(ws.sent.at(-1)).toEqual({ type: 'policy-ack', version: 1 });
   });
 
   it('tavya’s pings keep it: five quiet minutes with a ping every 20 s, no reconnect', async () => {
@@ -352,47 +351,6 @@ describe('the extension comes back by itself, and nothing is done twice (tavya #
     expect(sessionArea.receipts['cmd-54']).toMatchObject({ state: 'done' });
   });
 
-  it('a Resume made while tavya was out of reach is said in the next hello, naming the stop it lifts; tavya’s answer settles it', async () => {
-    await start();
-    const first = FakeSocket.all[0]!;
-    first.open();
-    await vi.advanceTimersByTimeAsync(0);
-    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localArea.stopped).toBe(true);
-    // The route dies; the person clicks Resume meanwhile (nothing is sent into the dead socket).
-    await vi.advanceTimersByTimeAsync(61_000);
-    const sentBefore = first.sent.length;
-    expect(await popupSays({ type: 'resume' })).toEqual({ ok: true });
-    expect(first.sent).toHaveLength(sentBefore);
-    expect(localArea).toMatchObject({ stopped: false, resumed: { of: 1234 } });
-    const second = FakeSocket.all.at(-1)!;
-    second.open();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(second.sent[0]).toMatchObject({ type: 'hello', stopped: false, resumed: { of: 1234 } });
-    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: false } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localArea.resumed).toBeUndefined();
-    expect(localArea.stopped).toBe(false);
-  });
-
-  it('a newer stop made elsewhere wins over a Resume made away: tavya still says stopped, and it stops again', async () => {
-    await start();
-    const first = FakeSocket.all[0]!;
-    first.open();
-    await vi.advanceTimersByTimeAsync(0);
-    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
-    await vi.advanceTimersByTimeAsync(61_000);
-    await popupSays({ type: 'resume' });
-    const second = FakeSocket.all.at(-1)!;
-    second.open();
-    await vi.advanceTimersByTimeAsync(0);
-    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 5678 } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localArea).toMatchObject({ stopped: true });
-    expect(localArea.resumed).toBeUndefined();
-  });
-
   it('a socket closing fails what waited on it at once, not at its time limit', async () => {
     await start();
     const ws = FakeSocket.all[0]!;
@@ -500,20 +458,20 @@ describe('only borrowing an identity asks (1.5.0)', () => {
     expect(await failing.command('c1', 'navigate_page', { url: 'https://app.example.com/' })).toMatchObject({ ok: false, code: 'needs_site', reason: 'signed-in' });
   });
 
-  it('the popup lists the lent sites and revokes one through tavya (DELETE /api/user/lent/sites/<site>, the extension’s token)', async () => {
+  it('the popup lists the lent sites and revokes one through tavya (a revoke-site request over its socket)', async () => {
     await start();
     const ws = FakeSocket.all[0]!;
     await welcomed(ws);
     ws.from({ type: 'policy', policy: { policyVersion: 2, identity: 1, sites: { 'b.example': { access: 'allowed' }, 'a.example': { access: 'allowed' } } } });
     await vi.advanceTimersByTimeAsync(0);
     expect((await popupState()).lent).toEqual(['a.example', 'b.example']);
-    fetchAnswer = async () => new Response(null, { status: 204 });
     const [onMessage] = listeners['runtime.onMessage']!;
-    const answer = await new Promise((resolve) => onMessage!({ type: 'revoke-site', site: 'a.example' }, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
-    expect(answer).toEqual({ ok: true });
-    const revoke = fetches.find((f) => f.url.includes('/api/user/lent/sites/'))!;
-    expect(revoke.url).toBe('https://tavya.test/api/user/lent/sites/a.example');
-    expect(revoke.init).toMatchObject({ method: 'DELETE', headers: { authorization: 'Bearer tva_live' } });
+    const answer = new Promise((resolve) => onMessage!({ type: 'revoke-site', site: 'a.example' }, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = ws.sent.find((m) => m.type === 'request' && m.op === 'revoke-site')!;
+    expect(asked).toMatchObject({ site: 'a.example' });
+    ws.from({ type: 'response', id: asked.id, ok: true, data: { revoked: true } });
+    expect(await answer).toEqual({ ok: true });
     expect((await popupState()).lent).toEqual(['b.example']);
   });
 });

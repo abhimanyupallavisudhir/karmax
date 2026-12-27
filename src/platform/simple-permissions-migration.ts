@@ -184,7 +184,7 @@ export function actionCard(record: McpElicitation): boolean {
   const kind = record.source.kind as string;
   if (kind === 'autonomy') return true;
   if (kind === 'browser') return /^browser-(site|action|resume):/.test(record.source.connectionId);
-  return kind === 'account' && !!(record as { autonomy?: unknown }).autonomy && /^Let /.test(record.request.message);
+  return kind === 'account' && !!(record as { autonomy?: unknown }).autonomy && record.request.message.startsWith('Let ');
 }
 
 /**

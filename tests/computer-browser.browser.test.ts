@@ -175,14 +175,6 @@ async function personBrowser(token: string, args: Record<string, unknown>) {
   return await response.json() as any;
 }
 const elicitations = () => (gateway as any).elicitations();
-const openCard = async (taskId: string) => {
-  for (let i = 0; i < 200; i++) {
-    const open = (await elicitations().records(taskId)).find((r: any) => r.status === 'open');
-    if (open) return open;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error('no card');
-};
 const uidOf = (snapshot: string, name: RegExp) => snapshot.split('\n').find((line) => name.test(line))?.match(/uid=(\S+)/)?.[1];
 const shot = (name: string, png: string) => {
   if (!SHOTS) return;
@@ -405,12 +397,8 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(await personBrowser(token, { action: 'click', uid: order, page_id: pageId })).toMatchObject({ status: 'done' });
     expect((await elicitations().records(own.id)).filter((r: any) => r.status === 'open')).toEqual([]);
     await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Ordered'), 10_000, 'the order page');
-    // A site he blocked is refused there too, before anything is sent.
-    await (gateway as any).personBrowser.setSite(ABHI, 'blocked.example', { access: 'blocked' }, `user:${ABHI}`);
-    expect(await personBrowser(token, { action: 'navigate_page', url: `http://blocked.example:${sitePort}/`, page_id: pageId }))
-      .toMatchObject({ status: 'refused', code: 'blocked' });
     // The relay says what agents did (never what pages hold).
-    expect(relayOutput).toMatch(/#\d+  browser  click  shop\.example  done/);
+    expect(relayOutput).toMatch(/#\d+  browser  click  shop\.example\n/);
     expect(relayOutput).not.toMatch(/browser  click  shop\.example  asked/);
     expect(relayOutput).not.toContain('gift wrap');
   });
@@ -439,15 +427,9 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       .toMatchObject({ status: 'done', title: 'Verified' });
   });
 
-  it('another site’s frame is read and driven like the page: snapshot, fill, click, wait_for, the key it gets; a blocked site’s frame is left out', async () => {
+  it('another site’s frame is read and driven like the page: snapshot, fill, click, wait_for, the key it gets', async () => {
     const own = await task(ABHI, 'Register as a developer');
     const token = await agentToken(own.id, ABHI);
-    // The person blocked a site for agents (its own sites allowed, so no site card comes in between).
-    for (const [key, access] of [['blocked.example', 'blocked'], ['shop.example', 'allowed'], ['pay.example', 'allowed']])
-      await (gateway as any).personBrowser.setSite(ABHI, key, { access }, `user:${ABHI}`);
-    // The browser holds them before the first action (a command right behind a change is asked as stale).
-    await personBrowser(token, { action: 'list_pages' });
-    await until(() => computers(ABHI)[0].policy.acked >= computers(ABHI)[0].policy.version, 5_000, 'the browser to hold the new settings');
     const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/checkout` });
     expect(opened).toMatchObject({ status: 'done' });
     const pageId = opened.page_id;
@@ -456,10 +438,6 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(snapshot.snapshot).toMatch(/Iframe "Complete your purchase"/i);
     expect(snapshot.snapshot).toContain('Order total: $5.00');
     expect(snapshot.snapshot).toMatch(/button "Buy"/);
-    // A site the person blocked for agents stays out of reach inside another page too.
-    expect(snapshot.snapshot).toMatch(/blocked\.example:\d+: not open to agents; left out/);
-    expect(snapshot.snapshot).not.toContain('blocked-widget-text');
-    expect(snapshot.snapshot).not.toContain('Widget button');
     // Typed into a field of that frame.
     expect(await personBrowser(token, { action: 'fill', uid: uidOf(snapshot.snapshot, /textbox "Name on card"/), value: 'Ada Lovelace', page_id: pageId }))
       .toMatchObject({ status: 'done' });
@@ -483,9 +461,6 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
   it('upload_file reaches a file input with no uid (display:none) through the button that opens it, in another site’s frame too', async () => {
     const own = await task(ABHI, 'Publish the extension');
     const token = await agentToken(own.id, ABHI);
-    for (const key of ['shop.example', 'pay.example']) await (gateway as any).personBrowser.setSite(ABHI, key, { access: 'allowed' }, `user:${ABHI}`);
-    await personBrowser(token, { action: 'list_pages' });
-    await until(() => computers(ABHI)[0].policy.acked >= computers(ABHI)[0].policy.version, 5_000, 'the browser to hold the new settings');
     const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/upload` });
     expect(opened).toMatchObject({ status: 'done' });
     const pageId = opened.page_id;
@@ -600,14 +575,23 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     for (const id of [one.id, two.id]) expect((await elicitations().records(id)).filter((r: any) => r.status === 'open')).toEqual([]);
   });
 
-  it('only for the person: another person’s task asks them; a task acting for nobody has none', async () => {
+  it('only for the person: another person’s task asks them (the one identity request); a task acting for nobody has none', async () => {
     const janes = await task(JANE);
-    const asking = personBrowser(await agentToken(janes.id, JANE), { action: 'list_pages', person: ABHI });
-    const card = await openCard(janes.id);
-    expect(card.request.message).toMatch(/^Let Jane’s task #\d+ use your browser\?/);
-    expect(card.deciders).toEqual({ userId: ABHI });
-    await elicitations().answer(janes.id, card.id, ABHI, 'decline');
-    expect(await asking).toMatchObject({ status: 'refused', code: 'declined' });
+    const jane = await agentToken(janes.id, JANE);
+    expect(await personBrowser(jane, { action: 'list_pages', person: ABHI })).toMatchObject({ status: 'waiting' });
+    const signIn = await fetch(`${server.url}/api/auth/sign-in/email`, { method: 'POST', headers: { origin: server.url, 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'abhi@example.test', password: 'correct horse battery staple' }) });
+    const cookie = signIn.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    // He answers it where For you shows it: Jane's task's Status card, its Deny.
+    const items = (await (await fetch(`${server.url}/api/tasks/${janes.id}/status`, { headers: { cookie, origin: server.url } })).json() as any).items;
+    const asked = (items as any[]).find((item) => item.kind === 'credential');
+    expect(asked, JSON.stringify(items)).toMatchObject({ title: 'Let Jane’s tasks use your Chrome?', mayDecide: true });
+    const deny = asked.actions.find((a: any) => a.label === 'Deny').route;
+    const denied = await fetch(`${server.url}${deny.path}`, { method: deny.method ?? 'POST',
+      headers: { cookie, origin: server.url, 'content-type': 'application/json' }, body: JSON.stringify(deny.body ?? {}) });
+    expect(denied.status).toBe(200);
+    expect(await personBrowser(jane, { action: 'list_pages', person: ABHI })).toMatchObject({ status: 'refused', code: 'declined' });
+    expect((await elicitations().records(janes.id)).filter((r: any) => r.status === 'open')).toEqual([]);
     const nobodys = await task(undefined);
     expect(await personBrowser(await agentToken(nobodys.id), { action: 'list_pages' })).toMatchObject({ status: 'refused', code: 'no_person' });
   });

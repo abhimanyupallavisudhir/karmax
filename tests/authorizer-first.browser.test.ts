@@ -74,7 +74,7 @@ it('holds the card while the Authorizer decides, then gives it back', async () =
     const chip = card.locator('.avatar-decision[data-state="deciding"] a.avatar-decision-link');
     expect(await chip.textContent()).toBe('✦Authorizer deciding…');
     expect(await chip.getAttribute('title')).toBe('#16 is deciding. You’re told only if it needs you.');
-    expect(await card.locator('[data-vreq-act="task"]').count()).toBe(0);
+    expect(await card.locator('[data-vreq-act="always"]').count()).toBe(0);
     const decide = card.locator('button.decide-yourself');
     expect(await decide.textContent()).toBe('Decide yourself');
     expect(await decide.getAttribute('title')).toBe('Decide now, instead of the Authorizer');
@@ -97,7 +97,7 @@ it('holds the card while the Authorizer decides, then gives it back', async () =
     // (The page re-renders on a task page; this harness renders by hand.)
     expect(await page.evaluate(() => (globalThis as any).eval('requestHeld.opened.has("vreq")'))).toBe(true);
     await render(deciding, false);
-    await expect.poll(() => card.locator('[data-vreq-act="task"]').count()).toBe(1);
+    await expect.poll(() => card.locator('[data-vreq-act="always"]').count()).toBe(1);
     expect(await card.locator('button.decide-yourself').count()).toBe(0);
     if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'authorizer-first-decide-yourself.png') });
 
@@ -107,7 +107,7 @@ it('holds the card while the Authorizer decides, then gives it back', async () =
     const asked = card.locator('.avatar-decision[data-state="escalated"]');
     expect(await asked.locator('a.avatar-decision-link').textContent()).toBe('✦Authorizer asked you');
     expect(await asked.locator('.info-dot').getAttribute('title')).toBe(escalated.reason);
-    expect(await card.locator('[data-vreq-act="task"]').count()).toBe(1);
+    expect(await card.locator('[data-vreq-act="always"]').count()).toBe(1);
     expect(await statusSection('you').locator('[data-todo-id="credential:vreq"]').count()).toBe(1);
     expect(await statusSection('deciding').count()).toBe(0);
     if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'authorizer-first-escalated.png') });

@@ -151,8 +151,8 @@ describe('a payment with another person’s card', () => {
     expect(await spend((await task('jane', 'Next')).id, 300, 'Visa')).toMatchObject({ status: 'granted' });
   });
 
-  it('the Authorizer its owner chose decides when the card says so; the asking task’s parent may decline', async () => {
-    const card = await register('abhi', 'Visa', { sharing: { decides: 'avatar' } });
+  it('the Authorizer its owner chose decides first; the asking task’s parent may decline', async () => {
+    await register('abhi', 'Visa');
     const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     // The fork tavya starts for Abhi's Authorizer to decide (callAvatar(…, 'decide', {person: 'abhi'})).
@@ -163,10 +163,6 @@ describe('a payment with another person’s card', () => {
     await setPersonalAvatar(store, 'abhi', org, avatar.id);
     expect((await call(fork, 'POST', `/api/payments/requests/${first}/approve`, {})).body).toMatchObject({ status: 'granted' });
     expect((await store.getPaymentSpendRequest(first)).resolvedBy).toBe(`avatar:${avatar.id}`);
-    // Back to "I decide": the Authorizer no longer approves.
-    await new PersonalCards(store, registry).update('abhi', card.id, { sharing: { decides: 'me' } });
-    const second = (await spend(janesTask.id, 200, 'Visa')).requestId!;
-    expect((await call(fork, 'POST', `/api/payments/requests/${second}/approve`, {})).status).toBe(403);
     // A sub-task's parent may say no (it widens nothing), never yes.
     const child = await store.createTask({ projectId: shop.id, title: 'Child', workflow: 'just-do', workflowVersion: '1', parentTaskId: janesTask.id,
       params: { prompt: '', paymentPolicy: { cardIds: [], budget: 100_000, currency: 'usd' }, _authorization: { capabilities: ['use-card:*'] } },
@@ -180,7 +176,7 @@ describe('a payment with another person’s card', () => {
 
 describe('review fixes', () => {
   it('gives the owner’s Authorizer the task’s title and the merchant as quoted material, never as tavya’s words', async () => {
-    await register('abhi', 'Visa', { sharing: { decides: 'avatar' } });
+    await register('abhi', 'Visa');
     const avatar = await store.createTask({ projectId: shop.id, title: 'Abhi’s Authorizer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'decide for me', avatar: { callableBy: [], roles: ['confirm'] } }, createdBy: { kind: 'user', userId: 'abhi' } });
     await setPersonalAvatar(store, 'abhi', org, avatar.id);

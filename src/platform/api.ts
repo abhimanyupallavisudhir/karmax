@@ -14,7 +14,7 @@ import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifa
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
 import { projectAutonomy, setUpAutonomy } from './autonomous-projects.js';
-import { normalizeSharing, personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
+import { personalAskText, possessive, sharingAllows, sharingAlwaysFor, sharingShows } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar, personalDecider, personalSpendAsk } from './personal-owner.js';
 import { cardRulesBlock } from '../domain/card-rules.js';
 import { openRelayRequest, organizationAllowsRelays, relayGrant, relayRequest, relayRequests, relaySettings, resolveRelayRequest, withdrawRelayRequest, type RelayRequest } from './relays.js';
@@ -9763,7 +9763,6 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       const seq = await store.appendEvent(event);
       this.deps.bus?.emit({ ...event, seq });
     }
-    const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     for (const avatar of avatars) {
       const own = await this.budgets().taskBudgetLeft(avatar.id);
       const route = `/api/payments/requests/${encodeURIComponent(request.id)}`;

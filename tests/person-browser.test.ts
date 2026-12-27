@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.js';
 import { PersonDevices } from '../src/platform/person-devices.js';
-import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gateway/person-browser-routes.js';
+import { browserAdmission, browserKindOf } from '../src/gateway/person-browser-routes.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';

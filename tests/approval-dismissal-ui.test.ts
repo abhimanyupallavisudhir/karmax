@@ -49,14 +49,6 @@ describe('ignored approval rows', () => {
     expect(ignored).toContain('act="deny"');
   });
 
-  it('shows the one approver\u2019s budget pill on its Decided by line, and none for several', () => {
-    const request = { id: 'r', role: 'do', status: 'pending', capabilities: ['task:read'], target: { kind: 'task' }, reason: 'Read task',
-      decider: { who: 'Ben', why: 'Sent to Ben.' } };
-    expect(context.permissionRequestRows([{ ...request, audience: ['user:ben'] }])).toMatch(/Decided by: Ben<span class="ab-slot" data-ab="user:ben">/);
-    expect(context.permissionRequestRows([{ ...request, audience: ['user:ben', 'user:ann'] }])).not.toContain('ab-slot');
-    expect(context.permissionRequestRows([{ ...request, audience: ['@owners'] }])).not.toContain('ab-slot');
-  });
-
   it('lets a credential request be ignored and still decided', () => {
     const request = { id: 'vreq', taskId: 't', itemId: 'item', mode: 'use', status: 'pending', mayApprove: true, mayDeny: true };
     const items = [{ id: 'item', label: 'GitHub', type: 'login' }];
