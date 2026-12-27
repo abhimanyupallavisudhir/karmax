@@ -21474,13 +21474,13 @@ function withMessageForms(html, ctx, v = S.view) {
     // fields in it as they are (text, caret, a phone's word being composed, height).
     const html = KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '', keys: live,
       headless: live && !!ctx?.headless && at === 0 });
-    // Where its media are read from: the asking message's saved copies (wiki features/message-forms § Media).
+    // Where its media are read from: the asking message's saved copies (wiki features/form-media § Media).
     const mediaSrc = ctx?.messageId ? `question:${ctx.messageId}` : askId;
     return mediaSrc && KarmaxMarkdown.formMediaRefs(form).length ? html.replace('<form ', `<form data-media-src="${esc(mediaSrc)}" `) : html;
   });
 }
 
-// ── A question as a decision (wiki features/message-forms § Decisions) ─────────
+// ── A question as a decision (wiki features/form-media § Decisions) ─────────
 // An agent's message whose one form is still open reads as a decision card: the
 // ask's chips (how urgent, which project, what kind of ask: what tavya already
 // knows of it), the form's question as its heading, what the agent says (its
@@ -21527,7 +21527,7 @@ function askTalkHtml(decision) {
     <div class="ask-talk-caption" aria-live="polite"></div></div>`;
 }
 
-// ── Media in forms (wiki features/message-forms § Media) ──────────────────────
+// ── Media in forms (wiki features/form-media § Media) ──────────────────────
 // A form names its media by the path or URL its agent wrote; the server saved
 // each when it was asked (the asking message's attachments marked `form`), and
 // the page shows the saved copy through its signed URL — from the artifact
@@ -21560,7 +21560,7 @@ function loadFormMedia(root, v) {
     });
   });
 }
-// A form's media, opened through the message that asks it (its saved copies: wiki features/message-forms § Media).
+// A form's media, opened through the message that asks it (its saved copies: wiki features/form-media § Media).
 function formMediaSource(v, itemId, formEl) {
   const actions = () => [...new Set([...formEl.querySelectorAll('.ask-media[data-media-ref]')].map((slot) => slot.dataset.mediaRef))]
     .map((ref) => ({ kind: 'open', label: ref.split(/[?#]/)[0].split('/').pop() || ref, target: ref }));
@@ -21625,7 +21625,7 @@ function wireFormDrafts(root) {
   });
 }
 
-// ── Answering with media (wiki features/message-forms § Answers) ──────────────
+// ── Answering with media (wiki features/form-media § Answers) ──────────────
 // A photo or file, a recording, marks on a picture: kept for their form (by
 // its key) as they are made, uploaded at once, and sent with the answer as its
 // files. The task's next turn puts each at .karmax-injection/answers/<message>-<n>/<field>.<ext>

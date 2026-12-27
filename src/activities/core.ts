@@ -5884,7 +5884,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           for (const problem of checked.problems) refusedForms.add(problem);
           if (checked.problems.length) result = { ...result, output: checked.text };
         }
-        // Each form's pictures and clips, saved as it is asked (wiki features/message-forms § Media).
+        // Each form's pictures and clips, saved as it is asked (wiki features/form-media § Media).
         if (deps.objects) {
           const media = { store, objects: deps.objects, ...(isComputerless(world.handle.kind) ? {} : { world }), fetchMedia: fetchFormMedia };
           if (result.output) {

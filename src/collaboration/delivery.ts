@@ -15,7 +15,7 @@ export interface DeliveryEnvelope {
   alert?: AlertText;
   /** When this delivery was queued (the outbox row's createdAt). */
   queuedAt?: number;
-  /** The first picture of the question it asks (wiki features/message-forms § Notifications): an absolute URL on the
+  /** The first picture of the question it asks (wiki features/form-media § Notifications): an absolute URL on the
    *  user-content origin, signed for ASK_IMAGE_URL_TTL_MS; a push shows it where the device can, an email embeds it. */
   image?: { url: string; mediaType: string };
 }

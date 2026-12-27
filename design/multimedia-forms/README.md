@@ -32,10 +32,10 @@ The reply stays one message headed `> Re: Question · form:<msg>:<n>`, one `- La
 per field, so the agent, old consoles and `answersForm` read it as today.
 
 - Choice: the option's label (media options too).
-- Photo/file: `- Photo of the box: .karmax-injection/answers/<msg>-<n>/photo.jpg` (several: `photo-2.jpg`, …). Photos also reach the model as images.
-- Voice: `- What happened?: "the box arrived crushed…" (.karmax-injection/answers/<msg>-<n>/note.webm, 0:42)`.
-- Spot: `- Where: 62%,41% · 30%,70%`.
-- Draft: `- Reply to Leo: approved` or `- Reply to Leo: edited` followed by the edited text as a quoted block.
+- Photo/file: `- Photo of the box: .karmax-injection/answers/<msg>-<n>/photo.jpg` (several: `photo-2.jpg`, …).
+- Voice: `- What happened?: “the box arrived crushed…” (.karmax-injection/answers/<msg>-<n>/note.webm, 0:42)`.
+- Spot: `- Where: (62%, 41%), (30%, 70%) from the top left of shots/checkout.png`.
+- Draft: `- Reply to Leo: approved as drafted`, or `- Reply to Leo: edited` followed by the edited text, indented.
 
 **Where answers are kept.** Uploads are stored as reply files (the store behind `/api/files`), and
 written into the asking task's world at the start of its next turn, like today's message
@@ -75,7 +75,7 @@ edits. Key caps show only with a fine pointer.
 
 ## Safety
 
-- **Agent media**: snapshotted when the ask is posted (as #1629's attachments, `form: true`), so
+- **Agent media**: saved when the ask is posted (#1629's artifact storage, kept per message text), so
   the ask shows what the agent showed even after the file changes. An `https://` URL is fetched
   once through the SSRF-guarded fetch, so viewers never contact the agent's server (no tracking,
   no hotlink breakage). Served only from the user-content origin via signed URLs, `sandbox`ed
@@ -94,8 +94,8 @@ Phones: cards become a swipeable row; the hold-to-talk bar sticks to the bottom.
 
 Fallbacks: master's console (an old tab before reload) shows media options as plain label buttons,
 skips blocks, shows a draft as a prefilled text field and photo/voice/spot as text fields — still
-answerable (`old-*` shots). Text-only surfaces (email, push, MCP elicitation, the CLI) get the
-label plus a link to the task. Push and email carry the first image as a thumbnail where the
+answerable (`old-*` shots). Email and push say the form's question (its title or first label) and
+link to the task; the CLI's history shows the fence as text. Push and email carry the first image as a thumbnail where the
 platform allows: Web Push (`image`) and Android (FCM `notification.image`); email via the delivery
 envelope.
 
@@ -109,11 +109,16 @@ envelope.
 
 - Uploads are typed by content but **not virus-scanned**; tavya has no scanner today, and the
   files only reach the asking task's sandbox.
-- Agent media is typed by its extension (it is served sandboxed with `nosniff`, so a wrong
-  extension only fails to show).
+- Pictures, clips, audio and PDFs an agent shows are typed by their bytes; Markdown, HTML and text
+  by their name (served sandboxed with `nosniff`, so a wrong name only fails to show).
 - An old open tab degrades (above) until it reloads; the Outdated chip asks it to.
 - iOS push needs a notification service extension for images; until then iOS shows text only.
 - Answers live under `.karmax-injection/answers/`, not `.tavya/answers/`, to stay out of Git
   without new exclude rules.
 - The decision card adds a box and a bar to the conversation only for a live single-form ask;
   answered asks return to the plain message.
+- A notification's picture shows on a lock screen, and its signed link works for 7 days (an email
+  is often read late).
+- Photos reach the agent as files at the named path, not as images in its prompt.
+
+Built as designed; the living description is the wiki page `features/form-media`.

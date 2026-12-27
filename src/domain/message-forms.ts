@@ -37,7 +37,7 @@ export interface MessageForm { title?: string; fields: FormField[]; blocks?: For
 
 const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'file', 'voice', 'spot', 'draft'];
 /**
- * What one form may hold (wiki features/message-forms § Limits): fields,
+ * What one form may hold (wiki features/form-media § Limits): fields,
  * options per field, characters of a label, display blocks and their text, a
  * draft's text, media named (each a file of at most FORM_MEDIA_BYTES, all
  * together at most FORM_MEDIA_TOTAL_BYTES once saved), files per file field

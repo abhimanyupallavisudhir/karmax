@@ -11,7 +11,7 @@ import { sniffMedia } from '../src/domain/media-sniff.js';
 import type { Message } from '../src/domain/types.js';
 
 // A form answered with a photo and a voice note reaches its agent (task #1693,
-// wiki features/message-forms § Answers): in the real console, on the real
+// wiki features/form-media § Answers): in the real console, on the real
 // gateway, a photo is picked and a note recorded on Chromium's fake
 // microphone; each uploads at once, typed by its bytes; the answer names their
 // paths and what was said, and the turn that reads it finds both files at

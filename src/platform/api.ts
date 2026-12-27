@@ -6806,7 +6806,7 @@ export class KarmaxApi {
     let attachment = typeof pick.target === 'string'
       ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
       : attachments[Number(pick.index)];
-    // A picture or clip its form shows, saved when it was asked (wiki features/message-forms § Media).
+    // A picture or clip its form shows, saved when it was asked (wiki features/form-media § Media).
     if (!attachment && message && typeof pick.target === 'string') {
       const copy = (await formMediaOf(this.deps.store, taskId, message.text)).find((saved) => saved.ref === pick.target);
       if (copy) attachment = { kind: 'open', label: copy.ref.split(/[\\/]/).pop() || copy.ref, target: copy.ref, artifact: copy.artifact };

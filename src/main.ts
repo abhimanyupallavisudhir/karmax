@@ -701,7 +701,7 @@ async function main() {
     ],
     remoteAccess,
   }));
-  // A question's first picture in its push or email (wiki features/message-forms § Notifications).
+  // A question's first picture in its push or email (wiki features/form-media § Notifications).
   delivery.askImage = async (inbox) => {
     const image = await askImageFor(store, inbox.taskId, inbox.createdAt);
     return image ? gateway.askImageUrl(inbox.taskId, image.artifact) : undefined;

@@ -137,7 +137,7 @@ describe('message forms: the shared validator', () => {
   });
 });
 
-describe('message forms: media and media answers (wiki features/message-forms § Media, § Answers)', () => {
+describe('message forms: media and media answers (wiki features/form-media § Media, § Answers)', () => {
   const parsed = (spec: unknown) => parseForm(JSON.stringify(spec));
   const problem = (spec: unknown) => { const verdict = checkForm(JSON.stringify(spec)); return verdict.ok ? undefined : verdict.problem; };
 

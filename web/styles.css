@@ -2296,7 +2296,7 @@ textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .ask-error { color: var(--danger); font-size: var(--fs-12); }
 .ask-form:not(.live) .ask-actions .btn { display: none; }
 .ask-form:not(.live) .ask-actions:not(:has(.ask-note)) { display: none; }
-/* Multimedia forms (wiki features/message-forms § Media): the media is the
+/* Multimedia forms (wiki features/form-media § Media): the media is the
    option. A card is the picture (a tap enlarges it in the viewer; a clip plays
    in place) over its label strip, which picks it — one click. Side by side on
    a desktop, stacked on a phone. The suggested option wears the accent. */

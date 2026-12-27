@@ -1,7 +1,7 @@
 /**
  * What a file is, by its first bytes (never by its name or a browser's word
  * for it): the formats a form's answer may carry and its media may show
- * (wiki features/message-forms § Media). Anything else is a plain file.
+ * (wiki features/form-media § Media). Anything else is a plain file.
  */
 export type SniffedKind = 'image' | 'video' | 'audio' | 'pdf' | 'file';
 export interface Sniffed { kind: SniffedKind; mediaType: string; ext: string }

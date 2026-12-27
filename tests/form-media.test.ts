@@ -23,7 +23,7 @@ import { withRefusedForms } from '../src/domain/message-forms.js';
 import type { TaskView } from '../src/domain/types.js';
 
 /**
- * The media a form shows (task #1693, wiki features/message-forms § Media):
+ * The media a form shows (task #1693, wiki features/form-media § Media):
  * saved when it is asked — a file of the task's world or an https URL, typed by
  * its bytes — and opened through the ask for whoever may read the task; a
  * form whose media cannot be saved is refused and its agent told why. And an

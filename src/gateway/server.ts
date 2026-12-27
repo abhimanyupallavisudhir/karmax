@@ -1983,7 +1983,7 @@ export class Gateway {
    * how the viewer presents it.
    */
   /**
-   * A notification's picture of the question it asks (wiki features/message-forms § Notifications): the saved
+   * A notification's picture of the question it asks (wiki features/form-media § Notifications): the saved
    * copy's URL, signed for ASK_IMAGE_URL_TTL_MS so a mail client that loads it a day later still can; absolute.
    */
   async askImageUrl(taskId: string, artifactId: string): Promise<{ url: string; mediaType: string } | undefined> {
@@ -1994,7 +1994,7 @@ export class Gateway {
   }
 
   private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined, ttlMs = ArtifactUrls.TTL_MS) {
-    // A web address is a link, unless tavya saved its copy (a form's picture: wiki features/message-forms § Media).
+    // A web address is a link, unless tavya saved its copy (a form's picture: wiki features/form-media § Media).
     if (!saved && /^https?:\/\//i.test(target)) return { kind: 'open' as const, url: target, external: true };
     const name = saved?.name ?? (path.posix.basename(target.replace(/\\/g, '/')) || 'artifact');
     const mediaType = untrustedContentHeaders(saved?.mediaType
@@ -6562,7 +6562,7 @@ export class Gateway {
           const data = await this.rawBody(req, MAX_FILE_BYTES);
           let name = 'attachment';
           try { name = decodeURIComponent(String(req.headers['x-file-name'] || name)); } catch { /* use default */ }
-          // A form's answer (a photo, a file, a recording: wiki features/message-forms § Answers) is typed by
+          // A form's answer (a photo, a file, a recording: wiki features/form-media § Answers) is typed by
           // its bytes, never by its name or the browser's word, and refused if it is not what the field takes.
           const accept = typeof req.headers['x-file-accept'] === 'string' ? req.headers['x-file-accept'] : undefined;
           let declared = String(req.headers['content-type'] ?? '');

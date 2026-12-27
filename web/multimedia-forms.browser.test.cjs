@@ -1,4 +1,4 @@
-// Multimedia agent forms (task #1693, wiki features/message-forms § Media and
+// Multimedia agent forms (task #1693, wiki features/form-media § Media and
 // § Answers): pictures as options, picked with a click or a digit; a photo and
 // a recording as answers, uploaded at once and sent with the answer as files
 // at their stable path, the recording's words read through dictation; a draft

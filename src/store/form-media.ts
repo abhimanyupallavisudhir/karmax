@@ -8,7 +8,7 @@ import type { ObjectStore } from './objects.js';
 import { holdAskArtifacts, readWorldTarget, saveArtifactBytes } from './review-artifacts.js';
 
 /**
- * The media a form shows (wiki features/message-forms § Media): each picture,
+ * The media a form shows (wiki features/form-media § Media): each picture,
  * clip or page an agent's form names — a path in its world or an https URL —
  * saved when the message that asks it is said, as an ask's evidence is
  * (holdAskArtifacts: kept for the task's life). People then see what the
@@ -112,7 +112,7 @@ export async function withSavedFormMedia(deps: { store: Store; objects: ObjectSt
 
 /**
  * The first picture of a task's latest question, for the notifications about
- * it (wiki features/message-forms § Notifications): a push shows it beside the
+ * it (wiki features/form-media § Notifications): a push shows it beside the
  * words where the device can, an email's webhook gets it. Recorded at the end
  * of the turn that asked; a question without one clears it, so a notification
  * never shows an older question's picture. `at`: when it was asked.
