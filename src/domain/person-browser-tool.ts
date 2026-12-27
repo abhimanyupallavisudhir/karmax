@@ -23,7 +23,7 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'Actions and arguments are the chrome-devtools tools’: list_pages, new_page {url}, navigate_page {url | type: back|forward|reload}, close_page, '
   + 'take_snapshot (an accessibility tree with uids), click {uid, dbl_click?}, fill {uid, value} or {elements: [{uid, value}]}, type_text {text?, key? e.g. "Enter", "Control+A"}, '
   + 'take_screenshot {file_path?, full_page?} (saved as a PNG in your world: look at it with your file reader), list_console_messages, wait_for {text, timeout_ms?}, '
-  + 'upload_file {uid, file_path} (a file of your world). page_id picks a page (default: the last one used). '
+  + 'upload_file {uid, file_path} (a file of your world; uid: the file input, or the button or drop zone that opens its file chooser, when the input itself has none). page_id picks a page (default: the last one used). '
   + 'Each page comes with its link: to hand a page to the person (finish a sign-up, solve a captcha, check something), link it in your message or Status as '
   + '[the Trello tab](link) — they get a Show tab button that brings that tab to the front on their computer; never describe where the tab is instead. '
   + 'ask_person {why, browser?}: their browser (or with browser: "computer", tavya’s browser on their computer) is not connected (never set up, too old, closed) and the work needs it: asks them once with one step they see '
