@@ -15,6 +15,9 @@
  * shared by the store (inbox), search and tests; web/app.js `accountWaitReason`
  * reads the same wording for the task's status label.
  */
+import { LIVE_QUOTA_DETAIL } from '../coordinators/names.js';
+export { LIVE_QUOTA_DETAIL };
+
 export type AccountWaitReason = 'held' | 'quota' | 'slot' | 'planning' | 'login';
 
 export interface AccountWait {
@@ -37,10 +40,17 @@ export function accountWaitReason(wait: AccountWait | undefined | null): Account
   return undefined;
 }
 
-/** A model-login wait only a person can end: someone must add a login, sign
- * one in again or switch it on. */
+/** A turn that continues a live flow (a person just answered, a code is out, their browser is in use:
+ * src/scheduling/live-flow.ts) and that no login can run, because every one it may use is out of quota.
+ * It is never held for better work, so this is why it waits, and the person waiting on it hears so now. */
+export function accountWaitLive(wait: AccountWait | undefined | null): boolean {
+  return (wait?.kind == null || wait.kind === 'account') && typeof wait?.detail === 'string' && wait.detail.startsWith(LIVE_QUOTA_DETAIL);
+}
+
+/** A model-login wait a person must hear of: only they can end it (someone must add a login, sign one in
+ * again or switch it on), or it holds up a flow they are in the middle of (accountWaitLive). */
 export function accountWaitNeedsPerson(wait: AccountWait | undefined | null): boolean {
-  return accountWaitReason(wait) === 'login';
+  return accountWaitReason(wait) === 'login' || accountWaitLive(wait);
 }
 
 /** Who a login wait asks: the person the task acts for (its creator, followed

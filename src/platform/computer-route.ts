@@ -1,7 +1,8 @@
 import { isAnyProvider, isCloudProvider, isComputerless } from '../domain/computer.js';
 import type { Project, ProjectConfig } from '../domain/types.js';
 import type { Store } from '../store/db.js';
-import { ComputeRouter, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
+import { ComputeRouter, type ComputeAccount, type RoutePreview, type RouterConnections } from '../world/compute-router.js';
+import { worldFunding } from '../world/runners.js';
 import { setupDataNeed } from '../world/data-disk.js';
 import { reachesTavya } from '../world/tavya-reach.js';
 import { fillAutoSize, fitAutoFill } from '../world/auto-size.js';
@@ -50,9 +51,9 @@ export interface ComputerRouteDeps {
 
 /** The quote for a task of `config` (the effective config: the project's
  * with the task's own Computer over it) in `project`. `task`: an existing
- * task, whose world's provider it stays on when it can. */
+ * task, whose live world's account it stays on when it can (wakeAccount). */
 export async function computerRoute(deps: ComputerRouteDeps, project: Project, config: Partial<ProjectConfig>,
-  task?: { taskId: string; worldKind?: string }): Promise<RoutePreview> {
+  task?: { taskId: string }): Promise<RoutePreview> {
   const provider = config.worldProvider ?? 'worktree';
   // No computer, or this machine: nothing to route and nothing to pay.
   if (isComputerless(provider) || !isCloudProvider(provider))
@@ -65,10 +66,11 @@ export async function computerRoute(deps: ComputerRouteDeps, project: Project, c
   const dataNeed = await setupDataNeed(deps.store, project.id, {});
   const more = { ...(tavyaNeed ? { reachesTavya: tavyaNeed } : {}), ...(dataNeed ? { holdsData: dataNeed } : {}) };
   const router = new ComputeRouter(deps.store, deps.providerConnections);
-  const prefer = task?.worldKind && isCloudProvider(task.worldKind) && !isAnyProvider(task.worldKind) ? task.worldKind : undefined;
+  const world = task ? await deps.store.currentWorld(task.taskId) : undefined;
+  const prefer = task && world ? await wakeAccount(deps.store, task.taskId, world) : undefined;
   // Sizes nobody set: Auto's, as a new world (or this task's world) gets them.
   const sized = await fillAutoSize(deps.store, { project, taskId: task?.taskId ?? '', config,
-    world: task ? await deps.store.currentWorld(task.taskId) : undefined, limits: () => router.limits(organizationId, provider) });
+    world, limits: () => router.limits(organizationId, provider) });
   const preview = await router.preview(organizationId, sized.config, { more: { ...more, ...(sized.auto ? { auto: sized.auto.dimensions } : {}) },
     ...(prefer ? { prefer } : {}), ...(task ? { taskId: task.taskId, worldId: task.taskId } : {}) });
   if (!sized.auto) return preview;
@@ -77,12 +79,31 @@ export async function computerRoute(deps: ComputerRouteDeps, project: Project, c
   return { ...preview, auto: fitAutoFill(sized, where).auto! };
 }
 
+/**
+ * The account a task's world would wake on, or undefined when its next
+ * computer is routed afresh. A live world (ready or parked) wakes where it
+ * is: on the account it was made on (`meta.funding`, worldFunding), never
+ * on another account of the same provider — the organization's own E2B and
+ * tavya's are two accounts at very different prices (tavya-error
+ * ac2cfcd1aee301cc: a world on a Disconnecting own E2B was quoted at tavya's
+ * E2B price, "where it ran before"). A hibernated or released world has no
+ * machine to wake: its restore is routed like a new world (checkpoint.ts
+ * restoreRouted), so nothing is preferred.
+ */
+export async function wakeAccount(store: Store, taskId: string,
+  world: { kind: string; meta?: Record<string, unknown> }): Promise<ComputeAccount | undefined> {
+  if (!isCloudProvider(world.kind) || isAnyProvider(world.kind)) return undefined;
+  const state = await store.worldState(taskId);
+  if (state !== 'ready' && state !== 'parked') return undefined;
+  return { provider: world.kind, funding: worldFunding(world) };
+}
+
 /** A start with `quote` (what its person saw): refused (409) if the task's
  * computer now costs more. `effective`: the task's effective config (its
  * project's with its own Computer over it). Nothing is saved: the quote never
  * becomes the task's max price. */
 export async function assertQuote(deps: ComputerRouteDeps, project: Project, effective: Partial<ProjectConfig>,
-  quote: ComputeQuote, task?: { taskId: string; worldKind?: string }): Promise<void> {
+  quote: ComputeQuote, task?: { taskId: string }): Promise<void> {
   if (!isCloudProvider(effective.worldProvider)) return;
   const route = await computerRoute(deps, project, effective, task);
   // Nothing fits at all: the start fails as it would have, saying why.

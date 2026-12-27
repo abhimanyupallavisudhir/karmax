@@ -232,7 +232,14 @@ export function makeCoordinatorActivities(deps: CoordinatorActivityDeps) {
       if (!store?.taskTree || !store.kvEntries || !store.rootTaskArrivals || !store.taskCompletions || !store.endedTasks || !store.kvGet || !store.kvSet
         || !store.kvCompareAndSet) throw new Error('quota scheduler needs the store');
       const { planGrants } = await import('../scheduling/planner.js');
-      const plan = await planGrants(store as import('../scheduling/planner.js').PlannerStore, input);
+      const { liveFlowFacts } = await import('../platform/live-flow-facts.js');
+      const { letThroughKey } = await import('../scheduling/live-flow.js');
+      // The facts of each queued turn's live flow (a person just answered, a code is out, their browser is in use).
+      const plan = await planGrants(store as import('../scheduling/planner.js').PlannerStore, input, Date.now(),
+        (taskId, nowMs) => liveFlowFacts(store as import('../store/db.js').Store, taskId, nowMs));
+      // What a turn let through for its live flow says while it runs (KarmaxApi.withLiveWait): why it was not held.
+      for (const grant of plan.grants) if (grant.liveFlow)
+        await store.kvSet(letThroughKey(grant.taskId), JSON.stringify({ turnId: grant.turnId, reason: grant.liveFlow, at: Date.now() }));
       // Ask each yielding turn once, as a platform notice in its conversation.
       for (const turn of plan.yields ?? []) {
         if (store.kvClaim && !(await store.kvClaim(`scheduling:yielded:${turn.taskId}:${turn.turnId}`, String(Date.now())))) continue;

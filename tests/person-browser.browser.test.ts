@@ -555,11 +555,14 @@ it('types a vault login blind into the person’s browser: only on the item’s 
   expect(after.snapshot).toMatch(/textbox "Echo"[^\n]*value="••••"/);
   everything.push(JSON.stringify([user, pass, after]));
 
-  // 3. "Show password" makes it a text field: still masked, it is the value tavya filled.
+  // 3. "Show password" would make it a text field: it stays a password field (lib/keep-masked.js), so a screenshot shows
+  // discs, and so does the page's own copy of it (its echo); the snapshot masks it either way.
   const show = after.snapshot.split('\n').find((l: string) => /button "Show password"/.test(l)).match(/uid=(\d+)/)[1];
   const [clicked, unmasked] = await turn([call('person_browser', { action: 'click', uid: show }), call('person_browser', { action: 'take_snapshot' })].join('\n'));
   expect(clicked).toMatchObject({ status: 'done' });
-  expect(await page.locator('#pw').getAttribute('type')).toBe('text');
+  expect(await page.locator('#pw').getAttribute('type')).toBe('password');
+  expect(await page.locator('#echo').getAttribute('type')).toBe('password');
+  expect(await page.locator('#pw').inputValue()).toBe(PASSWORD);
   expect(unmasked.snapshot).toMatch(/textbox "Password" value="••••"/);
   everything.push(JSON.stringify([clicked, unmasked]));
 

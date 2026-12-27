@@ -241,36 +241,27 @@ describe('paid-launch policies', () => {
     expect(privacy.version).toBe(POLICY_VERSION);
   });
 
-  it('says sites are open unless you ask first, and that your Authorizer may answer for you except purchases, as a new policy version (2026-12-17.1)', () => {
+  // Simple permissions (#1796): agents act freely; only using a sign-in in your own Chrome asks, once per site (2026-12-27.2).
+  it('says agents act freely and only a site you are signed in to asks, once, lent to all your tasks (2026-12-27.2)', () => {
     const privacy = policyDocument('privacy')!;
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
-    expect(text).toContain('sites you have not decided on are open to them unless you choose “Ask me first”');
-    expect(text).toContain('government, sign-in, tax and health sites each ask you first');
-    expect(text).toContain('your Authorizer (an agent you set up to decide for you) answers these requests and the sites’ instead, except buying and paying, which always ask you');
-    expect(text).toContain('tavya keeps a list of what it decided for you');
-    expect(text).not.toContain('only sites you allow');
-    expect(privacy.version).toBe(POLICY_VERSION);
-  });
-
-  it('says only paying and security changes ask everywhere, and the rest only on sensitive sites unless you ask first, as a new policy version (2026-12-18.3)', () => {
-    const privacy = policyDocument('privacy')!;
-    const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
-    const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
-    expect(text).toContain('the step that pays');
-    expect(text).toContain('once per checkout');
-    expect(text).toContain('a payment you already approved as a spend for that task and site, at no more than its amount, counts as that approval');
-    expect(text).toContain('On other sites agents send, post, delete and upload without asking, and the log shows it, unless you choose “Actions on ordinary sites: Ask first”');
-    expect(text).toContain('Signing in or up is not a change to your account');
-    expect(text).not.toContain('sending, buying, deleting, changing account or security settings, posting publicly and uploading ask you');
-    expect(privacy.version).toBe(POLICY_VERSION);
+    expect(text).toContain('the extension checks whether your browser holds sign-in data for it');
+    expect(text).toContain('it asks you once (or your Authorizer, an agent you set up to decide for you); a yes lends that site to all your tasks until you revoke it');
+    expect(text).toContain('Signing in to a site with another account (“Sign in with Google” and the like) asks once for that site too');
+    expect(text).toContain('Sites holding no sign-in data open without asking');
+    expect(text).toContain('agents act on it as you would, without asking first');
+    expect(text).toContain('A card from tavya pays only through a payment you approve (a spend request)');
+    expect(text).not.toMatch(/Ask me first|once per checkout|Actions on ordinary sites|Profile → Autonomy/);
+    expect(privacy.version).toBe('2026-12-27.2');
   });
 
   it('says what the browser extension reads, keeps and asks first (2026-12-04.1)', () => {
     const privacy = policyDocument('privacy')!;
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
-    expect(text).toContain('cannot read your other tabs, your history, bookmarks, saved passwords or cookies');
+    expect(text).toContain('cannot read your other tabs, your history, bookmarks or saved passwords');
+    expect(text).toContain('it learns only whether there are any, for a site an agent opens');
     expect(text).toContain('without the pages’ contents or what was typed');
     expect(text).toContain('tavya itself is never open to agents');
     expect(privacy.version).toBe(POLICY_VERSION);
@@ -280,7 +271,7 @@ describe('paid-launch policies', () => {
     const privacy = policyDocument('privacy')!;
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
-    expect(text).toContain('except one site’s sign-in at the moment you give it');
+    expect(text).toContain('copies them only for one site’s sign-in at the moment you give it');
     expect(text).toContain('only that site’s cookies and the storage of the page you are on, and gives the permission back at once');
     expect(text).toContain('encrypted in your browser to a key that only that task’s computer holds');
     expect(text).toContain('tavya stores and passes on only the encrypted copy and cannot read it');
@@ -302,7 +293,7 @@ describe('paid-launch policies', () => {
     expect(phones).toContain('read your photos only for Camera backup');
     // Camera backup (written as 2026-12-14.1) and Keep on this device (2026-12-09.1) came after 2026-12-15.1 shipped; master shipped
     // 2026-12-17.1 (the browser extension's open sites) without them, so they need a version of their own.
-    expect(POLICY_VERSION).toBe('2026-12-26.1');
+    expect(POLICY_VERSION).toBe('2026-12-27.2');
   });
 
   it('says the extension types a saved login only on its own site, keeps nothing of it, and only logins you could see yourself (2026-12-20.1)', () => {
@@ -310,10 +301,23 @@ describe('paid-launch policies', () => {
     const found = privacy.sections.find((entry) => entry.heading === 'Browser extension')!;
     const text = [...found.paragraphs, ...(found.bullets ?? [])].join(' ');
     expect(text).toContain('Typing a saved login');
-    expect(text).toContain('only if the field’s own page is on that login’s site, and keeps nothing of it');
+    expect(text).toContain('only if the field’s own page is on that login’s site, keeps the field masked, and keeps nothing of it');
     expect(text).toContain('Only logins you could see yourself are typed into your browser');
-    expect(text).toContain('The agent never sees the value');
-    expect(privacy.version).toBe('2026-12-26.1');
+    expect(text).toContain('The value is not given to the agent’s model');
+    expect(text).not.toContain('never sees');
+    expect(privacy.version).toBe('2026-12-27.2');
+  });
+
+  // #1764 showed what blind use does not stop; the policy says so instead of promising the agent never sees a value (2026-12-27.1).
+  it('says saved logins are typed by tavya and not given to the model, and names what blind use does not stop (2026-12-27.1)', () => {
+    const privacy = policyDocument('privacy')!;
+    const text = privacy.sections.find((entry) => entry.heading === 'Saved passwords and keys')!.paragraphs.join(' ');
+    expect(text).toContain('tavya, not the agent, types the value into the page, and only on that login’s own site (never on a domain many people’s sites share, such as github.io)');
+    expect(text).toContain('The value is not given to the agent’s model');
+    expect(text).toContain('it does not stop an agent that sets out to get it');
+    expect(text).toContain('could in principle reach that browser’s debugging port and read the value from the page');
+    expect(text).toContain('set on the agent’s computer, where its commands can read it');
+    expect(privacy.sections.flatMap((entry) => [...entry.paragraphs, ...(entry.bullets ?? [])]).join(' ')).not.toMatch(/agent never sees|never sees the value/);
   });
 
   // The owner, 2026-12-23: tavya must not require zero data retention; an organization may (Settings → Agents).
@@ -325,7 +329,7 @@ describe('paid-launch policies', () => {
     expect(openRouter).not.toContain('On tavya’s key (the included model, or another OpenRouter model run on an organization’s compute), only to providers that OpenRouter lists as retaining no prompts');
     const dictation = policyDocument('privacy')!.sections.find((entry) => entry.heading === 'Dictation')!.paragraphs.join(' ');
     expect(dictation).toContain('asking for providers that train on none of it (and, where the organization turned on Zero data retention, that keep none of it)');
-    expect(policyDocument('subprocessors')!.version).toBe('2026-12-26.1');
+    expect(policyDocument('subprocessors')!.version).toBe('2026-12-27.2');
   });
 
   it('says what the desktop app and the apps’ offline copies keep, and names GitHub for desktop downloads (2026-11-28.2)', () => {

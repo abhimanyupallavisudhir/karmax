@@ -129,10 +129,12 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
   /** The stand-in extension finding the field fillable: checked without a value, written with one. */
   function fillable(command: Command): Reply {
     if (command.name !== 'fill_credential') return { ok: true, data: { page_id: 1, url: 'https://shop.example.com/login', site: 'example.com' } };
+    // The field's frame is on the (first) site it was asked to check, as a real field on the item's own page is.
+    const host = String((command.args.domains as string[] | undefined)?.[0] ?? 'shop.example.com');
     const page = { page_id: 1, url: 'https://shop.example.com/login', title: 'Sign in', site: 'example.com' };
     return typeof command.args.value === 'string'
-      ? { ok: true, data: { ...page, filled: true, origin: 'https://shop.example.com' } }
-      : { ok: true, data: { ...page, checked: true, origin: 'https://shop.example.com' } };
+      ? { ok: true, data: { ...page, filled: true, origin: `https://${host}` } }
+      : { ok: true, data: { ...page, checked: true, origin: `https://${host}` } };
   }
 
   /** None of these may hold `value`: the HTTP answer, the browser log, audit rows, every kv row, cards, stdout. */
@@ -242,6 +244,26 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     expect((await f.fill(boss.id, { itemId: f.asking.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
     expect((await f.fill(boss.id, { itemId: f.asking.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'needs_approval' });
     await nowhere(f, TEAM_PASSWORD, [answer.text]);
+  });
+
+  it('keeps the write inside the registrable domain the item names, and sends it only to the host just checked (#1798)', async () => {
+    const f = await setup();
+    f.browser('boss');
+    const boss = await f.task('boss');
+    const item = await f.organizationVault.save({ type: 'login', label: 'Storage', domains: ['windows.net'], policy: { use: 'auto', reveal: 'ask' },
+      secrets: { password: 'Storage-Pass-4410' } });
+    // The extension matched by suffix (it has no Public Suffix List): a field on anyone's x.blob.core.windows.net passes there, never here.
+    f.respondWith((command) => command.name === 'fill_credential' ? { ok: true, data: { page_id: 1, url: 'https://evil.blob.core.windows.net/', site: 'evil.blob.core.windows.net',
+      checked: true, origin: 'https://evil.blob.core.windows.net' } } : fillable(command));
+    const refused = await f.fill(boss.id, { itemId: item.id, field: 'password', uid: '12' });
+    expect(refused.body).toMatchObject({ status: 'refused', code: 'origin_mismatch', origin: 'https://evil.blob.core.windows.net' });
+    expect(f.sent.every((s) => s.args.value === undefined)).toBe(true);
+    // On the item's own site the value goes out with only the host just checked as its site.
+    f.sent.length = 0;
+    f.respondWith((command) => command.name === 'fill_credential' && command.args.value === undefined
+      ? { ok: true, data: { page_id: 1, url: 'https://login.windows.net/', site: 'windows.net', checked: true, origin: 'https://login.windows.net' } } : fillable(command));
+    expect((await f.fill(boss.id, { itemId: item.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
+    expect(f.sent.map((s) => [s.args.domains, s.args.value])).toEqual([[['windows.net'], undefined], [['login.windows.net'], 'Storage-Pass-4410']]);
   });
 
   it('a field on another origin (or in another site’s frame) is refused by the extension: the agent hears why, never the value', async () => {

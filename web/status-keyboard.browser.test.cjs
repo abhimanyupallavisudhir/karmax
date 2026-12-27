@@ -4,7 +4,7 @@
 // the page goes into it; ↑ ↓ j k Home End move, { } jump between sections; Enter,
 // Space, → and ← open and close (→ again goes into an open item, ← up to its
 // fold); r replies, x marks seen (or ticks a step), e puts away, o opens the
-// attachments, Alt+↑/↓ moves an item; Esc goes back to the item, then out. An
+// attachments; Esc goes back to the item, then out. An
 // item is a disclosure button under real headings (no tree: its items hold forms
 // and buttons). A live update never takes the focus away, and a key costs
 // little on 134 items. The rail's card: web/status-keyboard-card.browser.test.cjs.
@@ -82,7 +82,6 @@ function fixture() {
           if (id === 'seen') { for (const seen of body.ids) Object.assign(find(seen), body.seen ? { unseen: false, updated: false, seenAt: Date.now() } : { unseen: true, seenAt: undefined }); data = todos; }
           else if (p.endsWith('/dismiss')) Object.assign(find(id), id.includes(':') ? { dismissed: { byLabel: 'Ann', at: Date.now() } } : { putAway: true, archived: true, seenAt: Date.now(), unseen: false });
           else if (method === 'PATCH' && id) Object.assign(find(id), body);
-          else if (method === 'PUT' && body?.order) { body.order.forEach((oid, index) => { const x = find(oid); if (x) x.position = index + 1; }); data = todos; }
           else if (p.endsWith('/messages')) data = { message: { id: `m${requests.length + 10}`, role: 'user', text: body.text, ts: Date.now() } };
           else data = {};
           if (p.endsWith('/dismiss') && !id.includes(':')) data = todos;
@@ -295,14 +294,12 @@ function fixture() {
     await settle();
     assert.equal(await page.locator('[data-status-fold="seen:answers"]').getAttribute('aria-expanded'), 'false', '← closes it');
 
-    // ── Alt+↓ moves an item down its section ──
+    // ── No hand-made order (each section reads newest first): Alt+↓ moves nothing ──
     await title('w10').focus();
     await press('Alt+ArrowDown');
-    await page.waitForFunction(() => true);
     await settle();
-    const order = requests.filter((r) => r.method === 'PUT').at(-1)?.body.order || [];
-    assert.ok(order.indexOf('w10') === order.indexOf('w11') + 1, 'Alt+↓ moves it one down');
-    assert.equal(await at(), 'w10', 'and the focus moves with it');
+    assert.ok(!requests.some((r) => r.method === 'PUT'), 'Alt+↓ saves no order');
+    assert.equal(await at(), 'w10', 'and the focus stays');
 
     // ── A live update keeps the focus: on the item that changed, and on another ──
     await title('w20').focus();

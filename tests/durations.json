@@ -1103,6 +1103,7 @@
   "tests/static-serving.test.ts": 0.4,
   "tests/status-attachments.browser.test.ts": 3.7,
   "tests/status-attachments.test.ts": 13.1,
+  "tests/status-newest-first.browser.test.ts": 4.2,
   "tests/status-one-click.browser.test.ts": 47.1,
   "tests/status-permission-attempt.browser.test.ts": 2.1,
   "tests/status-seen-sticky.browser.test.ts": 4.3,

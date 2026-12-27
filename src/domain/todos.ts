@@ -82,7 +82,8 @@ export interface TodoItem {
   task?: string;
   /** Evidence the agent attached: files (saved when attached), pages and commands, shown under its body. */
   attachments?: StatusAttachment[];
-  /** Its place in its group (people drag it); ties fall back to age. */
+  /** Its place when people could drag items (before the card read newest
+   *  first): kept in the table, read by nothing. */
   position?: number;
   /** Needs you: ticked. Agent's work: status `done`. */
   done: boolean;
@@ -92,8 +93,10 @@ export interface TodoItem {
   createdAt: number;
   updatedAt: number;
   /** When what a reader sees of it last changed (title, body, section,
-   *  status, note): a reader who marked it before that sees it "Updated",
-   *  new again only if they follow it (seenState). A reorder is not a change. */
+   *  status, note, group, waits on, task, attachments; a no-op write is no
+   *  change): a reader who marked it before that sees it "Updated", new again
+   *  only if they follow it (seenState); the card lists newest first by it
+   *  (sortTodos). A seen mark is not a change. */
   changedAt: number;
   /** When an agent last wrote it: the message of that moment is where it came from. */
   sourceAt?: number;
@@ -427,13 +430,26 @@ export function sourceMessage(sourceAt: number | undefined, messages: ReadonlyAr
   return message ? { messageId: message.id!, at: message.ts! } : undefined;
 }
 
-/** The card in its reading order: by section (Needs you, Answers, Info,
- *  Agent's work); open items before closed ones; in the order people put
- *  them, else oldest first. */
+/** Agent's work by where it is: in hand, then waiting, then not started; finished below (folded). */
+export const WORK_STATUS_RANK: Record<WorkStatus, number> = { working: 0, blocked: 1, todo: 2, done: 3, dropped: 4 };
+
+/** Newest first: last changed (`changedAt`: what a reader sees, never a seen
+ *  mark), then last added, then by id so equal times keep one order. */
+export const newestFirst = (a: Pick<TodoItem, 'id' | 'changedAt' | 'createdAt'>, b: Pick<TodoItem, 'id' | 'changedAt' | 'createdAt'>): number =>
+  (b.changedAt ?? b.createdAt) - (a.changedAt ?? a.createdAt) || b.createdAt - a.createdAt || a.id.localeCompare(b.id);
+
+/** The card in its reading order (wiki features/task-status § Order): by
+ *  section (Needs you, Answers, Info, Agent's work); open items before closed
+ *  ones (work by its status: working, blocked, not started, done, dropped);
+ *  then newest first, so what changed last is on top. The console draws the
+ *  same order (web/app.js sortedTodos). */
 export function sortTodos<T extends TodoItem>(items: readonly T[]): T[] {
-  const rank = (item: TodoItem) => STATUS_SECTIONS.indexOf(item.section) * 2 + (todoClosed(item) ? 1 : 0);
-  const place = (item: TodoItem) => item.position ?? Number.MAX_SAFE_INTEGER;
-  return [...items].sort((a, b) => rank(a) - rank(b) || place(a) - place(b) || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  return [...items].sort((a, b) => todoRank(a) - todoRank(b) || newestFirst(a, b));
+}
+
+function todoRank(item: TodoItem): number {
+  const within = item.section === 'work' ? WORK_STATUS_RANK[item.status ?? (item.done ? 'done' : 'todo')] ?? 2 : todoClosed(item) ? 3 : 0;
+  return Math.max(0, STATUS_SECTIONS.indexOf(item.section)) * 10 + within;
 }
 
 export const openTodos = <T extends TodoItem>(items: readonly T[], owner?: TodoOwner): T[] =>

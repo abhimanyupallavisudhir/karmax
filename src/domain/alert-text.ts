@@ -158,7 +158,9 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
       if (type === 'connection.requested') return `Connect ${appDisplayName(payload.toolkit) ?? 'an app'} for {ref}`;
       if (type === 'relay.approval-requested') return 'Approve browsing for {ref}';
       // A payment its agent reported failed asks whether the card was charged, not for an approval.
-      if (type.startsWith('spend.')) return payload.fillReport ? 'Was a payment for {ref} charged?' : 'Approve a payment for {ref}';
+      if (type.startsWith('spend.')) return payload.fillReport ? 'Was a payment for {ref} charged?'
+        // A card too low (wiki features/payments § A card's limit too low): what to do, not an approval.
+        : payload.funding === 'limit' ? 'Raise a card’s limit for {ref}' : payload.funding ? 'Add funds for a payment of {ref}' : 'Approve a payment for {ref}';
       if (type === 'permission.approval-requested') return 'Approve a permission for {ref}';
       if (type === 'authorization.approval-requested') return 'Approve access for {ref}';
       if (type === 'repository-access.approval-requested') return 'Approve repository access for {ref}';

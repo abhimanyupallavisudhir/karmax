@@ -61,18 +61,19 @@ describe('request_spend through the agent loop (SPEC §7.6)', () => {
     expect(JSON.stringify(v.reviewInfo ?? {})).not.toMatch(/Funding needed|"kind":"payment"/);
     const item = await spendItem(t.id);
     expect(item).toMatchObject({ section: 'you', done: false, mayDecide: true });
-    expect(item.title).toBe('Fund the card for $6,000.00');
-    expect(item.actions.map((a: any) => a.label)).toEqual(expect.arrayContaining(['Retry', 'Deny']));
+    // Which card and by how much (wiki features/payments § A card's limit too low); nothing failed, so no Retry.
+    expect(item.title).toBe('Add $1,020.00 of test funds to “Ops” to pay $6,000.00');
+    expect(item.line).toBe('Within budget · $4,980.00 left');
+    expect(item.actions.map((a: any) => a.label)).toEqual(['Add funds and pay', 'Deny']);
     const events = await get(`/api/tasks/${t.id}/events?since=0`);
     expect(events.some((e: any) => e.type === 'spend.requested' && e.payload.status === 'needs_funding')).toBe(true);
     // funds unchanged (no charge on a non-granted spend)
     const cards = await get(`/api/cards?projectId=${projectId}`);
     expect(cards.find((c: any) => c.id === cardId).available).toBe(498000);
 
-    // Its Retry resolves the durable request, settles once, and retries the task.
+    // One click adds exactly what is missing and pays: the durable request settles once, and the task retries.
     // The retried request_spend observes that settlement instead of charging a second time.
-    await post(`/api/cards/${cardId}/fund`, { amount: 102000 });
-    const resolved = await act(item, 'Retry');
+    const resolved = await act(item, 'Add funds and pay');
     expect(resolved.status).toBe('granted');
     const after = await get(`/api/cards?projectId=${projectId}`);
     expect(after.find((c: any) => c.id === cardId).available).toBe(0);

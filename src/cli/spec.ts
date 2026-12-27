@@ -110,7 +110,6 @@ function statusCard(name: string, aliases?: string[]): CommandSpec {
       { name: 'seen', about: 'Mark seen', args: [task(), { name: 'id', value: 'text', rest: true }] },
       { name: 'unseen', about: 'Mark new again', args: [task(), { name: 'id', value: 'text', rest: true }] },
       { name: 'now', about: 'Set the Now line', args: [task(), { name: 'text', value: 'text', rest: true }] },
-      { name: 'order', about: 'Put these first', args: [task(), { name: 'id', value: 'text', rest: true }] },
       { name: 'dismiss', about: 'Put it aside', args: [task(), { name: 'id', value: 'text' }] },
     ],
   };
