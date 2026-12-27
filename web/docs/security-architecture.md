@@ -51,7 +51,7 @@ Choose who may run agents with which items accordingly.
 ## Money: budgets, approvals, atomic reservations
 
 - A task, and each agent in it, has a budget. A payment within it is reserved and goes ahead. Above it, the task waits for an approval. Parent tasks' budgets cap their sub-tasks.
-- A payment larger than what is left of a card's limit is refused on a person's own card. On an organization's card it waits as **Needs funds** until someone raises the limit to match the bank. A card limited to some domains is refused on any other site.
+- A payment larger than what is left of a card's limit is refused on a person's own card. On an organization's card it waits, saying which card's limit to raise and by how much, until someone who manages payments raises it to match the bank (**Raise limit and pay**). A card limited to some domains is refused on any other site.
 - The decision and the reservation happen in one transaction under a lock on the cards, spend and approval-budget tables (`BEGIN IMMEDIATE` on SQLite, a table lock on PostgreSQL). Two agents cannot both spend the last of a budget.
 - tavya does not issue cards. You save a virtual card from your bank, whose limit is the hard ceiling. [Give an agent a card with a budget](/docs/agent-payments).
 
