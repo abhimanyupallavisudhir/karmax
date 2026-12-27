@@ -10,6 +10,7 @@
  * that is not `isTighter` needs `mayLoosen`, which only an interactive person
  * session (their console or CLI) has; the routes decide that.
  */
+import { DECIDE_IN_BROWSER } from '../authz/presence.js';
 import type { Store } from '../../store/db.js';
 import { changeProblem, defaultSettings, exceptionChanges, isOrgScope, loosening, normalizeSettings, OWNER_DO_ROWS, ownerDoAdded, ROW_LABELS, tableOf, type AutonomySettings, type Preset, type Row } from '../../domain/autonomy.js';
 import { ValidationError } from '../errors.js';
@@ -21,7 +22,10 @@ export const CACHE_MS = 1_000;
 
 /** A write that would loosen, by someone who may only tighten (403 at the routes). */
 export class LooseningRefused extends Error {
-  constructor(what: string) { super(`Only you can ${what}, from your own session or the CLI; an agent acting for you may only tighten it.`); }
+  /** A token's or an agent's: the person loosens it in their browser (presence.ts, #1816). */
+  readonly code = DECIDE_IN_BROWSER;
+  readonly status = 403;
+  constructor(what: string) { super(`Only you can ${what}, from tavya in your browser; a token (the CLI, an app, or one an agent made) or an agent acting for you may only tighten it.`); }
 }
 
 /**
