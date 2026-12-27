@@ -16,10 +16,11 @@ import type { SizeModel } from './size-model.js';
  *   adjust ranks minimally (order.ts).
  * - When: a login's next unit of quota is worth E[V_(c)] if kept: the rank of the
  *   c-th unit of demand that would want it before it resets, over sampled
- *   futures (pricing.ts). A 5-hour window is priced at E[max(V_(c), weekly
- *   price)]: a unit left in it keeps its weekly unit. A turn starts only on a
- *   login whose price its rank meets; near a reset the price falls to zero and
- *   what is left gets used.
+ *   futures (pricing.ts). Only work that runs on the login's provider counts:
+ *   a Claude tree never wants a Codex login's quota (admin-docs #12). A 5-hour
+ *   window is priced at E[max(V_(c), weekly price)]: a unit left in it keeps
+ *   its weekly unit. A turn starts only on a login whose price its rank
+ *   meets; near a reset the price falls to zero and what is left gets used.
  * - Where: the login holding the turn's session, when it can take the turn;
  *   else the login whose quota is cheapest (least needed), then the one that
  *   served the tree last (its prompt cache is warm there), then the soonest reset.
@@ -93,6 +94,8 @@ export interface TreeState {
   lastLogin?: string;
   /** Someone said to run it now: its quota is never kept back for better work (it still waits for a slot and a limit). */
   runNow?: boolean;
+  /** The providers whose logins its turns use: its demand counts only against their quota. Undefined: any provider's. */
+  providers?: string[];
 }
 
 export interface TurnRequest {
@@ -110,6 +113,10 @@ export interface TurnRequest {
 
 export interface Forecast {
   arrivals: Pick<ArrivalForecast, 'sample'>;
+  /** New trees by the provider whose logins they will use. When given, a login's
+   *  demand counts only its own provider's arrivals (none for a provider not
+   *  listed), instead of every arrival in `arrivals`. */
+  byProvider?: Record<string, Pick<ArrivalForecast, 'sample'>>;
   size: SizeModel;
   /** Spend per minute of one turn of a new tree, and the turns a new tree runs at once. */
   burnRate: number;
@@ -243,13 +250,18 @@ export function schedule(input: ScheduleInput, cache?: DemandCache): ScheduleRes
     const demand = new SampledDemand(Math.max(1, horizon));
     const u = seeded(((input.seed ?? 0) * 1_000_003 + Math.round(now) * 31 + (kind === 'week' ? 7 : 0)) >>> 0);
     const runs = kind === 'session' ? params.scenarios : params.weekScenarios;
+    // Only work that can use this provider's logins wants its quota: an
+    // organization's Claude trees and arrivals once priced its Codex logins'
+    // weeks (2026-12-27, admin-docs #12: 1% used, held for days).
+    const users = [...trees.values()].filter((t) => !t.providers || t.providers.includes(login.provider));
+    const arrivals = forecast.byProvider ? forecast.byProvider[login.provider] : forecast.arrivals;
     for (let s = 0; s < runs; s++) demand.add((piece) => {
-      for (const t of trees.values()) {
+      for (const t of users) {
         const lanes = Math.max(1, t.running, t.lanes ?? 1);
         treeDemand(piece, forecast.size, u, t.attained + t.committed, params.weights[t.priority] * factor(t.id),
           lanes * t.burnRate, 0, horizon);
       }
-      for (const arrival of forecast.arrivals.sample(now, now + horizon, u)) {
+      for (const arrival of arrivals?.sample(now, now + horizon, u) ?? []) {
         treeDemand(piece, forecast.size, u, 0, params.weights[arrival.priority], forecast.lanes * forecast.burnRate,
           arrival.at - now, horizon);
       }

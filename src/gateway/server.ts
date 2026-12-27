@@ -9840,6 +9840,7 @@ export class Gateway {
             ...(typeof b.headline === 'string' && b.headline.trim() ? { headline: b.headline } : {}),
             ...(typeof b.replaces === 'string' && b.replaces ? { replaces: b.replaces } : {}),
             ...(b.attachments !== undefined ? { attachments: b.attachments } : {}),
+            ...(b.expiresInMinutes !== undefined ? { expiresInMinutes: b.expiresInMinutes } : {}),
           }));
         } catch (error) {
           return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) });

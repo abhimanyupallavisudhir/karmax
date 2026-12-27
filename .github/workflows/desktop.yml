@@ -304,30 +304,40 @@ jobs:
           fi
       # Universal links (applinks:<console host>) are a restricted entitlement:
       # without a Developer ID provisioning profile the app is built without them.
+      # The two profiles (tavya Developer ID, tavya Finder Developer ID) are downloaded
+      # with the App Store Connect key (scripts/mac-profiles.cjs); the secrets
+      # MAC_PROVISIONING_PROFILE_BASE64 / MAC_FINDER_PROVISIONING_PROFILE_BASE64 override them.
       - name: Provisioning profiles (universal links, tavya in Finder)
         if: steps.sign.outputs.signed == 'true'
         env:
           MAC_PROVISIONING_PROFILE_BASE64: ${{ secrets.MAC_PROVISIONING_PROFILE_BASE64 }}
           MAC_FINDER_PROVISIONING_PROFILE_BASE64: ${{ secrets.MAC_FINDER_PROVISIONING_PROFILE_BASE64 }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          APPSTORE_API_KEY_P8: ${{ secrets.APPSTORE_API_KEY_P8 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         working-directory: .
         run: |
-          if [ -z "$MAC_PROVISIONING_PROFILE_BASE64" ] || [ -z "$APPLE_TEAM_ID" ]; then
-            missing=()
-            for name in MAC_PROVISIONING_PROFILE_BASE64 APPLE_TEAM_ID; do
-              if [ -z "${!name}" ]; then missing+=("$name"); fi
-            done
-            echo "::notice title=No universal links::Missing secrets: ${missing[*]} (see desktop/README.md). https links won't open the app; io.tavya.app:// links still do."
+          app="$RUNNER_TEMP/tavya.provisionprofile"; finder="$RUNNER_TEMP/tavya-finder.provisionprofile"
+          rm -f "$app" "$finder"
+          if [ -n "$APPSTORE_API_KEY_ID" ] && [ -n "$APPSTORE_API_ISSUER_ID" ] && [ -n "$APPSTORE_API_KEY_P8" ]; then
+            key="$RUNNER_TEMP/AuthKey_${APPSTORE_API_KEY_ID}.p8"
+            printf '%s' "$APPSTORE_API_KEY_P8" | base64 -d > "$key"
+            ASC_KEY_ID="$APPSTORE_API_KEY_ID" ASC_ISSUER_ID="$APPSTORE_API_ISSUER_ID" ASC_KEY_PATH="$key" \
+              node desktop/scripts/mac-profiles.cjs install "$RUNNER_TEMP" || echo "::warning title=Profiles not downloaded::desktop/scripts/mac-profiles.cjs failed; using the profile secrets if set."
+          fi
+          if [ -n "$MAC_PROVISIONING_PROFILE_BASE64" ]; then printf '%s' "$MAC_PROVISIONING_PROFILE_BASE64" | base64 -d > "$app"; fi
+          if [ -n "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" ]; then printf '%s' "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" | base64 -d > "$finder"; fi
+          if [ ! -s "$app" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            echo "::notice title=No universal links::No Developer ID profile for io.tavya.app (or no APPLE_TEAM_ID; see desktop/README.md § tavya in Finder). https links won't open the app; io.tavya.app:// links still do."
             exit 0
           fi
-          printf '%s' "$MAC_PROVISIONING_PROFILE_BASE64" | base64 -d > "$RUNNER_TEMP/tavya.provisionprofile"
-          { echo "MAC_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya.provisionprofile"; echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"; } >> "$GITHUB_ENV"
+          { echo "MAC_PROVISIONING_PROFILE=$app"; echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"; } >> "$GITHUB_ENV"
           # tavya in Finder: the extension's own Developer ID profile (App ID io.tavya.app.finder, app group group.io.tavya.sync).
-          if [ -n "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" ]; then
-            printf '%s' "$MAC_FINDER_PROVISIONING_PROFILE_BASE64" | base64 -d > "$RUNNER_TEMP/tavya-finder.provisionprofile"
-            echo "MAC_FINDER_PROVISIONING_PROFILE=$RUNNER_TEMP/tavya-finder.provisionprofile" >> "$GITHUB_ENV"
+          if [ -s "$finder" ]; then
+            echo "MAC_FINDER_PROVISIONING_PROFILE=$finder" >> "$GITHUB_ENV"
           else
-            echo "::notice title=No Finder extension::Missing secret: MAC_FINDER_PROVISIONING_PROFILE_BASE64 (see desktop/README.md § tavya in Finder). The app is released without Add to Finder."
+            echo "::notice title=No Finder extension::No Developer ID profile for io.tavya.app.finder (see desktop/README.md § tavya in Finder). The app is released without Add to Finder."
           fi
       - name: Build universal DMG and zip
         run: npm run dist:mac

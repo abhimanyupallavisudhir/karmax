@@ -38,8 +38,11 @@ describe('the glossary', () => {
     for (const match of app.matchAll(/concept: '([a-z-]+)'/g)) used.add(match[1]!);
     for (const match of app.matchAll(/TAB_CONCEPTS = \{([^}]*)\}/g)) for (const id of match[1]!.matchAll(/: '([a-z-]+)'/g)) used.add(id[1]!);
     for (const id of used) expect(ids, `conceptTip('${id}') names no glossary entry`).toContain(id);
-    // The Responder and Review route say theirs through the task form's field help (below).
-    for (const id of ids) if (!WITHOUT_TIP.has(id) && id !== 'responder' && id !== 'review') expect(used, `no ⓘ says what “${id}” is`).toContain(id);
+    // The Responder and Review route say theirs through the task form's field help (below);
+    // Ask tavya through Settings → Ask's own ⓘ (askTargetTip), which the glossary's entry points to.
+    for (const id of ids) if (!WITHOUT_TIP.has(id) && !['responder', 'review', 'ask'].includes(id)) expect(used, `no ⓘ says what “${id}” is`).toContain(id);
+    expect(tip('ask')).toMatch(/\(Settings → Ask\)\.$/);
+    expect(app).toMatch(/<span class="setting-label">Ask \$\{policyTip\(askTargetTip\(\)\)\}<\/span>/);
     // The tip is the console's own control (hover, tap on a phone): installInfoDotTips toasts it.
     expect(app).toMatch(/function conceptTip\(id, more = ''\) \{ const text = conceptText\(id, more\); return text \? policyTip\(text\) : ''; \}/);
   });

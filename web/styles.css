@@ -2273,6 +2273,10 @@ span.msg-bookmark:hover { background: transparent; }
 textarea.ask-input { resize: vertical; min-height: 4.5em; }
 .ask-input:focus { outline: 2px solid var(--accent-weak); border-color: var(--accent); background: var(--surface); }
 .ask-input.ask-secret { font-family: var(--font-mono); letter-spacing: .04em; }
+.ask-input.ask-code { font-family: var(--font-mono); font-size: var(--fs-16, 16px); letter-spacing: .25em; max-width: 14ch; }
+.ask-form.time-limited.live { border-color: var(--danger); }
+.ask-limit { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: var(--danger-weak); color: var(--danger);
+  font-size: var(--fs-12); font-weight: 600; vertical-align: 1px; cursor: help; }
 .ask-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .ask-option { position: relative; display: inline-flex; cursor: pointer; }
 .ask-option input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: inherit; }
@@ -3070,7 +3074,7 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .toasts > * { pointer-events: auto; }
 .toast { position: relative; overflow: hidden; display: flex; align-items: center; gap: 12px; max-width: 520px; padding: 10px 8px 12px 16px; border-radius: 9px; background: var(--ink); color: var(--paper); box-shadow: var(--shadow); font-size: var(--fs-13); animation: rise .2s ease; }
 .toast.err { background: var(--danger); color: var(--danger-ink); }
-.toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: pre-line; } /* a tip of several lines keeps them */
 /* × top-right, a 24 px target. */
 .toast-dismiss { flex: none; align-self: flex-start; display: inline-grid; place-items: center; width: 24px; height: 24px; margin: -3px 0 -5px -4px; padding: 0; border: 0; border-radius: 5px; background: none; color: inherit; opacity: .7; font-size: 18px; line-height: 1; cursor: pointer; }
 .toast-dismiss:hover { opacity: 1; }
