@@ -22,7 +22,6 @@ function render(action) {
     esc: (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
     S: { user: { id: 'u_reader' } },
     waitDismissHtml: () => '<button class="ignore">Ignore</button>',
-    approvalPillSlot: () => '',
     avatarDecisionHtml: () => '',
     taskLinkHref: (href) => href, taskLinkWriter: () => undefined, safeHref: (href) => href,
   });

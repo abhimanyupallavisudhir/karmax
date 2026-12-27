@@ -48,8 +48,7 @@ const inherited = [{ taskId: 's', num: 7, title: 'Pick a codeword', role: 'do', 
 // An ask from the agent's browser, still open: the card stands at the end of the conversation.
 const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayDecide: true, policy: 'ask', createdAt: at(25),
   source: { kind: 'browser', connectionId: 'browser-action:u', label: 'Your browser', server: 'mail.example' }, args: { kind: 'action' },
-  message: 'Click **“Send”** on **mail.example** in your browser?', request: { mode: 'form' },
-  autonomy: { row: 'sensitive', kind: 'send', place: { kind: 'site', key: 'mail.example' }, what: 'Send', shortcuts: [] } };
+  message: 'Click **“Send”** on **mail.example** in your browser?', request: { mode: 'form' } };
 
 (async () => {
   const browser = await launch();

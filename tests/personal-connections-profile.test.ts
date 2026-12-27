@@ -64,7 +64,7 @@ describe('a person’s own app accounts', () => {
     expect((await f.call('PATCH', `/api/user/connections/${there}`, { cookie: f.cookie }, { sharing: { visibility: 'organization' } })).body.sharing)
       .toMatchObject({ visibility: 'organization' });
     expect((await f.call('PATCH', '/api/user/connections/conn_bob', { cookie: f.cookie }, { sharing: { visibility: 'private' } })).status).toBe(404);
-    expect((await f.call('PATCH', `/api/user/connections/${there}`, { cookie: f.cookie }, { sharing: { ownTasks: 'never' } })).status).toBe(400);
+    expect((await f.call('PATCH', `/api/user/connections/${there}`, { cookie: f.cookie }, { sharing: { visibility: 'never' } })).status).toBe(400);
   });
 });
 
@@ -82,18 +82,16 @@ describe('tavya personal apps (the CLI signed in as the person)', () => {
     });
     const listed = await tavya(['personal', 'apps']);
     expect(listed.code, listed.stderr).toBe(0);
-    expect(listed.stdout).toMatch(/Acme mail\s+Acme\s+organization\s+allow\s+me/);
+    expect(listed.stdout).toMatch(/Acme mail\s+Acme\s+organization/);
     expect(listed.stdout).toMatch(/Lab mail\s+Lab/);
-    // #1816: narrowing works from the CLI; choosing who decides or widening is the person's, in their browser.
-    const narrowed = await tavya(['personal', 'apps', 'share', here, '--visible', 'private', '--own', 'ask']);
+    // #1816: narrowing works from the CLI; widening is the person's, in their browser.
+    const narrowed = await tavya(['personal', 'apps', 'share', here, '--visible', 'private']);
     expect(narrowed.code, narrowed.stderr).toBe(0);
-    expect(narrowed.stdout).toMatch(/Acme mail \(Acme\): only your tasks, your tasks ask/);
+    expect(narrowed.stdout).toMatch(/Acme mail \(Acme\): only your tasks/);
     expect((await tavya(['personal', 'apps', '--json'])).stdout).toContain('"visibility": "private"');
-    for (const args of [['--decides', 'avatar'], ['--visible', 'org', '--own', 'allow']]) {
-      const refused = await tavya(['personal', 'apps', 'share', here, ...args]);
-      expect(refused.code).toBe(1);
-      expect(refused.stderr).toContain(`Decide it at ${f.g.url}/profile`);
-    }
+    const refused = await tavya(['personal', 'apps', 'share', here, '--visible', 'org']);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain(`Decide it at ${f.g.url}/profile`);
     expect((await tavya(['personal', 'apps', 'share'])).code).not.toBe(0);
   });
 });

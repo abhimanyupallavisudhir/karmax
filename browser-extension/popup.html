@@ -15,7 +15,7 @@
 </header>
 
 <main id="signed-out" hidden>
-  <p class="lead">Let your tavya agents work here, with your sign-ins. They ask before anything that matters.</p>
+  <p class="lead">Let your tavya agents work here. They ask before using a site you're signed in to.</p>
   <button type="button" class="primary" id="sign-in">Sign in to tavya</button>
   <details class="server"><summary>Server</summary>
     <input id="server" type="url" spellcheck="false" aria-label="tavya address" placeholder="https://tavya.io">
@@ -33,12 +33,7 @@
   <section class="here" id="here" hidden>
     <span class="label">This site</span>
     <span class="site mono" id="here-site"></span>
-    <select id="here-access" aria-label="Agents on this site">
-      <option value="" hidden>Ask first</option>
-      <option value="allowed">Allowed</option>
-      <option value="blocked">Blocked</option>
-    </select>
-    <span class="hint" id="here-hint"></span>
+    <span class="here-lent" id="here-lent" hidden>Lent <button type="button" class="toggle" id="here-revoke" title="Revoke: agents ask again">✕</button></span>
     <button type="button" class="give-open" id="give-open" hidden title="Copy your sign-in to this site to one of your running tasks">Give this sign-in to an agent</button>
   </section>
 
@@ -46,7 +41,7 @@
     <p class="give-title" id="give-title">Your <span class="mono" id="give-site"></span> sign-in</p>
     <div class="give-refused" id="give-refused" hidden>
       <p id="give-refused-text"></p>
-      <button type="button" class="give-go" id="give-use-here">Let agents use it in your browser</button>
+      <p class="give-instead" id="give-instead">Agents can use it in this browser instead.</p>
     </div>
     <div id="give-fields">
     <div class="give-row">
@@ -71,14 +66,7 @@
   </form>
 
   <details class="panel" id="sites-panel">
-    <summary>Sites <span class="count" id="sites-count"></span></summary>
-    <div class="row other-row">
-      <span class="label" title="Email, banking, payment, password and government sites always ask first.">Other sites</span>
-      <select id="other-sites" aria-label="Other sites">
-        <option value="allow">Allow</option>
-        <option value="ask">Ask me first</option>
-      </select>
-    </div>
+    <summary>Lent to agents <span class="count" id="sites-count"></span></summary>
     <div id="sites"></div>
   </details>
 

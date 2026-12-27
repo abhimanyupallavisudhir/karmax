@@ -7,7 +7,7 @@
 //   refused before anything is read from the rail or sent;
 // - the checkout tab's page must be on the spend's merchant; a field in another site's card frame is checked
 //   against that frame's own origin as it is written;
-// - the card fields' purchase ask is the spend's: no card for the person;
+// - nobody is asked about the card fields (an older browser's own ask is answered at once);
 // - the number and CVC reach the browser only once a field was found fillable, and never an answer, the browser
 //   log, an audit row, kv or stdout;
 // - an extension too old to type values is told so.
@@ -153,13 +153,13 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
     expect(answer.body).toMatchObject({ status: 'done', filled: true, origin: 'https://checkout.shop.example.com', fields: ['number', 'expiry', 'cvc'], masked: true });
     expect(f.written).toEqual({ n: CARD.number, e: '03/32', c: CARD.cvc });
     // Per field: the merchant first; the frame's own origin next (learned from the browser's refusal); then the value.
-    // Each check's purchase ask is answered by the spend (approved), never a card.
+    // An older browser asks about each card field itself: tavya answers it at once, never with a card.
     const number = f.sent.filter((s) => s.args.uid === 'n').map((s) => [s.args.domains, s.args.value === undefined ? 'check' : 'write', !!s.approved]);
     expect(number).toEqual([[['shop.example.com'], 'check', false], [['shop.example.com'], 'check', true],
       [['pay.vendor.test'], 'check', false], [['pay.vendor.test'], 'check', true], [['pay.vendor.test'], 'write', true]]);
     expect(f.sent.find((s) => s.args.uid === 'n' && s.args.value !== undefined)!.args.secret).toBe(true);
     expect(f.sent.find((s) => s.args.uid === 'e' && s.args.value !== undefined)!.args.secret).toBe(false);
-    // The spend stood for the card fields' purchase ask: no card, logged as approved under the spend.
+    // No card for anyone.
     expect(await (f.gateway as any).elicitations().records(own.id)).toEqual([]);
     expect((await (f.gateway as any).personBrowser.log('boss')).filter((e: any) => e.outcome === 'approved').every((e: any) => e.spend)).toBe(true);
     await nowhere(f, [answer.text]);

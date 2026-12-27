@@ -127,13 +127,12 @@ describe('the extension notices a dead connection (tavya #1644)', () => {
     expect(ws.protocols).toEqual(['tavya-browser.v1', 'tva_live']);
     ws.open();
     await vi.advanceTimersByTimeAsync(0);
-    expect(ws.sent[0]).toMatchObject({ type: 'hello', device: { version: '9.9.9' }, policy: { decide: 1 } });
+    expect(ws.sent[0]).toMatchObject({ type: 'hello', device: { version: '9.9.9' }, policy: { identity: 1 } });
     // Just opened counts as heard; it stays live only while tavya keeps talking.
     expect((await popupState()).online).toBe(true);
     ws.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1 } });
     await vi.advanceTimersByTimeAsync(0);
     expect(await popupState()).toMatchObject({ online: true, link: { online: true } });
-    expect(ws.sent.at(-1)).toEqual({ type: 'policy-ack', version: 1 });
   });
 
   it('tavya’s pings keep it: five quiet minutes with a ping every 20 s, no reconnect', async () => {
@@ -352,47 +351,6 @@ describe('the extension comes back by itself, and nothing is done twice (tavya #
     expect(sessionArea.receipts['cmd-54']).toMatchObject({ state: 'done' });
   });
 
-  it('a Resume made while tavya was out of reach is said in the next hello, naming the stop it lifts; tavya’s answer settles it', async () => {
-    await start();
-    const first = FakeSocket.all[0]!;
-    first.open();
-    await vi.advanceTimersByTimeAsync(0);
-    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localArea.stopped).toBe(true);
-    // The route dies; the person clicks Resume meanwhile (nothing is sent into the dead socket).
-    await vi.advanceTimersByTimeAsync(61_000);
-    const sentBefore = first.sent.length;
-    expect(await popupSays({ type: 'resume' })).toEqual({ ok: true });
-    expect(first.sent).toHaveLength(sentBefore);
-    expect(localArea).toMatchObject({ stopped: false, resumed: { of: 1234 } });
-    const second = FakeSocket.all.at(-1)!;
-    second.open();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(second.sent[0]).toMatchObject({ type: 'hello', stopped: false, resumed: { of: 1234 } });
-    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: false } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localArea.resumed).toBeUndefined();
-    expect(localArea.stopped).toBe(false);
-  });
-
-  it('a newer stop made elsewhere wins over a Resume made away: tavya still says stopped, and it stops again', async () => {
-    await start();
-    const first = FakeSocket.all[0]!;
-    first.open();
-    await vi.advanceTimersByTimeAsync(0);
-    first.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 1234 } });
-    await vi.advanceTimersByTimeAsync(61_000);
-    await popupSays({ type: 'resume' });
-    const second = FakeSocket.all.at(-1)!;
-    second.open();
-    await vi.advanceTimersByTimeAsync(0);
-    second.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1, sites: {}, stopped: true, stoppedAt: 5678 } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localArea).toMatchObject({ stopped: true });
-    expect(localArea.resumed).toBeUndefined();
-  });
-
   it('a socket closing fails what waited on it at once, not at its time limit', async () => {
     await start();
     const ws = FakeSocket.all[0]!;
@@ -440,5 +398,80 @@ describe('the extension comes back by itself, and nothing is done twice (tavya #
     second.onclose?.({ code: 1006 });
     await vi.advanceTimersByTimeAsync(5_000);
     expect(FakeSocket.all.flatMap(gives)).toHaveLength(2);
+  });
+});
+
+describe('only borrowing an identity asks (1.5.0)', () => {
+  /** A task's page 7 (tab 7, on news.example.org), tavya's identity policy, and what the debugger answers. */
+  async function agentTab(cookies: (url: string) => Array<{ name: string }> | Error, usage = 0) {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    ws.from({ type: 'policy', policy: { policyVersion: 2, identity: 1, sites: { 'lent.example': { access: 'allowed' } } }, consoleHosts: ['tavya.test'] });
+    await vi.advanceTimersByTimeAsync(0);
+    sessionArea.agents = { tabs: { 7: { taskId: 'task_1', pageId: 7 } }, tasks: { task_1: { groupId: 3, selected: 7 } }, windowId: 1 };
+    overrides['tabs.get'] = async (id: number) => ({ id, groupId: 3 });
+    const calls: Array<{ tabId: number; method: string; params: any }> = [];
+    let url = 'https://news.example.org/';
+    overrides['debugger.sendCommand'] = async (target: { tabId: number }, method: string, params: any) => {
+      calls.push({ tabId: target.tabId, method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 0, url }] };
+      if (method === 'Page.navigate') { url = params.url; return {}; }
+      if (method === 'Network.getCookies') { const answer = cookies(params.urls[0]); if (answer instanceof Error) throw answer; return { cookies: answer }; }
+      if (method === 'Storage.getUsageAndQuota') return { usage, quota: 1e9 };
+      if (method === 'DOMStorage.getDOMStorageItems') return { entries: [] };
+      return {};
+    };
+    const command = async (id: string, name: string, args: Record<string, unknown>) => {
+      ws.from({ type: 'command', id, name, args, task: { id: 'task_1', num: 1 } });
+      await vi.advanceTimersByTimeAsync(16_000);
+      return ws.sent.find((m) => m.type === 'result' && m.id === id)!;
+    };
+    return { ws, calls, command };
+  }
+
+  it('a site Chrome sends sign-in cookies to asks (needs_site, signed-in); analytics cookies alone do not; a minute’s answer is kept', async () => {
+    const { calls, command } = await agentTab((url) => (url.includes('mail.example.com') ? [{ name: '_ga' }, { name: 'SID' }] : [{ name: '_ga' }, { name: 'OptanonConsent' }]));
+    const refused = await command('c1', 'navigate_page', { url: 'https://mail.example.com/inbox' });
+    expect(refused).toMatchObject({ ok: false, code: 'needs_site', site: 'example.com', url: 'https://mail.example.com/inbox', acted: false, reason: 'signed-in' });
+    expect(calls.filter((c) => c.method === 'Network.getCookies')).toEqual([{ tabId: 7, method: 'Network.getCookies', params: { urls: ['https://mail.example.com/inbox'] } }]);
+    expect(calls.some((c) => c.method === 'Page.navigate')).toBe(false);
+    // Asked again within the minute: the answer kept, not looked up again.
+    await command('c2', 'navigate_page', { url: 'https://mail.example.com/inbox' });
+    expect(calls.filter((c) => c.method === 'Network.getCookies')).toHaveLength(1);
+    // Only analytics and consent cookies, no stored data: it goes.
+    expect(await command('c3', 'navigate_page', { url: 'https://docs.example.net/' })).toMatchObject({ ok: true, data: { url: 'https://docs.example.net/' } });
+    expect(calls.filter((c) => c.method === 'Storage.getUsageAndQuota').map((c) => c.params)).toEqual([{ origin: 'https://docs.example.net' }]);
+    // A lent site is never looked at.
+    expect(await command('c4', 'navigate_page', { url: 'https://lent.example/' })).toMatchObject({ ok: true });
+    expect(calls.filter((c) => c.method === 'Network.getCookies')).toHaveLength(2);
+  });
+
+  it('stored data (quota usage) counts as signed in', async () => {
+    const stored = await agentTab(() => [], 4096);
+    expect(await stored.command('c1', 'navigate_page', { url: 'https://app.example.com/' })).toMatchObject({ ok: false, code: 'needs_site', reason: 'signed-in' });
+  });
+
+  it('an error looking counts as signed in', async () => {
+    const failing = await agentTab(() => new Error('Debugger is not attached'));
+    expect(await failing.command('c1', 'navigate_page', { url: 'https://app.example.com/' })).toMatchObject({ ok: false, code: 'needs_site', reason: 'signed-in' });
+  });
+
+  it('the popup lists the lent sites and revokes one through tavya (a revoke-site request over its socket)', async () => {
+    await start();
+    const ws = FakeSocket.all[0]!;
+    await welcomed(ws);
+    ws.from({ type: 'policy', policy: { policyVersion: 2, identity: 1, sites: { 'b.example': { access: 'allowed' }, 'a.example': { access: 'allowed' } } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await popupState()).lent).toEqual(['a.example', 'b.example']);
+    const [onMessage] = listeners['runtime.onMessage']!;
+    const answer = new Promise((resolve) => onMessage!({ type: 'revoke-site', site: 'a.example' }, { id: 'ext', url: 'chrome-extension://ext/popup.html' }, resolve));
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = ws.sent.find((m) => m.type === 'request' && m.op === 'revoke-site')!;
+    expect(asked).toMatchObject({ site: 'a.example' });
+    ws.from({ type: 'response', id: asked.id, ok: true, data: { revoked: true } });
+    expect(await answer).toEqual({ ok: true });
+    expect((await popupState()).lent).toEqual(['b.example']);
   });
 });

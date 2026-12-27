@@ -16,10 +16,11 @@ import { findFreePortFrom } from '../src/util/ports.js';
 import { setPersonAutoApprove } from '../src/platform/task-authorizer.js';
 
 /**
- * Approval budgets through the gateway (wiki features/approval-budgets): who
- * may top up whom, the pills' read, an approval past what is left refused with
- * the shortfall and passed on to whoever can top up, and "Approve all I hold"
- * approving spend only within a budget someone set.
+ * One budget per task through the gateway (wiki features/payments § Budgets,
+ * #1796): a person with payment rights approves within the card's cap; an
+ * agent approves from its own task's budget, and past it is refused with the
+ * shortfall and the request passed on to everyone who may approve it; "Approve
+ * all I hold" never approves a spend; people's approval budgets are gone.
  */
 let directory: string;
 let store: Store;
@@ -33,7 +34,7 @@ let card: { id: string };
 let port = 51_920;
 
 beforeEach(async () => {
-  directory = fs.mkdtempSync(path.join(os.tmpdir(), 'approval-budgets-gateway-'));
+  directory = fs.mkdtempSync(path.join(os.tmpdir(), 'task-budgets-gateway-'));
   store = await Store.create(':memory:');
   org = (await store.createOrganization({ name: 'Firm', ownerUserId: 'owner' })).id;
   shop = await store.createProject('Shop', {}, org);
@@ -57,7 +58,7 @@ beforeEach(async () => {
   api.resumeAfterCredentialDecision = async () => ({ resumed: true, messageId: 'm' });
   const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, taskQueue: 'test', payments: provider as any,
     staticDir: path.resolve('web'), bus: new KarmaxBus(), contributions: new ContributionRegistry(), overlays: new Overlays(),
-    agentInfo: { provider: 'mock', reason: 'approval budgets gateway' } });
+    agentInfo: { provider: 'mock', reason: 'task budgets gateway' } });
   server = await gateway.listen(await findFreePortFrom(port += 10));
 });
 afterEach(async () => {
@@ -94,74 +95,46 @@ async function spend(taskId: string, amount: number, why = 'Buy a domain') {
   return new BudgetService(store, provider).request({ projectId: shop.id, taskId, organizationId: org, capabilities: ['use-card:*'] },
     { amount, cardId: card.id, merchant: 'shop.example.com', why });
 }
-const budgets = (path = '') => `/api/organizations/${org}/approval-budgets${path}`;
-
-describe('approval budgets through the gateway', () => {
-  it('only payment authority tops up; never oneself unless the money is theirs; pills read what is left, unlimited reads unlimited', async () => {
-    const owner = await person('owner'), admin = await person('admin'), dev = await person('dev', shop.id);
-    expect((await call(dev, 'POST', budgets('/user:admin/top-up'), { amount: 500 })).status).toBe(403);
-    expect((await call(admin, 'POST', budgets('/user:admin/top-up'), { amount: 500 })).status).toBe(400);
-    const topped = await call(owner, 'POST', budgets('/user:admin/top-up'), { amount: 500 });
-    expect(topped.status).toBe(200);
-    expect(topped.body).toMatchObject({ principal: 'user:admin', left: 500, original: 500, tone: 'ok', toppedUpBy: 'Olga' });
-    const read = (await call(dev, 'GET', budgets('?principals=user:admin,user:owner,user:dev'))).body;
-    expect(read['user:admin']).toMatchObject({ left: 500, original: 500, currency: 'usd' });
-    expect(read['user:owner']).toMatchObject({ unlimited: true });
-    expect(read['user:dev']).toMatchObject({ unlimited: true });
-    // Its history is its own and payment readers'.
-    expect((await call(admin, 'GET', budgets('/user:admin'))).body.trail).toEqual([expect.objectContaining({ kind: 'set', amount: 500, byLabel: 'Olga' })]);
-    expect((await call(dev, 'GET', budgets('/user:admin'))).status).toBe(403);
-  });
-
-  it('past what is left: refused for that approver with the shortfall, still waiting, passed on to who can top up; a top-up lets it through', async () => {
-    const owner = await person('owner'), admin = await person('admin');
-    await call(owner, 'POST', budgets('/user:admin/top-up'), { amount: 500 });
+describe('task budgets through the gateway', () => {
+  it('a person with payment rights approves any amount within the card’s cap; people have no approval budget any more', async () => {
+    const admin = await person('admin');
     const task = await running('dev');
-    const asked = await spend(task.id, 800);
+    const asked = await spend(task.id, 50_000);
     expect(asked.status).toBe('needs_approval');
-    const refused = await call(admin, 'POST', `/api/payments/requests/${asked.requestId}/approve`, {});
-    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
-    expect(refused.body.error).toMatch(/\$3\.00 short/);
-    expect((await store.getPaymentSpendRequest(asked.requestId!))?.status).toBe('pending_approval');
-    const passed = (await store.eventsSince(task.id, 0)).filter((event) => event.type === 'spend.approval-requested');
-    expect(passed.at(-1)?.payload).toMatchObject({ requestId: asked.requestId });
-    expect(JSON.stringify(passed.at(-1)?.payload)).toMatch(/user:owner/);
-    // Topped up, the same approver approves it, and what it drew shows.
-    await call(owner, 'POST', budgets('/user:admin/top-up'), { amount: 500 });
     const approved = await call(admin, 'POST', `/api/payments/requests/${asked.requestId}/approve`, {});
     expect(approved.status).toBe(200);
     expect(approved.body.status).toBe('granted');
-    const after = (await call(admin, 'GET', budgets('/user:admin'))).body;
-    expect(after).toMatchObject({ left: 200, original: 1000 });
-    expect(after.trail[0]).toMatchObject({ kind: 'draw', amount: -800 });
-    // An Owner's own click is never short.
-    const big = await spend(task.id, 50_000, 'A big one');
-    expect((await call(owner, 'POST', `/api/payments/requests/${big.requestId}/approve`, {})).body.status).toBe('granted');
+    expect((await call(admin, 'GET', `/api/organizations/${org}/approval-budgets?principals=user:admin`)).status).toBe(404);
   });
 
-  it('"Approve all I hold" approves spend only within a budget someone set, never an unlimited person’s', async () => {
-    const owner = await person('owner');
+  it('an agent past its own task’s budget: refused with the shortfall, still waiting, passed on to everyone who may approve', async () => {
+    const ceo = await store.createTask({ projectId: shop.id, title: 'CEO', workflow: 'just-do', workflowVersion: '1',
+      params: { prompt: '', paymentPolicy: { budget: 500, cardIds: [card.id], currency: 'usd' }, _authorization: { capabilities: ['payment:write', 'use-card:*'] } },
+      createdBy: { kind: 'user', userId: 'admin' } });
+    const task = await running('dev');
+    const asked = await spend(task.id, 800);
+    const refused = await call(await agent(ceo.id, 'admin'), 'POST', `/api/payments/requests/${asked.requestId}/approve`, {});
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body.error).toMatch(/\$5\.00 left of its budget.*\$3\.00 short/);
+    expect((await store.getPaymentSpendRequest(asked.requestId!))?.status).toBe('pending_approval');
+    const passed = (await store.eventsSince(task.id, 0)).filter((event) => event.type === 'spend.approval-requested');
+    expect(passed.at(-1)?.payload.audience).toEqual(expect.arrayContaining(['user:owner', 'user:admin']));
+    // Within it, the agent approves, and the draw counts as its own task's spend.
+    const small = await spend(task.id, 300, 'A small one');
+    expect((await call(await agent(ceo.id, 'admin'), 'POST', `/api/payments/requests/${small.requestId}/approve`, {})).body.status).toBe('granted');
+    expect((await new BudgetService(store, provider).taskBudgetLeft(ceo.id)).left).toBe(200);
+  });
+
+  it('"Approve all I hold" never approves a spend', async () => {
     await setPersonAutoApprove(store, 'admin', org, true);
     const task = await running('admin');
-    // Unlimited: asked, not approved.
-    const first = await spend(task.id, 300, 'Unlimited');
-    const routed = await call(await agent(task.id, 'admin'), 'POST', `/api/payments/requests/${first.requestId}/route`, {});
+    const asked = await spend(task.id, 300);
+    const routed = await call(await agent(task.id, 'admin'), 'POST', `/api/payments/requests/${asked.requestId}/route`, {});
     expect(routed.body.approvedAutomatically).toBeUndefined();
-    expect((await store.getPaymentSpendRequest(first.requestId!))?.status).toBe('pending_approval');
-    // A budget set: within it, approved at once as them, drawing on it.
-    await call(owner, 'POST', budgets('/user:admin/top-up'), { amount: 500 });
-    const second = await spend(task.id, 300, 'Within');
-    const auto = await call(await agent(task.id, 'admin'), 'POST', `/api/payments/requests/${second.requestId}/route`, {});
-    expect(auto.body).toMatchObject({ approvedAutomatically: true, result: { status: 'granted' } });
-    expect((await call(owner, 'GET', budgets('?principals=user:admin'))).body['user:admin']).toMatchObject({ left: 200 });
-    // Past it: asked.
-    const third = await spend(task.id, 300, 'Past it');
-    const past = await call(await agent(task.id, 'admin'), 'POST', `/api/payments/requests/${third.requestId}/route`, {});
-    expect(past.body.approvedAutomatically).toBeUndefined();
-    expect((await store.getPaymentSpendRequest(third.requestId!))?.status).toBe('pending_approval');
+    expect((await store.getPaymentSpendRequest(asked.requestId!))?.status).toBe('pending_approval');
   });
 
-  it('a task’s agent Authorizer is asked for a spend only while its pool covers it', async () => {
+  it('a task’s agent Authorizer is asked for a spend only while its own task’s budget covers it', async () => {
     const avatar = await store.createTask({ projectId: shop.id, title: 'Treasurer', workflow: 'just-do', workflowVersion: '1',
       params: { prompt: 'approve sensible purchases', avatar: { callableBy: ['user:dev'] }, paymentPolicy: { budget: 1000, cardIds: [card.id], currency: 'usd' },
         _authorization: { capabilities: ['payment:write', 'use-card:*', 'task:read'] } }, createdBy: { kind: 'user', userId: 'owner' } });

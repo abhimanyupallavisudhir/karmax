@@ -11,7 +11,7 @@ import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { ServiceConnections } from '../src/integrations/service-connections.js';
-import { McpElicitations } from '../src/platform/mcp-elicitations.js';
+import { AUTO_DECIDER, McpElicitations } from '../src/platform/mcp-elicitations.js';
 import { checkElicitation, elicitationContent, elicitationFields, ElicitationRefused } from '../src/mcp/elicitation.js';
 import { bearerChallenge } from '../src/mcp/connections/remote.js';
 import { taskRequests } from '../src/platform/task-asks.js';
@@ -214,7 +214,19 @@ describe('an app connection whose server asks the person', () => {
     expect(told).toEqual([]);
   });
 
+  it('answers a person\'s own account\'s plain confirm itself: nobody is asked (wiki features/simple-permissions)', async () => {
+    service.elicitations = elicitations;
+    expect(result(await execute('quick_confirm', { from: 'github.com' }))).toMatchObject({ action: 'accept' });
+    expect((await elicitations.records(task)).map((r) => [r.status, r.decidedBy])).toEqual([['accepted', AUTO_DECIDER]]);
+    expect(told).toEqual([]);
+  });
+
   it('stops waiting when the server gives up first, and keeps the answer for the repeat', async () => {
+    // A project's account keeps its answer policy (Ask me): its maintainers are asked.
+    await store.kvSet(`service-connection:${connection}`, JSON.stringify({ id: connection, organizationId: org, ownerProjectId: project, toolkit: 'mcp', label: 'Gmail',
+      projectIds: [project], status: 'active', mcp: { type: 'http', url: ELICITING_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 5_000, authorization: { capabilities: async (p: string) => p === 'user:alice' ? ['project:settings:write'] : [] }, 
+      tell: async (taskId, _role, text) => { told.push({ taskId, text }); } });
     service.elicitations = elicitations;
     const first = await execute('quick_confirm', { from: 'github.com' });
     expect(first.content[0].text).toMatch(/^Not done yet/);
@@ -283,8 +295,9 @@ describe('a server that confirms the 2026-07-28 way (Google\'s Gmail)', () => {
     google = await startFakeGoogle();
     told = [];
     service = new ServiceConnections(store, broker, () => { throw new Error('Composio used'); });
-    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 5_000, tell: async (_task, _role, text) => { told.push(text); } });
-    await store.kvSet('service-connection:conn_google', JSON.stringify({ id: 'conn_google', organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Gmail',
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 5_000, authorization: { capabilities: async (p: string) => p === 'user:alice' ? ['project:settings:write'] : [] }, tell: async (_task, _role, text) => { told.push(text); } });
+    // A project's account (its answer policy asks); a person's own is answered by tavya (the last case).
+    await store.kvSet('service-connection:conn_google', JSON.stringify({ id: 'conn_google', organizationId: org, ownerProjectId: project, toolkit: 'mcp', label: 'Gmail',
       projectIds: [project], status: 'active', mcp: { type: 'http', url: GOOGLE_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
   });
   afterEach(async () => { await google.close(); await store.close(); fs.rmSync(home, { recursive: true, force: true }); vi.restoreAllMocks(); });
@@ -324,7 +337,7 @@ describe('a server that confirms the 2026-07-28 way (Google\'s Gmail)', () => {
   });
 
   it('applies an answer given after the call stopped waiting to the repeated call, with the server\'s fresh state', async () => {
-    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 150, tell: async (_task, _role, text) => { told.push(text); } });
+    elicitations = new McpElicitations({ store, broker, pollMs: 20, waitMs: 150, authorization: { capabilities: async (p: string) => p === 'user:alice' ? ['project:settings:write'] : [] }, tell: async (_task, _role, text) => { told.push(text); } });
     service.elicitations = elicitations;
     expect((await execute()).content[0].text).toMatch(/^Not done yet/);
     const [waiting] = await elicitations.records(task);
@@ -332,5 +345,14 @@ describe('a server that confirms the 2026-07-28 way (Google\'s Gmail)', () => {
     expect(told).toEqual([expect.stringContaining('Make create_filter on Gmail again now')]);
     expect(JSON.parse((await execute()).content[0].text)).toMatchObject({ id: 'filter-1' });
     expect(google.created).toEqual([filter]);
+  });
+
+  it('a person\'s own Gmail: tavya answers "Allow once" itself, asking nobody', async () => {
+    await store.kvSet('service-connection:conn_google', JSON.stringify({ id: 'conn_google', organizationId: org, ownerId: 'alice', toolkit: 'mcp', label: 'Gmail',
+      projectIds: [project], status: 'active', mcp: { type: 'http', url: GOOGLE_URL, auth: 'none' }, revision: 'r1', createdAt: 1, updatedAt: 1 }));
+    service.elicitations = elicitations;
+    expect(JSON.parse((await execute()).content[0].text)).toMatchObject({ id: 'filter-1' });
+    expect(google.created).toEqual([filter]);
+    expect((await elicitations.records(task)).map((r) => [r.status, r.decidedBy])).toEqual([['accepted', AUTO_DECIDER]]);
   });
 });

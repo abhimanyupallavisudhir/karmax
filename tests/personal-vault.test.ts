@@ -38,15 +38,14 @@ async function fixture() {
 }
 
 describe('sharing', () => {
-  it('defaults to visible in the organization, own tasks allowed, the owner deciding', () => {
-    expect(normalizeSharing(undefined)).toEqual({ visibility: 'organization', ownTasks: 'allow', decides: 'me' });
+  it('defaults to visible in the organization; fields of older clients are ignored', () => {
+    expect(normalizeSharing(undefined)).toEqual({ visibility: 'organization' });
     expect(() => normalizeSharing({ visibility: 'everyone' })).toThrow(/visibility/);
-    expect(normalizeSharing({ visibility: 'private' }, normalizeSharing({ decides: 'avatar' }))).toMatchObject({ visibility: 'private', decides: 'avatar' });
+    expect(normalizeSharing({ visibility: 'private', ownTasks: 'ask', decides: 'avatar' })).toEqual({ visibility: 'private' });
   });
   it('says what widens it', () => {
-    const base = normalizeSharing({ visibility: 'private', ownTasks: 'ask' });
+    const base = normalizeSharing({ visibility: 'private' });
     expect(widensSharing(base, { ...base, visibility: 'organization' })).toMatch(/show/);
-    expect(widensSharing(base, { ...base, ownTasks: 'allow' })).toMatch(/without asking/);
     expect(widensSharing(base, { ...base, people: { jane: 'use' } })).toMatch(/someone/);
     expect(widensSharing({ ...base, people: { jane: 'use' } }, base)).toBeUndefined();
   });
@@ -75,7 +74,7 @@ describe('a person’s vault', () => {
   it('keeps their items under their own data key, in no organization', async () => {
     const f = await fixture();
     const item = await f.abhi.save({ type: 'login', label: 'GitHub', domains: ['github.com'], username: 'abhi', secrets: { password: 'pw-abhi' } });
-    expect(item).toMatchObject({ ownerUserId: 'abhi', sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me' } });
+    expect(item).toMatchObject({ ownerUserId: 'abhi', sharing: { visibility: 'organization' } });
     expect(await f.store.kvGet(kvPersonalItems('abhi'))).toContain('GitHub');
     expect(await f.store.kvGet(`vault:items:${f.org}`)).toBeUndefined();
     expect(await f.broker.scopeOf(itemHandle(item.id, 'password'))).toBe('user:abhi');
@@ -138,13 +137,11 @@ describe('using a person’s item', () => {
     // An Administrator's wildcard grant, or one naming the item, is not the owner's say.
     for (const caps of [['use-credential:*'], [`use-credential:item:${item.id}`], ['*']])
       expect((await f.forTask(janes.id).access(caps, janes.id, item, 'use')).status).toBe('needs_approval');
-    const askFirst = await f.abhi.save({ id: item.id, sharing: { ownTasks: 'ask' } });
-    expect((await f.forTask(mine.id).access([], mine.id, askFirst, 'use')).status).toBe('needs_approval');
     const never = await f.abhi.save({ id: item.id, policy: { reveal: 'never' } });
     expect((await f.forTask(mine.id).access([], mine.id, never, 'reveal')).status).toBe('denied');
   });
 
-  it('asks its owner alone, and each answer reaches as far as it says', async () => {
+  it('asks its owner alone, and a yes lends it to every task of the asking person (use, never a reveal)', async () => {
     const f = await fixture();
     const item = await f.abhi.save({ type: 'login', label: 'GitHub', domains: ['github.com'], secrets: { password: 'pw' } });
     const janes = await f.task('jane');
@@ -153,13 +150,8 @@ describe('using a person’s item', () => {
     expect(asked.status).toBe('needs_approval');
     const [request] = await vault.requests({ taskId: janes.id });
     expect(request).toMatchObject({ ownerUserId: 'abhi', audience: ['user:abhi'], itemId: item.id });
-    // Once: one use.
+    // A yes (wiki features/simple-permissions): Jane's other tasks too, until Abhi revokes it; nobody else's, and never a reveal.
     await vault.resolve(asked.requestId!, { action: 'once', by: 'user:abhi' });
-    expect((await vault.access([], janes.id, item, 'use', { consume: true })).status).toBe('granted');
-    expect((await vault.access([], janes.id, item, 'use')).status).toBe('needs_approval');
-    // Always for this person: Jane's other tasks too, nobody else's, and never a reveal.
-    const again = await vault.request({ taskId: janes.id, caps: [], itemId: item.id });
-    await vault.resolve(again.requestId!, { action: 'always', by: 'user:abhi' });
     expect((await f.abhi.get(item.id))?.sharing?.people).toEqual({ jane: 'use' });
     const janesNext = await f.task('jane', 'Next');
     const now = (await f.abhi.get(item.id))!;
@@ -174,7 +166,7 @@ describe('using a person’s item', () => {
     const item = await f.abhi.save({ type: 'login', label: 'GitHub', domains: ['github.com'], secrets: { password: 'pw' } });
     const janes = await f.task('jane');
     const vault = f.forTask(janes.id);
-    // Someone other than the owner deciding (an admin, the organization's Authorizer) answers nothing.
+    // Someone other than the owner deciding (an admin, the organization's Authorizer) lends nothing (the routes refuse them first).
     for (const by of ['user:admin', 'user:owner', 'avatar:task_orgjudge', 'task-agent:x:do']) {
       const asked = await vault.request({ taskId: janes.id, caps: [], itemId: item.id });
       await vault.resolve(asked.requestId!, { action: 'task', by });
@@ -192,6 +184,7 @@ describe('using a person’s item', () => {
     await vault.resolve(asked.requestId!, { action: 'task', by: `avatar:${avatarTask.id}` });
     expect((await vault.access([], janes.id, item, 'use', { consume: true })).status).toBe('granted');
     expect((await vault.access([], janes.id, item, 'use')).status).toBe('granted');
+    expect((await f.abhi.get(item.id))?.sharing?.people).toEqual({ jane: 'use' });
     // Its "always" on a reveal lets Jane's tasks use it, never see it: plaintext for good is Abhi's own call.
     const reveal = await vault.request({ taskId: janes.id, caps: [], itemId: item.id, mode: 'reveal' });
     await vault.resolve(reveal.requestId!, { action: 'always', by: `avatar:${avatarTask.id}` });

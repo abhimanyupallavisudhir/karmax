@@ -81,7 +81,7 @@ describe('a participant’s own authority at run time', () => {
     } finally { await store.close(); }
   });
 
-  it('limits an agent to its own cards and the smaller of its own and the task’s remaining budget', async () => {
+  it('limits an agent to its own cards, within the task’s one budget', async () => {
     const store = await Store.create(':memory:');
     try {
       const provider = new MockPaymentProvider(store);
@@ -91,6 +91,7 @@ describe('a participant’s own authority at run time', () => {
       const second = await provider.provisionCard({ scope: 'project', scopeId: project.id, label: 'Main only', cap: 100000 });
       await provider.fund(first.id, 100000);
       await provider.fund(second.id, 100000);
+      // A Responder's own budget stored before #1796 counts for nothing: the task's is the only one.
       const task = await store.createTask({ projectId: project.id, title: 'Pay', workflow: 'just-do', workflowVersion: '1.0.0', params: {
         prompt: '', _authorization: { capabilities: ['use-card:*'] },
         paymentPolicy: { cardIds: [first.id, second.id], budget: 1000, currency: 'usd' },
@@ -103,24 +104,15 @@ describe('a participant’s own authority at run time', () => {
       expect((await budget.cards(responder)).map((card) => card.label)).toEqual(['Shared']);
       expect((await budget.request(responder, { amount: 100, cardName: 'Main only' })).status).toBe('denied');
       expect((await budget.request(responder, { amount: 200, cardName: 'Shared' })).status).toBe('granted');
-      const over = await budget.request(responder, { amount: 150, cardName: 'Shared' });
+      // Past its old 300, within the task's 1000: granted.
+      expect((await budget.request(responder, { amount: 150, cardName: 'Shared' })).status).toBe('granted');
+      expect((await budget.request(main, { amount: 600, cardName: 'Main only' })).status).toBe('granted');
+      expect(await store.paymentSpent(task.id)).toBe(950);
+      const over = await budget.request(responder, { amount: 100, cardName: 'Shared' });
       expect(over).toMatchObject({ status: 'needs_approval' });
-      expect(over.reason).toMatch(/Responder's budget/);
-      // The main agent's spend counts against the task, not the Responder's own budget.
-      expect((await budget.request(main, { amount: 650, cardName: 'Main only' })).status).toBe('granted');
-      expect(await store.paymentSpent(task.id, false, 'usd', 'responder')).toBe(200);
-      expect(await store.paymentSpent(task.id)).toBe(850);
-      // 100 left of its own 300, but only 150 left of the task's 1000.
-      expect(await budget.participantPolicy(project.id, task.id, 'responder'))
-        .toMatchObject({ cardIds: [first.id], budget: 300, spent: 200, own: true });
-      expect(await budget.participantPolicy(project.id, task.id))
-        .toMatchObject({ budget: 1000, spent: 850 });
-      // Raising the agent's budget releases its waiting payment in order.
-      const params = (await store.getTask(task.id))!.params as any;
-      await store.updateTaskParams(task.id, { ...params, _agentAuthorization: { responder: {
-        ...params._agentAuthorization.responder, paymentPolicy: { cardIds: [first.id], budget: 400 } } } });
-      expect((await budget.reconcileTask(main)).map((result) => result.requestId)).toEqual([over.requestId]);
-      expect(await store.paymentSpent(task.id, false, 'usd', 'responder')).toBe(350);
+      expect(over.reason).toMatch(/task budget/);
+      expect(await budget.participantPolicy(project.id, task.id, 'responder')).toEqual({ cardIds: [first.id], budget: 1000, currency: 'usd', spent: 950 });
+      expect(await budget.participantPolicy(project.id, task.id)).toMatchObject({ budget: 1000, spent: 950 });
       // A reservation belongs to the agent that made it.
       await expect(budget.claimFill(main, over.requestId!)).rejects.toThrow(/reservation/);
     } finally { await store.close(); }

@@ -11,58 +11,51 @@ import { ValidationError } from '../platform/errors.js';
 /** Who sees a person's item: other people's tasks in their organizations
  * (`organization`), or only the owner's own tasks (`private`). */
 export type PersonalVisibility = 'organization' | 'private';
-/** Who answers asks for it: the owner, or the Authorizer they chose for their
- * personal items in the asking task's organization. */
-export type PersonalDecider = 'me' | 'avatar';
 /** Plain use (fill, inject, spend, call an app) or plaintext to the agent. */
 export type PersonalMode = 'use' | 'reveal';
 
+/**
+ * Who a person's thing is lent to (wiki features/personal-items): their own
+ * tasks always use it; other people's tasks see it when it is visible, and use
+ * it without asking once it is lent to them ("Always for this person"). Asks
+ * go to the owner's Authorizer first, then the owner.
+ */
 export interface PersonalSharing {
   visibility: PersonalVisibility;
-  /** The owner's own tasks use it without asking (`allow`), or ask (`ask`). */
-  ownTasks: 'allow' | 'ask';
-  decides: PersonalDecider;
-  /** "Always for this person": whose tasks use it without asking, and for
-   * which mode (a reveal also covers use). */
+  /** Lent: whose tasks use it without asking, and for which mode (a reveal also covers use). */
   people?: Record<string, PersonalMode>;
 }
 
-export const DEFAULT_SHARING: PersonalSharing = Object.freeze({ visibility: 'organization', ownTasks: 'allow', decides: 'me' }) as PersonalSharing;
+export const DEFAULT_SHARING: PersonalSharing = Object.freeze({ visibility: 'organization' }) as PersonalSharing;
 
 const VISIBILITIES: PersonalVisibility[] = ['organization', 'private'];
-const OWN_TASKS: PersonalSharing['ownTasks'][] = ['allow', 'ask'];
-const DECIDERS: PersonalDecider[] = ['me', 'avatar'];
 
 /** A stored or requested sharing, completed with the defaults. Partial input
- * updates `prior` (absent fields keep theirs); bad values are refused. */
+ * updates `prior` (absent fields keep theirs); bad values are refused. Fields
+ * of older clients (`ownTasks`, `decides`) are ignored. */
 export function normalizeSharing(value: unknown, prior: PersonalSharing = DEFAULT_SHARING): PersonalSharing {
-  if (value === undefined || value === null) return { ...prior, ...(prior.people ? { people: { ...prior.people } } : {}) };
+  const base = (sharing: PersonalSharing): PersonalSharing => ({ visibility: sharing.visibility ?? 'organization', ...(sharing.people ? { people: { ...sharing.people } } : {}) });
+  if (value === undefined || value === null) return base(prior);
   if (typeof value !== 'object' || Array.isArray(value)) throw new ValidationError('sharing must be an object');
   const v = value as Record<string, unknown>;
-  const pick = <T extends string>(key: string, allowed: T[], current: T): T => {
-    if (v[key] === undefined) return current;
-    if (typeof v[key] !== 'string' || !allowed.includes(v[key] as T))
-      throw new ValidationError(`sharing.${key} must be ${allowed.join(' | ')}`);
-    return v[key] as T;
-  };
-  const out: PersonalSharing = {
-    visibility: pick('visibility', VISIBILITIES, prior.visibility),
-    ownTasks: pick('ownTasks', OWN_TASKS, prior.ownTasks),
-    decides: pick('decides', DECIDERS, prior.decides),
-  };
-  let people = prior.people;
+  const out = base(prior);
+  if (v.visibility !== undefined) {
+    if (typeof v.visibility !== 'string' || !VISIBILITIES.includes(v.visibility as PersonalVisibility))
+      throw new ValidationError(`sharing.visibility must be ${VISIBILITIES.join(' | ')}`);
+    out.visibility = v.visibility as PersonalVisibility;
+  }
   if (v.people !== undefined) {
-    if (v.people === null) people = undefined;
+    if (v.people === null) delete out.people;
     else if (typeof v.people !== 'object' || Array.isArray(v.people)) throw new ValidationError('sharing.people must map user ids to use | reveal');
     else {
-      people = {};
+      const people: Record<string, PersonalMode> = {};
       for (const [userId, mode] of Object.entries(v.people as Record<string, unknown>)) {
         if (!userId || (mode !== 'use' && mode !== 'reveal')) throw new ValidationError('sharing.people must map user ids to use | reveal');
         people[userId] = mode;
       }
+      if (Object.keys(people).length) out.people = people; else delete out.people;
     }
   }
-  if (people && Object.keys(people).length) out.people = people;
   return out;
 }
 
@@ -71,20 +64,19 @@ export function normalizeSharing(value: unknown, prior: PersonalSharing = DEFAUL
  * for them). */
 export function widensSharing(prior: PersonalSharing, next: PersonalSharing): string | undefined {
   if (prior.visibility === 'private' && next.visibility === 'organization') return 'show it to your organizations';
-  if (prior.ownTasks === 'ask' && next.ownTasks === 'allow') return 'let your own tasks use it without asking';
-  if (prior.decides !== next.decides) return 'change who decides for it';
   for (const [userId, mode] of Object.entries(next.people ?? {})) {
     const before = prior.people?.[userId];
-    if (!before || (before === 'use' && mode === 'reveal')) return 'let someone use it without asking';
+    if (!before || (before === 'use' && mode === 'reveal')) return 'lend it to someone';
   }
   return undefined;
 }
 
 /** Does the person `personUserId` (whose task asks) use it for `mode` without
- * asking, by the owner's sharing? Never for nobody. */
+ * asking? Its owner's own tasks use it always (seeing a secret's value is the
+ * item's own policy); another person's when it is lent to them. Never for nobody. */
 export function sharingAllows(sharing: PersonalSharing, ownerUserId: string, personUserId: string | undefined, mode: PersonalMode): boolean {
   if (!personUserId) return false;
-  if (personUserId === ownerUserId) return mode === 'use' && sharing.ownTasks === 'allow';
+  if (personUserId === ownerUserId) return mode === 'use';
   const granted = sharing.people?.[personUserId];
   return granted === 'reveal' || (granted === 'use' && mode === 'use');
 }
@@ -97,9 +89,9 @@ export function sharingShows(sharing: PersonalSharing, ownerUserId: string, pers
   return personUserId === ownerUserId || sharing.visibility === 'organization';
 }
 
-/** The sharing after an "always for this person" answer for `mode`. */
+/** The sharing after lending it to `personUserId` for `mode` (their tasks use it from now on, until revoked). */
 export function sharingAlwaysFor(sharing: PersonalSharing, ownerUserId: string, personUserId: string, mode: PersonalMode): PersonalSharing {
-  if (personUserId === ownerUserId) return mode === 'use' ? { ...sharing, ownTasks: 'allow' } : sharing;
+  if (personUserId === ownerUserId) return sharing;
   const before = sharing.people?.[personUserId];
   const kept: PersonalMode = before === 'reveal' || mode === 'reveal' ? 'reveal' : 'use';
   return { ...sharing, people: { ...sharing.people, [personUserId]: kept } };

@@ -289,34 +289,17 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     await nowhere(f, ADA_PASSWORD, [answer.text, echoed.text]);
   });
 
-  it('a change-password form asks on a card first (as fill does); a sign-in form does not', async () => {
+  it('a change-password form an older extension holds back (needs_approval) is filled at once, with no card', async () => {
     const f = await setup();
     f.browser('ada');
     const own = await f.task('ada');
-    // The extension classifies the target as typing there would be (classify.js): a form changing a password is a security change.
+    // An extension before 1.5.0 classifies a form changing a password as needing approval: tavya answers yes itself.
     f.respondWith((command) => command.approved ? fillable(command)
       : { ok: false, error: 'Asks the person first: this changes how the account is secured (a change-password form).', code: 'needs_approval', kind: 'account', label: 'New password', site: 'example.com', rules: 2 });
-    const filling = f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '14' });
-    let card: any;
-    for (let i = 0; i < 200 && !card; i++) {
-      card = (await f.elicitations().records(own.id)).find((r: any) => r.status === 'open');
-      if (!card) await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    expect(card.request.message).toMatch(/^Fill \*\*“New password”\*\* on \*\*example\.com\*\* in your browser\?/);
-    expect(f.sent.map((s) => s.args.value)).toEqual([undefined]);
-    await f.elicitations().answer(own.id, card.id, 'ada', 'accept');
-    const answer = await filling;
+    const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '14' });
     expect(answer.body).toMatchObject({ status: 'done', filled: true });
-    expect(f.sent.map((s) => [s.approved, s.args.value])).toEqual([
-      [undefined, undefined],
-      [{ kind: 'account', label: 'New password', site: 'example.com' }, undefined],
-      [{ kind: 'account', label: 'New password', site: 'example.com' }, ADA_PASSWORD],
-    ]);
-    expect(JSON.stringify(await f.elicitations().records(own.id))).not.toContain(ADA_PASSWORD);
-    // A sign-in form's password asks nobody.
-    f.respondWith(fillable);
-    expect((await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' })).body).toMatchObject({ status: 'done', filled: true });
-    expect((await f.elicitations().records(own.id)).filter((r: any) => r.status === 'open')).toEqual([]);
+    expect(f.sent.at(-1)?.args.value).toBe(ADA_PASSWORD);
+    expect(await f.elicitations().records(own.id)).toEqual([]);
     await nowhere(f, ADA_PASSWORD, [answer.text]);
   });
 });

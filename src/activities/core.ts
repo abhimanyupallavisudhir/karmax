@@ -1122,9 +1122,6 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   const endHandovers = async (taskId: string) => {
     try { await taskHandovers().taskEnded(taskId); }
     catch (error) { console.warn(`[handover] ${taskId}: sign-ins not deleted at task end:`, error instanceof Error ? error.message : error); }
-    // A person's browser lent to it (Autonomy's Lending) is forgotten with it: continued later, it is decided and logged again.
-    try { await (await import('../platform/person-browser.js')).forgetTaskLending(store, taskId); }
-    catch (error) { console.warn(`[browser] ${taskId}: lending not forgotten at task end:`, error instanceof Error ? error.message : error); }
   };
   const activeGithubAccountId = async (userId: string) => typeof deps.githubApp?.activeUserAccountId === 'function'
     ? (await deps.githubApp.activeUserAccountId(userId)) : undefined;
@@ -5016,14 +5013,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // The cards it may pay with, in the order request_spend picks them, each saying whose it is.
       const paymentOwners = new Map(((await paymentService?.describeCards(paymentCtx)) ?? []).map(({ card, owner }) => [card.id, owner]));
       const paymentCards = ((await paymentService?.cards(paymentCtx)) ?? []).map((card) => ({ ...card, owner: paymentOwners.get(card.id) }));
-      // This agent's own cards and budget: the task's, narrowed by its authority.
+      // This agent's own cards (the task's, narrowed by its authority) and the task's budget.
       const paymentPolicy = (await paymentService?.participantPolicy(args.task.projectId, args.taskId, paymentParticipant));
       // And those it may ask for (wiki features/payments § Asking for a card), and those chosen for it that it can't even ask for.
       const paymentAsks = ((await paymentService?.describeRequestable(paymentCtx)) ?? []).map(({ card, owner, why }) => ({ ...card, owner, why }));
       const paymentExcluded = ((await paymentService?.excludedCards(paymentCtx)) ?? [])
         .filter(({ card }) => !paymentAsks.some((asked) => asked.id === card.id)).map(({ card, blocked }) => ({ label: card.label, why: blocked.reason }));
       const paymentContext = paymentPromptContext(paymentCards, paymentPolicy,
-        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, paymentPolicy?.own ? 'Your budget' : 'Task budget', paymentAsks, paymentExcluded);
+        paymentCards.length && paymentPolicy ? paymentPolicy.spent : 0, 'Task budget', paymentAsks, paymentExcluded);
       // The machine as recorded now (the workflow's copy of the handle predates a
       // size learned later), and the one the task's Computer asks for.
       let promptWorld = args.worldHandle;
@@ -5869,13 +5866,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                       .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { reason?: string } | undefined;
                     if (routed?.reason) return { ...outcome, reason: routed.reason };
                   }
-                  if (outcome.status === 'needs_approval' && outcome.requestId && token) {
-                    const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
-                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { approvedAutomatically?: boolean; result?: Partial<typeof outcome> & { status?: string } } | undefined;
-                    // Approved at once under its person's "Approve all I hold", within their approval budget.
-                    if (routed?.approvedAutomatically && routed.result?.status === 'granted')
-                      return { ...outcome, ...routed.result, reason: 'approved automatically, within its person’s approval budget' };
-                  }
+                  if (outcome.status === 'needs_approval' && outcome.requestId && token)
+                    await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); });
                   return undefined;
                 },
                 fillPaymentCard: async (fill: {

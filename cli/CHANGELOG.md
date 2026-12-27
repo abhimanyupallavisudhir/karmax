@@ -3,6 +3,13 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.14.0
+
+**Agents act freely in tavya’s browser.** Nothing an agent does in tavya’s
+browser on your computer asks you any more: no question before a purchase, a
+download or a click. What is signed in there is what you or the vault put there
+for agents.
+
 ## 1.13.0
 
 **Agents can upload large files in tavya’s browser.** A Store package, a video

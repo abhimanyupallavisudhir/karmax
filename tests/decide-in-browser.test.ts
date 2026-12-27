@@ -64,7 +64,7 @@ describe('every decision route refuses a token standing for the person', () => {
   it('covers each family of the inventory with at least one route', () => {
     expect(new Set(DECISION_ROUTES.map((route) => route.family))).toEqual(new Set(['spend', 'payment release', 'credential', 'connection',
       'permission', 'authorization', 'repository access', 'app question', 'computer', 'own secret', 'personal Authorizer', 'password manager',
-      'Always', 'brake release', 'chat link', 'approval budget', 'card', 'card limit']));
+      'chat link', 'card', 'card limit']));
   });
 
   it('answers each token 403 decide_in_browser with where to decide it, on every route and verb', async () => {
@@ -84,7 +84,7 @@ describe('every decision route refuses a token standing for the person', () => {
 
   it('never stops the browser at that gate, nor a task agent with its own token where its own rule may let it decide', async () => {
     // (A person's own items and settings are the person's alone: their handlers refuse an agent acting for them too.)
-    const personOnly = new Set(['own secret', 'personal Authorizer', 'password manager', 'Always', 'brake release', 'chat link']);
+    const personOnly = new Set(['own secret', 'personal Authorizer', 'password manager', 'chat link']);
     for (const route of DECISION_ROUTES) for (const path of examples(route))
       for (const auth of [{ cookie: f.cookie }, ...(personOnly.has(route.family) ? [] : [{ bearer: agentToken }])]) {
       const answer = await f.call(route.method, `${path}?organizationId=${f.organization.id}`, auth, route.method === 'DELETE' ? undefined : { action: 'approve' });
@@ -135,16 +135,9 @@ describe('a real request', () => {
 });
 
 describe('what agents may do without asking: a token tightens, only the browser loosens', () => {
-  it('the Autonomy table', async () => {
-    const preset = async (auth: { cookie?: string; bearer?: string }, value: string) => f.call('PATCH', '/api/user/autonomy', auth, { preset: value });
-    expect((await preset({ cookie: f.cookie }, 'balanced')).status).toBe(200);
-    for (const bearer of Object.values(tokens)) {
-      const looser = await preset({ bearer }, 'delegated');
-      expect({ status: looser.status, code: looser.body.code }).toEqual({ status: 403, code: DECIDE_IN_BROWSER });
-      expect(looser.body.url).toBe(`${f.g.url}/profile`);
-    }
-    expect((await preset({ bearer: tokens.cli }, 'careful')).status).toBe(200);
-    expect((await preset({ cookie: f.cookie }, 'delegated')).status).toBe(200);
+  it('a site lent to agents: a token takes it back (lending is a credential decision, above)', async () => {
+    for (const bearer of Object.values(tokens))
+      expect((await f.call('DELETE', '/api/user/lent/sites/example.com', { bearer })).status).toBe(200);
   });
 
   it('"Approve all I hold": a token may turn it off, never on', async () => {
@@ -189,7 +182,7 @@ describe('what agents may do without asking: a token tightens, only the browser 
   it('tokens keep everything else they did', async () => {
     for (const bearer of Object.values(tokens)) {
       expect((await f.call('GET', `/api/projects/${f.site.id}`, { bearer })).status).toBe(200);
-      expect((await f.call('GET', '/api/user/autonomy', { bearer })).status).toBe(200);
+      expect((await f.call('GET', '/api/user/lent', { bearer })).status).toBe(200);
       expect((await f.call('GET', '/api/user/vault/items', { bearer })).status).toBe(200);
     }
   });

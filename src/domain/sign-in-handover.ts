@@ -23,7 +23,7 @@ export interface SignInHandover {
 export type HandoverScope = 'task' | 'mine';
 
 /** Nobody else's task sees it; its owner's own use it without asking; only its owner decides. */
-export const HANDOVER_SHARING: PersonalSharing = Object.freeze({ visibility: 'private', ownTasks: 'allow', decides: 'me' }) as PersonalSharing;
+export const HANDOVER_SHARING: PersonalSharing = Object.freeze({ visibility: 'private' }) as PersonalSharing;
 
 /** May `taskId` use this item, as far as a handover's task binding goes? */
 export const handoverReaches = (item: { handover?: SignInHandover }, taskId: string | undefined): boolean =>

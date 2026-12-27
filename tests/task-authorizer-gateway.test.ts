@@ -123,18 +123,15 @@ describe('"Approve all I hold": only the person, signed in', () => {
     } finally { await f.g.close(); }
   });
 
-  it('an old client turning it on for one organization never lends in their others: refused, pointing to Profile → Autonomy; off still goes', async () => {
+  it('is per organization: turning it on in one leaves their others off', async () => {
     const f = await appGrantFixture();
     try {
       const org = f.organization.id;
-      await f.g.store.createOrganization({ name: 'Their own', ownerUserId: f.user.id });
-      const refused = await f.call('PUT', '/api/user/auto-approve', undefined, { organizationId: org, enabled: true });
-      expect(refused.status).toBe(409);
-      expect(refused.body.error).toMatch(/Profile → Autonomy/);
-      const { autonomyFor } = await import('../src/platform/autonomy/index.js');
-      const { tableOf } = await import('../src/domain/autonomy.js');
-      expect(tableOf(await autonomyFor(f.g.store).deps.tables.get({ kind: 'user', id: f.user.id })).lending).not.toBe('do');
-      expect((await f.call('PUT', '/api/user/auto-approve', undefined, { organizationId: org, enabled: false })).status).toBe(200);
+      const theirs = (await f.g.store.createOrganization({ name: 'Their own', ownerUserId: f.user.id })).id;
+      expect((await f.call('PUT', '/api/user/auto-approve', undefined, { organizationId: org, enabled: true })).body).toMatchObject({ enabled: true });
+      const listed = (await f.call('GET', '/api/user/auto-approve')).body.organizations as any[];
+      expect(listed.find((o) => o.organizationId === org)).toMatchObject({ enabled: true });
+      expect(listed.find((o) => o.organizationId === theirs)).toMatchObject({ enabled: false });
     } finally { await f.g.close(); }
   });
 });

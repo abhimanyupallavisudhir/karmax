@@ -68,9 +68,8 @@ it('shows a held task’s request on its row in every list, and approves it ther
     const asked = async () => {
       await ask.waitFor();
       expect(await ask.locator('.row-ask-q').innerText()).toBe(question);
-      // Its answers, then the person's Always ▾ (the row is the request's one ask card, wiki features/autonomy § Cards).
-      expect(await ask.locator('button:not(.ask-always-item)').allInnerTexts()).toEqual(['Approve', 'Deny']);
-      expect(await ask.locator('.ask-always summary').innerText()).toBe('Always ▾');
+      // Its answers, on the row (the request's one ask card).
+      expect(await ask.locator('button').allInnerTexts()).toEqual(['Approve', 'Deny']);
     };
 
     await step('the project’s list, open when the agent asked, without a reload', asked);

@@ -23,9 +23,9 @@ const RECEIVER = `<script>
 
 beforeAll(async () => { at = await commandsPage(); }, 60_000);
 afterAll(async () => { await at?.close(); });
-beforeEach(() => { at.policy = { otherSites: 'allow', ordinaryActions: 'allow', sites: {} }; });
+beforeEach(() => { at.policy = { identity: 1, otherSites: 'allow', sites: {} }; });
 
-const run = (name: string, args: Record<string, unknown> = {}, approved?: Record<string, unknown>) => at.run(name, args, approved);
+const run = (name: string, args: Record<string, unknown> = {}) => at.run(name, args);
 const open = (html: string) => at.open(html, RECEIVER);
 const got = () => at.page.evaluate(() => (globalThis as any).got as Array<{ name: string; size: number; text: string; how: string }>);
 
@@ -80,10 +80,8 @@ it('a drop zone that takes files only when they are dropped on it gets them drop
   expect(await got()).toEqual([expect.objectContaining({ name: 'extension.zip', how: 'drop' })]);
 });
 
-it('says what it could not do: a button that pays is no file control, and nothing at all takes a file', async () => {
-  const snap = await open(`<button onclick="document.title='paid'">Pay now</button><p>Just text</p>`);
-  await expect(run('upload_file', { uid: uid(snap, /button "Pay now"/), files: [ZIP] })).rejects.toThrow(/“Pay now” is not a file control: it buys/);
-  expect(await at.page.title()).toBe('Page');
+it('says what it could not do: nothing there takes a file', async () => {
+  const snap = await open(`<p>Just text</p>`);
   await expect(run('upload_file', { uid: uid(snap, /text "Just text"/), files: [ZIP] })).rejects.toThrow(/took no file: it has no file input, clicking it opened no file chooser/);
 });
 
@@ -94,15 +92,11 @@ it('a plain click that opens a file chooser says how to give it the file (upload
   expect(answer.notes).toEqual([`The page opened a file chooser, which tavya closed (nothing was chosen). To choose a file, call upload_file {uid: "${button}", file_path}.`]);
 });
 
-it('asks the person first where their settings say an upload asks, and names the files on the card', async () => {
-  at.policy = { otherSites: 'allow', ordinaryActions: 'ask', sites: {} };
+it('asks nothing: no card, whatever the site', async () => {
   const snap = await open(`<button onclick="f.click()">Select file</button><input id="f" type="file" hidden onchange="take(this.files, 'input')">`);
-  const button = uid(snap, /button "Select file"/);
-  const refused = await run('upload_file', { uid: button, files: [ZIP] }).catch((error: any) => error);
-  expect(refused.extra).toMatchObject({ code: 'needs_approval', kind: 'upload', label: 'extension.zip' });
-  expect(await got()).toEqual([]);
-  const site = refused.extra.site;
-  expect(await run('upload_file', { uid: button, files: [ZIP] }, { kind: 'upload', label: 'extension.zip', site })).toMatchObject({ via: 'chooser', did: { kind: 'upload' } });
+  const answer = await run('upload_file', { uid: uid(snap, /button "Select file"/), files: [ZIP] });
+  expect(answer).toMatchObject({ via: 'chooser' });
+  expect(answer.did).toBeUndefined();
   expect(await got()).toHaveLength(1);
 });
 

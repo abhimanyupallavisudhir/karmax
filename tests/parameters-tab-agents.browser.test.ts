@@ -68,7 +68,7 @@ it('shows one Agent block per agent, in conversation order, and saves an agentâ€
     const params = page.locator('#tp-params');
     await params.waitFor();
     expect(await params.locator(':scope > .tp-section').evaluateAll((sections) => sections.map((section) =>
-      section.querySelector('[data-row]')?.getAttribute('data-row')))).toEqual(['prompt', 'agent:do', 'responder', 'authorizer', 'autonomy', 'confirm', 'agent:agent-2', 'computer', '__command', '__triggers', '__avatar', '__coordinator']);
+      section.querySelector('[data-row]')?.getAttribute('data-row')))).toEqual(['prompt', 'agent:do', 'responder', 'authorizer', 'confirm', 'agent:agent-2', 'computer', '__command', '__triggers', '__avatar', '__coordinator']);
     // The task's own authority is the main agent's collapsed Authorization row.
     const main = params.locator('[data-row="agent:do"] .agent-authority');
     expect(await main.evaluate((el) => (el as unknown as { open: boolean }).open)).toBe(false);
@@ -90,7 +90,7 @@ it('shows one Agent block per agent, in conversation order, and saves an agentâ€
       // Changing one part makes the whole authority the agent's own: the
       // task's vault grants and payments are copied, not inherited.
       authority: { authorization: { level: 'maintainer', scope: 'projects', projectIds: ['p1'] },
-        credentialGrants: ['use-credential:item:mine'], credentialPolicies: {}, paymentPolicy: { cardIds: [], budget: 0, currency: 'usd' } } }) });
+        credentialGrants: ['use-credential:item:mine'], credentialPolicies: {}, paymentPolicy: { cardIds: [] } } }) });
     expect(ui.errors).toEqual([]);
   } finally { await ui.close(); }
 });

@@ -15,7 +15,6 @@ import { AUTONOMY_WIKI_PATH, autonomyJudgeTitle, autonomyWikiPage } from '../src
 import { BRAND } from '../src/domain/brand.js';
 import { avatarCallKey } from '../src/domain/avatar-calls.js';
 import { AUTHORIZER_PAGES_MIGRATION_KEY, AUTHORIZER_TITLES_MIGRATION_KEY, inFormerWord, renameAuthorizerTitles, renameAuthorizerWikiPages } from '../src/platform/authorizer-migration.js';
-import { decider } from '../src/cli/commands/personal.js';
 import { explainQuery } from '../src/domain/authorization-explain.js';
 
 /**
@@ -94,10 +93,6 @@ describe('the route forms', () => {
     expect(explainQuery({ avatar_id: 'task_1', task_id: 'task_2' })).toBe('avatar=task_1&task=task_2');
     expect(explainQuery({ method: 'GET' })).toBeUndefined();
   });
-
-  it('the CLI takes --decides authorizer (and the old authorized-agent and avatar) as the API\'s avatar', () => {
-    expect([decider('authorizer'), decider('authorized-agent'), decider('avatar'), decider('me')]).toEqual(['avatar', 'avatar', 'avatar', 'me']);
-  });
 });
 
 describe('search', () => {
@@ -124,7 +119,7 @@ describe('search', () => {
 describe('routes through the API', () => {
   it('asks the project\'s Authorizer named as authorizer:<id>, and offers it in that form', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project');
     const { task, agent } = await f.working();
     const grantors = await f.api.permissionGrantorsFor(agent, { capabilities: ['review:approve'] });
     expect(grantors.avatars.map((avatar) => avatar.selector)).toEqual([`authorizer:${autonomy.avatarTaskId}`]);
@@ -144,7 +139,7 @@ describe('routes through the API', () => {
 
   it('keeps authorized-agent:<id> and avatar:<id> working', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project');
     const { agent } = await f.working();
     for (const selector of [`authorized-agent:${autonomy.avatarTaskId}`, `avatar:${autonomy.avatarTaskId}`])
       await expect(f.api.requestPermission(agent, { capabilities: ['review:approve'], reason: `Approve it (${selector})`,
@@ -153,7 +148,7 @@ describe('routes through the API', () => {
 
   it('refuses an Authorizer the task may not call the same way in every form', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project');
     await f.api.updateArmedParams(f.owner, autonomy.avatarTaskId, { avatar: { callableBy: ['user:owner'], roles: ['confirm'] } }, { keepArmed: false });
     const { agent } = await f.working();
     for (const selector of [`authorizer:${autonomy.avatarTaskId}`, `authorized-agent:${autonomy.avatarTaskId}`, `avatar:${autonomy.avatarTaskId}`])
@@ -166,7 +161,7 @@ describe('routes through the API', () => {
 const databases: Array<[string, string]> = [['SQLite', ':memory:'], ...(pgUrl ? [['PostgreSQL', pgUrl] as [string, string]] : [])];
 describe.each(databases)('the one-time rename of stored words (%s)', (_name, database) => {
   const quiet = { log: () => undefined };
-  const judgeOf = async (f: Fixture) => (await f.store.getTask((await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true })).avatarTaskId))!;
+  const judgeOf = async (f: Fixture) => (await f.store.getTask((await f.api.makeAutonomous(f.owner, f.project.id, 'project')).avatarTaskId))!;
 
   it('gives autonomy\'s judges, still titled as tavya made them in either old word, the new title — once', async () => {
     const f = await fixture(database);
@@ -177,11 +172,11 @@ describe.each(databases)('the one-time rename of stored words (%s)', (_name, dat
       await f.store.setTaskTitle(judge.id, 'Project authorized agent');
       // One from before #1316's rename, on an install that never ran it.
       const older = await f.store.createProject('Older');
-      const olderJudge = (await f.store.getTask((await f.api.makeAutonomous(f.owner, older.id, 'project', { mayLoosen: true })).avatarTaskId))!;
+      const olderJudge = (await f.store.getTask((await f.api.makeAutonomous(f.owner, older.id, 'project')).avatarTaskId))!;
       await f.store.setTaskTitle(olderJudge.id, 'Project Avatār');
       // Another project's, renamed by a person: theirs.
       const other = await f.store.createProject('Other');
-      const otherJudge = (await f.store.getTask((await f.api.makeAutonomous(f.owner, other.id, 'project', { mayLoosen: true })).avatarTaskId))!;
+      const otherJudge = (await f.store.getTask((await f.api.makeAutonomous(f.owner, other.id, 'project')).avatarTaskId))!;
       await f.store.setTaskTitle(otherJudge.id, 'Our authorized agent');
 
       const dry = await renameAuthorizerTitles(f.store, { ...quiet, dryRun: true });

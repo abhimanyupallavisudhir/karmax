@@ -23,13 +23,16 @@ afterAll(async () => { await admin?.end(); });
 
 async function pair(options: { hosted?: boolean } = {}): Promise<[Store, Store]> {
   await admin!.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
-  const first = await Store.create(url!, options);
-  stores.push(first);
-  const other = new URL(url!);
-  other.searchParams.set('application_name', 'karmax-concurrency-peer');
-  const second = await Store.create(other.href, options);
-  stores.push(second);
-  return [first, second];
+  // A target of their own each: openSqlDatabase shares one backend per target,
+  // and one another file left open was built without this describe's kill switch.
+  const open = async (name: string) => {
+    const target = new URL(url!);
+    target.searchParams.set('application_name', name);
+    const store = await Store.create(target.href, options);
+    stores.push(store);
+    return store;
+  };
+  return [await open('karmax-concurrency'), await open('karmax-concurrency-peer')];
 }
 
 /** Run `count` calls of `operation`, alternating between the two Stores. */

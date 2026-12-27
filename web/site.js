@@ -265,8 +265,8 @@
     ]],
     ['Who decides', [
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
-      ['autonomy', 'Autonomy', 'How much agents do without asking, per kind of action: Do, an Authorizer decides, or Ask. Yours; a task’s, only stricter; an organization’s for its things.', 'params.autonomy, /api/user/autonomy, /api/organizations/:id/autonomy, preset, Preset for new members, exception, Always ▾'],
-      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Lending: Do (Approve all I hold before)'],
+      ['lent', 'Lent to agents', 'What agents may use as you: a vault item, an app account, a site in your own Chrome. Asked once; a yes covers all your tasks until you revoke it.', 'identity, /api/user/lent, Autonomy (before)'],
+      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks for something it wasn’t given: access, a vault item, an app or money. Each says who decides it, and why.', 'approval, Access request, permission request, authorization request'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
@@ -286,7 +286,7 @@
       ['password-manager', 'Password manager', '1Password or Bitwarden, read live when a task uses a secret. tavya keeps that value, encrypted, only until the task ends.'],
       ['app', 'Connected app', 'An account in another app, such as Gmail or GitHub, that agents use through its tools: its official MCP server if it has one, else Composio.', 'connection, app account, MCP, Composio'],
       ['secret', 'Project secret', 'A value every task of a project gets as an environment variable, a .env line or a file.', 'tavya secrets'],
-      ['card', 'Payment card', 'A card agents may pay with, up to a budget.', 'request_spend'],
+      ['card', 'Payment card', 'A card agents may pay with, within their task’s budget. A task and its sub-tasks share one budget.', 'request_spend, budget'],
       ['agent-account', 'Agent account', 'A Claude, Codex or other model login (or API key) that agents run on.', 'model login'],
     ]],
     ['Files and results', [

@@ -8,7 +8,7 @@ tavya does not issue or fund cards. You save one you already hold: a virtual car
 
 ## Add a card
 
-In the organization's **Settings → Vault & payments**, under **Saved cards**, open **Add card**:
+In the organization's **Settings → Vault & payments**, under **Cards**, open **Add card**:
 
 1. Fill in **Card name**, **Limit (USD)**, **Card number**, **Expiry**, **CVC** and the **Billing address**.
 2. Under **Merchant restrictions**, **Allowed domains** limits the card to the sites you list.
@@ -29,14 +29,14 @@ New tasks start from **Task defaults** in the organization's or project's settin
 
 1. The agent asks to spend an amount on a card at a site, and says why.
 2. Within the budget, the amount is reserved and the agent goes on.
-3. Above the budget, the task waits. Press **Approve spend** or **Deny spend** on the task, or **Approve** or **Deny** under **Spend requests** in **Settings → Vault & payments**. Raising the task's budget far enough also approves it.
+3. Above the budget, the task waits. Press **Approve spend** or **Deny spend** on the task, or **Approve** or **Deny** under **Requests** at the top of **Settings → Vault & payments**. Raising the task's budget far enough also approves it.
 4. tavya fills the card into the checkout form in the agent's browser. The number and CVC never enter the conversation. The fill works only on the site the agent named.
 
 A payment larger than what is left of the card's limit waits too. It says which card and by how much, e.g. "Raise ••8390's limit by $1.91 to pay $6.85 at tello.com". If you manage payments, **Raise limit and pay** does both in one click. Raise the limit with your bank first: tavya only keeps a copy of it. A site outside the card's **Allowed domains** is refused.
 
 ## The record
 
-**Settings → Vault & payments** lists open **Spend requests** and, under **Payment activity**, each payment's amount, site, status and time. tavya also records each fill with its task and site. This is what agents reserved; your bank's statement says what was charged.
+**Settings → Vault & payments** lists open spend requests under **Requests** and, under **History**, each payment's amount, site, status and time. tavya also records each fill with its task and site. This is what agents reserved; your bank's statement says what was charged.
 
 ![Settings → Vault & payments: a saved card with what is left of its limit, a spend awaiting approval and the payment activity]({{origin}}/media/guides/agent-payments-light.webp)
 

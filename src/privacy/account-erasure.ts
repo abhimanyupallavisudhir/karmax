@@ -219,11 +219,10 @@ export class AccountErasureService {
         await (await import('../platform/relays.js')).deleteRelayData(this.store, userId);
         // Their browsers' connection history and the tasks waiting on them (wiki features/browser-extension § Connection).
         await (await import('../platform/browser-connections.js')).deleteBrowserConnectionData(this.store, userId);
-        // What agents did as them (wiki features/autonomy § What agents did as you): the log, who those agents wrote
-        // to, the burst brake's records and what their browser was lent.
+        // What agents did as them (wiki features/simple-permissions § What agents did as you), and the sites of their browser they lent.
         await this.store.deleteAgentActionData(userId);
-        for (const row of await this.store.kvEntries(`autonomy:brake:${userId}:`)) await this.store.kvDelete(row.key);
-        await (await import('../platform/person-browser.js')).forgetLending(this.store, userId);
+        for (const prefix of [`identity:site:${userId}:`, `person-browser:renewal:${userId}:`])
+          for (const row of await this.store.kvEntries(prefix)) await this.store.kvDelete(row.key);
         // Crypto-shred everything else the user owns in the vault (SS-1).
         await this.broker.destroyScope(userScope(userId));
       });

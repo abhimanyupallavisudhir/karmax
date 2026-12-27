@@ -1,6 +1,6 @@
 // The command layer the tavya extension and tavya's browser on a person's computer share
 // (browser-extension/lib/commands.js), on a real Chromium page, over the same CDP calls chrome.debugger makes:
-// one tab, the task's only page, judged by the policy `policy` holds. For tests of what agents' actions do in a page.
+// one tab, the task's only page, with the policy `policy` holds (only sites; no action asks). For tests of what agents' actions do in a page.
 import http from 'node:http';
 import { chromium, type Browser, type CDPSession, type Page } from 'playwright';
 // @ts-expect-error plain ES modules of the extension, no types
@@ -22,7 +22,7 @@ export interface CommandsPage {
   open(html: string, head?: string): Promise<string>;
   /** Serve a response at `path` (for links and downloads). */
   serve(path: string, respond: (res: http.ServerResponse) => void): void;
-  run(name: string, args?: Record<string, unknown>, approved?: Record<string, unknown>): Promise<any>;
+  run(name: string, args?: Record<string, unknown>): Promise<any>;
   close(): Promise<void>;
 }
 
@@ -48,7 +48,7 @@ export async function commandsPage(): Promise<CommandsPage> {
   const cdp = await page.context().newCDPSession(page);
   const task = { id: 'task_commands', num: 1786 };
   const self: CommandsPage = {
-    browser, page, cdp, origin, policy: { otherSites: 'allow', ordinaryActions: 'allow', sites: {} },
+    browser, page, cdp, origin, policy: { identity: 1, otherSites: 'allow', sites: {} },
     serve: (path, respond) => { pages.set(path, respond); },
     async open(html, head = '') {
       const at = `/p${pages.size}`;
@@ -56,7 +56,7 @@ export async function commandsPage(): Promise<CommandsPage> {
       await page.goto(`${origin}${at}`);
       return (await self.run('take_snapshot')).snapshot as string;
     },
-    run: (name, args = {}, approved) => commands.run({ name, args, task, ...(approved ? { approved } : {}) }),
+    run: (name, args = {}) => commands.run({ name, args, task }),
     // The driver goes back to chrome.debugger for the next test file in this worker (it shares the module).
     async close() { driver.useDebugger(undefined); driver.tabs.clear(); await browser.close(); server.close(); },
   };
@@ -66,7 +66,6 @@ export async function commandsPage(): Promise<CommandsPage> {
   const commands = agentCommands({
     cdp: driver,
     settings: async () => ({ policy: self.policy, consoleHosts: [], server: 'https://tavya.test' }),
-    sensitiveSites: async () => ({ categories: {} }),
     stopped: async () => false,
     record: async () => {},
     pages: {
@@ -76,7 +75,6 @@ export async function commandsPage(): Promise<CommandsPage> {
       close: async () => {},
       show: async () => {},
     },
-    blockDownload: () => {},
     taskOf: async () => task.id,
     get files() { return self.files; },
   });

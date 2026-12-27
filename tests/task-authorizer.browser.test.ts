@@ -1,7 +1,7 @@
 // A task's Authorizer in the shipped console (wiki features/task-authorizer):
 // the chip field in the task form, Task defaults and a started task's
-// Parameters (saved at once); Lending: Do in Profile → Autonomy ("Approve all
-// I hold" before) and the organization's Lending row that turns it off (its switch before); a request card's line for the fallback and for an
+// Parameters (saved at once); "Approve all I hold" in Profile → Agents and the
+// organization's switch that turns it off; a request card's line for the fallback and for an
 // automatic approval with Revoke. On a desktop and a phone. Screens land in
 // design/task-authorizer/ when SHOTS=1.
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
@@ -63,36 +63,32 @@ for (const device of [
       await shoot(page, `${device.name}-form`);
     });
 
-    await step('Profile → Autonomy: Lending Do approves your own tasks’ requests (no separate toggle)', async () => {
-      await page.goto(`${g.url}/profile#autonomy`);
-      const pane = page.locator('.settings-pane[data-pane="autonomy"]');
-      await pane.locator('[data-autonomy-cell="lending"]').waitFor({ state: 'attached' });
-      // "Approve all I hold" is the Lending row now: its old switch is gone.
-      expect(await page.locator('input[data-auto-org]').count()).toBe(0);
-      expect(await personAutoApproves(g.store, user.id)).toBe(false);
-      await pane.locator('summary', { hasText: 'Customize table' }).first().click();
-      await pane.locator('[data-autonomy-cell="lending"]').selectOption('do');
-      await expect.poll(() => personAutoApproves(g.store, user.id)).toBe(true);
-      const section = pane.locator('.personal-authorizers');
+    await step('Profile → Agents: Approve all I hold approves your own tasks’ requests', async () => {
+      await page.goto(`${g.url}/profile#agents`);
+      const section = page.locator('.personal-authorizers');
+      const toggle = section.locator(`input[data-auto-org="${organization.id}"]`);
+      await toggle.waitFor({ state: 'attached' });
+      expect(await personAutoApproves(g.store, user.id, organization.id)).toBe(false);
+      await toggle.evaluate((input) => (input as unknown as { click(): void }).click());
+      await expect.poll(() => personAutoApproves(g.store, user.id, organization.id)).toBe(true);
       await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Acme/);
       await section.scrollIntoViewIfNeeded();
-      await shoot(page, `${device.name}-profile-lending`, '.settings-pane[data-pane="autonomy"]');
+      await shoot(page, `${device.name}-profile-lending`, '.personal-authorizers');
     });
 
-    await step('the organization’s Lending (its switch before): Approver by default; Ask says so on the person’s Autonomy', async () => {
+    await step('the organization’s switch: on by default; off disables the person’s', async () => {
       await page.goto(`${g.url}/acme/settings#settings-people`);
-      const pane = page.locator('[data-scope-autonomy="organization"]');
-      await pane.waitFor();
-      await pane.locator('summary', { hasText: 'Customize table' }).click();
-      const lending = pane.locator('[data-scope-cell="lending"]');
-      expect(await lending.inputValue()).toBe('authorizer');
-      await lending.selectOption('ask');
+      const toggle = page.locator('#org-auto-approve');
+      await toggle.waitFor({ state: 'attached' });
+      expect(await toggle.isChecked()).toBe(true);
+      await toggle.evaluate((input) => (input as unknown as { click(): void }).click());
       await expect.poll(() => g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBe('disabled');
-      await page.goto(`${g.url}/profile#autonomy`);
-      const section = page.locator('.personal-authorizers');
-      await expect.poll(() => section.innerText(), { timeout: 10_000 }).toMatch(/Automatic approvals off/);
+      await page.goto(`${g.url}/profile#agents`);
+      const own = page.locator(`.personal-authorizers input[data-auto-org="${organization.id}"]`);
+      await own.waitFor({ state: 'attached' });
+      expect(await own.isChecked()).toBe(false);
       await shoot(page, `${device.name}-profile-disabled`, '.personal-authorizers');
-      await consoleRequest(context, g.url, 'PATCH', `/api/organizations/${organization.id}/autonomy`, { cells: { lending: 'authorizer' } });
+      await consoleRequest(context, g.url, 'PUT', `/api/organizations/${organization.id}/auto-approve`, { allowed: true });
       expect(await g.store.kvGet(autoApproveOrganizationKey(organization.id))).toBeUndefined();
     });
 
@@ -120,7 +116,7 @@ for (const device of [
       const row = page.locator('#tp-params [data-row="authorizer"]');
       await row.waitFor();
       expect(await chips(row)).toEqual(['Creator']);
-      // Its own chip says it approves automatically (Ada's Lending is Do, above).
+      // Its own chip says it approves automatically (Ada turned Approve all I hold on, above).
       expect(await row.locator('.az-auto').count()).toBe(1);
       await row.locator('.az-input').click();
       await row.locator('.az-input').fill('@owners');

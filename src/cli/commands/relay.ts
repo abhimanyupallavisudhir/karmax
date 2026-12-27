@@ -6,7 +6,6 @@ import { CliError, EXIT, bytes, interactive, table, type Output } from '../util.
 import { VERSION } from '../version.js';
 import { PACKAGING, updateCheck } from '../update.js';
 import { autoUpdates, keepCurrent, RESTART_EXIT, run as runKept, type Kept } from '../self-update.js';
-import { decider } from './personal.js';
 import { createBudget, DEFAULT_CAPS, startRelay, type RelayEvent, type RelayHandle } from '../../relay/tunnel.mjs';
 import { findBrowser, LocalBrowser, noDisplay, profileDir, type LocalBrowserEvent } from '../../relay/local-browser.mjs';
 import { accountName, Credentials, matchAccounts, type Account } from '../config.js';
@@ -22,13 +21,13 @@ export const RELAY_HELP = `  relay                                  Route your a
         [--allow-lan <host[:port]>]…     … also reach this LAN host (refused otherwise, like every private address)
         [--max-connections N] [--max-mbps N] [--daily-gb N]   … limits (${DEFAULT_CAPS.maxConnections}, ${DEFAULT_CAPS.mbps} Mbit/s, ${DEFAULT_CAPS.dailyGb} GB a day)
                                          It also opens tavya’s browser here: a Chrome of its own per account that agents drive (person_browser
-                                         browser "computer"), each action as your Autonomy settings say. Closing its window stops it
+                                         browser "computer"): they act there freely, never asking. Closing its window stops it
         [--no-tavya-browser]             … route browsing only
   relay --install [--account …] [--name …] [--allow-lan …]   Keep it running on this computer as a service (systemd, launchd): for an
                                          always-on machine. Laptops sleep with the lid shut; with both on, a task keeps the computer it began on
   relay --uninstall                      Stop and remove that service, and its sign-ins
   relay status | log                     Whether your relay is online, and which task reached which host
-  relay share [--visible org|private] [--own allow|ask] [--decides me|authorizer] [--unshare <user id>]
+  relay share [--visible org|private] [--unshare <user id>]
 `;
 
 /** `tavya relay …` (wiki features/browsing-relay). `api`: the one account `status`, `log` and `share` act as. */
@@ -447,7 +446,7 @@ interface RelayView {
   relay: { online: boolean; label?: string; version?: string; since?: number; connections?: number; caps?: Record<string, number>;
     computers?: Array<{ label: string; version: string; since: number; service: boolean; connections: number }>;
     tasks?: Array<{ taskNum?: number; taskId: string; host: string }> };
-  sharing: { visibility: string; ownTasks: string; decides: string; people?: Record<string, string> };
+  sharing: { visibility: string; people?: Record<string, string> };
   log: Array<{ taskId: string; taskNum?: number; taskTitle?: string; host: string; connections: number; bytes: number; refused?: number; last: number }>;
   requests: Array<{ id: string; taskNum?: number; requester?: string; why?: string }>;
 }
@@ -459,7 +458,7 @@ async function status(api: Api, out: Output): Promise<number> {
     ...(r.online ? (r.computers?.length ? r.computers : [{ label: r.label!, version: r.version ?? '', since: r.since!, service: false, connections: r.connections ?? 0 }])
       .map((c) => `Online: “${c.label}” (${c.version}${c.service ? ', installed' : ''}) since ${new Date(c.since).toLocaleString()}, ${c.connections} connections now`)
       : ['Offline: no computer is routing your agents’ browsing. On a computer that stays on: tavya relay --install']),
-    `Serves: ${view.sharing.ownTasks === 'allow' ? 'your own tasks' : 'your own tasks, once you allow each'}${view.sharing.visibility === 'organization' ? '; others may ask' : ''}`,
+    `Serves: your own tasks${view.sharing.visibility === 'organization' ? '; others may ask' : ''}`,
     ...view.requests.map((q) => `Asks: ${q.requester ?? 'someone'}’s task ${q.taskNum != null ? `#${q.taskNum}` : ''} (${q.id})${q.why ? ` — ${q.why}` : ''}`),
   ];
   out.result(view, lines.join('\n'));
@@ -478,11 +477,9 @@ async function share(api: Api, out: Output, flags: Record<string, any>): Promise
   const current = (await api.request<RelayView>('GET', '/api/user/relay')).sharing;
   const sharing: Record<string, unknown> = {};
   if (flags.visible) sharing.visibility = flags.visible === 'org' ? 'organization' : flags.visible;
-  if (flags.own) sharing.ownTasks = flags.own;
-  if (flags.decides) sharing.decides = decider(String(flags.decides));
   if (flags.unshare) { const people = { ...current.people }; delete people[String(flags.unshare)]; sharing.people = people; }
-  if (!Object.keys(sharing).length) throw new CliError('say what to change: --visible, --own, --decides or --unshare', EXIT.usage);
+  if (!Object.keys(sharing).length) throw new CliError('say what to change: --visible or --unshare', EXIT.usage);
   const view = await api.request<RelayView>('PATCH', '/api/user/relay', { sharing });
-  out.result(view.sharing, `Visible: ${view.sharing.visibility}; own tasks: ${view.sharing.ownTasks}; decides: ${view.sharing.decides === 'avatar' ? 'your Authorizer' : view.sharing.decides}`);
+  out.result(view.sharing, `Visible: ${view.sharing.visibility}`);
   return 0;
 }

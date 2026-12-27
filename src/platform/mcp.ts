@@ -45,14 +45,14 @@ import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, 
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { RENEW_MODEL_LOGIN_DESCRIPTION } from '../domain/model-login-sign-in.js';
-import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, keepDownloads, prepareUpload, uploadPaths } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_DESCRIPTION, keepDownloads, prepareUpload, uploadPaths } from '../domain/person-browser-tool.js';
 
 /** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
 function personBrowserShape() {
   return { action: z.enum(PERSON_BROWSER_ACTIONS), page_id: z.number().optional(), url: z.string().optional(),
     type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
     elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
-    dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(), file_paths: z.array(z.string()).optional(),
+    dbl_click: z.boolean().optional(), file_path: z.string().optional(), file_paths: z.array(z.string()).optional(),
     full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional(),
     browser: z.enum(['extension', 'computer']).optional(), from_uid: z.string().optional(), to_uid: z.string().optional(),
     answer: z.enum(['accept', 'dismiss']).optional(), prompt_text: z.string().optional(),

@@ -28,7 +28,8 @@ describe('a person’s own vault', () => {
     const created = await f.call('POST', '/api/user/vault/items', { cookie: f.cookie }, { type: 'login', label: 'GitHub',
       domains: 'github.com', username: 'ada', secrets: { password: 'pw-ada' } });
     expect(created.status).toBe(200);
-    expect(created.body).toMatchObject({ ownerUserId: f.user.id, sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me' } });
+    expect(created.body).toMatchObject({ ownerUserId: f.user.id, sharing: { visibility: 'organization' } });
+    expect(created.body.sharing).not.toHaveProperty('ownTasks');
     expect(JSON.stringify(created.body)).not.toContain('pw-ada');
     const id = created.body.id as string;
     expect((await f.call('GET', '/api/user/vault/items')).body.map((item: any) => item.label)).toEqual(['GitHub']);
@@ -87,7 +88,7 @@ describe('tavya personal (the CLI signed in as the person)', () => {
     const item = JSON.parse(added.stdout);
     expect(item).toMatchObject({ label: 'Stripe', type: 'api-key', sharing: { visibility: 'private' } });
     expect((await tavya(['personal'])).stdout).toMatch(/Stripe\s+api-key\s+stripe\.com\s+only mine/);
-    for (const run of [await tavya(['personal', 'share', item.id, '--visible', 'org', '--own', 'ask']), await tavya(['personal', 'show', item.id])]) {
+    for (const run of [await tavya(['personal', 'share', item.id, '--visible', 'org']), await tavya(['personal', 'show', item.id])]) {
       expect(run.code).toBe(1);
       expect(run.stdout).not.toContain('sk_test_cli');
       expect(run.stderr).toContain(`Decide it at ${f.g.url}/profile`);

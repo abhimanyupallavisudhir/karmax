@@ -91,7 +91,7 @@ export function refusedForPresence(decision: Decision): boolean {
  * decide (`undecidingPerson`) is refused on each before its handler runs, with `DECIDE_IN_BROWSER` and the page
  * where they decide it; their browser, and agents and Authorizers with their own tokens, reach the handler, whose
  * rule (`decide-request`, `decide-personal`, the route's own) judges them as before. Routes that only loosen
- * part of a setting (an Autonomy cell, an item's sharing, a card's limit) are not listed: their handler lets a
+ * part of a setting (an item's sharing, a card's limit) are not listed: their handler lets a
  * token tighten and refuses it the loosening (`personDecides`).
  */
 export interface DecisionRoute {
@@ -116,12 +116,8 @@ export const DECISION_ROUTES: readonly DecisionRoute[] = [
   { method: 'POST', path: /^\/api\/user\/vault\/items\/[^/]+\/reveal$/, family: 'own secret' },
   { method: 'PUT', path: /^\/api\/user\/personal-avatars$/, family: 'personal Authorizer' },
   { method: 'POST', path: /^\/api\/user\/password-managers$/, family: 'password manager' },
-  { method: 'POST', path: /^\/api\/autonomy\/shortcut$/, family: 'Always' },
-  { method: 'POST', path: /^\/api\/user\/autonomy\/release$/, family: 'brake release' },
   { method: 'POST', path: /^\/api\/chat-links$/, family: 'chat link' },
-  // Money given ahead of asking: a raise lets later spends skip an approval, so it is one (wiki features/approval-budgets).
-  { method: 'POST', path: /^\/api\/organizations\/[^/]+\/approval-budgets\/[^/]+\/top-up$/, family: 'approval budget' },
-  { method: 'DELETE', path: /^\/api\/organizations\/[^/]+\/approval-budgets\/[^/]+$/, family: 'approval budget' },
+  // Money given ahead of asking: a raise lets later spends skip an approval, so it is one (wiki features/simple-permissions § Budgets).
   { method: 'POST', path: /^\/api\/cards$/, family: 'card' },
   { method: 'POST', path: /^\/api\/cards\/[^/]+\/fund$/, family: 'card limit' },
 ];

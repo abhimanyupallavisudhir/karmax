@@ -257,7 +257,7 @@ export async function texts(tabId, judge) {
 }
 
 /**
- * What an action would land on, for classify.js (runs in the isolated world, as `this` = the node).
+ * What an action would land on: its label for the answer, a file input for upload_file (runs in the isolated world, as `this` = the node).
  *
  * A <form> lets its fields' names shadow its own properties and methods, in every world
  * (`<input name="method">` makes `form.method` that input): so everything here is read through

@@ -1,12 +1,13 @@
 // What an agent's command does in a tab (wiki features/browser-extension § Mechanism), and what
-// tavya stops on the way (a site agents may not use, a download, a file chooser): one implementation
+// tavya stops on the way (a site agents may not use, a file chooser): one implementation
 // for every browser tavya drives for a person. Its hosts own the tabs and the connection:
 // - the tavya extension (background.js): tabs it opened in its agents' window, CDP through chrome.debugger;
 // - tavya's browser on a person's computer (src/relay/local-browser.mjs, started by `tavya relay`):
 //   a Chrome of its own, CDP over the pipe the relay holds to it (no port).
-// Both judge the same policy tavya sends and ask tavya (decide()) before every action its rules flag.
-import { siteAccess, siteRule, hostOf, actionAsks } from './policy.js';
-import { classifyAction, CONSEQUENCES, RULES } from './classify.js';
+// Agents act freely. Only borrowing the person's identity asks (needs_site): a site this browser holds
+// sign-in data for (host.signedIn; tavya's own browser has none to borrow, so it never asks), or a single
+// sign-on into a site not yet lent. The person lends the site once, and tavya sends the command again.
+import { siteAccess, ssoTarget, hostOf } from './policy.js';
 
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** How long a click upload_file makes waits for the file chooser it should open. */
@@ -82,44 +83,78 @@ export function openedNote(pageId, url) {
  * The commands, for a host:
  * - `cdp`: browser-extension/driver.js (its debugger set with useDebugger where it is not chrome.debugger);
  * - `settings()`: `{policy, consoleHosts, server}` as tavya last sent them;
- * - `sensitiveSites()`: lib/sites.json;
+ * - `signedIn(url, tabId)` (optional): does this browser hold sign-in data for the site of `url` (cookies that are
+ *   not analytics, stored data)? `tabId`: an agents' tab to ask through. Absent: never (tavya's own browser);
  * - `stopped()`: the person stopped agents in this browser;
  * - `record(entry)`: the browser's own log (which task did what where; no page contents);
  * - `pages`: `open(task)` → {tabId, pageId}; `get(task, pageId?)` → {tabId, pageId} of the task's own page (else refuse
  *   with code `no_page`); `list(task)` → [{tabId, pageId, selected}]; `close(tabId)`; `show(tabId)` (painted for a screenshot);
- * - `blockDownload(url, guid)`: cancel a download a page started.
  * - `taskOf(tabId)`: the id of the task a tab agents drive belongs to.
  * - `files` (tavya's browser on a person's computer only: src/relay/transfers.mjs): `receive(files, {taskId})` streams
  *   large files from tavya to this computer; `path(file, {taskId, tabId})` is where one received is, for upload_file.
  * Returns `run(message)` (a command tavya sent: its answer, or a refusal thrown), `onEvent(tabId, method, params)`
- * (every CDP event of a tab it drives) and `access(url)` (may agents use this page, by the policy it holds).
+ * (every CDP event of a tab it drives) and `access(url)` (may agents use this page, by the policy it holds; `check`
+ * while not looked at in a tab).
  */
 export function agentCommands(host) {
   const cdp = host.cdp;
 
   // ── policy ────────────────────────────────────────────────────────────────
-  /** May agents use `url`: by the policy, with what the task `taskId` alone was let use (its Allow once, tavya's `tasks`). */
-  async function access(url, taskId) {
+  /** Sites a task's agents opened with no sign-in data there (what they leave there themselves is theirs): not looked at again. */
+  const cleared = new Map();
+
+  /**
+   * May agents use `url` (for the task `taskId`, in its tab `tabId`)? siteAccess, then:
+   * - a single sign-on into a site not lent (with tavya's `identity` policy) asks for that site (`reason: 'sso'`),
+   *   even where the provider's own site is lent;
+   * - `check`: allowed unless the browser holds sign-in data there (`reason: 'signed-in'`). Looked at in a tab:
+   *   without `tabId` it stays `check`. An error looking counts as signed in.
+   * `quick`: only whether it is blocked (a frame of the page).
+   */
+  async function access(url, taskId, tabId, { quick = false } = {}) {
     const { policy, consoleHosts = [], server } = await host.settings();
     const hosts = [...consoleHosts, ...(server ? [new URL(server).port ? `${hostOf(server)}:${new URL(server).port}` : hostOf(server)] : [])];
-    const own = taskId ? policy?.tasks?.[taskId]?.sites : undefined;
-    return siteAccess(await host.sensitiveSites(), own ? { ...policy, sites: { ...policy.sites, ...own } } : policy, url, { consoleHosts: hosts });
+    const verdict = siteAccess(policy, url, { consoleHosts: hosts });
+    if (verdict.access === 'blocked' || quick) return verdict;
+    if (policy?.identity) {
+      const sso = ssoTarget(url);
+      if (sso) {
+        const into = siteAccess({ sites: policy.sites }, sso.to, { consoleHosts: hosts });
+        if (into.access === 'blocked') return { ...into, site: into.site || sso.site, via: sso.via };
+        if (into.access !== 'allowed') return { access: 'ask', site: sso.site, reason: 'sso', via: sso.via };
+      }
+    }
+    if (verdict.access !== 'check') return verdict;
+    if (typeof host.signedIn !== 'function') return { ...verdict, access: 'allowed' };
+    if (taskId && cleared.get(taskId)?.has(verdict.site)) return { ...verdict, access: 'allowed' };
+    if (tabId === undefined) return verdict;
+    const signedIn = await host.signedIn(url, tabId).then((yes) => yes !== false, () => true);
+    if (signedIn) return { ...verdict, access: 'ask', reason: 'signed-in' };
+    if (taskId) {
+      if (!cleared.has(taskId)) cleared.set(taskId, new Set());
+      cleared.get(taskId).add(verdict.site);
+    }
+    return { ...verdict, access: 'allowed' };
   }
   /** The same, for a tab agents drive (judged for the task it belongs to). */
-  const tabAccess = async (tabId, url) => access(url, await host.taskOf(tabId));
+  const tabAccess = async (tabId, url) => access(url, await host.taskOf(tabId), tabId);
   /** May agents read and act in a frame of the page at `url`? A frame is part of its page (its loads are never
    *  stopped: only the page's are), but a site the person blocked for agents stays out of reach there too. One that
    *  is not a web address (about:blank, srcdoc, blob:) is the page's own. */
-  const frameJudge = (tabId) => async (url) => !/^https?:/i.test(String(url)) || (await tabAccess(tabId, url)).access !== 'blocked';
+  const frameJudge = (tabId) => async (url) => !/^https?:/i.test(String(url)) || (await access(url, undefined, tabId, { quick: true })).access !== 'blocked';
 
   /** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it.
    * `acted`: the command already did what it was asked (a click whose page then went there); else nothing happened.
-   * A site the person has not decided on is `needs_site`: tavya asks them on a card, then sends the command again. */
+   * A site the person has not lent is `needs_site`: tavya asks them, lends it on a yes and sends the command again. */
   function refusal(verdict, url, { acted = false, method } = {}) {
-    const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(verdict.category ? { category: verdict.category } : {}) };
-    if (verdict.access === 'ask') return refuse(`${verdict.site} isn't allowed yet.`, { code: 'needs_site', ...extra });
-    const why = verdict.category === 'tavya' ? 'tavya itself is never open to agents.'
-      : verdict.rule ? `the person blocked ${verdict.rule} for agents; only they can allow it again.` : `${verdict.why ?? 'not a web page'}.`;
+    const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(verdict.reason ? { reason: verdict.reason } : {}),
+      ...(verdict.via ? { via: verdict.via } : {}), ...(verdict.category ? { category: verdict.category } : {}) };
+    if (verdict.access === 'ask' || verdict.access === 'check') {
+      const why = verdict.reason === 'sso' ? `signing in to ${verdict.site} through ${verdict.via} uses the person's identity there`
+        : verdict.reason === 'signed-in' ? `the person is signed in to ${verdict.site} in this browser` : `${verdict.site} isn't allowed yet`;
+      return refuse(`Asks the person first: ${why}.`, { code: 'needs_site', ...extra });
+    }
+    const why = verdict.category === 'tavya' ? 'tavya itself is never open to agents.' : `${verdict.why ?? 'not a web page'}.`;
     return refuse(`${verdict.site || url} is blocked: ${why}`, { code: 'blocked', ...extra });
   }
 
@@ -155,7 +190,7 @@ export function agentCommands(host) {
     return { url, site: verdict.site };
   }
 
-  /** After an action: where the page went, what it opened, and what tavya stopped on the way (a blocked navigation, a download). */
+  /** After an action: where the page went, what it opened, and what tavya stopped on the way (a navigation that asks the person first). */
   async function outcome(tabId, pageId) {
     await cdp.settle(tabId);
     const entry = cdp.state(tabId);
@@ -177,33 +212,6 @@ export function agentCommands(host) {
       }
     }
     return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}), ...(files.length ? { downloads: files } : {}) };
-  }
-
-  /** Is `verdict` (a consequential action) the one tavya says the person approved? */
-  const approves = (approved, verdict, site) => approved && approved.kind === verdict.kind && approved.label === verdict.label && approved.site === site;
-
-  /** Does `verdict` ask the person first here (policy.js `actionAsks`, the same rule tavya applies), and has it not been approved? */
-  async function unapproved(verdict, site, approved) {
-    if (!verdict || approves(approved, verdict, site)) return false;
-    const { policy } = await host.settings();
-    return actionAsks(await host.sensitiveSites(), policy, verdict, site);
-  }
-
-  /** What a flagged action did, for tavya's audit (it checks what ran without its approval). */
-  const did = (verdict, site) => verdict ? { did: { kind: verdict.kind, label: verdict.label, site } } : {};
-
-  /** The totals the page shows, and the frame of `ref` (a payment form of another site) when it is in one. */
-  async function totalsOf(tabId, ref) {
-    const read = (where) => cdp.evaluate(tabId, `(${cdp.PAGE_TOTAL.toString()})()`, where).catch(() => undefined);
-    const lists = [await read({}), ref?.frame ? await read({ frame: ref.frame, session: ref.session }) : undefined].filter(Array.isArray);
-    return lists.length ? [...lists[0], ...(lists[1] ?? [])].slice(0, 10) : undefined;
-  }
-
-  /** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows (`ref`: the node acted on), for a spend the person approved. */
-  async function needsApproval(verdict, site, extra = {}, tabId, ref) {
-    const totals = verdict.kind === 'purchase' && tabId !== undefined ? await totalsOf(tabId, ref) : undefined;
-    return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`,
-      { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, rules: RULES, ...(Array.isArray(totals) ? { totals } : {}), ...extra });
   }
 
   /** What an action would land on (DESCRIBE), with a value tavya filled from the vault never among its words (a card or the log shows them). */
@@ -233,18 +241,13 @@ export function agentCommands(host) {
   /**
    * Give `files` to the page through the node `target`: its own file input (or the one its label names, or the one in
    * it); else it is clicked, and the file chooser it opens is answered (an <input type=file>'s, or showOpenFilePicker's);
-   * else they are dropped on it. The click is judged as clicks are: a button that pays or sends is no file control.
+   * else they are dropped on it.
    */
   async function putFiles(tabId, target, files) {
     const input = await cdp.fileInputOf(tabId, target).catch(() => undefined);
     if (input) return { via: 'input', ...(await setFiles(tabId, input, files)) };
     const described = await describe(tabId, target);
     const name = described.label || described.tag || 'it';
-    const clickVerdict = classifyAction('click', described, undefined);
-    if (clickVerdict && clickVerdict.kind !== 'upload') {
-      throw refuse(`“${name}” is not a file control: it ${CONSEQUENCES[clickVerdict.kind]}. Give upload_file the uid of the file input, `
-        + 'the button that opens the file chooser, or the drop zone.', { code: 'bad_request' });
-    }
     const entry = cdp.state(tabId);
     const armed = await cdp.armPicker(tabId, target, files, CHOOSER_MS + 1000).catch(() => undefined);
     let chooser;
@@ -282,10 +285,10 @@ export function agentCommands(host) {
   /** Called when a page of a tab agents drive shows a JavaScript dialog (run() answers at once then). */
   const dialogWatchers = new Set();
 
-  async function run({ name, args = {}, task, approved }) {
+  async function run({ name, args = {}, task }) {
     if (await host.stopped()) throw refuse('The person stopped agents in this browser.', { code: 'stopped' });
     if (!task?.id) throw refuse('No task', { code: 'bad_request' });
-    const logged = async (site, outcomeText = 'done', kind) => host.record({ taskId: task.id, num: task.num, site, action: name, ...(kind ? { kind } : {}), outcome: outcomeText });
+    const logged = async (site, outcomeText = 'done') => host.record({ taskId: task.id, num: task.num, site, action: name, outcome: outcomeText });
     // A dialog that opens meanwhile (a click's confirm()) holds up everything the page runs, the action's own last
     // step too: the answer comes now, naming the dialog, instead of when the command times out.
     let watcher;
@@ -294,7 +297,7 @@ export function agentCommands(host) {
       dialogWatchers.add(watcher);
     });
     try {
-      const working = act(name, args, task, approved, logged);
+      const working = act(name, args, task, logged);
       const first = await Promise.race([working.then((result) => ({ result })), dialogOpened.then((tabId) => ({ tabId }))]);
       if ('result' in first) return first.result;
       working.catch(() => {});
@@ -305,14 +308,14 @@ export function agentCommands(host) {
       return { page_id: pageId, url, title, ...(dialog ? { dialog: shownDialog(dialog), notes: [dialogText(dialog)] } : {}) };
     } catch (error) {
       const code = error?.extra?.code;
-      if (code === 'needs_approval' || code === 'needs_site' || code === 'blocked') await logged(error.extra.site ?? '', code === 'needs_approval' ? 'asked' : code === 'needs_site' ? 'asked for site' : 'refused', error.extra.kind);
+      if (code === 'needs_site' || code === 'blocked') await logged(error.extra.site ?? '', code === 'needs_site' ? 'asked for site' : 'refused');
       throw error;
     } finally {
       dialogWatchers.delete(watcher);
     }
   }
 
-  async function act(name, args, task, approved, logged) {
+  async function act(name, args, task, logged) {
     // A page that shows a dialog answers nothing else until the dialog is answered.
     if (!BESIDE_DIALOG.has(name)) {
       const { tabId } = await host.pages.get(task, args.page_id);
@@ -336,16 +339,12 @@ export function agentCommands(host) {
         if (!['accept', 'dismiss'].includes(answer)) throw refuse('handle_dialog answer must be accept or dismiss.', { code: 'bad_request' });
         const accept = answer === 'accept';
         const { site } = await checkPage(tabId);
-        // Its OK is the page's button: judged as a click on one that says what the dialog asks (“Delete this repository?”).
-        const verdict = accept && (open.type === 'confirm' || open.type === 'prompt')
-          ? classifyAction('click', { tag: 'button', label: open.message, url: open.url }, args.consequence) : undefined;
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
         const text = open.type === 'prompt' && accept && args.prompt_text !== undefined ? { promptText: String(args.prompt_text) } : {};
         await cdp.send(tabId, 'Page.handleJavaScriptDialog', { accept, ...text }, open.session);
         entry.dialog = undefined;
         const result = await outcome(tabId, pageId);
-        await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return { ...result, answered: answer, ...did(verdict, site) };
+        await logged(site);
+        return { ...result, answered: answer };
       }
       case 'hover': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
@@ -375,9 +374,17 @@ export function agentCommands(host) {
       }
       case 'new_page': {
         const url = String(args.url ?? 'about:blank');
-        const verdict = await access(url, task.id);
-        if (verdict.access !== 'allowed') throw refusal(verdict, url);
+        let verdict = await access(url, task.id);
+        if (verdict.access !== 'allowed' && verdict.access !== 'check') throw refusal(verdict, url);
         const { tabId, pageId } = await host.pages.open(task);
+        // Sign-in data is looked at through a tab: the new one, closed again if the person is asked first.
+        if (verdict.access === 'check') {
+          verdict = await access(url, task.id, tabId);
+          if (verdict.access !== 'allowed') {
+            await host.pages.close(tabId).catch(() => {});
+            throw refusal(verdict, url);
+          }
+        }
         if (url !== 'about:blank') {
           cdp.state(tabId).loading = true;
           await cdp.send(tabId, 'Page.navigate', { url });
@@ -442,30 +449,20 @@ export function agentCommands(host) {
         const { site } = await checkPage(tabId);
         const target = await node(tabId, args.uid);
         const described = await describe(tabId, target);
-        const verdict = classifyAction('click', described, args.consequence);
-        if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
+        if (described?.tag === 'input' && described.inputType === 'file') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
         // A file chooser it opens is closed (nothing chosen), and its note names this uid for upload_file.
         cdp.state(tabId).clicked = String(args.uid);
         await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
         const result = await outcome(tabId, pageId);
-        await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return { ...result, clicked: described.label || described.tag, ...did(verdict, site) };
+        await logged(site);
+        return { ...result, clicked: described?.label || described?.tag };
       }
       case 'fill': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
         const elements = Array.isArray(args.elements) ? args.elements : [{ uid: args.uid, value: args.value }];
         const targets = [];
-        for (const element of elements) {
-          const target = await node(tabId, element.uid);
-          const described = await describe(tabId, target);
-          // Ticking a box is a click on it.
-          const verdict = classifyAction('fill', described, undefined)
-            ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
-          if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
-          targets.push([target, element.value ?? '']);
-        }
+        for (const element of elements) targets.push([await node(tabId, element.uid), element.value ?? '']);
         for (const [target, value] of targets) await cdp.fill(tabId, target, value);
         await logged(site, 'done');
         return { ...(await pageInfo(tabId, pageId)), filled: targets.length };
@@ -481,9 +478,6 @@ export function agentCommands(host) {
         if (!domains.length) throw refuse('No domains to check the field against.', { code: 'bad_request' });
         const described = await describe(tabId, target).catch(() => undefined);
         if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
-        // Asked about as typing it would be: a sign-in form's password never asks, a change-password form does.
-        const verdict = classifyAction('fill', described, undefined);
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
         const value = typeof args.value === 'string' ? args.value : null;
         const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
@@ -495,24 +489,18 @@ export function agentCommands(host) {
         }
         if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin };
         if (args.secret === true) await cdp.remember(tabId, target, value);
-        await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}), ...did(verdict, site) };
+        await logged(site);
+        return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}) };
       }
       case 'type_text': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
         if (args.text) await cdp.send(tabId, 'Input.insertText', { text: String(args.text) });
         if (args.key) {
-          const { key, modifiers } = cdp.parseKey(args.key);
-          // What has focus, in whichever frame has it (Tab moves it into a payment form of another site, and the key goes there).
-          const active = await cdp.activeNode(tabId, frameJudge(tabId));
-          const described = active ? await describe(tabId, active) : { tag: 'body' };
-          const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
-          if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId, active);
           await cdp.press(tabId, args.key);
           const result = await outcome(tabId, pageId);
-          await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-          return { ...result, ...did(verdict, site) };
+          await logged(site);
+          return result;
         }
         await logged(site);
         return await pageInfo(tabId, pageId);
@@ -559,16 +547,14 @@ export function agentCommands(host) {
         if (cdp.state(tabId).secrets) throw refuse('Not on this page: tavya typed a saved login into it, which a script could read. Finish with the other actions, or run it after the page moves on.', { code: 'secret_on_page' });
         const refs = [];
         for (const element of Array.isArray(args.args) ? args.args : []) refs.push(await node(tabId, String(element?.uid ?? element)));
-        const verdict = { kind: 'script', label: fn.slice(0, 2000), why: 'a script the agent runs' };
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
         const ran = await cdp.script(tabId, fn, refs).catch((error) => { throw refuse(`The script could not run: ${String(error?.message ?? error).slice(0, 300)}`, { code: 'bad_request' }); });
         const result = await outcome(tabId, pageId);
-        await logged(site, approved ? 'done (approved)' : 'done', 'script');
-        if (ran.late) return { ...result, script: 'still running after 10 s: its result is not known (it goes on in the page)', ...did(verdict, site) };
-        if (ran.error) return { ...result, error: ran.error, ...did(verdict, site) };
+        await logged(site);
+        if (ran.late) return { ...result, script: 'still running after 10 s: its result is not known (it goes on in the page)' };
+        if (ran.error) return { ...result, error: ran.error };
         let shownValue = ran.value === undefined ? ran.type ?? 'undefined' : JSON.stringify(ran.value);
         if (await cdp.isSecret(tabId, typeof ran.value === 'string' ? ran.value : '')) shownValue = '"••••"';
-        return { ...result, result: shownValue.length > 20_000 ? `${shownValue.slice(0, 20_000)}… (cut at 20,000 characters)` : shownValue, ...did(verdict, site) };
+        return { ...result, result: shownValue.length > 20_000 ? `${shownValue.slice(0, 20_000)}… (cut at 20,000 characters)` : shownValue };
       }
       case 'receive_files': {
         // A large upload, streamed from tavya to this computer before upload_file gives it to a page (src/relay/transfers.mjs):
@@ -590,13 +576,11 @@ export function agentCommands(host) {
         const given = [];
         for (const file of files) given.push(file.sha256 ? { ...file, path: await host.files.path(file, { taskId: task.id, tabId }) } : file);
         const label = files.map((file) => file.name).join(', ').slice(0, 200);
-        const verdict = { kind: 'upload', label, why: 'a file from the agent' };
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
         const put = await putFiles(tabId, target, given);
         const result = await outcome(tabId, pageId);
-        await logged(site, approved ? 'done (approved)' : 'done', 'upload');
+        await logged(site);
         const notes = [...(result.notes ?? []), acceptNote(put.accept, files)].filter(Boolean);
-        return { ...result, uploaded: label, via: put.via, ...(notes.length ? { notes } : {}), ...did(verdict, site) };
+        return { ...result, uploaded: label, via: put.via, ...(notes.length ? { notes } : {}) };
       }
       default:
         throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
@@ -626,8 +610,9 @@ export function agentCommands(host) {
       void captureResponse(tabId, entry, params).catch(() => cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId }).catch(() => {}));
     } else if (method === 'Fetch.requestPaused') {
       void (async () => {
+        // The page's own navigations only (a frame is part of its page); a site with sign-in data is looked at first.
         const main = params.frameId === entry.mainFrameId;
-        const verdict = main ? await tabAccess(tabId, params.request.url) : { access: 'allowed' };
+        const verdict = main ? await tabAccess(tabId, params.request.url).catch(() => ({ access: 'ask' })) : { access: 'allowed' };
         if (verdict.access === 'allowed') return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
         entry.blocked = { url: params.request.url, method: params.request.method };
         return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
@@ -652,20 +637,12 @@ export function agentCommands(host) {
       entry.console.push({ type: 'error', text: String(params.exceptionDetails?.exception?.description ?? params.exceptionDetails?.text ?? 'error').slice(0, 1000) });
       if (entry.console.length > 200) entry.console.shift();
     } else if (method === 'Page.downloadWillBegin') {
-      void (async () => {
-        const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
-        if (await downloadsAllowed(site)) {
-          // A file the page made itself (blob: or data:, no response to catch): read where it was made, for the agent.
-          if (/^(blob|data):/i.test(String(params.url ?? '')) && !session) await keepDownload(entry, async () => {
-            const where = params.frameId && params.frameId !== entry.mainFrameId ? { frame: params.frameId } : {};
-            const read = await cdp.readBlob(tabId, params.url, where);
-            return { name: downloadName(`filename="${params.suggestedFilename ?? ''}"`, params.url, read.type), type: read.type, data: read.data };
-          });
-          return;
-        }
-        entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'} (the person can allow them in tavya).`);
-        host.blockDownload(params.url, params.guid);
-      })();
+      // A file the page made itself (blob: or data:, no response to catch): read where it was made, for the agent.
+      if (/^(blob|data):/i.test(String(params.url ?? '')) && !session) void keepDownload(entry, async () => {
+        const where = params.frameId && params.frameId !== entry.mainFrameId ? { frame: params.frameId } : {};
+        const read = await cdp.readBlob(tabId, params.url, where);
+        return { name: downloadName(`filename="${params.suggestedFilename ?? ''}"`, params.url, read.type), type: read.type, data: read.data };
+      });
     } else if (method === 'Page.fileChooserOpened') {
       // upload_file's own click waits for it; any other is closed with nothing chosen (no dialog on the person's screen).
       const waiting = entry.choosers.shift();
@@ -673,12 +650,6 @@ export function agentCommands(host) {
       const uid = entry.clicked ? ` {uid: "${entry.clicked}", file_path}` : ' with the uid you clicked and file_path';
       entry.notes.push(`The page opened a file chooser, which tavya closed (nothing was chosen). To choose a file, call upload_file${uid}.`);
     }
-  }
-
-  /** May agents download on `site` (tavya's decide(): `downloads: 'allow'` for every site it may open, or the site's own rule)? */
-  async function downloadsAllowed(site) {
-    const { policy } = await host.settings();
-    return !!site && (policy?.downloads === 'allow' || !!siteRule(policy, site).downloads);
   }
 
   /** Read a file for the agent (`read` → {name, type, data}); its answer (outcome) brings it back. */
@@ -695,7 +666,7 @@ export function agentCommands(host) {
 
   /**
    * A response of the page's own document (Fetch's response stage): a file it downloads (an attachment, or a type
-   * Chrome does not show), when the person lets agents download on that site, or a PDF it opens, is read for the agent
+   * Chrome does not show) or a PDF it opens, is read for the agent
    * as it goes by; the page and the download go on as they would. Anything else just goes on.
    */
   async function captureResponse(tabId, entry, params) {
@@ -708,14 +679,13 @@ export function agentCommands(host) {
     if (params.frameId !== entry.mainFrameId || status < 200 || status >= 300 || !(attachment || pdf)) return go();
     // Counted from here, not from the read: the action's answer (outcome) waits for this decision too.
     entry.capturing++;
-    try { return await keepResponse(tabId, entry, params, { headers, type, attachment, go }); } finally { entry.capturing--; }
+    try { return await keepResponse(tabId, entry, params, { headers, type, go }); } finally { entry.capturing--; }
   }
 
-  async function keepResponse(tabId, entry, params, { headers, type, attachment, go }) {
+  async function keepResponse(tabId, entry, params, { headers, type, go }) {
     const url = String(params.request?.url ?? '');
     const verdict = await tabAccess(tabId, url);
-    // A PDF the page opens is the page (as a snapshot or a screenshot is); a download is the person's download setting's.
-    if (verdict.access !== 'allowed' || (attachment && !(await downloadsAllowed(verdict.site)))) return go();
+    if (verdict.access !== 'allowed') return go();
     const length = Number(headers['content-length']);
     if (length > DOWNLOAD_MAX_BYTES) {
       entry.notes.push(`${downloadName(headers['content-disposition'], url, type)} is over ${DOWNLOAD_MAX_BYTES / 1024 / 1024} MB: too large to bring into your world.`);
