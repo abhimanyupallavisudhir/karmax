@@ -686,6 +686,12 @@ const AGENT_PAIR_CAP = 20;
 const LANDING_ROUNDS = 3;
 /** A called-in agent's session carried to another login, as the main agent's is. */
 const PARTICIPANT_CARRY_SESSION = 'software-dev-participant-carry-session-v1';
+/** A wait on the concurrent agents takes its snapshot of them before it
+ * publishes the view (an activity), and Review's waits on the agents' state
+ * itself: a line that ended during that publish bumped `linesVersion` before
+ * the snapshot, so nothing woke the wait, and the task sat in "Review after
+ * Agent 1" with no agent at work and its work landed (CI, 2026-12-27). */
+const LINES_WAKE = 'software-dev-lines-wake-v1';
 /** An agent queued by something that arrives while another agent works (a
  * person's message, a parent's answer, a pull request notice, the end of its
  * own pause) is saved in the view at once, so the page shows it called
@@ -5401,9 +5407,11 @@ async function softwareDevImpl(
       line.wait = { kind: 'agentSlot', summary: 'Waiting for memory',
         detail: `${freeMb} MB free; another agent starts at ${LINE_MIN_FREE_MB} MB. A bigger computer runs more at once.` };
       linesVersion++;
+      const wakes = patched(LINES_WAKE);
+      let version = linesVersion;
+      let main = mainLineTurns;
       await publish();
-      const version = linesVersion;
-      const main = mainLineTurns;
+      if (!wakes) { version = linesVersion; main = mainLineTurns; }
       await condition(() => cancelled || !!line.stop || linesVersion !== version || mainLineTurns < main, '60 seconds');
     }
     if (line.turn?.state === 'waiting-memory') { line.turn = undefined; line.wait = undefined; }
@@ -5618,11 +5626,13 @@ async function softwareDevImpl(
       status = 'waiting';
       waitingFor = { kind: 'subagent', summary: `Review after ${first ? agentLabel(first) : 'the agents'}`,
         ...(first ? { participant: first } : {}) };
+      const wakes = patched(LINES_WAKE);
+      let version = linesVersion;
       await publish();
-      const version = linesVersion;
+      if (!wakes) version = linesVersion;
       // Work that could not land yet is tried again within a minute.
       const retry = Object.keys(landRetryAt).length > 0;
-      const wake = () => cancelled || linesVersion !== version || landable() !== undefined || mainUnread();
+      const wake = () => cancelled || linesVersion !== version || landable() !== undefined || mainUnread() || (wakes && !linesBusy());
       if (retry) await condition(wake, '1 minute');
       else await condition(wake);
     }

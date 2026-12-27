@@ -11,9 +11,8 @@
 // The organization "Canary" (slug canary) is fully autonomous: its CEO and
 // Authorizer decide what its agents ask for, with no person. It holds its own
 // model keys and E2B account, and these fixture projects:
-//   Land          tavya-hosted repository canary-land, agent Reviewer, one branch per task
-//   Land several  canary-several, agent Reviewer, several branches per task
-//   Agents        canary-agents: forks, forms, grants, long steps, jobs, resizes
+//   Land several  canary-several, agent Reviewer, several branches per task (scenario land; the Land project of canary-land is unused since #1790)
+//   Agents        canary-agents: forks, forms, grants, jobs, resizes
 //   Resource      a large incompressible resource and its SHA256SUMS
 //   Chat history  one task with thousands of agent steps (fixtures.mjs chat)
 import fs from 'node:fs';
