@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { codexRecordsThrough } from './session-cut.js';
 
 /** Includes the canonical-decoder fix for decimal values in rollout records. */
-export const CODEX_VERSION = '0.177.3';
+export const CODEX_VERSION = '0.180.0';
 export const CODEX_PACKAGE = `@openai/codex@${CODEX_VERSION}`;
 
 export class CodexHistoryError extends Error {
