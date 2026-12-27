@@ -358,7 +358,7 @@ exec /bin/cat "$@"
       expect(TOOL_SCHEMAS.find((tool) => tool.name === 'notify')!.description)
         .toContain('Notify a person only when you need them to do something; never for updates on your work.');
       const schema = pause.parameters as any;
-      expect(Object.keys(schema.properties)).toEqual(['minutes', 'jobs', 'needs_input', 'message', 'audience', 'urgency', 'headline', 'expires_in_minutes', 'replaces', 'attachments']);
+      expect(Object.keys(schema.properties)).toEqual(['minutes', 'jobs', 'needs_input', 'message', 'audience', 'urgency', 'headline', 'expires_in_minutes', 'replaces', 'attachments', 'tab']);
       expect(schema.properties.urgency.enum).toEqual(['low', 'normal', 'high', 'critical']);
 
       // The ask's fields only mean something on an ask.

@@ -18,6 +18,7 @@ import { forkCut, forkSourceRole, forkedRoleNotice, inheritForkAgent } from '../
 import { currentSessionPoint, forkSourceRan, materializeForkAt, readTurnEnd, saveTurnEnd, turnCommits } from '../agent/fork-at.js';
 import { isMessagesSession, messagesSessionExists } from '../agent/messages-session.js';
 import { formFences, refusedFormsNotice, withRefusedForms } from '../domain/message-forms.js';
+import { noteTabLinks, resolveTaskTabLinks, tabNoticeKey } from '../platform/browser-pages.js';
 import { recordAskImage, withSavedFormMedia, type MediaFetch } from '../store/form-media.js';
 import { publicMediaFetch } from '../mcp/connections/http.js';
 import { refreshedPrBody } from '../integrations/pr-description.js';
@@ -5291,6 +5292,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           await store.kvDelete(formNoticeKey);
         }
       }
+      // What it wrote that named no open tab of this task, and the link to paste instead (wiki features/browser-extension § Tab links).
+      const tabKey = tabNoticeKey(args.taskId, speaker);
+      if (!resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+        const notice = await store.kvGet(tabKey).catch(() => undefined);
+        if (notice) {
+          const last = messages.length - 1;
+          messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice.split('\n').join(' ')})` } : message);
+          await store.kvDelete(tabKey);
+        }
+      }
       // Who its last escalate_to_human reached, and through what: that call stopped
       // its turn before it could read the result (src/domain/alert-reach.ts askReachNotice).
       const reachNoticeKey = askReachNoticeKey(args.taskId, speaker);
@@ -5374,6 +5385,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       let finalActivity: NonNullable<Message['sourceActivity']> | undefined;
       /** What was wrong with forms the agent said this turn (told to it at its next). */
       const refusedForms = new Set<string>();
+      // Its links to this task's tabs, resolved as it says them (wiki features/browser-extension § Tab links).
+      const tabNotes: string[] = [];
+      const withTabLinks = async (text: string): Promise<string> => {
+        if (!text.includes('#tab-')) return text;
+        const resolved = await resolveTaskTabLinks(store, args.taskId, text).catch(() => ({ text, notes: [] as string[] }));
+        tabNotes.push(...resolved.notes);
+        return resolved.text;
+      };
       // Whatever the agent prints is archived (RT-12): its events, final answer,
       // journal and review info. Scrub every value this task was handed — the
       // turn's own credentials below, and every secret recorded as delivered to
@@ -5789,7 +5808,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // A bad form in what the agent says is shown as refused, with why (wiki features/message-forms).
             const checked = said.kind === 'message' && said.title ? withRefusedForms(said.title) : undefined;
             for (const problem of checked?.problems ?? []) refusedForms.add(problem);
-            const activity = checked?.problems.length ? { ...said, title: checked.text } : said;
+            let activity = checked?.problems.length ? { ...said, title: checked.text } : said;
+            if (activity.kind === 'message' && activity.title?.includes('#tab-')) activity = { ...activity, title: await withTabLinks(activity.title) };
             if (activity.kind === 'message' && !activity.bySubagent && turnId) {
               finalActivity = { turnId, id: activity.id, attempt: activityAttempt };
             }
@@ -5991,6 +6011,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const checked = withRefusedForms(result.output);
           for (const problem of checked.problems) refusedForms.add(problem);
           if (checked.problems.length) result = { ...result, output: checked.text };
+          if (result.output.includes('#tab-')) result = { ...result, output: await withTabLinks(result.output) };
         }
         // Each form's pictures and clips, saved as it is asked (wiki features/form-media § Media).
         if (deps.objects) {
@@ -6011,6 +6032,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           if (question || (args.role === 'do' && !args.participant)) await recordAskImage(store, args.taskId, question);
         }
         if (refusedForms.size) await store.kvSet(`form-notice:${args.taskId}:${speaker}`, refusedFormsNotice([...refusedForms]));
+        await noteTabLinks(store, args.taskId, speaker, tabNotes);
         // A pause that asks no one, ending a reply that asks a person for something: made an ask with
         // the same deadline, so it reaches them (wiki features/task-status § Waits nobody could see).
         // Here, not in the workflow: the judgement goes to history with the result, so replays agree.

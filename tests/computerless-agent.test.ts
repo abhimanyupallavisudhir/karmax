@@ -52,7 +52,7 @@ function stubModelApi() {
 const PLATFORM_TOOLS = ['platform_request', 'create_task', 'create_sub_task', 'message_agent', 'get_conversation', 'find_task',
   'list_tasks', 'read_wiki', 'search_wiki', 'list_connections', 'execute_connection_tool', 'request_connection',
   'request_permission', 'my_authorization', 'notify', 'escalate_to_human', 'pause', 'signal_completion', 'save_skill'];
-const NEVER = ['bash', 'read_file', 'write_file', 'start_job', 'stop_job', 'open_pr', 'create_branch', 'fill_payment_card',
+const NEVER = ['bash', 'read_file', 'write_file', 'start_job', 'stop_job', 'open_pr', 'create_branch',
   'save_session', 'use_session', 'publish_task_branch', 'import_task_branch'];
 
 function context(calls: Array<{ method: string; path: string; body?: unknown }>, extra: Partial<PlatformToolContext> = {}): PlatformToolContext {
@@ -91,6 +91,19 @@ describe('tools of a task without a computer', () => {
     for (const name of NEVER) expect(names).not.toContain(name);
     for (const name of WORLD_TOOL_NAMES) expect(names).not.toContain(name);
     expect(Object.keys(computerlessToolHandlers(world, context([]))).sort()).toEqual([...names].sort());
+  });
+
+  // #1812: a task without a computer drives its person's browser (person_browser), so it types logins and cards there too.
+  it('fill_credential and fill_payment_card type into the person’s browser, never a browser it does not have', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const handlers = computerlessToolHandlers(world, context(calls));
+    expect(JSON.parse(await handlers.fill_credential!({ domain: 'tello.com', field: 'password', selector: '#password' }))).toMatchObject({ status: 'refused', reason: expect.stringContaining('Give a uid') });
+    expect(JSON.parse(await handlers.fill_payment_card!({ request_id: 'spend_1', number_selector: '#n', cvc_selector: '#c' }))).toMatchObject({ status: 'refused', reason: expect.stringContaining('Give uids') });
+    expect(calls).toEqual([]);
+    await handlers.fill_credential!({ domain: 'tello.com', field: 'password', uid: '3_1', page_id: 1, browser: 'computer' });
+    await handlers.fill_payment_card!({ request_id: 'spend_1', number_uid: '4_1', expiry_uid: '4_2', cvc_uid: '4_3', page_id: 1 });
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['POST /api/vault/fill', 'POST /api/payments/requests/spend_1/fill']);
+    expect(calls[1]!.body).toMatchObject({ fields: { number: '4_1', expiry: '4_2', cvc: '4_3' }, page_id: 1 });
   });
 
   it('pause takes no jobs; review info takes no commands or files', async () => {

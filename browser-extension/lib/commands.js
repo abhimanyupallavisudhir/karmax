@@ -502,7 +502,8 @@ export function agentCommands(host) {
         await host.pages.show(tabId);
         await new Promise((resolve) => setTimeout(resolve, 150));
         const png = await cdp.screenshot(tabId, args.full_page === true);
-        await logged(site);
+        // `view`: its person looking at the page from tavya (Show tab's live view), not an agent's action.
+        if (args.view !== true) await logged(site);
         return { ...(await pageInfo(tabId, pageId)), site, png };
       }
       case 'list_console_messages': {

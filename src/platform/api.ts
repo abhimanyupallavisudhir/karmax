@@ -76,6 +76,7 @@ import { templateContent, templateName, templateParams, templateAuthorization } 
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { ANSWER_REF, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
+import { noteTabLinks, resolveTaskTabLinks, tabAttachment } from './browser-pages.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
@@ -6829,7 +6830,7 @@ export class KarmaxApi {
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
   async addTodo(token: string, taskId: string, input: TodoInput): Promise<{ item: TodoItemView; created: boolean }> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const linked = await this.todoInputTask(token, task, input);
+    const linked = await this.todoTabLinks(token, task, caller, await this.todoInputTask(token, task, input));
     const result = await this.withTodoAttachments(task, caller, typeof input.id === 'string' ? input.id : undefined, linked,
       (attached) => this.todos.add(taskId, task.projectId, caller, attached));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
@@ -6840,11 +6841,23 @@ export class KarmaxApi {
   /** `PATCH /api/tasks/:id/todos/:itemId`: tick, untick, or edit one's own. */
   async updateTodo(token: string, taskId: string, itemId: string, patch: TodoInput & Record<string, unknown>): Promise<TodoItemView> {
     const { task, caller } = await this.todoTask(token, taskId, true);
-    const linked = await this.todoInputTask(token, task, patch);
+    const linked = await this.todoTabLinks(token, task, caller, await this.todoInputTask(token, task, patch));
     const result = await this.withTodoAttachments(task, caller, itemId, linked,
       (attached) => this.todos.update(taskId, task.projectId, caller, itemId, attached as TodoInput & Record<string, unknown>));
     if (result.lastYouTicked) await this.todoWake(token, task, result.item);
     return await this.settleLinkedTodo(patch, result.item) ? await this.todos.item(taskId, itemId, caller) : result.item;
+  }
+
+  /** An item its own agent writes, with its links to the task's tabs resolved (agentTabText). */
+  private async todoTabLinks<T extends TodoInput>(token: string, task: TaskRecord, caller: TodoCaller, input: T): Promise<T> {
+    if (caller.actor !== OWN_AGENT) return input;
+    const scoped = await this.require(token, 'update_todo', { projectId: task.projectId, taskId: task.id });
+    const out: T = { ...input };
+    for (const field of ['title', 'body', 'note'] as const) {
+      const value = (input as Record<string, unknown>)[field];
+      if (typeof value === 'string' && value.includes('#tab-')) (out as Record<string, unknown>)[field] = await this.agentTabText(scoped, task.id, value);
+    }
+    return out;
   }
 
   /** `DELETE /api/tasks/:id/todos/:itemId`: only whoever added it. Its saved attachments go with it. */
@@ -6930,15 +6943,23 @@ export class KarmaxApi {
    * over; `[]` asks without any. Each saved copy is held by the task's asks
    * for good (holdAskArtifacts): an answered question still shows it.
    */
-  private async askEvidence(task: TaskRecord, raw: unknown, replaces: unknown): Promise<StatusAttachment[] | undefined> {
+  private async askEvidence(task: TaskRecord, raw: unknown, replaces: unknown, tab?: unknown): Promise<StatusAttachment[] | undefined> {
+    // `tab`: the Show tab button for one of the task's tabs, first (checked before anything is saved).
+    const shown = await tabAttachment(this.deps.store, task.id, tab).catch((error: unknown) => {
+      throw new ValidationError(error instanceof Error ? error.message : String(error));
+    });
+    const withTab = (attachments: StatusAttachment[] | undefined): StatusAttachment[] | undefined => {
+      if (!shown) return attachments?.length ? attachments : undefined;
+      return [shown as StatusAttachment, ...(attachments ?? []).filter((attachment) => !(attachment.kind === 'open' && attachment.target === shown.target))];
+    };
     if (raw === undefined || raw === null) {
       const carried = typeof replaces === 'string' && replaces ? (await this.askMessage(task.id, replaces))?.attachments : undefined;
-      return carried?.length ? carried : undefined;
+      return withTab(carried);
     }
-    if (Array.isArray(raw) && !raw.length) return undefined;
+    if (Array.isArray(raw) && !raw.length) return withTab(undefined);
     const saved = (await this.savedTodoAttachments(task, raw)) ?? [];
     await holdAskArtifacts(this.deps.store, task.id, savedAttachmentIds({ attachments: saved }));
-    return saved.length ? saved : undefined;
+    return withTab(saved);
   }
 
   /** The message that asked a question of the card (`question:<message>`, `form:<message>:<n>`), in any agent's transcript. */
@@ -6955,12 +6976,23 @@ export class KarmaxApi {
    * for the question the calling agent is about to ask with pause, saved now
    * (its tool call holds the task's world), or carried from the one it replaces.
    */
-  async askAttachments(token: string, input: { attachments?: unknown; replaces?: unknown }): Promise<{ attachments: StatusAttachment[] }> {
+  async askAttachments(token: string, input: { attachments?: unknown; replaces?: unknown; tab?: unknown }): Promise<{ attachments: StatusAttachment[] }> {
     const caller = await this.require(token, 'escalate_to_human');
     const task = caller.kind === 'agent' && caller.taskId !== '*' ? await this.deps.store.getTask(caller.taskId) : undefined;
     if (!task) throw new CapabilityError('only a task\'s own agent attaches evidence to its questions');
     await this.require(token, 'escalate_to_human', { projectId: task.projectId, taskId: task.id });
-    return { attachments: (await this.askEvidence(task, input.attachments, input.replaces)) ?? [] };
+    return { attachments: (await this.askEvidence(task, input.attachments, input.replaces, input.tab)) ?? [] };
+  }
+
+  /**
+   * `text` an agent of `task` wrote, with its links to the task's tabs resolved (wiki features/browser-extension
+   * § Tab links); what could not be is noted for that agent's next turn.
+   */
+  private async agentTabText(caller: ScopedToken, taskId: string, text: string): Promise<string> {
+    if (!text.includes('#tab-') || caller.taskId !== taskId) return text;
+    const resolved = await resolveTaskTabLinks(this.deps.store, taskId, text).catch(() => ({ text, notes: [] as string[] }));
+    await noteTabLinks(this.deps.store, taskId, caller.participant ?? caller.role ?? MAIN_AGENT, resolved.notes);
+    return resolved.text;
   }
 
   /**
@@ -9023,11 +9055,16 @@ export class KarmaxApi {
     args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string;
       /** Evidence to decide on (pause's `attachments`), saved with the question (askEvidence). */
       attachments?: unknown;
+      /** One of the task's tabs (a person_browser page_id): its Show tab button goes with the question. */
+      tab?: unknown;
       /** A time-limited ask (wiki features/time-limited-asks): it lapses this many minutes after it is asked. */
       expiresInMinutes?: unknown },
   ): Promise<TaskView> {
     const caller = (await this.require(token, 'escalate_to_human'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
+    // Its links to the task's tabs, resolved (wiki features/browser-extension § Tab links).
+    const ownTask = caller.taskId !== '*' && (!args.taskId || args.taskId === caller.taskId) ? caller.taskId : undefined;
+    if (ownTask) args = { ...args, message: await this.agentTabText(caller, ownTask, String(args.message ?? '')) };
     // A form nobody would be shown is refused here, saying why (wiki features/message-forms).
     assertMessageForms(String(args.message ?? ''));
     if (args.expiresInMinutes !== undefined && args.expiresInMinutes !== null && !askMinutes(args.expiresInMinutes))
@@ -9069,7 +9106,7 @@ export class KarmaxApi {
     token: string,
     caller: ScopedToken,
     args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; ringAsk?: string;
-      replaces?: string; attachments?: unknown;
+      replaces?: string; attachments?: unknown; tab?: unknown;
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
@@ -9090,7 +9127,7 @@ export class KarmaxApi {
       && !responderPassesOn) {
       if (!args.audience?.length) throw new ValidationError(unnamedAudienceError(await this.escalationTargets(task), !!task.parentTaskId));
       const audience = args.audience;
-      const evidence = await this.askEvidence(task, args.attachments, args.replaces);
+      const evidence = await this.askEvidence(task, args.attachments, args.replaces, args.tab);
       const posted = await this.postTaskMessage(token, taskId, { text: args.message, to: audience,
         ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.headline ? { headline: args.headline } : {}),
         ...(evidence ? { attachments: evidence } : {}) });
@@ -9152,9 +9189,9 @@ export class KarmaxApi {
     if ([...detail].length > 4_000) throw new Error('message must be at most 4000 characters');
     // Evidence goes with the question said in the asking task's own conversation.
     const ownQuestion = caller.taskId === taskId;
-    if (!ownQuestion && args.attachments !== undefined && args.attachments !== null)
+    if (!ownQuestion && ((args.attachments !== undefined && args.attachments !== null) || (args.tab !== undefined && args.tab !== null)))
       throw new ValidationError('attachments go with a question about your own task');
-    const evidence = ownQuestion ? await this.askEvidence(task, args.attachments, args.replaces) : undefined;
+    const evidence = ownQuestion ? await this.askEvidence(task, args.attachments, args.replaces, args.tab) : undefined;
     await args.beforeAsking?.();
 
     let held: TaskView;
@@ -13449,7 +13486,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
       }
     }
     const to = [...(args.to ?? []), ...Object.keys(agents).map(agentSelector)];
-    return this.postTaskMessage(token, caller.taskId, { text: args.message, to,
+    return this.postTaskMessage(token, caller.taskId, { text: await this.agentTabText(caller, caller.taskId, String(args.message ?? '')), to,
       ...(args.agents?.length ? { agents } : {}), ...(args.urgency ? { urgency: args.urgency } : {}),
       ...(args.headline ? { headline: args.headline } : {}) });
   }

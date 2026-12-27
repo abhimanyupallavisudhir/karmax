@@ -30,6 +30,7 @@ import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedT
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
 import { consoleOrigin, tabAnchor, taskPath } from '../domain/console-links.js';
+import { tabLabel } from '../domain/tab-links.js';
 import { slug } from '../cli/ref-syntax.js';
 import type { PersonDevices } from './person-devices.js';
 
@@ -262,9 +263,80 @@ export class PersonBrowser {
    */
   async fillCredential(input: Omit<RunInput, 'action'>, fill: CredentialFill): Promise<Record<string, unknown>> {
     let value: string | undefined;
-    const credential: CredentialFill = { ...fill, resolve: async () => value ??= await fill.resolve() };
+    const credential: CredentialFill = { ...fill, resolve: async (checked) => value ??= await fill.resolve(checked) };
     const answered = scrubSignInCodes(await this.runCommand({ ...input, action: 'fill_credential' }, { credential }));
     return value ? withoutValue(answered, value) : answered;
+  }
+
+  /**
+   * fill_payment_card with uids (the gateway's POST /api/payments/requests/:id/fill): a reserved card typed into a
+   * checkout in the person's browser, field by field, through the same blind write as fill_credential. Each field:
+   * the checkout tab's page is on the spend's merchant (read with the field's check), and the field's own frame is
+   * checked as it is written — the merchant's, or, for a card form of another site inside that page (Stripe,
+   * Braintree, Adyen…), that frame's own https origin, learned from the first check. A frame that navigates or is
+   * swapped between check and write is refused by the browser; a page that leaves the merchant takes its frames with
+   * it. The granted spend is the only yes it needs; its Pay is a click like any other. The values are in no
+   * answer, log or error.
+   */
+  async fillCard(input: Omit<RunInput, 'action'>, card: CardFill): Promise<Record<string, unknown>> {
+    const values: string[] = [];
+    const scrub = (out: Record<string, unknown>) => values.reduce((answer, value) => withoutValue(answer, value), out);
+    let top = '';
+    let last: Record<string, unknown> | undefined;
+    const done: string[] = [];
+    for (const field of card.fields) {
+      let domains = [card.merchant];
+      let answered: BrowserAnswer;
+      for (let pass = 0; ; pass++) {
+        const credential: CredentialFill = { domains, secret: field.secret, mayFillFor: card.mayFillFor, access: async () => undefined,
+          resolve: async (checked) => {
+            const url = String(checked?.url ?? '');
+            if (!onMerchant(url, card.merchant))
+              throw new Refused('not_merchant', `Refused: the checkout tab is on ${siteFromUrl(url) || 'another page'}, not ${card.merchant} (the payment's merchant). Nothing was typed.`, { site: siteFromUrl(url) });
+            top = new URL(url).origin;
+            const value = await field.value();
+            values.push(value);
+            return value;
+          } };
+        answered = await this.runCommand({ ...input, action: 'fill_credential', args: { ...input.args, uid: field.uid } }, { credential });
+        // The field is in another site's frame (a payment form): checked again against that frame's own origin.
+        const origin = answered.status === 'refused' && answered.code === 'origin_mismatch' ? httpsOrigin(answered.origin) : undefined;
+        if (pass === 0 && origin && !domains.includes(origin.hostname)) { domains = [origin.hostname]; continue; }
+        break;
+      }
+      if (answered.status !== 'done')
+        return scrub({ ...answered, field: field.name, ...(done.length ? { filled_fields: done, note: `${done.join(', ')} ${done.length === 1 ? 'was' : 'were'} typed before this; the rest were not.` } : {}) });
+      done.push(field.name);
+      last = answered;
+    }
+    return scrub({ status: 'done', filled: true, origin: top, fields: done, masked: true,
+      ...(last && typeof last.page_id === 'number' ? { page_id: last.page_id } : {}), ...(last?.link ? { link: last.link } : {}),
+      ...(last?.show_tab ? { show_tab: last.show_tab } : {}) });
+  }
+
+  /** The page each task's agent used last, and the tasks whose pages their person looked at (Show tab's live view). */
+  private agentPage = new Map<string, number>();
+  private looked = new Set<string>();
+  /** Its person is looking at a page of this task: from now on its agent's commands name their page. */
+  viewed(taskId: string): void {
+    this.looked.add(taskId);
+    while (this.looked.size > 1000) this.looked.delete(this.looked.values().next().value!);
+    while (this.agentPage.size > 5000) this.agentPage.delete(this.agentPage.keys().next().value!);
+  }
+
+  /** The last snapshot of each task's page an agent read (memory only, bounded): a field's name by its uid. */
+  private snapshots = new Map<string, { page: unknown; text: string }>();
+  private rememberSnapshot(taskId: string, page: unknown, text: string): void {
+    this.snapshots.delete(taskId);
+    this.snapshots.set(taskId, { page, text: text.slice(0, 400_000) });
+    while (this.snapshots.size > 500) this.snapshots.delete(this.snapshots.keys().next().value!);
+  }
+  /** What the agent's last snapshot of this task called the field `uid` ("YY", "Expiration year"), if it showed it. */
+  fieldLabel(taskId: string, uid: string): string | undefined {
+    const text = this.snapshots.get(taskId)?.text;
+    if (!text || !uid) return undefined;
+    const line = text.split('\n').find((row) => row.trimStart().startsWith(`uid=${uid} `));
+    return line?.match(/^\s*uid=\S+ \S+ "([^"]*)"/)?.[1];
   }
 
   async run(input: RunInput): Promise<BrowserAnswer> {
@@ -351,6 +423,10 @@ export class PersonBrowser {
           : { status: 'done', asked: answer.status === 'asked', online: false, note: answer.text };
       }
       const args = await this.commandArgs(action, input.args);
+      // Its person looked at a page of this task (Show tab's live view), which selects that page in the browser:
+      // a command naming no page still goes to the one this task's agent used last.
+      if (args.page_id === undefined && this.looked.has(task.id) && !['new_page', 'list_pages'].includes(action) && this.agentPage.has(task.id))
+        args.page_id = this.agentPage.get(task.id);
       const pageId = typeof args.page_id === 'number' ? args.page_id : undefined;
       let connection = await this.browserFor(context, pageId);
       const attach = (to: BrowserConnection) => {
@@ -429,10 +505,14 @@ export class PersonBrowser {
             return refused('origin_mismatch', `Refused: the field is on ${String(result.data.origin || 'another page')}, which is not one of the credential's sites (${credential.domains.join(', ')}).`,
               { origin: String(result.data.origin ?? '') });
           }
-          command = { name: command.name, args: { ...command.args, domains: [host], value: await credential.resolve() } };
+          command = { name: command.name, args: { ...command.args, domains: [host], value: await credential.resolve(result.data) } };
           continue;
         }
         if (result.ok) {
+          if (typeof result.data.page_id === 'number' && command.name !== 'list_pages') this.agentPage.set(task.id, result.data.page_id);
+          if (typeof result.data.closed === 'number' && this.agentPage.get(task.id) === result.data.closed) this.agentPage.delete(task.id);
+          // What each field of this page is called (fill_payment_card reads a year field's "YY" from it).
+          if (command.name === 'take_snapshot' && typeof result.data.snapshot === 'string') this.rememberSnapshot(task.id, result.data.page_id, result.data.snapshot);
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
           await this.record(context, where, 'done');
           // A site that refused this very browser (Google's "may not be secure"): why, and the one way on, so the agent stops retrying.
@@ -764,8 +844,35 @@ export interface CredentialFill {
   mayFillFor(owner: string, ownerName: string): Promise<string | undefined>;
   /** The vault's answer when the item may not be used now (needs_approval, denied…), else undefined. */
   access(): Promise<Record<string, unknown> | undefined>;
-  /** The value (a once approval spent), only when it is about to be sent. */
-  resolve(): Promise<string>;
+  /** The value (a once approval spent), only when it is about to be sent; `checked` is the browser's answer to the check (its page). */
+  resolve(checked?: Record<string, unknown>): Promise<string>;
+}
+
+/** A card to type into a person's browser: fill_payment_card with uids (the gateway's POST /api/payments/requests/:id/fill). */
+export interface CardFill {
+  /** The spend it pays. */
+  requestId: string;
+  /** The spend's merchant: the checkout tab's own page must be on it (or a subdomain). */
+  merchant: string;
+  /** Whether the browser's person may see this card themselves; the refusal's words when not. */
+  mayFillFor(owner: string, ownerName: string): Promise<string | undefined>;
+  /** In order: each field's uid, whether it is masked, and its value, resolved only when it is about to be written. */
+  fields: Array<{ name: string; uid: string; secret: boolean; value(): Promise<string> }>;
+}
+
+/** A URL's page is on the merchant (its host, or a subdomain of it), over https. */
+function onMerchant(url: string, merchant: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    const domain = merchant.toLowerCase().replace(/\.$/, '');
+    return parsed.protocol === 'https:' && !!domain && (host === domain || host.endsWith(`.${domain}`));
+  } catch { return false; }
+}
+
+/** An https origin (a frame's, as the browser reported it), else undefined. */
+function httpsOrigin(origin: unknown): URL | undefined {
+  try { const url = new URL(String(origin ?? '')); return url.protocol === 'https:' ? url : undefined; } catch { return undefined; }
 }
 
 /** An answer with the value nowhere in it (a page that echoed it into its title, say). */
@@ -803,20 +910,22 @@ function answer(data: Record<string, unknown>, ownerName: string): BrowserAnswer
 }
 
 /**
- * Each page's link (wiki features/browser-extension § Show tab): written in a message or a Status item, the
- * console shows it to the person as a Show tab button that brings that very tab to the front. A page just
- * opened says so, so an agent handing a page to its person ("finish signing up there") links it.
+ * Each page's Show tab link (wiki features/browser-extension § Show tab, § Tab links): `show_tab` is the markdown
+ * to paste in a message, an ask or a Status item, where the person gets a Show tab button that brings that very
+ * tab to the front on their computer (or shows it live in tavya). `link` is its bare address.
  */
 export function withTabLinks(out: BrowserAnswer, address: string | undefined, opened = false): BrowserAnswer {
   if (!address) return out;
   const result = out as Record<string, unknown>;
+  const label = (page: Record<string, unknown>) => tabLabel({ page: Number(page.page_id),
+    ...(typeof page.title === 'string' ? { title: page.title } : {}), site: String(page.site || siteFromUrl(page.url) || '') || undefined });
   if (typeof result.page_id === 'number') {
     result.link = address + tabAnchor(result.page_id);
-    if (opened) result.link_note = `To send the person to this tab, link it in your message or Status: [the ${String(result.site || siteFromUrl(result.url) || 'page')} tab](${String(result.link)}). `
-      + 'They get a Show tab button that brings it to the front on their computer; never describe where the tab is instead.';
+    result.show_tab = `[${label(result)}](${String(result.link)})`;
+    if (opened) result.link_note = 'To send the person to this tab, paste show_tab in your message, ask or Status; never describe where the tab is.';
   }
   if (Array.isArray(result.pages)) result.pages = (result.pages as Array<Record<string, unknown>>)
-    .map((page) => typeof page.page_id === 'number' ? { ...page, link: address + tabAnchor(page.page_id) } : page);
+    .map((page) => typeof page.page_id === 'number' ? { ...page, link: address + tabAnchor(page.page_id), show_tab: `[${label(page)}](${address + tabAnchor(page.page_id)})` } : page);
   return out;
 }
 
