@@ -11037,7 +11037,7 @@ export class Gateway {
           const { decision, waitingOn, card } = await api.spendDecision(token, authRecord, request);
           // A card too low (wiki features/payments § A card's limit too low): what to do, and whether the reader may raise it and pay at once.
           const funding = request.status === 'needs_funding' && card && card.scope !== 'user' ? await api.spendShortfallAsk(token, request, card) : undefined;
-          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow, ...(waitingOn ? { waitingOn } : {}), ...(funding ?? {}) };
+          return { ...request, mayApprove: decision.allow, mayDeny: decision.allow, ...(waitingOn ? { waitingOn } : {}), ...funding };
         }));
       }
       const paymentTransactions = p.match(/^\/api\/organizations\/([^/]+)\/payments\/transactions$/);

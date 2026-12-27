@@ -2922,7 +2922,7 @@ export class KarmaxApi {
 
     this.assertProfilesVisible(args.profiles, project);
     // Task-scope overrides: the form's `params` plus the legacy flat fields.
-    const taskOverrides: ValueMap = { ...(args.params ?? {}) };
+    const taskOverrides: ValueMap = { ...args.params };
     // Authority-owned fields are minted below. An API caller may never inject a
     // delegated subject or substitute the task-pinned external account through
     // the otherwise-open workflow params bag.
