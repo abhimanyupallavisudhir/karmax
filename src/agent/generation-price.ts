@@ -16,9 +16,16 @@ import { openRouterApiBase } from './included-model.js';
 export type QuoteKind = 'text' | 'image' | 'video' | 'speech' | 'music';
 
 export interface Quote {
+  /** The most it may cost: what is held on the credit and checked against maxCostUsd. Never booked as such. */
   usd: number;
   /** price-list: from the model's published prices; ceiling: none could be read. */
   basis: 'price-list' | 'ceiling';
+  /** What the provider itself says this very request will be billed (fal's
+   * estimate from the input, a unit price × a quantity the input states,
+   * Unifically's dry run), where it says. A job whose provider reports no
+   * cost afterwards is booked at this; without it nothing is booked on a
+   * guess (wiki features/generate § Settle). */
+  expectedUsd?: number;
 }
 
 export interface QuoteRequest {

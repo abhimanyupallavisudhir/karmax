@@ -7,6 +7,7 @@ import { withTabLinks } from '../src/platform/person-browser.js';
 import { PersonBrowserRoutes } from '../src/gateway/person-browser-routes.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { tabAnchor } from '../src/domain/console-links.js';
+import { versionAtLeast } from '../src/domain/person-devices.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import cli from '../cli/package.json' with { type: 'json' };
 import desktop from '../desktop/package.json' with { type: 'json' };
@@ -240,10 +241,11 @@ describe('Show tab: what agents and browsers are told', () => {
     expect(tabAnchor(7)).toBe('#tab-7');
   });
 
-  it('the versions that know the message are the ones this release ships', () => {
-    expect(manifest.version).toBe(REVEAL_VERSIONS.extension);
-    expect(cli.version).toBe(REVEAL_VERSIONS.cli);
-    expect(desktop.version).toBe(REVEAL_VERSIONS.desktop);
+  // The first versions that know it, a floor: later releases (desktop 1.3.1) still know it, and raising it would ask them to update.
+  it('the versions that know the message are no later than what this release ships', () => {
+    expect(versionAtLeast(manifest.version, REVEAL_VERSIONS.extension)).toBe(true);
+    expect(versionAtLeast(cli.version, REVEAL_VERSIONS.cli)).toBe(true);
+    expect(versionAtLeast(desktop.version, REVEAL_VERSIONS.desktop)).toBe(true);
     expect(updateText({ kind: 'extension' })).toBe('Update the tavya extension to show its tabs.');
   });
 });

@@ -717,7 +717,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         prompt: { type: 'string', description: 'The question or what to make; for speech, the text to say; music: style, mood, lyrics.' },
         path: { type: 'string', description: 'Where to save it in this world, e.g. assets/hero.png (several images get -2, -3, … before the extension). Required for image, video, speech and music.' },
         model: { type: 'string', description: 'OpenRouter model id; default: a good, cheap one for the kind.' },
-        max_cost_usd: { type: 'number', description: 'Refuse unless it can cost at most this much (USD at OpenRouter\'s prices).' },
+        max_cost_usd: { type: 'number', description: 'Refuse unless it can cost at most this much (USD at the provider\'s prices). Only a limit: you are charged what it actually cost.' },
         system: { type: 'string', description: 'Text: instructions for the model.' },
         max_tokens: { type: 'number', description: 'Text: the longest reply, reasoning included (default 8192).' },
         effort: { type: 'string', enum: ['minimal', 'low', 'medium', 'high'], description: 'Text: reasoning effort, where the model reasons.' },

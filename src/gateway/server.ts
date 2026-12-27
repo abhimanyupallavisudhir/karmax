@@ -11,7 +11,7 @@ import { pipeline as streamPipeline } from 'node:stream/promises';
 import { computerDefaults, saveOrganizationComputer, saveProjectComputer, splitComputerValues } from '../platform/computer-settings.js';
 import { setZeroDataRetention, zeroDataRetention } from '../agent/openrouter-routing.js';
 import { ASK_SETTINGS, ASK_TARGETS, askTarget, coordinatorRolePrompt, COORDINATOR_ROLE_VERSION } from '../domain/coordinator.js';
-import { coordinatorRoleKind, ensureCeo, projectCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
+import { coordinatorRoleKind, ensureCeo, projectCeo, recordedCeo, startCeo, type StartedCeo } from '../platform/ceo.js';
 import { consoleOrigin, taskPath } from '../domain/console-links.js';
 import { ASK_IMAGE_URL_TTL_MS } from '../store/form-media.js';
 import { parseAlertReceipts } from '../domain/alert-receipts.js';
@@ -6683,19 +6683,18 @@ export class Gateway {
         // `?organization=`: one organization's (a WebDAV folder; filtered before each is checked).
         const inOrganization = url.searchParams.get('organization');
         const projects = (await store.projectViews(inOrganization ? await store.listOrganizationProjects(inOrganization) : await store.listProjects()));
-        if (authRecord?.projectId) return this.json(res, 200, projects.filter((x) => x.id === authRecord!.projectId));
-        if (authRecord?.projectIds?.length) return this.json(res, 200,
-          projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
+        const answer = async (visible: typeof projects) => this.json(res, 200, await this.withOrganizationCeo(visible));
+        if (authRecord?.projectId) return answer(projects.filter((x) => x.id === authRecord!.projectId));
+        if (authRecord?.projectIds?.length) return answer(projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
         // An organization-scoped token discovers its own tenant's projects only.
-        if (authRecord?.organizationId) return this.json(res, 200,
-          projects.filter((x) => (x.organizationId ?? 'org_personal') === authRecord!.organizationId));
+        if (authRecord?.organizationId) return answer(projects.filter((x) => (x.organizationId ?? 'org_personal') === authRecord!.organizationId));
         if (session.userId && this.deps.authorization)
-          return this.json(res, 200, (await __asyncCollections.filter(projects, async (x) => allows((await this.personCaps(session, x.id, x.organizationId)), 'project:read'))));
+          return answer(await __asyncCollections.filter(projects, async (x) => allows((await this.personCaps(session, x.id, x.organizationId)), 'project:read')));
         // Identity-backed deployments never legitimately reach here: a session
         // that cannot be attributed to a user or a scoped token sees nothing.
         // The bare return is single-user legacy mode (no identity service).
         if (this.deps.identity) return this.json(res, 200, []);
-        return this.json(res, 200, projects);
+        return answer(projects);
       }
       if (p === '/api/projects' && method === 'POST') {
         if (this.deps.hosted)
@@ -13757,6 +13756,17 @@ export class Gateway {
   private async autonomous(token: string, projectId: string, scope: AutonomyScope, identity: CallerIdentity): Promise<{ autonomy?: ProjectAutonomy; autonomyError?: string }> {
     try { return { autonomy: await this.deps.api.makeAutonomous(token, projectId, scope, { mayLoosen: identity.actor.kind === 'interactive-human' }) }; }
     catch (error) { return { autonomyError: error instanceof Error ? error.message : String(error) }; }
+  }
+
+  /** The organization's CEO project carries its CEO (`ceo: {id, num}`), so the
+   * sidebar's CEO opens that task rather than the project's list (wiki
+   * features/coordinator § CEOs). Read only: a page's read never writes. */
+  private async withOrganizationCeo<P extends { id: string; coordinator?: true }>(projects: P[]): Promise<Array<P & { ceo?: { id: string; num?: number } }>> {
+    return Promise.all(projects.map(async (project) => {
+      if (!project.coordinator) return project;
+      const ceo = await recordedCeo(this.deps.store, project.id).catch(() => undefined);
+      return ceo ? { ...project, ceo: { id: ceo.id, ...(ceo.num != null ? { num: ceo.num } : {}) } } : project;
+    }));
   }
 
   /** `causedBy`: the person whose action installs them (who made the project), their sponsor. */
