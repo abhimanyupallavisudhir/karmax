@@ -46,7 +46,7 @@ import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/att
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { isAuthorizerSelector } from '../domain/authorizer.js';
 import { RENEW_MODEL_LOGIN_DESCRIPTION, RENEW_MODEL_LOGIN_PARAMETERS } from '../domain/model-login-sign-in.js';
-import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, keepDownloads, uploadFiles, uploadPaths } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_DESCRIPTION, PERSON_BROWSER_PARAMETERS, PERSON_BROWSER_SHOTS, keepDownloads, prepareUpload, uploadFiles, uploadPaths } from '../domain/person-browser-tool.js';
 
 /** The longest a single wait may last: a week, after which a parked world may hibernate. */
 export const MAX_WAIT_MINUTES = 7 * 24 * 60;
@@ -2240,9 +2240,37 @@ export function platformToolHandlers(
       const computerless = isComputerless(world?.handle?.kind);
       if (action === 'upload_file') {
         if (computerless) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} There is no file to upload.` });
-        const read = await uploadFiles(uploadPaths({ file_path: filePath, file_paths: filePaths }), (path) => world.readFileBuffer(agentFilePath(world, path)));
-        if ('refused' in read) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: read.refused });
-        rest.files = read.files;
+        const paths = uploadPaths({ file_path: filePath, file_paths: filePaths });
+        if (!world.readFileStream || !world.fileSize) {
+          // A world that cannot read a file in parts: up to 10 MB, with the command.
+          const read = await uploadFiles(paths, (path) => world.readFileBuffer(agentFilePath(world, path)));
+          if ('refused' in read) return JSON.stringify({ status: 'refused', code: 'bad_request', reason: read.refused });
+          rest.files = read.files;
+        } else {
+          // Larger files are staged in tavya and streamed to the person's computer first (wiki features/browser-capabilities § Large files).
+          const prepared = await prepareUpload(paths, {
+            size: (path) => world.fileSize!(agentFilePath(world, path)),
+            read: async (path, start, end) => {
+              if (end <= start) return Buffer.alloc(0);
+              const parts: Buffer[] = [];
+              for await (const part of world.readFileStream!(agentFilePath(world, path), { start, end: end - 1 })) parts.push(Buffer.from(part));
+              return Buffer.concat(parts);
+            },
+            request: (method, path, body) => platformRequest(method, path, body),
+            put: async (target, bytes) => {
+              if ('url' in target) {
+                const response = await fetch(target.url, { method: 'PUT', headers: target.headers ?? {}, body: new Uint8Array(bytes), signal: AbortSignal.timeout(10 * 60_000) });
+                if (!response.ok) throw new Error(`the store refused a chunk (HTTP ${response.status}): ${(await response.text().catch(() => '')).slice(0, 200)}`);
+                return;
+              }
+              if (!ctx.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this agent`);
+              await ctx.platformUpload(target.path, (async function* () { yield new Uint8Array(bytes); })(), bytes.length);
+            },
+          }, { browser: rest.browser, person: rest.person, page_id: rest.page_id });
+          if ('answer' in prepared) return JSON.stringify(prepared.answer);
+          if ('files' in prepared) rest.files = prepared.files; else rest.uploads = prepared.uploads;
+          if ('uploads' in prepared) ctx.emit(`staged ${paths.join(', ')} for the person’s computer`);
+        }
       }
       let result = await platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>;
       // A file the page downloaded (the person lets agents download there): into this world.

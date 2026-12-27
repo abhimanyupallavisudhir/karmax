@@ -465,7 +465,8 @@ export const PLATFORM_API_CATALOG = {
   ],
   // A person's own browser through the tavya extension (wiki features/browser-extension).
   personBrowser: [
-    'POST /api/person-browser {action, page_id?, url?, uid?, value?, elements?, text?, key?, consequence?, …} (a task agent only: the person_browser tool; status done | refused {code, reason} | waiting {card, reason})',
+    'POST /api/person-browser {action, page_id?, url?, uid?, value?, elements?, text?, key?, consequence?, …} (a task agent only: the person_browser tool; status done | refused {code, reason} | waiting {card, reason} | transferring {files, note})',
+    'POST /api/person-browser/uploads {name, size, browser?, person?, page_id?} → {id, chunkBytes, chunks}; POST …/uploads/:id/chunks/:n {sha256} → {present} | {put: {url, headers} | {path}}; POST …/uploads/:id/complete {sha256} → {complete} | {missing} (a task agent only: a file over 10 MB for upload_file {uploads: [id]}; the person_browser tool does this itself)',
     'POST /api/model-logins/renew {login} (a task agent only: the renew_model_login tool, capability model-login:renew; status waiting | opened | authorize | renewed | refused {code, reason})',
     'GET|PATCH /api/user/browser (your browsers, sharing, otherSites ask|allow, ordinaryActions allow|ask (send/post/delete/upload on ordinary sites without a card, or ask), answeredBy me|authorizer-except-sensitive|authorizer (who answers its requests; payments always you), sites, stopped, recent log, authorizerDecisions, history [{at, event online|closed, browser, version, code, closer tavya|browser|network, reason, up, heard}] (its connects and drops, newest first); widening sharing, allowing other sites or ordinary actions, or answeredBy: you, not an agent acting for you)',
     'POST /api/user/browser/stop {stopped} (stop every agent in all your browsers; letting them back in: you)',

@@ -47,7 +47,8 @@ export interface DeferredDeleteOptions {
   deleteTimeoutMs?: number;
   /** Scratch keys deleted at once: browser upload parts are copied into
    *  resource chunks and then deleted, so delaying them would keep every
-   *  uploaded byte twice, and no backup restores an upload in progress. */
+   *  uploaded byte twice, and no backup restores an upload in progress; a
+   *  large upload staged for a person's computer is gone once it arrived. */
   immediatePrefixes?: string[];
   now?: () => number;
 }
@@ -78,7 +79,7 @@ export class DeferredDeleteObjectStore implements ObjectStore {
   constructor(private inner: ObjectStore, private store: Store, private options: DeferredDeleteOptions) {
     this.batchSize = options.batchSize ?? 50;
     this.deleteTimeoutMs = options.deleteTimeoutMs ?? 5_000;
-    this.immediatePrefixes = options.immediatePrefixes ?? ['resource-uploads/'];
+    this.immediatePrefixes = options.immediatePrefixes ?? ['resource-uploads/', 'person-uploads/'];
     this.now = options.now ?? Date.now;
     // A direct upload goes around put(): whoever records it cancels a pending
     // delete of its key then (the edge's `stored`, `retainResourceChunks`).

@@ -3,6 +3,18 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.13.0
+
+**Agents can upload large files in tavya’s browser.** A Store package, a video
+or a disk image of up to 5 GB now reaches a page’s file field, “Select file”
+button or drop zone (it used to stop at 10 MB). `tavya relay` downloads the
+file in the background into a private folder of its own, checks every piece and
+the whole file, picks up where it stopped after a dropped connection or sleep,
+and keeps 2 GB of your disk free. The page then reads the file from your disk,
+as if you had chosen it. Each file is deleted once the tab that got it closes,
+after a day, or when the relay stops. Agents may send at most 15 GB a day to
+your computer, so your connection stays yours.
+
 ## 1.12.0
 
 **Agents can choose files for you in tavya’s browser.** A site’s “Select file”

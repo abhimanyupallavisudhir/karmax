@@ -45,7 +45,7 @@ import { CLOUD_WORLD_PROVIDERS, COMPUTER_ROUTE_DESCRIPTION, computerRouteQuery, 
 import { ATTENTION_REPORT_DESCRIPTION, attentionReportPath } from '../domain/attention.js';
 import { METRICS_REPORT_DESCRIPTION, metricsReportPath } from '../domain/metrics.js';
 import { RENEW_MODEL_LOGIN_DESCRIPTION } from '../domain/model-login-sign-in.js';
-import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, keepDownloads, uploadFiles, uploadPaths } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_CONSEQUENCES, PERSON_BROWSER_DESCRIPTION, keepDownloads, prepareUpload, uploadPaths } from '../domain/person-browser-tool.js';
 
 /** person_browser's arguments as zod (its JSON Schema is PERSON_BROWSER_PARAMETERS). */
 function personBrowserShape() {
@@ -171,6 +171,8 @@ export interface PlatformOps {
   setExecutionPolicy(a: { organizationId: string; projectId?: string; policy: Record<string, unknown> }): Promise<unknown>;
   /** Complete escape hatch for the documented gateway API; still authz checked. */
   platformRequest(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<unknown>;
+  /** POST raw bytes (a staged chunk of a large upload, where the store has no address of its own). */
+  platformBytes?(path: string, bytes: Buffer): Promise<unknown>;
 }
 
 /**
@@ -437,6 +439,7 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
       method: 'PUT', body: JSON.stringify(a.projectId ? { override: a.policy } : { policy: a.policy }),
     }),
     platformRequest: (method, path, body) => req(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+    platformBytes: (path, bytes) => req(path, { method: 'POST', body: new Uint8Array(bytes), headers: { 'content-type': 'application/octet-stream' } }),
   };
 }
 
@@ -1258,9 +1261,35 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         const fs = await import('node:fs/promises');
         const { file_path: filePath, file_paths: filePaths, ...rest } = a;
         if (rest.action === 'upload_file') {
-          const read = await uploadFiles(uploadPaths({ file_path: filePath, file_paths: filePaths }), (path) => fs.readFile(path));
-          if ('refused' in read) return ok(JSON.stringify({ status: 'refused', code: 'bad_request', reason: read.refused }));
-          rest.files = read.files;
+          // Up to 10 MB with the command; larger files staged in tavya and streamed to the person's computer first
+          // (wiki features/browser-capabilities § Large files), read here a chunk at a time.
+          const prepared = await prepareUpload(uploadPaths({ file_path: filePath, file_paths: filePaths }), {
+            size: async (path) => (await fs.stat(path)).size,
+            read: async (path, start, end) => {
+              const handle = await fs.open(path, 'r');
+              try {
+                const bytes = Buffer.alloc(Math.max(0, end - start));
+                for (let at = 0; at < bytes.length;) {
+                  const { bytesRead } = await handle.read(bytes, at, bytes.length - at, start + at);
+                  if (!bytesRead) throw new Error(`${path} is shorter than it was (it changed while it was being sent)`);
+                  at += bytesRead;
+                }
+                return bytes;
+              } finally { await handle.close(); }
+            },
+            request: async (method, path, body) => ops.platformRequest(method, path, body),
+            put: async (target, bytes) => {
+              if ('url' in target) {
+                const response = await fetch(target.url, { method: 'PUT', headers: target.headers ?? {}, body: new Uint8Array(bytes), signal: AbortSignal.timeout(10 * 60_000) });
+                if (!response.ok) throw new Error(`the store refused a chunk (HTTP ${response.status}): ${(await response.text().catch(() => '')).slice(0, 200)}`);
+                return;
+              }
+              if (!ops.platformBytes) throw new Error('this tavya takes no file bytes from here');
+              await ops.platformBytes(target.path, bytes);
+            },
+          }, { browser: rest.browser, person: rest.person, page_id: rest.page_id });
+          if ('answer' in prepared) return ok(JSON.stringify(prepared.answer));
+          if ('files' in prepared) rest.files = prepared.files; else rest.uploads = prepared.uploads;
         }
         const result = await keepDownloads(await ops.platformRequest('POST', '/api/person-browser', rest) as Record<string, unknown>, async (where, bytes) => {
           const file = (await import('node:path')).resolve(where);

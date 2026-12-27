@@ -51,6 +51,9 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** It gives files through any door a page has (`capabilities: {files: 1}`, #1786: a button's file chooser, showOpenFilePicker,
    *  a drop zone; several at once, as `files`). Older ones take one file (`name`, `type`, `data`) for a file input only. */
   files?: boolean;
+  /** tavya's browser on a computer that receives large files first and gives them to a page from disk
+   *  (`capabilities: {transfers: 1}`, #1815: CLI 1.13.0, app 1.5.0; the receive_files command). */
+  transfers?: boolean;
   /** The policy this browser holds (wiki features/autonomy § Old extensions): the version last sent, the JSON sent, the version it acknowledged. */
   policy: { version: number; json: string; acked: number; waiters: Array<() => void> };
   /** Tasks attached to it (they hold pages or sent it a command), each with what decide() needs to judge for it; sites decide() allowed for one of them. */
@@ -117,6 +120,7 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.reveal = Number(message.capabilities?.reveal) >= 1;
         connection.ordinary = Number(message.capabilities?.ordinary) >= 1;
         connection.files = Number(message.capabilities?.files) >= 1;
+        connection.transfers = Number(message.capabilities?.transfers) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);

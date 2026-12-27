@@ -5,6 +5,9 @@
  *   its own grant's access token (sent as a WebSocket subprotocol: browsers
  *   cannot set headers on a WebSocket). Those tokens open nothing else.
  * - `POST /api/person-browser`: the `person_browser` tool, for a task's agent.
+ * - `/api/person-browser/uploads…`: a large file that tool stages before upload_file (wiki features/browser-capabilities
+ *   § Large files): register it, each chunk's address (or its bytes, where the store has no addresses), complete.
+ * - `GET /api/user/browser/uploads/:id/chunks/:n`: the person's own relay fetches a staged chunk (its own sign-in).
  * - `/api/user/browser…`: Profile → Browser & computer (the person, their CLI,
  *   or an agent acting for them, which may only narrow): always the caller's
  *   own browser, so nobody (an admin included) sets another person's, such as
@@ -35,6 +38,22 @@ import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
 import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { BrowserPages } from '../platform/browser-pages.js';
+import { UploadRefused } from '../platform/person-browser-uploads.js';
+import { PERSON_BROWSER_UPLOAD_CHUNK_BYTES } from '../domain/person-browser-tool.js';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+/** A request's bytes, at most `limit` (a staged chunk sent to tavya itself). */
+async function rawBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let length = 0;
+  for await (const part of req) {
+    length += (part as Buffer).length;
+    if (length > limit) throw new UploadRefused('bad_request', `a chunk is at most ${limit} bytes`);
+    parts.push(part as Buffer);
+  }
+  return Buffer.concat(parts);
+}
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -42,7 +61,7 @@ export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 /** Route → capability, for the gateway's table. */
 export function personBrowserRouteCapability(p: string, read: boolean): string | undefined {
   // An agent using a person's browser uses one of their accounts, as an app connection does.
-  if (p === '/api/person-browser') return 'connection:use';
+  if (p === '/api/person-browser' || p === '/api/person-browser/uploads' || p.startsWith('/api/person-browser/uploads/')) return 'connection:use';
   // Renewing a model login's sign-in in its signer's browser (task #1624): narrower than credential:write.
   if (p === '/api/model-logins/renew') return 'model-login:renew';
   // The person's own settings: the handler checks the subject.
@@ -168,6 +187,9 @@ export class PersonBrowserRoutes {
           } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
             await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
             await audit('site', { site: message.site, rule: message.rule });
+          } else if (message.type === 'received' && message.file && typeof message.file === 'object') {
+            // A large upload arrived whole on their computer (tavya's browser there): its staged copy goes, and the task waiting on it hears it.
+            await service.received(connection, message.file as { upload?: unknown });
           } else if (message.type === 'set-other-sites') {
             await service.setOtherSites(connection.userId, message.value as 'ask' | 'allow');
             await audit('other-sites', { value: message.value });
@@ -228,6 +250,38 @@ export class PersonBrowserRoutes {
         return json(res, 200, await service.run({ taskId, role, participant, token: ctx.token, action: String(action ?? ''), args, signal: abort.signal })), true;
       }
 
+      const staging = p.match(/^\/api\/person-browser\/uploads(?:\/([^/]+)\/(?:chunks\/(\d+)(\/data)?|(complete)))?$/);
+      if (staging) {
+        const taskId = ctx.record.taskId && ctx.record.taskId !== '*' ? ctx.record.taskId : undefined;
+        if (!taskId) return json(res, 400, { error: 'uploads are a task agent’s: call them with a task’s token' }), true;
+        const uploads = service.uploads;
+        if (!uploads) return json(res, 503, { error: 'large uploads are not available on this tavya' }), true;
+        const [, id, index, data, complete] = staging;
+        try {
+          if (!id) {
+            if (method !== 'POST') return json(res, 405, { error: 'POST /api/person-browser/uploads {name, size, browser?, person?, page_id?}' }), true;
+            const b = await ctx.body(req);
+            const role = ctx.identity.actor.kind === 'task-agent' ? String(ctx.identity.actor.role ?? 'do') : 'do';
+            return json(res, 200, await service.stage({ taskId, role, token: ctx.token, action: 'upload_file', args: (b ?? {}) as Record<string, unknown> })), true;
+          }
+          if (complete) {
+            if (method !== 'POST') return json(res, 405, { error: 'POST …/complete {sha256}' }), true;
+            return json(res, 200, await uploads.complete(decodeURIComponent(id), taskId, String((await ctx.body(req))?.sha256 ?? ''))), true;
+          }
+          if (data) {
+            // The chunk's bytes, where the store has no address of its own (a self-hosted tavya on its own disk).
+            if (method !== 'POST' && method !== 'PUT') return json(res, 405, { error: 'POST the chunk’s bytes' }), true;
+            await uploads.putChunk(decodeURIComponent(id), taskId, Number(index), await rawBody(req, PERSON_BROWSER_UPLOAD_CHUNK_BYTES));
+            return json(res, 200, { stored: true }), true;
+          }
+          if (method !== 'POST') return json(res, 405, { error: 'POST …/chunks/:n {sha256}' }), true;
+          return json(res, 200, await uploads.chunk(decodeURIComponent(id), taskId, Number(index), String((await ctx.body(req))?.sha256 ?? ''))), true;
+        } catch (error) {
+          if (error instanceof UploadRefused) return json(res, 200, { status: 'refused', code: error.code, reason: error.message }), true;
+          throw error;
+        }
+      }
+
       if (p === '/api/model-logins/renew') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/model-logins/renew {login}' }), true;
         const taskId = ctx.record.taskId && ctx.record.taskId !== '*' ? ctx.record.taskId : undefined;
@@ -286,6 +340,24 @@ export class PersonBrowserRoutes {
           }
         } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/browser' }), true;
         return json(res, 200, await this.view(userId)), true;
+      }
+      const chunk = p.match(/^\/api\/user\/browser\/uploads\/([^/]+)\/chunks\/(\d+)$/);
+      if (chunk) {
+        // The person's own relay (their CLI's or app's sign-in), for a file staged for their computer: never anyone else's.
+        if (method !== 'GET') return json(res, 405, { error: 'GET' }), true;
+        if (!service.uploads) return json(res, 503, { error: 'large uploads are not available on this tavya' }), true;
+        try {
+          const got = await service.uploads.relayChunk(decodeURIComponent(chunk[1]!), userId, Number(chunk[2]));
+          if ('url' in got) { res.writeHead(307, { location: got.url, 'cache-control': 'no-store' }); res.end(); return true; }
+          const data = 'data' in got ? got.data : undefined;
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-length': String(data ? data.length : (got as { bytes: number }).bytes) });
+          if (data) { res.end(data); return true; }
+          await pipeline(Readable.from((got as { body: AsyncIterable<Buffer> }).body), res);
+          return true;
+        } catch (error) {
+          if (error instanceof UploadRefused) return json(res, error.code === 'not_found' ? 404 : 400, { error: error.message }), true;
+          throw error;
+        }
       }
       if (p === '/api/user/browser/stop') {
         if (method !== 'POST') return json(res, 405, { error: 'POST {stopped}' }), true;

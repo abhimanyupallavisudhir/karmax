@@ -3,7 +3,8 @@
 // computer (driver.js) and tavya's cloud browser (src/autonomy/chrome-cdp-launcher.mjs, which ships this file
 // beside it), so one page takes a file the same way in all three. Plain JavaScript, no imports.
 
-// A file the agent sends is `{name, type, data}` (data: base64). It reaches the page the way a person's choice
+// A file the agent sends is `{name, type, data}` (data: base64), or, in tavya's browser on a person's computer, a file
+// already streamed to that computer (`{path}`: upload_file's large files, src/relay/transfers.mjs). It reaches the page the way a person's choice
 // would, through whichever door the page has (commands.js upload_file tries them in this order):
 // 1. a file input: the node itself, the input its <label> names, or the one input inside it (a drop zone's own,
 //    react-dropzone's, in open shadow roots too): its files are set (DataTransfer), and it fires input and change;
@@ -37,8 +38,14 @@ export function FILE_INPUT_OF() {
   return found.length === 1 ? found[0] : null;
 }
 
-/** Make Files of `files` ({name, type, data: base64}); a function of its own so a page world can run it too. */
+/**
+ * Make Files of `files` ({name, type, data: base64}); a function of its own so a page world can run it too. Files on
+ * the person's computer (tavya's browser there: a large upload, streamed to it first) come as a file input of this
+ * world that Chrome itself gave them to (driver.js callWithFiles, DOM.setFileInputFiles): its Files read from disk
+ * as the page reads them, so none of their bytes is held here.
+ */
 export function FILES_OF(files) {
+  if (files instanceof HTMLInputElement) return Array.from(Reflect.get(HTMLInputElement.prototype, 'files', files) ?? []);
   return files.map((file) => {
     const binary = atob(file.data);
     const bytes = new Uint8Array(binary.length);

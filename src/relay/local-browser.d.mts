@@ -16,7 +16,9 @@ export function browserName(file: string): 'Chrome' | 'Chromium' | 'Edge';
 
 export type LocalBrowserEvent =
   | { type: 'status'; status: 'opening' | 'online' | 'offline' | 'closed' | 'ended' | 'elsewhere' | 'unavailable'; detail?: string }
-  | { type: 'action'; task: { id: string; num?: number }; site: string; action: string; outcome: string; kind?: string };
+  | { type: 'action'; task: { id: string; num?: number }; site: string; action: string; outcome: string; kind?: string }
+  /** A large upload arriving on this computer (transfers.mjs). */
+  | { type: 'transfer'; name: string; state: 'queued' | 'receiving' | 'ready' | 'failed'; received: number; size: number; error?: string };
 
 export interface LocalBrowserOptions {
   server: string;
@@ -26,6 +28,8 @@ export interface LocalBrowserOptions {
   chrome?: string;
   /** Its window's title. */
   title?: string;
+  /** Where large uploads are received (default: beside the profile, `<profile>-uploads`). */
+  uploads?: string;
   /** The program's version, said in its hello. */
   version?: string;
   /** Which program runs it (the profile's holder file says so to the other one). Default cli. */
@@ -48,6 +52,8 @@ export class LocalBrowser {
   holder?: ProfileHolder;
   start(): Promise<void>;
   stop(): Promise<void>;
+  /** A large upload is arriving, or a page may still be sending one it was given within the hour. */
+  busy(): boolean;
   /** The computer woke or its network came back: reconnect now if the connection is gone. */
   nudge(): void;
 }

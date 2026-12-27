@@ -29,12 +29,20 @@ export function downloadName(disposition, url, type) {
 /** Does Chrome show a response of this type as a page (else it downloads it)? A PDF opens in its viewer. */
 const SHOWN = /^(text\/|image\/|video\/|audio\/|application\/(xhtml\+xml|xml|json|pdf|javascript)$|multipart\/)/i;
 
-/** The files of an upload_file command: `files` [{name, type, data}], or (tavya before #1786) one `name`, `type`, `data`. */
+/** The files of an upload_file command: `files` [{name, type, data}], or (tavya before #1786) one `name`, `type`, `data`.
+ *  A large file tavya streamed to this computer first (receive_files) comes as {name, type, size, sha256}, without data. */
 export function filesOf(args) {
   const list = Array.isArray(args.files) ? args.files : args.data !== undefined ? [{ name: args.name, type: args.type, data: args.data }] : [];
-  return list.slice(0, 20).map((file) => ({ name: String(file?.name ?? 'file').replace(/[\\/]/g, '_').slice(0, 200) || 'file',
-    type: String(file?.type ?? ''), data: String(file?.data ?? '') }));
+  return list.slice(0, 20).map((file) => {
+    const name = String(file?.name ?? 'file').replace(/[\\/]/g, '_').slice(0, 200) || 'file';
+    const type = String(file?.type ?? '');
+    if (typeof file?.sha256 === 'string' && file.data === undefined) return { name, type, size: Number(file.size) || 0, sha256: file.sha256 };
+    return { name, type, data: String(file?.data ?? '') };
+  });
 }
+
+/** What the extension says of a large file (tavya's browser on a person's computer takes it: browser-extension has no way to reach their disk). */
+export const LARGE_FILES_TEXT = 'Files over 10 MB go only through tavya’s browser on the person’s computer (browser: "computer"), which receives them first; their own browser (the extension) takes up to 10 MB.';
 
 /** What an input's `accept` (".zip,image/*") says of `files`: a note when some are not what it asks for. */
 export function acceptNote(accept, files) {
@@ -81,6 +89,8 @@ export function openedNote(pageId, url) {
  *   with code `no_page`); `list(task)` → [{tabId, pageId, selected}]; `close(tabId)`; `show(tabId)` (painted for a screenshot);
  * - `blockDownload(url, guid)`: cancel a download a page started.
  * - `taskOf(tabId)`: the id of the task a tab agents drive belongs to.
+ * - `files` (tavya's browser on a person's computer only: src/relay/transfers.mjs): `receive(files, {taskId})` streams
+ *   large files from tavya to this computer; `path(file, {taskId, tabId})` is where one received is, for upload_file.
  * Returns `run(message)` (a command tavya sent: its answer, or a refusal thrown), `onEvent(tabId, method, params)`
  * (every CDP event of a tab it drives) and `access(url)` (may agents use this page, by the policy it holds).
  */
@@ -559,6 +569,12 @@ export function agentCommands(host) {
         if (await cdp.isSecret(tabId, typeof ran.value === 'string' ? ran.value : '')) shownValue = '"••••"';
         return { ...result, result: shownValue.length > 20_000 ? `${shownValue.slice(0, 20_000)}… (cut at 20,000 characters)` : shownValue, ...did(verdict, site) };
       }
+      case 'receive_files': {
+        // A large upload, streamed from tavya to this computer before upload_file gives it to a page (src/relay/transfers.mjs):
+        // what is here, what is still arriving (and how far), and what failed. Idempotent: sent again until all are here.
+        if (!host.files) throw refuse(LARGE_FILES_TEXT, { code: 'bad_request' });
+        return host.files.receive(Array.isArray(args.files) ? args.files : [], { taskId: task.id });
+      }
       case 'upload_file': {
         // `uid`: the file input, or what opens its file chooser (a "Select file" button, a label, a drop zone): most
         // sites hide the input itself (display:none: no uid), and the chooser that click opens names it (driver.js § File choosers).
@@ -567,11 +583,15 @@ export function agentCommands(host) {
         const target = await node(tabId, args.uid);
         const files = filesOf(args);
         if (!files.length) throw refuse('upload_file needs a file: file_path (a file of your world).', { code: 'bad_request' });
-        if (files.reduce((sum, file) => sum + file.data.length * 0.75, 0) > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
+        if (files.some((file) => file.sha256) && !host.files) throw refuse(LARGE_FILES_TEXT, { code: 'bad_request' });
+        if (files.reduce((sum, file) => sum + (file.data?.length ?? 0) * 0.75, 0) > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be sent with the command itself.', { code: 'bad_request' });
+        // A large file is on this computer already (receive_files): the page gets it by its path, read from disk.
+        const given = [];
+        for (const file of files) given.push(file.sha256 ? { ...file, path: await host.files.path(file, { taskId: task.id, tabId }) } : file);
         const label = files.map((file) => file.name).join(', ').slice(0, 200);
         const verdict = { kind: 'upload', label, why: 'a file from the agent' };
         if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
-        const put = await putFiles(tabId, target, files);
+        const put = await putFiles(tabId, target, given);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', 'upload');
         const notes = [...(result.notes ?? []), acceptNote(put.accept, files)].filter(Boolean);
