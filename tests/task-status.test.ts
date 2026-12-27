@@ -520,7 +520,7 @@ describe.each(storeBackends)('the Status card ($name)', ({ open }) => {
     expect(await ids(f.dev)).toEqual(later);
     const ops = apiOps(f.api, () => f.agentToken);
     const card = await updateTodos((method, at, body) => ops.todoRequest(method, at, body), f.task.id, []);
-    expect(card.items.map((item: { id: string }) => item.id)).toEqual(later);
+    expect(card.items.map((item) => String(item.id))).toEqual(later);
     // For me lists a task's open steps newest first too.
     await add({ id: 's3', title: 'Step s3', section: 'you', body: 'How.' });
     expect((await f.store.openStatusSteps([f.project.id])).map((step) => step.id)).toEqual(['s3', 's2']);
