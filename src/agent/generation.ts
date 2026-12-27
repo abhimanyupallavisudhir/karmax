@@ -118,10 +118,11 @@ export interface GenerationResult {
   status: 'completed' | 'pending' | 'in_progress' | 'failed' | 'cancelled' | 'expired';
   /** Video: poll it with generationJob. */
   jobId?: string;
-  /** The most it could cost, USD at OpenRouter's prices, and how that was known. */
+  /** The most it could cost (what was held), USD at the provider's prices, and how that was known. */
   quoteUsd?: number;
   quoteBasis?: Quote['basis'];
-  /** What OpenRouter charged, USD, when it says. */
+  /** What it cost, USD at the provider's prices: what the provider charged, else (fal, Unifically) what it priced the request at;
+   * absent while not known yet. */
   costUsd?: number;
   /** credit: tavya's key, on the organization's credit; own: the organization's own OpenRouter key. */
   funding: 'credit' | 'own';
@@ -158,9 +159,15 @@ export interface GenerationDeps {
 
 interface JobRecord { organizationId: string; model: string; funding: GenerationResult['funding']; taskId?: string; projectId?: string;
   holdId?: string; quoteUsd?: number; at: number; kind?: GenerationKind;
-  /** Another provider's job: which, its own id, where to poll it. */
-  provider?: TaskProviderId; job?: Submitted }
+  /** Another provider's job: which, its own id, where to poll it, and what the provider priced it at beforehand (Quote.expectedUsd). */
+  provider?: TaskProviderId; job?: Submitted; expectedUsd?: number;
+  /** Booked (what, USD): later polls answer it without asking the provider again. */
+  settled?: { at: number; costUsd: number } }
 const jobKey = (jobId: string) => `generation-job:${jobId}`;
+/** Another provider's job not booked yet (value: when it was submitted): the sweep (settleGenerationJobs) finishes it. */
+const UNSETTLED = 'generation-unsettled:';
+/** How long an ended job the provider has not priced is retried before it is closed with nothing booked. */
+export const SETTLE_WINDOW_MS = 24 * 60 * 60_000;
 const MODEL_ID = /^[a-z0-9][\w.-]*\/[\w.:~-]+$/i;
 const MAX_PROMPT = 200_000;
 
@@ -321,7 +328,8 @@ export async function generate(deps: GenerationDeps, organizationId: string, req
     ...(request.resolution ? { resolution: request.resolution } : {}), ...(request.size ? { size: request.size } : {}),
     ...(request.audio !== undefined ? { audio: request.audio } : {}), ...(request.maxTokens ? { maxTokens: request.maxTokens } : {}), references });
   // A cap the agent set: a price list's quote above it is refused; with none
-  // to read, the cap itself is what may be spent.
+  // to read, the cap is what is held. Either way what is booked is what the
+  // key spent (settle), never the hold.
   if (request.maxCostUsd !== undefined && estimate.basis === 'price-list' && estimate.usd > request.maxCostUsd)
     throw new GenerationRequestError(`${describe(request, model)} may cost up to $${estimate.usd.toFixed(3)}, above maxCostUsd $${request.maxCostUsd}: `
       + 'choose a cheaper model, fewer or smaller outputs, or a higher maxCostUsd');
@@ -593,11 +601,13 @@ async function generateWithProvider(deps: GenerationDeps, organizationId: string
   const estimate = await impl.quote(key, model, input).catch((error) => { throw providerFailure(provider, error); });
   if (request.maxCostUsd !== undefined && estimate.basis === 'price-list' && estimate.usd > request.maxCostUsd)
     throw new GenerationRequestError(`this request on ${model} may cost up to $${estimate.usd.toFixed(3)}, above maxCostUsd $${request.maxCostUsd}`);
+  // With no price to read, the agent's cap (else the ceiling) is held: a limit, never what is booked (settleProviderJob).
   const quoted: Quote = request.maxCostUsd !== undefined && estimate.basis === 'ceiling' ? { usd: request.maxCostUsd, basis: 'ceiling' } : estimate;
   const holdId = `generation:${crypto.randomUUID()}`;
   const held = await holdGeneration(deps.store, { id: holdId, organizationId, provider, ...(task?.taskId ? { taskId: task.taskId } : {}),
     costMicros: Math.ceil(quoted.usd * 1e6), until: Date.now() + HOLD_MS.video, what: `this request on ${model}` });
   const base = { kind: request.kind, provider, model, funding: 'credit' as const, quoteUsd: Math.round(quoted.usd * 1e6) / 1e6, quoteBasis: quoted.basis };
+  const expectedUsd = quoted.basis === 'price-list' ? quoted.expectedUsd : undefined;
   let job: Submitted;
   try { job = await impl.submit(key, model, input); }
   catch (error) {
@@ -605,9 +615,11 @@ async function generateWithProvider(deps: GenerationDeps, organizationId: string
     throw providerFailure(provider, error);
   }
   const jobId = `${provider}.${job.ref}`;
-  await deps.store.kvSet(jobKey(jobId), JSON.stringify({ organizationId, model, funding: 'credit', at: Date.now(), quoteUsd: base.quoteUsd,
-    kind: request.kind, provider, job, ...(held ? { holdId } : {}),
+  const at = Date.now();
+  await deps.store.kvSet(jobKey(jobId), JSON.stringify({ organizationId, model, funding: 'credit', at, quoteUsd: base.quoteUsd,
+    kind: request.kind, provider, job, ...(held ? { holdId } : {}), ...(expectedUsd !== undefined ? { expectedUsd } : {}),
     ...(task?.taskId ? { taskId: task.taskId } : {}), ...(task?.projectId ? { projectId: task.projectId } : {}) } satisfies JobRecord));
+  await deps.store.kvSet(`${UNSETTLED}${jobId}`, String(at));
   return { ...base, status: job.status === 'completed' ? 'in_progress' : job.status, jobId };
 }
 
@@ -619,22 +631,76 @@ async function providerJob(deps: GenerationDeps, organizationId: string, jobId: 
   const result: GenerationResult = { kind: record.kind ?? 'image', provider, model: record.model, status: polled.status, jobId, funding: 'credit',
     ...(record.quoteUsd !== undefined ? { quoteUsd: record.quoteUsd } : {}), ...(polled.error ? { error: polled.error } : {}) };
   if (polled.status === 'pending' || polled.status === 'in_progress') return result;
-  // Ended: book what it cost (what the provider says; else, for a
-  // completed job, the quote) once, and release the hold.
-  const reported = await impl.cost(key, record.model, record.job!).catch(() => undefined);
-  const costUsd = reported ?? (polled.status === 'completed' ? record.quoteUsd ?? 0 : 0);
-  if (costUsd > 0) await deps.store.recordUsage({ id: `usage:generation:${jobId}`, organizationId, ...(record.projectId ? { projectId: record.projectId } : {}),
-    ...(record.taskId ? { taskId: record.taskId } : {}), provider, kind: 'agent.cost', quantity: 0, unit: 'request',
-    costMicros: Math.round(costUsd * 1e6), startedAt: record.at, endedAt: Date.now(), fundingSource: 'managed',
-    costClassification: reported !== undefined ? 'incurred' : 'estimated', metadata: { costBasis: reported !== undefined ? 'provider-reported' : 'quote', model: record.model } });
-  if (record.holdId) await deps.store.closeComputeHold(record.holdId).catch(() => undefined);
-  result.costUsd = costUsd;
+  const costUsd = await settleProviderJob(deps, jobId, record, key, polled.status === 'completed');
+  if (costUsd !== undefined) result.costUsd = costUsd;
   if (polled.status !== 'completed') return result;
   const urls = outputFiles(polled.output);
   result.output = polled.output;
   result.outputs = urls.length;
   if (options.content) result.files = (await downloadOutputs(urls)).map(({ mediaType, base64 }) => ({ mediaType, base64 }));
   return result;
+}
+
+/** Book an ended job of another provider, once (wiki features/generate §
+ * Settle). In order: what the provider billed (fal: billing events;
+ * Unifically: the task's cost); else, for a completed job, what the provider
+ * priced this very request at beforehand (fal's estimate of its input,
+ * Unifically's dry run). The hold and the agent's maxCostUsd are ceilings
+ * for admitting a job, never an amount to book. A completed job priced by
+ * neither stays unsettled, its hold open, and is asked again on every poll
+ * and by the sweep until SETTLE_WINDOW_MS has passed; then it is closed with
+ * nothing booked (the operator's loss, never a customer's overcharge). A
+ * failed job is booked only for what the provider says it billed. Returns
+ * what was booked, or undefined while unsettled. */
+async function settleProviderJob(deps: GenerationDeps, jobId: string, record: JobRecord, key: string, completed: boolean,
+  now = Date.now()): Promise<number | undefined> {
+  if (record.settled) return record.settled.costUsd;
+  const reported = await TASK_PROVIDER_IMPLS[record.provider!].cost(key, record.model, record.job!, record.at).catch(() => undefined);
+  const expected = completed ? record.expectedUsd : 0;
+  const costUsd = reported ?? expected;
+  if (costUsd === undefined && now - record.at < SETTLE_WINDOW_MS) return undefined;
+  if (costUsd === undefined)
+    console.warn(`[karmax] generation ${jobId} (${record.model}): ${TASK_PROVIDER_INFO[record.provider!].name} never said what it cost; closed with nothing booked`);
+  if (costUsd) await deps.store.recordUsage({ id: `usage:generation:${jobId}`, organizationId: record.organizationId,
+    ...(record.projectId ? { projectId: record.projectId } : {}), ...(record.taskId ? { taskId: record.taskId } : {}),
+    provider: record.provider!, kind: 'agent.cost', quantity: 0, unit: 'request', costMicros: Math.round(costUsd * 1e6), startedAt: record.at, endedAt: now,
+    fundingSource: 'managed', costClassification: reported !== undefined ? 'incurred' : 'estimated',
+    metadata: { costBasis: reported !== undefined ? 'provider-reported' : 'provider-estimate', model: record.model } });
+  if (record.holdId) await deps.store.closeComputeHold(record.holdId).catch(() => undefined);
+  record.settled = { at: now, costUsd: costUsd ?? 0 };
+  await deps.store.kvSet(jobKey(jobId), JSON.stringify(record));
+  await deps.store.kvDelete(`${UNSETTLED}${jobId}`);
+  return costUsd ?? 0;
+}
+
+/** Book every job of another provider that ended unbooked: one never polled
+ * again after it was started, or one its provider had not priced yet (fal's
+ * billing events can lag). Run by the ten-minute usage sweep (main.ts). */
+export async function settleGenerationJobs(deps: GenerationDeps, now = Date.now()): Promise<void> {
+  for (const { key: entry } of await deps.store.kvEntries(UNSETTLED)) {
+    const jobId = entry.slice(UNSETTLED.length);
+    let record: JobRecord | undefined;
+    try { record = JSON.parse((await deps.store.kvGet(jobKey(jobId))) ?? 'null') ?? undefined; } catch { /* unreadable */ }
+    if (!record?.provider) { await deps.store.kvDelete(entry); continue; }
+    try {
+      const key = await taskProviderKey(deps.store, deps.broker, record.provider);
+      const polled = await TASK_PROVIDER_IMPLS[record.provider].poll(key, record.model, record.job!);
+      if (polled.status === 'pending' || polled.status === 'in_progress') {
+        if (now - record.at < SETTLE_WINDOW_MS) continue;
+        // Still running a day later: whatever it is, it is not ours to wait for.
+        await deps.store.kvDelete(entry);
+        if (record.holdId) await deps.store.closeComputeHold(record.holdId).catch(() => undefined);
+        continue;
+      }
+      await settleProviderJob(deps, jobId, record, key, polled.status === 'completed', now);
+    } catch (error) {
+      if (now - record.at >= SETTLE_WINDOW_MS) {
+        await deps.store.kvDelete(entry);
+        if (record.holdId) await deps.store.closeComputeHold(record.holdId).catch(() => undefined);
+      }
+      console.warn(`[karmax] settling generation ${jobId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
 
 /** Another provider's models (fal: its public catalogue, searchable; Unifically: with the operator's key). */
