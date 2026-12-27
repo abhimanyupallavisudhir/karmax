@@ -161,7 +161,7 @@ describe('titles, bodies and order', () => {
     const owner = await f.tokenFor('user:owner');
     for (const id of ['a', 'b', 'c']) { await f.api.addTodo(f.agentToken, f.task.id, { id, title: id.toUpperCase() }); await new Promise((resolve) => setTimeout(resolve, 3)); }
     expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'b', 'a']);
-    await expect(f.api.orderTodos(owner, f.task.id, ['a', 'c'])).rejects.toThrow(/newest first/);
+    await expect(f.api.orderTodos(owner, f.task.id)).rejects.toThrow(/newest first/);
     expect((await f.api.listTodos(owner, f.task.id)).items.map((item) => item.id)).toEqual(['c', 'b', 'a']);
   });
 
