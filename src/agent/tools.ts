@@ -159,17 +159,16 @@ const ASK_ATTACHMENT_SCHEMA = {
 const URGENCY_PARAMETER = {
   type: 'string',
   enum: URGENCY_LEVELS,
-  description: 'How loudly to ask: low | normal | high | critical. It orders the human\'s inbox and decides '
+  description: 'How loudly to ask. It orders the human\'s inbox and decides '
     + 'whether their device alerts them. Approval requests default to high; reserve critical for something that '
     + 'goes wrong if it waits.',
 } as const;
 
-/** A time-limited ask (wiki features/time-limited-asks): it goes to the person at once, ringing critical. */
+/** A time-limited ask (wiki features/time-limited-asks): it goes to the task's person at once, ringing critical.
+ * Kept short: pause and escalate_to_human count against Antigravity's tool budget (ANTIGRAVITY_TOOL_BYTES). */
 const EXPIRES_PARAMETER = {
   type: 'number',
-  description: 'For what only a person can give and lapses within minutes (a one-time code, a prompt on their phone, a card\'s 3-D Secure check): '
-    + 'how many minutes it lasts (1–60). It goes straight to the person this task acts for (or the people you name), ringing critical, never through an agent. '
-    + 'A form with a field of type "code" (a one-time code: the person\'s phone offers the code it received) is time-limited by itself (10 min).',
+  description: 'One-time code or phone prompt: minutes until it lapses (1–60); rings this task\'s person at once, critical. A "code" form field implies 10.',
 } as const;
 
 /** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
@@ -325,19 +324,19 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         minutes: { type: 'number', description: `Resume after this many minutes at the latest (1–${MAX_WAIT_MINUTES}). Required, except for an ask (needs_input without jobs), which without it waits until answered. With jobs, set it comfortably above their expected run time.` },
         jobs: { type: 'array', items: { type: 'string' }, description: 'Job ids from start_job to wait for.' },
-        needs_input: { type: 'boolean', description: 'Ask: show Needs input and notify whoever answers this task\'s questions (or `audience`), and resume you with the answer. Never to report progress.' },
+        needs_input: { type: 'boolean', description: 'Ask: show Needs input, notify whoever answers this task\'s questions (or `audience`), resume you with the answer. Never to report progress.' },
         message: { type: 'string', minLength: 1, maxLength: 4_000, description: 'With needs_input: the question, which may hold a form (default: your final response).' },
         audience: {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
           maxItems: 32,
-          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions (for a sub-task, its parent; for a task another task\'s agent created, the nearest agent still working up the tasks that created it).',
+          description: 'With needs_input: who to ask — user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all (see escalate_to_human). Default: whoever answers this task\'s questions.',
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
-        expires_in_minutes: { ...EXPIRES_PARAMETER, description: `With needs_input: ${EXPIRES_PARAMETER.description}` },
-        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0"); it is closed as Replaced.' },
+        expires_in_minutes: EXPIRES_PARAMETER,
+        replaces: { type: 'string', description: 'With needs_input: the id of an open question of yours this one replaces (as update_status lists it, e.g. "form:ask-12:0").' },
         attachments: { type: 'array', description: `With needs_input: ${ASK_ATTACHMENTS}`, items: ASK_ATTACHMENT_SCHEMA },
       },
     },
@@ -1206,7 +1205,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.' },
+        replaces: { type: 'string', description: 'The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7").' },
         audience: {
           type: 'array',
           items: { type: 'string' },
@@ -1222,7 +1221,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         urgency: URGENCY_PARAMETER,
         headline: HEADLINE_PARAMETER,
-        expires_in_minutes: EXPIRES_PARAMETER,
+        expires_in_minutes: { type: 'number', description: 'As on pause.' },
         attachments: { type: 'array', description: ASK_ATTACHMENTS, items: ASK_ATTACHMENT_SCHEMA },
       },
       required: ['message'],
