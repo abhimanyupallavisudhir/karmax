@@ -66,6 +66,7 @@ vm.runInContext(
     extractFunction('addAccountHref'),
     extractFunction('addLoginFix'),
     extractFunction('providerBillingFix'),
+    extractFunction('planRenewFix'),
     extractFunction('namedPlaces'),
     extractFunction('waitTitle'),
     extractFunction('conversationWaitNotice'),

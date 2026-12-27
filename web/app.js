@@ -6492,9 +6492,8 @@ const PROVIDER_BILLING = [
   [/requires more credits|insufficient credits/i, /\bopenrouter\b/i, 'OpenRouter', 'https://openrouter.ai/settings/credits'],
 ];
 // A subscription login its provider refused names the page that renews its plan (#1803).
-const PLAN_PAGE = /https:\/\/(?:claude\.ai|chatgpt\.com)\/[^\s)"'<>]*[^\s)"'<>.,;]/;
 function planRenewFix(text) {
-  const href = PLAN_PAGE.exec(String(text || ''))?.[0];
+  const href = /https:\/\/(?:claude\.ai|chatgpt\.com)\/[^\s)"'<>]*[^\s)"'<>.,;]/.exec(String(text || ''))?.[0];
   return href ? { label: 'Renew plan', href, external: true } : null;
 }
 function providerBillingFix(text) {

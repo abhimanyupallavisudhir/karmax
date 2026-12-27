@@ -218,7 +218,7 @@ export function missingCredential(allowed: readonly string[] | undefined): { pro
  * a query reads it, so its wording may change freely. */
 export function needsAttentionDetail(accounts: readonly Pick<AccountState, 'id' | 'status' | 'lastTransition'>[]): string {
   const needs = accounts.filter((a) => a.status === 'needs-attention').map((a) => {
-    const said = a.lastTransition?.diagnostic?.message ?? a.lastTransition?.diagnostic?.code;
+    const said = (a.lastTransition?.diagnostic?.message ?? a.lastTransition?.diagnostic?.code)?.trim().replace(/[.\s]+$/, '');
     return `${a.id.split(':').pop() || a.id}${said ? ` — ${said}` : ''}`;
   });
   const said = needs.filter((need) => need.includes(' — '));
