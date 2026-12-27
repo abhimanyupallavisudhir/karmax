@@ -38646,16 +38646,16 @@ function globalSettingsView(embedded = false) {
   return `
     ${embedded ? `<div class="settings-section-title" id="settings-defaults" data-search="model effort"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
     ${settingsForms('global')}
-    <div class="settings-section-title" id="settings-payments" data-search="passwords credentials logins keys"><div>Vault &amp; payments</div></div>
+    <div class="settings-section-title" id="settings-payments" data-search="passwords credentials logins keys spend requests approvals"><div>Vault &amp; payments</div></div>
+    ${vaultRequestsCard({ spend: true })}
     <div class="card apps-card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
       <div id="native-connections">Loading connections…</div></div>
     ${passwordsCard()}
-    ${vaultRequestsCard()}
-    ${agentMailCard()}
     ${paymentsCard('global')}
     <div class="settings-section-title" id="settings-agents" data-search="privacy zero data retention zdr"><div>Agents ${conceptTip('agent-account')}</div></div>
     ${embedded ? '<div class="card"><div class="setting-rows"><div id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div><div class="setting-row" id="organization-zdr" hidden></div></div></div>' : ''}
     ${agentAccountsCard()}
+    ${agentMailCard()}
     <div class="settings-section-title" id="settings-installation"><div>Workflows ${policyTip(`The recipes tasks run on. Built-ins ship with ${siteName()} and change only with platform releases; each task keeps the version it started on.${S.meta?.hosted ? ` Installing your own isn’t available on hosted ${siteName()}.` : ''}`)}</div></div>
     <div class="card" id="workflows-card">
       <div id="workflows-list" class="setting-rows">Loading…</div>
@@ -39167,7 +39167,7 @@ async function hydratePersonalRelay(card) {
 
 function paymentsCard(scope) {
   return `<div class="card has-add" data-payments="${scope}">
-    <div class="section-h">Saved cards ${conceptTip('card')}</div>
+    <div class="section-h">Cards ${conceptTip('card')}</div>
     <details class="payment-add-card card-add"><summary>Add card</summary>
     <div class="payment-card-form">
       <div class="payment-field-pair"><label class="form-row">Card name<input class="card-label" placeholder="e.g. Work expenses" /></label>
@@ -39208,8 +39208,7 @@ function paymentsCard(scope) {
         <button class="btn sm" data-addholder>Create cardholder</button>
       </details>
       ${stripeIssueHtml(scope)}</div>
-    </details><div class="pay-transactions setting-rows"></div></div>
-    <div class="pay-asks" hidden><div class="section-h">Spend requests</div><div class="pay-requests"></div></div>` : stripeIssueHtml(scope)}
+    </details><div class="pay-transactions setting-rows"></div></div>` : stripeIssueHtml(scope)}
   </div>`;
 }
 
@@ -39614,6 +39613,9 @@ async function syncPaymentProviderControls(box, providerData, paymentsBase) {
   const holderSelect = box.querySelector('.card-cardholder');
   const stripeConnected = (providerData?.providers || []).some((provider) => provider.name === 'stripe' && provider.connected);
   box.querySelector('.pay-cardholder')?.classList.toggle('hidden', !stripeConnected);
+  // Adding a card needs payment:write; the server says whether the reader holds it.
+  const mayAdd = providerData?.mayAddCard !== false;
+  for (const el of box.querySelectorAll('.payment-add-card, .pay-stripe')) el.hidden = !mayAdd;
   box.querySelector('.stripe-issue')?.classList.toggle('hidden', !stripeConnected);
   if (!holderSelect) return;
   if (!stripeConnected) {
@@ -39652,7 +39654,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
     await syncPaymentProviderControls(box, data, paymentsBase);
   });
   else {
-    try { providerData = await api(`${paymentsBase}/providers`); } catch { providerData = { providers: [], active: 'mock' }; }
+    try { providerData = await api(`${paymentsBase}/providers${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`); } catch { providerData = { providers: [], active: 'mock' }; }
     await syncPaymentProviderControls(box, providerData, paymentsBase);
   }
   const holderSelect = box.querySelector('.card-cardholder');
@@ -39777,9 +39779,9 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         api(`${paymentsBase}/requests`), api(`${paymentsBase}/transactions`),
       ]); } catch {}
       const pending = requests.filter((r) => ['pending_approval', 'needs_funding', 'authorized', 'consumed'].includes(r.status));
-      box.querySelector('.pay-asks').hidden = !pending.length;
-      box.querySelector('.pay-requests').innerHTML = pending.map(spendRequestRow).join('');
-      paintFolds(box.querySelector('.pay-transactions'), transactions.length ? foldRow({ key: 'activity', cls: 'pay-activity', name: 'Payment activity', value: String(transactions.length), body: transactions.slice(0, 50).map((t) =>
+      const asks = $('#vault-requests-card .pay-requests');
+      if (asks) { asks.innerHTML = pending.map(spendRequestRow).join(''); syncRequestsCard(); }
+      paintFolds(box.querySelector('.pay-transactions'), transactions.length ? foldRow({ key: 'activity', cls: 'pay-activity', name: 'History', value: String(transactions.length), body: transactions.slice(0, 50).map((t) =>
         `<div class="setting-row pay-line"><span class="setting-value"><b>${esc(money(t.amount, t.currency))}</b>${t.merchant ? `<span>${esc(t.merchant)}</span>` : ''}<span class="chip">${esc(paymentStatusLabel(t.status))}</span></span>
           <span class="setting-muted" title="${esc(`${PAYMENT_PROVIDER_LABELS[t.provider] || t.provider} · ${new Date(t.createdAt).toLocaleString()}`)}">${esc(new Date(t.createdAt).toLocaleDateString([], { month: 'short', day: 'numeric' }))}</span>${t.mayRelease ? `<span class="setting-actions"><button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="Returns ${esc(money(t.amount, t.currency))} to the task’s budget">No charge</button></span>` : ''}</div>`).join('') }) : '');
       box.querySelectorAll('[data-payrelease]').forEach((b) => b.addEventListener('click', async () => {
@@ -39791,7 +39793,7 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
           renderLedger();
         } catch (e) { toast(e.message, true); }
       }));
-      box.querySelectorAll('[data-payapprove],[data-paydeny]').forEach((b) => b.addEventListener('click', async () => {
+      asks?.querySelectorAll('[data-payapprove],[data-paydeny]').forEach((b) => b.addEventListener('click', async () => {
         const id = b.dataset.payapprove || b.dataset.paydeny;
         const op = b.dataset.payapprove ? 'approve' : 'deny';
         try {
@@ -41720,12 +41722,12 @@ async function hydratePersonalManagers(card) {
 function passwordsCard({ projectId } = {}) {
   return `<div class="card has-add" id="vault-card"${projectId ? ` data-project="${esc(projectId)}"` : ''}>
     <div class="section-h">Vault${projectId ? '' : ` ${conceptTip('vault')}`}${projectId ? ` ${policyTip('This project’s items and the organization’s its tasks may use. Its maintainers manage, view and approve requests for the project’s own; only its tasks use them, and they are deleted with it.')}` : ''}</div>
-    <div class="vault-risk" role="note">
-      <span class="vault-risk-mark" aria-hidden="true">!</span>
-      <span>At your own risk: an agent can leak any password it may see or use. Prefer <a href="${projectId ? '#project-connections' : '#settings-connections'}">connected apps</a>. ${policyTip(VAULT_RISK_TIP)}</span>
-    </div>
     <details class="vault-custom card-add"><summary>Add</summary>
       <div style="margin-top:8px">
+      <div class="vault-risk" role="note">
+        <span class="vault-risk-mark" aria-hidden="true">!</span>
+        <span>At your own risk: an agent can leak any password it may see or use. Prefer <a href="${projectId ? '#project-connections' : '#settings-connections'}">connected apps</a>. ${policyTip(VAULT_RISK_TIP)}</span>
+      </div>
       <div class="form-row"><div style="display:flex;gap:8px;flex-wrap:wrap">
         <select class="vi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
         <input class="vi-label" placeholder="Name, e.g. GitHub" aria-label="Name" style="flex:1;min-width:140px" />
@@ -41756,11 +41758,18 @@ function passwordsCard({ projectId } = {}) {
     </div>
   </div>`;
 }
-function vaultRequestsCard() {
+// What waits for a decision here, first on the page and drawn only while something does: a task's ask
+// for a vault item, and (in the organization's settings) its asks to spend.
+function vaultRequestsCard({ spend = false } = {}) {
   return `<div class="card" id="vault-requests-card" hidden>
-    <div class="section-h">Vault requests ${policyTip("Agents ask here when a task needs an item it wasn't granted, its setting says to ask, or it isn't in the vault yet; add a missing one before approving. Once allows a single use, This task extends the task's grant, and Always also sets the item to Automatic. Every decision resumes the task.")}</div>
-    <div class="vault-requests-list">Loading…</div>
+    <div class="section-h">Requests ${policyTip(`Tasks waiting on you: for a vault item they weren't given${spend ? ', or to spend with a card' : ''}. Allow once is a single use, Allow for this task gives it to the task, and Always allow also lets every task use the item without asking. Each answer resumes the task.`)}</div>
+    <div class="vault-requests-list"></div>${spend ? '<div class="pay-requests"></div>' : ''}
   </div>`;
+}
+// The Requests card shows while either list holds something.
+function syncRequestsCard() {
+  const card = $('#vault-requests-card');
+  if (card) card.hidden = ![...card.querySelectorAll('.vault-requests-list, .pay-requests')].some((list) => list.innerHTML.trim());
 }
 async function wireVaultCards(organizationId, { projectId } = {}) {
   const box = $('#vault-card');
@@ -42478,7 +42487,7 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
     let items = [];
     try { [requests, items] = await Promise.all([api(`/api/vault/requests${oq}`), api(`/api/vault/items${oq}`)]); } catch {}
     rbox.innerHTML = credentialRequestRows(requests, items, { showEmpty: false }) || '';
-    $('#vault-requests-card').hidden = !rbox.innerHTML;
+    syncRequestsCard();
     wireCredentialRequestActions(rbox, organizationId, renderRequests);
   };
   refreshVaultRequests = renderRequests; // live: a new/resolved approval repaints this list (connectWs)
@@ -45253,7 +45262,7 @@ function personalVaultCards() {
         </div>
       </details>
       <div class="setting-rows ruled"><div class="setting-rows personal-items">Loading…</div><div class="setting-rows personal-managers">Loading…</div></div></div>
-    <div class="card has-add" data-personal="cards"><div class="section-h">Saved cards ${policyTip(PERSONAL_TIPS.cards)}</div><div class="setting-rows ruled personal-cards">Loading…</div></div>`;
+    <div class="card has-add" data-personal="cards"><div class="section-h">Cards ${policyTip(PERSONAL_TIPS.cards)}</div><div class="setting-rows ruled personal-cards">Loading…</div></div>`;
 }
 function personalBrowserCards() {
   return `${personBrowserOn() ? `<div class="card" data-personal="browser"><div class="section-h section-h-action"><span>Browser ${policyTip(PERSONAL_TIPS.browser)}</span><span class="browser-stop-slot"></span></div>

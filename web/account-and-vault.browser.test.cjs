@@ -34,6 +34,8 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       mayEdit: true, mayRevoke: true, mayRaiseLimit: true, ...extra });
     const cards = [card('c1', 'Work'), card('c2', 'Old', { status: 'canceled', last4: '1111' }), card('c3', 'Compute', { note: 'Servers only', merchantLock: ['hetzner.com'] })];
     const posts = [];
+    let spendRequests = [];
+    let mayAddCard = true;
     const api = async (p, request) => {
       const method = request.method();
       if (method !== 'GET') posts.push({ method, path: p, search: new URL(request.url()).search, body: request.postData() ? JSON.parse(request.postData()) : undefined });
@@ -50,8 +52,10 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       if (p === '/api/user/cards') return [];
       if (p === '/api/vault/items') return Array.from({ length: 12 }, (_, i) => ({ id: `v${i}`, type: 'login', label: `Item ${i}`, domains: [], policy: {} }));
       if (p.endsWith('/password-managers') || p === '/api/vault/connectors' || p === '/api/vault/requests' || p === '/api/user/vault/items') return [];
-      if (/\/payments\/(requests|transactions)$/.test(p)) return [];
-      if (p.endsWith('/payments/providers')) return { providers: [], active: 'vault-card' };
+      if (p.endsWith('/payments/requests')) return spendRequests;
+      if (p.endsWith('/payments/transactions')) return [];
+      if (p.endsWith('/payments/providers')) return { providers: [], active: 'vault-card', mayAddCard };
+      if (p.endsWith('/agent-mail')) return { configured: true, provider: 'hosted', address: 'acme@mail.example.test' };
       if (p === '/api/user/app-grants') return { grants: [], levels: [] };
       if (p === '/api/user/personal-avatars') return { organizations: [{ organizationId: 'o', name: 'Acme', avatarId: 'tA', candidates: [{ id: 'tA', name: 'My reviewer', num: 7 }] },
         { organizationId: 'o2', name: 'Side project', candidates: [] }] };
@@ -129,17 +133,50 @@ const { fakeConsole, launch } = require('../tests/helpers/fake-console.cjs');
       assert.ok(await saved.locator('.card-row').nth(1).getByRole('button', { name: 'Raise limit' }).isVisible());
       assert.match(await saved.locator('details.cards-gone > summary').innerText(), /Canceled\s+1/);
 
-      // Vault: the warning, Items, the password managers; what is empty is not drawn.
+      // Vault: Items, the password managers; what is empty is not drawn. The warning waits in Add.
       const vault = page.locator('#vault-card');
-      assert.match(await vault.locator('.vault-risk').innerText(), /At your own risk/);
       assert.match(await vault.locator('.vault-manage-button').innerText(), /Items\s+12/);
       assert.equal(await page.locator('#vault-requests-card:visible').count(), 0, 'no request, no card');
       assert.doesNotMatch(await saved.innerText(), /No pending requests|No payments yet/);
+      assert.match(await saved.locator('.section-h').first().innerText(), /^Cards/);
+      assert.ok(await vault.locator('.vault-risk').isHidden(), 'the warning is folded with Add');
       await vault.locator('.vault-custom > summary').click();
+      assert.match(await vault.locator('.vault-risk').innerText(), /At your own risk/);
       assert.ok(await vault.locator('.vi-label').isVisible());
+      // Agent email is the agents' mailbox: it lives in Agents, not here.
+      assert.equal(await page.locator('.settings-pane.active #agent-mail-card').count(), 0);
       await shot(page, `${box.slice(1)}-page`);
       assert.deepEqual(page.errors, []);
       await page.context().close();
+    }
+
+    // ── Requests come first and hold both kinds of ask; Add card only for who can add one ──
+    {
+      spendRequests = [{ id: 'sr1', status: 'pending_approval', amount: 2900, currency: 'usd', merchant: 'airtable.com', why: 'Team plan', mayApprove: true, mayDeny: true }];
+      mayAddCard = false;
+      const page = await open('/personal/settings#settings-payments');
+      const requests = page.locator('#vault-requests-card');
+      await requests.getByRole('button', { name: 'Approve' }).waitFor();
+      assert.match(await requests.locator('.section-h').innerText(), /^Requests/);
+      const first = await page.locator('.settings-pane.active > .card').first().getAttribute('id');
+      assert.equal(first, 'vault-requests-card', 'what waits on you opens the page');
+      assert.match(await requests.innerText(), /\$29\.00[\s\S]*airtable\.com/);
+      const payments = page.locator('[data-payments="global"]');
+      await payments.locator('.cards-list > .card-row').first().waitFor();
+      assert.ok(await payments.locator('.payment-add-card').isHidden(), 'no Add card for a reader who cannot add one');
+      assert.ok(await payments.locator('.pay-stripe').isHidden(), 'nor Stripe Issuing');
+      await requests.getByRole('button', { name: 'Approve' }).click();
+      const approved = () => posts.some((post) => post.path.endsWith('/payments/requests/sr1/approve'));
+      for (let i = 0; i < 100 && !approved(); i++) await page.waitForTimeout(50);
+      assert.ok(approved(), 'Approve decides the spend');
+      // An old address of Agent email opens Agents, where it now lives.
+      await page.goto('http://console.test/personal/settings#agent-mail-card');
+      await page.locator('#agent-mail-card').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('#agent-mail-card').evaluate((card) => card.closest('.settings-pane')?.dataset.pane), 'settings-agents');
+      assert.deepEqual(page.errors, []);
+      await page.context().close();
+      spendRequests = [];
+      mayAddCard = true;
     }
 
     // ── The account page: a rail like Settings', one pane at a time ──

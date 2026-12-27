@@ -11118,7 +11118,12 @@ export class Gateway {
         const list = (await this.deps.paymentRegistry?.list(context))
           ?? (this.deps.payments ? [(await this.deps.payments.describe(context))] : []);
         const active = (await this.deps.paymentRegistry?.active(organizationId))?.name ?? this.deps.payments?.name ?? null;
-        return this.json(res, 200, { providers: list, active });
+        // Whether the reader may add a card here (the route's own decision), so the console offers Add card
+        // and Stripe Issuing only to people for whom they work.
+        const projectId = url.searchParams.get('projectId');
+        const cardTarget = `/api/cards?${projectId ? `projectId=${encodeURIComponent(projectId)}` : `organizationId=${encodeURIComponent(organizationId)}`}`;
+        const mayAddCard = await this.routeFlags(req, authRecord)('POST', cardTarget);
+        return this.json(res, 200, { providers: list, active, mayAddCard });
       }
       if ((p === '/api/payments/connect' || organizationPayments?.[2] === 'connect') && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);

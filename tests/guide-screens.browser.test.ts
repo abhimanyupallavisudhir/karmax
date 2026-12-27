@@ -208,11 +208,11 @@ const SCENES: Record<string, (page: Page) => Promise<void>> = {
     await page.goto(`${org()}/settings#settings-payments`);
     const cards = page.locator('[data-payments="global"]');
     await cards.getByText('Team travel').waitFor();
-    await cards.getByRole('button', { name: 'Approve' }).waitFor();
+    // The spend it waits on is first on the page, in Requests.
+    await page.locator('#vault-requests-card').getByRole('button', { name: 'Approve' }).waitFor();
     // The pane cannot scroll a card edge to the top with the cards' end in view, so the window
-    // is as tall as the cards from Vault requests down: no row cut at either edge.
-    const above = await page.getByText('Vault requests').first().evaluate((label) => {
-      const card = label.closest('.card');
+    // is as tall as the Cards card: no row cut at either edge.
+    const above = await cards.evaluate((card) => {
       let pane = card.parentElement;
       while (pane && pane.scrollHeight <= pane.clientHeight) pane = pane.parentElement;
       if (pane) pane.scrollTop = pane.scrollHeight;
@@ -221,7 +221,7 @@ const SCENES: Record<string, (page: Page) => Promise<void>> = {
       return card.getBoundingClientRect().top - (pane?.getBoundingClientRect().top ?? 0) - Math.max(0, Math.min(gap, 32)) / 2;
     });
     await page.setViewportSize({ width: 1280, height: Math.round(800 - above) });
-    await page.getByText('Vault requests').first().evaluate((label) => label.closest('.card')?.scrollIntoView({ block: 'start' }));
+    await cards.evaluate((card) => card.scrollIntoView({ block: 'start' }));
   },
   // Files Git ignores: a project's secrets and data.
   'ignored-files': async (page) => {

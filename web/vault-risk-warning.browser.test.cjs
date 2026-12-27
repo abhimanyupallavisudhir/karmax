@@ -1,5 +1,5 @@
 // Connecting secrets is risky, and the console says so where it matters: the
-// Vault card carries the standing warning (and points at Connected apps),
+// Vault card's Add form carries the warning (and points at Connected apps),
 // and each credential approval warns about the access mode it grants, in words
 // true of how that item is used (task #1764): a login is typed only on its own
 // sites but can be copied from the page; a key reaches the agent's computer.
@@ -54,6 +54,9 @@ const requests = [
 
     const warning = page.locator('#vault-card [role="note"]');
     assert.equal(await warning.count(), 1, 'the Vault card carries one risk warning');
+    assert.ok(await warning.isHidden(), 'folded with the Add form until a secret is added');
+    await page.locator('#vault-card .vault-custom > summary').click();
+    assert.ok(await warning.isVisible(), 'shown as soon as Add opens');
     // One line, the detail a tip away.
     const text = (await warning.innerText()).replace(/\s+/g, ' ');
     assert.match(text, /at your own risk/i);
@@ -66,8 +69,8 @@ const requests = [
     assert.equal(await warning.getByRole('link', { name: 'connected apps', exact: true }).getAttribute('href'), '#settings-connections',
       'points at Connected apps');
     const box = await warning.boundingBox();
-    const vault = await page.locator('#vault-manage-open').boundingBox();
-    assert.ok(box.y < vault.y, 'the warning precedes the vault itself');
+    const fields = await page.locator('#vault-card .vi-label').boundingBox();
+    assert.ok(box.y < fields.y, 'the warning precedes the fields of the Add form');
 
     const warn = (id) => page.locator(`[data-vreq="${id}"] .approval-request-warn`);
     assert.match(await warn('vreq_reveal').innerText(), /model provider.*training data/i, 'a reveal approval warns about exposure');
