@@ -20,11 +20,11 @@ const until = async (check, ms = 5000, what = 'condition') => {
 };
 
 /** A screen of windows (bottom to top) that records what was done to it. */
-function standInScreen({ width = 1280, height = 800, windows = [], focus, password = false } = {}) {
+function standInScreen({ width = 1280, height = 800, windows = [], focus, password = false, role } = {}) {
   const done = [];
   const watchers = new Set();
   const screen = {
-    windowsList: windows, focusId: focus ?? windows.at(-1)?.id, password, done,
+    windowsList: windows, focusId: focus ?? windows.at(-1)?.id, password, role, done,
     async size() { return { width, height }; },
     async frame() { const bgrx = Buffer.alloc(width * height * 4, 0xff); return { width, height, bgrx }; },
     async windows() { return screen.windowsList; },
@@ -34,7 +34,7 @@ function standInScreen({ width = 1280, height = 800, windows = [], focus, passwo
       return undefined;
     },
     async focused(list) { return (list ?? screen.windowsList).find((w) => w.id === screen.focusId); },
-    async passwordFocused(window) { done.push(['password?', window?.id]); return screen.password; },
+    async focusedRole(window) { done.push(['role?', window?.id]); return screen.password ? 'password' : screen.role; },
     async move(x, y) { done.push(['move', x, y]); },
     async button(name, down) { done.push(['button', name, down]); },
     async wheel(direction, clicks) { done.push(['wheel', direction, clicks]); },
@@ -73,7 +73,7 @@ describe('what agents may do where (apps.cjs)', () => {
     assert.equal(flatpak.key, 'thunderbird');
     assert.equal(judgeWindow({ ids: ['keepassxc'] }).kind, 'identity');
     assert.equal(judgeWindow({ ids: ['my-bank-app'] }).kind, 'identity');
-    for (const ids of [['org.gnome.Nautilus'], ['libreoffice-calc', 'soffice'], ['gnome-terminal-server'], ['org.gnome.Settings'], ['gimp']])
+    for (const ids of [['org.gnome.Nautilus'], ['libreoffice-calc', 'soffice'], ['code', 'Code'], ['jetbrains-idea'], ['org.gnome.Settings'], ['gimp']])
       assert.equal(judgeWindow({ ids }).kind, 'ordinary', ids[0]);
     assert.equal(appSite('Thunderbird'), 'app:thunderbird');
   });
@@ -83,6 +83,17 @@ describe('what agents may do where (apps.cjs)', () => {
       assert.deepEqual(pick(judgeWindow({ ids: ['some-wrapper'], title }), ['kind', 'hide']), { kind: 'blocked', hide: true }, title);
     for (const title of ['tavya-notes.md - gedit', 'Notes about tavya', 'karmax — ~/tavyafiles', 'Untitled · Document'])
       assert.equal(judgeWindow({ ids: ['gedit'], title }).kind, 'ordinary', title);
+  });
+
+  test('terminals and command launchers are one identity app, Terminal (CEO, 27 Dec: a shell reads the unlocked keyring)', () => {
+    for (const ids of [['gnome-terminal-server', 'org.gnome.Terminal'], ['org.gnome.Ptyxis'], ['kgx'], ['org.gnome.Console'], ['org.kde.konsole'], ['xterm'],
+      ['URxvt', 'urxvt'], ['kitty'], ['Alacritty', 'alacritty'], ['org.wezfurlong.wezterm'], ['foot'], ['com.gexperts.Tilix'], ['terminator'],
+      ['xfce4-terminal'], ['mate-terminal'], ['lxterminal'], ['qterminal'], ['terminology'], ['com.raggesilver.BlackBox'], ['st-256color'],
+      ['dev.warp.Warp'], ['tabby'], ['hyper'], ['org.kde.krunner'], ['xfce4-appfinder'], ['Rofi', 'rofi'], ['dmenu'], ['ulauncher']]) {
+      const judged = judgeWindow({ ids });
+      assert.deepEqual([judged.kind, judged.key, judged.name], ['identity', 'terminal', 'Terminal'], ids.join());
+    }
+    assert.equal(appSite('terminal'), 'app:terminal');
   });
 
   test('keys: chords to keysyms, modifiers first; unknown names refused', () => {
@@ -154,7 +165,7 @@ describe('the controller: each action judged on the computer', () => {
     // Keys go to the focused window: the browser's too.
     screen.focusId = 3;
     assert.equal((await refusal(controller.run({ args: { action: 'type', text: 'hi' } }))).code, 'browser');
-    assert.deepEqual(screen.done.filter(([what]) => what !== 'password?'), []);
+    assert.deepEqual(screen.done.filter(([what]) => what !== 'role?'), []);
   });
 
   test('an app holding the person’s identity: needs_app naming it, until it is lent', async () => {
@@ -191,6 +202,40 @@ describe('the controller: each action judged on the computer', () => {
     assert.deepEqual(screen.done.filter(([what]) => what !== 'password?'), []);
   });
 
+  test('a terminal is refused until the Terminal is lent; one inside an editor (role TERMINAL) too; the editor itself is ordinary', async () => {
+    const screen = standInScreen({ windows: [win(1, ['code'], FULL), win(2, ['org.gnome.Ptyxis'], { x: 0, y: 0, width: 400, height: 300 })] });
+    const { controller } = controllerOn(screen);
+    const asked = await refusal(controller.run({ args: { action: 'type', text: 'secret-tool lookup tavya\n' } }));
+    assert.equal(asked.code, 'needs_app');
+    assert.deepEqual(asked.app, { key: 'terminal', name: 'Terminal' });
+    assert.equal((await refusal(controller.run({ args: { action: 'click', x: 10, y: 10 } }))).code, 'needs_app');
+    assert.deepEqual(screen.done.filter(([w]) => w === 'char'), []);
+    assert.equal((await controller.run({ args: { action: 'type', text: 'ls' }, lent: ['app:terminal'] })).done, 'typed 2 characters');
+    // VS Code is ordinary; its terminal panel, when accessibility says it has the focus, is the Terminal.
+    screen.focusId = 1;
+    assert.equal((await controller.run({ args: { action: 'type', text: 'x' } })).done, 'typed 1 characters');
+    screen.role = 'terminal';
+    const panel = await refusal(controller.run({ args: { action: 'type', text: 'whoami' } }));
+    assert.deepEqual([panel.code, panel.app?.key], ['needs_app', 'terminal']);
+    assert.equal((await controller.run({ args: { action: 'type', text: 'ok' }, lent: ['app:terminal'] })).done, 'typed 2 characters');
+  });
+
+  test('keys with no focused window (the run dialog, a launcher, the desktop) are refused, but for chords that only move between windows', async () => {
+    const screen = standInScreen({ windows: [win(1, ['gedit'], FULL)], focus: 'none' });
+    const { controller } = controllerOn(screen);
+    const typed = await refusal(controller.run({ args: { action: 'type', text: 'gnome-terminal' } }));
+    assert.equal(typed.code, 'blocked');
+    assert.match(typed.message, /No window has the keyboard focus/);
+    for (const key of ['enter', 'ctrl+v', 'a', 'alt+f2']) assert.equal((await refusal(controller.run({ args: { action: 'key', key } }))).code, 'blocked', key);
+    for (const key of ['alt+tab', 'shift+alt+tab', 'super', 'escape', 'super+tab'])
+      assert.equal((await controller.run({ args: { action: 'key', key } })).done, `pressed ${key}`, key);
+    assert.deepEqual(screen.done.filter(([w]) => w === 'char'), []);
+    // A launcher drawn over everything (dmenu, rofi) takes the keys without the focus: it is the Terminal.
+    screen.focusId = 1;
+    screen.windowsList = [win(1, ['gedit'], FULL), win(9, ['dmenu'], { x: 0, y: 0, width: 1280, height: 20 }, { popup: true })];
+    assert.equal((await refusal(controller.run({ args: { action: 'type', text: 'xterm' } }))).code, 'needs_app');
+  });
+
   test('a password field is never typed into, nor reached by Tab or Enter mid-text', async () => {
     const screen = standInScreen({ windows: [win(1, ['zenity'], FULL)], password: true });
     const { controller } = controllerOn(screen);
@@ -201,7 +246,7 @@ describe('the controller: each action judged on the computer', () => {
     assert.equal((await refusal(controller.run({ args: { action: 'key', key: 'ctrl+v' } }))).code, 'blocked');
     screen.password = false;
     let calls = 0;
-    screen.passwordFocused = async () => ++calls > 1; // the field after the Tab is a password field
+    screen.focusedRole = async () => (++calls > 1 ? 'password' : undefined); // the field after the Tab is a password field
     const tabbed = await refusal(controller.run({ args: { action: 'type', text: 'ada\tsecret' } }));
     assert.equal(tabbed.code, 'blocked');
     assert.deepEqual(screen.done.filter(([w]) => w === 'char').map(([, c]) => c).join(''), 'ada\t');

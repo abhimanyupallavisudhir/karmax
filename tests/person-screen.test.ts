@@ -14,7 +14,7 @@ import { PersonScreenRoutes, screenAdmission } from '../src/gateway/person-scree
 import { personDeviceUseKey, readDeviceUse } from '../src/scheduling/live-flow.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { deviceAskCall, deviceStepText } from '../src/domain/person-devices.js';
-import { PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
+import { PERSON_ONLY_APPS, PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
 import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopActionTitle, desktopToolSchema, forWorld, personScreenHandler } from '../src/agent/desktop-tool.js';
 import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../src/auth/oauth-server.js';
 
@@ -266,6 +266,26 @@ describe('the person’s screen over the tavya app', () => {
     f.lent.add(appSite('org.mozilla.Thunderbird'));
     expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 1, y: 1 } })).toMatchObject({ status: 'done' });
   });
+  it('the Terminal is asked of the person alone, never their Authorizer, saying what lending it means; other apps are not', async () => {
+    const f = await fixture();
+    await f.app();
+    const t = await f.task('ada');
+    f.answer((command) => command.lent.includes('app:terminal') ? { ok: true, data: { done: 'typed 2 characters', image: PNG } }
+      : { ok: false, code: 'needs_app', error: 'Terminal holds Ada’s identity', app: { key: 'terminal', name: 'Terminal' } });
+    const asked = await f.service.run({ taskId: t.id, args: { action: 'type', text: 'ls' } }) as any;
+    expect(asked).toMatchObject({ status: 'waiting', requestId: 'vreq_1' });
+    expect(asked.reason).toMatch(/asked Ada \(only they can lend it\)/);
+    expect(asked.reason).not.toMatch(/Authorizer/);
+    expect(f.borrowed).toEqual([expect.objectContaining({ owner: 'ada', app: { key: 'terminal', name: 'Terminal' }, personOnly: true,
+      note: 'Lending Terminal lends everything your account can do on this computer, tavya included. Only you can lend it.' })]);
+    f.lent.add(appSite('terminal'));
+    expect(await f.service.run({ taskId: t.id, args: { action: 'type', text: 'ls' } })).toMatchObject({ status: 'done' });
+    // Mail goes the usual way (Authorizer first): no personOnly.
+    f.answer(() => ({ ok: false, code: 'needs_app', app: { key: 'thunderbird', name: 'Thunderbird' } }));
+    await f.service.run({ taskId: t.id, args: { action: 'click', x: 1, y: 1 } });
+    expect(f.borrowed[1]).not.toHaveProperty('personOnly');
+    expect(PERSON_ONLY_APPS).toEqual(new Set(['terminal']));
+  });
   it('a yes given at once (lent already elsewhere) sends the action again; a no is said and not asked again', async () => {
     let yes = true;
     const f = await fixture({ borrow: async () => yes ? { status: 'granted' } : { status: 'denied' } });
@@ -357,6 +377,10 @@ describe.skipIf(!!x11Missing)('the tavya app’s screen switch on a real X11 scr
     expect(app.view()).toMatchObject({ status: 'online', checked: true });
     const t = await f.task('ada');
 
+    // The Notes window is a terminal: asked of the person alone, then lent.
+    expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 100, y: 200 } })).toMatchObject({ status: 'waiting', requestId: 'vreq_1' });
+    expect(f.borrowed).toEqual([expect.objectContaining({ owner: 'ada', app: { key: 'terminal', name: 'Terminal' }, personOnly: true })]);
+    f.lent.add(appSite('terminal'));
     const clicked = await f.service.run({ taskId: t.id, args: { action: 'click', x: 100, y: 200 } }) as any;
     expect(clicked).toMatchObject({ status: 'done', result: { done: 'click at (100, 200)', window: { title: 'Notes' }, hidden: expect.stringMatching(/^Hidden from you: (?=.*Chromium)(?=.*Thunderbird)/),
       of: PERSON_SCREEN_MARK, screen: 'Ada’s screen (ThinkPad)' }, image: { mimeType: 'image/png' } });
@@ -366,7 +390,7 @@ describe.skipIf(!!x11Missing)('the tavya app’s screen switch on a real X11 scr
     expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 900, y: 60 } })).toMatchObject({ status: 'refused', code: 'browser',
       reason: expect.stringContaining('person_browser') });
     expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 900, y: 460, why: 'file the receipts' } })).toMatchObject({ status: 'waiting', requestId: 'vreq_1' });
-    expect(f.borrowed).toEqual([expect.objectContaining({ owner: 'ada', app: { key: 'thunderbird', name: 'Thunderbird' }, why: 'file the receipts' })]);
+    expect(f.borrowed[1]).toEqual(expect.objectContaining({ owner: 'ada', app: { key: 'thunderbird', name: 'Thunderbird' }, why: 'file the receipts' }));
     f.lent.add(appSite('thunderbird'));
     expect(await f.service.run({ taskId: t.id, args: { action: 'click', x: 900, y: 460 } })).toMatchObject({ status: 'done', result: { window: { app: 'Thunderbird', title: 'Inbox' } } });
   }, 60_000);

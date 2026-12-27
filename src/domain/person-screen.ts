@@ -51,6 +51,16 @@ export interface ScreenApp { key: string; name: string }
 /** The identity request's subject for a desktop app (#1796's `site`, kind app): one per app, across the person's computers. */
 export const appSite = (key: string): string => `app:${key.trim().toLowerCase()}`;
 
+/**
+ * Apps only the person may lend, never their Authorizer (CEO, 2026-12-27): the Terminal (every terminal and command
+ * launcher, one key) runs as them with the keyring their session unlocked, their tavya sign-in included, so lending it
+ * lends all their account can do on that computer. Decided here by the key, never by what the app says.
+ */
+export const PERSON_ONLY_APPS: ReadonlySet<string> = new Set(['terminal']);
+export const personOnlyApp = (key: string): boolean => PERSON_ONLY_APPS.has(key.trim().toLowerCase());
+/** The ask's one line on what lending the Terminal means. */
+export const TERMINAL_LEND_NOTE = 'Lending Terminal lends everything your account can do on this computer, tavya included. Only you can lend it.';
+
 /** The policy the app holds: which identity apps are lent to agents. */
 export interface ScreenPolicy { lentApps: string[] }
 

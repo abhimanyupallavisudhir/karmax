@@ -193,8 +193,9 @@ export default class TavyaScreen extends Extension {
       const tracked = tracker.get_window_app(w);
       // A window no .desktop file names gets a made-up app ("window:3"): no id of its own.
       const app = tracked && !tracked.get_id()?.startsWith('window:') ? tracked : null;
+      // While the Shell itself has the keys (the Alt+F2 run dialog, the overview's search) no window has the focus.
       out.push({
-        id: w.get_id(), title: w.get_title() ?? '', pid: w.get_pid() > 0 ? w.get_pid() : undefined, focus: w.has_focus(),
+        id: w.get_id(), title: w.get_title() ?? '', pid: w.get_pid() > 0 ? w.get_pid() : undefined, focus: w.has_focus() && Main.modalCount === 0,
         rect: { x: r.x, y: r.y, width: r.width, height: r.height },
         ids: [w.get_sandboxed_app_id?.(), app?.get_id(), w.get_gtk_application_id(), w.get_wm_class(), w.get_wm_class_instance()].filter(Boolean),
         name: app?.get_name() ?? w.get_wm_class() ?? '',

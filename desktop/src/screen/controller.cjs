@@ -3,7 +3,9 @@
 // computer, what is never done, and keeps the person in charge:
 //   - before each action, the window it lands on (the one under the pointer, or the focused one for keys) is judged
 //     (apps.cjs): tavya's own windows and system prompts are blocked, browsers refused, identity apps need lending;
-//     typing into a password field is refused (the focused element, when the backend can tell);
+//     typing into a password field is refused (the focused element, when the backend can tell), and a terminal
+//     inside another app (role TERMINAL) is the Terminal app; keys with no focused window (the desktop shell's run
+//     dialog or search, a launcher) are refused but for the chords that only move between windows (FOCUS_CHORDS);
 //   - the person's own mouse or keys pause agents at once, for PAUSE_MS after their last input; Esc stops them until
 //     the person resumes;
 //   - screenshots leave out what agents may not see (browsers, identity apps not lent, tavya's windows).
@@ -20,6 +22,11 @@ const PAUSE_MS = 5000;
 /** How long a screen is given to react before the screenshot after an action (the cloud computers' SETTLE_MS). */
 const SETTLE_MS = 500;
 const MAX_TEXT = 4000;
+/** Chords that only move the focus between windows (or close a menu): allowed with no focused window. */
+const FOCUS_CHORDS = ['alt+tab', 'alt+shift+tab', 'super+tab', 'super+shift+tab', 'alt+`', 'alt+escape', 'super', 'escape']
+  .map((chord) => parseChord(chord).sort((a, b) => a - b).join(','));
+const NO_FOCUS = 'No window has the keyboard focus (the desktop’s run dialog or search, a launcher, or the desktop itself): '
+  + 'agents type only into a window. Click the window to type into first';
 const MAX_WAIT_S = 30;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -158,10 +165,21 @@ class ScreenController {
       await this.backend.wheel(direction, amount);
       done = `scrolled ${direction} ${amount} at (${args.x}, ${args.y})`;
     } else if (action === 'type' || action === 'key') {
-      // Keys go to the focused window, and in it to the focused element: a password field is never typed into.
-      const focusedWindow = await this.backend.focused(windows);
-      target = this.allow(focusedWindow, lentSet);
-      const password = async () => { if (await this.backend.passwordFocused?.(focusedWindow)) throw refuse('blocked', 'The focused field is a password field: agents never type into one'); };
+      // Keys go to the focused window, and in it to the focused element: a password field is never typed into, a
+      // terminal inside an app is the Terminal. A launcher shown over everything (dmenu, rofi on X11) takes the keys
+      // without taking the focus: it is their target then.
+      const launcher = windows.findLast((w) => w.popup && judgeWindow(w).key === 'terminal');
+      const focusedWindow = launcher ?? await this.backend.focused(windows);
+      let syms;
+      if (action === 'key') try { syms = parseChord(args.key); } catch (error) { throw refuse('bad_request', error.message); }
+      if (!focusedWindow && (action === 'type' || !FOCUS_CHORDS.includes([...syms].sort((a, b) => a - b).join(','))))
+        throw refuse('blocked', NO_FOCUS);
+      target = focusedWindow ? this.allow(focusedWindow, lentSet) : { kind: 'ordinary', name: 'the desktop' };
+      const password = async () => {
+        const role = focusedWindow && await this.backend.focusedRole?.(focusedWindow);
+        if (role === 'password') throw refuse('blocked', 'The focused field is a password field: agents never type into one');
+        if (role === 'terminal' && !lentSet.has(appSite('terminal'))) throw refuse('needs_app', `The focused element of ${target.name} is a terminal, which holds the person’s signed-in identity`, { app: { key: 'terminal', name: 'Terminal' } });
+      };
       await password();
       if (action === 'type') {
         const text = String(args.text ?? '');
@@ -182,8 +200,6 @@ class ScreenController {
         });
         done = `typed ${text.length} characters`;
       } else {
-        let syms;
-        try { syms = parseChord(args.key); } catch (error) { throw refuse('bad_request', error.message); }
         tell(`Pressing ${String(args.key)} in ${target.name}`);
         await this.backend.chord(syms);
         done = `pressed ${String(args.key)}`;

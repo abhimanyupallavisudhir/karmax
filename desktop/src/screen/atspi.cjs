@@ -1,6 +1,7 @@
 // Password fields on Linux, through the accessibility bus (AT-SPI): before an agent types, the focused element of the
 // focused window's app is looked up, and a password field (role PASSWORD_TEXT) refuses the keys — an agent never
 // types into one, whatever the app (CEO, 2026-12-27: password fields stay blocked; no self-approval, blind-use guard).
+// A terminal widget (role TERMINAL: VTE in a dropdown terminal or an IDE) counts as the Terminal app (apps.cjs).
 // What it cannot see it cannot refuse: an app that exposes no accessibility (Electron and Qt apps unless the desktop's
 // accessibility is on) — a stated trade-off; the system's own password prompts are blocked by window (apps.cjs).
 'use strict';
@@ -8,6 +9,7 @@ const { DBus } = require('./dbus.cjs');
 
 const ROOT = '/org/a11y/atspi/accessible/root';
 const ROLE_PASSWORD_TEXT = 40;
+const ROLE_TERMINAL = 60;
 const STATE_FOCUSED = 12;
 const STATE_SHOWING = 25;
 const ROLE_FRAME = 23;
@@ -96,14 +98,18 @@ class Accessibility {
     return undefined;
   }
 
-  /** Whether the element with the keyboard focus in process `pid` is a password field. */
-  async passwordFocused(pid) {
-    if (!pid) return false;
+  /**
+   * What the element with the keyboard focus in process `pid` is, where it matters to agents: 'password' (a password
+   * field, never typed into), 'terminal' (a terminal inside another app, an editor's panel: the Terminal app), else
+   * undefined.
+   */
+  async focusedRole(pid) {
+    if (!pid) return undefined;
     const focused = await this.focusedIn(pid).catch(() => undefined);
-    return focused?.role === ROLE_PASSWORD_TEXT;
+    return focused?.role === ROLE_PASSWORD_TEXT ? 'password' : focused?.role === ROLE_TERMINAL ? 'terminal' : undefined;
   }
 
   close() { this.bus.close(); }
 }
 
-module.exports = { Accessibility, ROLE_PASSWORD_TEXT };
+module.exports = { Accessibility, ROLE_PASSWORD_TEXT, ROLE_TERMINAL };
