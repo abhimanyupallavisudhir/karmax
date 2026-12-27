@@ -4,8 +4,8 @@
 // in a tab group of its own, in an agents' window — and refuses anything
 // outside them: other tabs, sites the person has not allowed, and actions that
 // ask the person first until tavya says they agreed.
-import { siteAccess, siteRule, hostOf, refusedSignIn, actionAsks } from './lib/policy.js';
-import { classifyAction, CONSEQUENCES, RULES } from './lib/classify.js';
+import { refusedSignIn } from './lib/policy.js';
+import { agentCommands, openedNote, refuse } from './lib/commands.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
 import { seal } from './lib/seal.js';
@@ -14,9 +14,10 @@ const DEFAULT_SERVER = 'https://tavya.io';
 const CLIENT_ID = 'tavya-browser';
 const PROTOCOL = 'tavya-browser.v1';
 const GROUP_COLOR = 'yellow';
+/** A tab group's title names the task's project when it fits (Chrome elides a longer one): `admin-docs #12`, else `tavya #12`. */
+const GROUP_TITLE_MAX = 16;
 const IDLE_DETACH_MS = 120_000;
 const LOG_KEPT = 300;
-const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 // The connection's own checks (wiki features/browser-extension § Connection). tavya pings every 20 s:
 // nothing at all heard for this long and the socket is dead, however "open" Chrome says it is (a VPN
 // switched, the Wi-Fi changed: tavya #1644). Two missed pings and a half, so one late ping is no reconnect.
@@ -46,7 +47,7 @@ const sensitiveSites = () => sitesList ??= fetch(chrome.runtime.getURL('lib/site
 // ── stored state ──────────────────────────────────────────────────────────
 const local = (keys) => chrome.storage.local.get(keys);
 const setLocal = (values) => chrome.storage.local.set(values);
-/** Which tabs are whose: {tabs: {<tabId>: {taskId, pageId}}, tasks: {<taskId>: {num, title, groupId, next, selected, lastAt}}, windowId}. */
+/** Which tabs are whose: {tabs: {<tabId>: {taskId, pageId}}, tasks: {<taskId>: {num, title, project, groupId, next, selected, lastAt}}, windowId}. */
 async function agents() {
   const { agents: value } = await chrome.storage.session.get('agents');
   return value ?? { tabs: {}, tasks: {}, windowId: undefined };
@@ -226,7 +227,8 @@ async function connect(now = false) {
         ...(!stopped && resumed ? { resumed } : {}), policy: { decide: 1 },
         // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
-        capabilities: { credentials: 1, receipts: 1 },
+        // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
+        capabilities: { credentials: 1, receipts: 1, reveal: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -294,6 +296,16 @@ async function onMessage(ws, data) {
     if (message.policy?.policyVersion !== undefined) reply(ws, { type: 'policy-ack', version: message.policy.policyVersion });
     return badge();
   }
+  if (message.type === 'reveal') {
+    // The person's own Show tab in tavya (never an agent's command): no receipt, nothing the policy judges.
+    let answer;
+    try {
+      answer = { type: 'result', id: message.id, ok: true, data: await reveal(String(message.task?.id ?? ''), message.page_id ?? undefined) };
+    } catch (error) {
+      answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra };
+    }
+    return reply(ws, answer);
+  }
   if (message.type === 'command') {
     const started = Date.now();
     const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
@@ -352,25 +364,39 @@ async function receiptOf(id) {
   return { receipt: receipt ? 'interrupted' : 'unknown' };
 }
 
-// ── policy ────────────────────────────────────────────────────────────────
-async function access(url) {
-  const { policy, consoleHosts = [], server } = await local(['policy', 'consoleHosts', 'server']);
-  const hosts = [...consoleHosts, ...(server ? [new URL(server).port ? `${hostOf(server)}:${new URL(server).port}` : hostOf(server)] : [])];
-  return siteAccess(await sensitiveSites(), policy, url, { consoleHosts: hosts });
-}
-
-const refuse = (message, extra = {}) => Object.assign(new Error(message), { extra });
-
-/** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it.
- * `acted`: the command already did what it was asked (a click whose page then went there); else nothing happened.
- * A site the person has not decided on is `needs_site`: tavya asks them on a card, then sends the command again. */
-function refusal(verdict, url, { acted = false, method } = {}) {
-  const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(verdict.category ? { category: verdict.category } : {}) };
-  if (verdict.access === 'ask') return refuse(`${verdict.site} isn't allowed yet.`, { code: 'needs_site', ...extra });
-  const why = verdict.category === 'tavya' ? 'tavya itself is never open to agents.'
-    : verdict.rule ? `the person blocked ${verdict.rule} for agents; only they can allow it again.` : `${verdict.why ?? 'not a web page'}.`;
-  return refuse(`${verdict.site || url} is blocked: ${why}`, { code: 'blocked', ...extra });
-}
+// ── policy and commands (lib/commands.js: the same for tavya's browser on a person's computer) ──
+const commands = agentCommands({
+  cdp,
+  settings: () => local(['policy', 'consoleHosts', 'server']),
+  sensitiveSites,
+  stopped: async () => !!(await local('stopped')).stopped,
+  record,
+  pages: {
+    open: openPage,
+    get: page,
+    async list(task) {
+      const map = await agents();
+      const pages = [];
+      for (const [tabId, entry] of Object.entries(map.tabs)) {
+        if (entry.taskId !== task.id) continue;
+        const tab = await chrome.tabs.get(Number(tabId)).catch(() => undefined);
+        if (!tab) { await forget(Number(tabId)); continue; }
+        pages.push({ tabId: Number(tabId), pageId: entry.pageId, selected: map.tasks[task.id]?.selected === entry.pageId });
+      }
+      return pages;
+    },
+    async close(tabId) {
+      await cdp.detach(tabId);
+      await chrome.tabs.remove(tabId).catch(() => {});
+      await forget(tabId);
+    },
+    // Activated in the agents' window (the person's own window keeps its focus).
+    show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
+  },
+  blockDownload,
+  taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
+});
+const { access, run } = commands;
 
 // ── tabs, groups and the agents' window ────────────────────────────────────
 async function agentWindow() {
@@ -384,8 +410,14 @@ async function agentWindow() {
   return { windowId: made.id, firstTab: made.tabs?.[0]?.id };
 }
 
+/** A task's tab group title: its project and number when that fits, else `tavya #N` (the popup names the project then). */
+function groupTitle(task) {
+  const named = task?.project && task.num != null ? `${task.project} #${task.num}` : '';
+  return named && named.length <= GROUP_TITLE_MAX ? named : `tavya #${task?.num ?? '?'}`;
+}
+
 async function groupTab(task, tabId, windowId) {
-  const title = `tavya #${task.num ?? '?'}`;
+  const title = groupTitle(task);
   const map = await agents();
   const known = map.tasks[task.id]?.groupId;
   const group = known !== undefined ? await chrome.tabGroups.get(known).catch(() => undefined) : undefined;
@@ -401,7 +433,7 @@ async function openPage(task) {
   const groupId = await groupTab(task, tabId, windowId);
   const pageId = await changeAgents((value) => {
     const entry = value.tasks[task.id] ??= { num: task.num, title: task.title, next: 1 };
-    entry.groupId = groupId; entry.num = task.num; entry.title = task.title;
+    entry.groupId = groupId; entry.num = task.num; entry.title = task.title; entry.project = task.project;
     const id = entry.next++;
     entry.selected = id;
     value.tabs[tabId] = { taskId: task.id, pageId: id };
@@ -430,8 +462,33 @@ async function page(task, pageId) {
 
 async function forget(tabId) {
   cdp.tabs.delete(tabId);
-  await changeAgents((value) => { delete value.tabs[tabId]; });
+  const gone = await changeAgents((value) => { const entry = value.tabs[tabId]; delete value.tabs[tabId]; return entry; });
+  // tavya stops offering to show it (Show tab).
+  if (gone && live()) socket.send(JSON.stringify({ type: 'page-closed', taskId: gone.taskId, pageId: gone.pageId }));
   void badge();
+}
+
+/**
+ * Show tab (wiki features/browser-extension § Show tab): its person asked, from the task's ask or Status card in
+ * tavya (or a chip in this popup), to see a task's page: its window comes to the front, the tab is made active and
+ * its group expanded. `pageId` absent: the page the task used last. Nothing is attached or read.
+ */
+async function reveal(taskId, pageId) {
+  const map = await agents();
+  const task = map.tasks[taskId];
+  const mine = Object.entries(map.tabs).filter(([, entry]) => entry.taskId === taskId);
+  const wanted = pageId ?? task?.selected;
+  const found = mine.find(([, entry]) => entry.pageId === Number(wanted)) ?? (pageId === undefined ? mine[0] : undefined);
+  if (!found) throw refuse('That tab was closed.', { code: 'no_page' });
+  const tabId = Number(found[0]);
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!tab) { await forget(tabId); throw refuse('That tab was closed.', { code: 'no_page' }); }
+  if (tab.groupId !== undefined && tab.groupId !== -1) await chrome.tabGroups.update(tab.groupId, { collapsed: false }).catch(() => {});
+  await chrome.tabs.update(tabId, { active: true });
+  const shown = await chrome.windows.get(tab.windowId).catch(() => undefined);
+  await chrome.windows.update(tab.windowId, { focused: true, ...(shown?.state === 'minimized' ? { state: 'normal' } : {}) });
+  await record({ taskId, num: task?.num, action: 'show_tab', outcome: 'done' });
+  return { page_id: found[1].pageId };
 }
 /** Give a tab back: detach, forget. */
 async function release(tabId) { await cdp.detach(tabId); await forget(tabId); }
@@ -440,7 +497,7 @@ async function releaseAll(reason) {
   const map = await agents();
   for (const id of Object.keys(map.tabs)) await cdp.detach(Number(id));
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
-    await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'} · ${reason}` }).catch(() => {});
+    await chrome.tabGroups.update(task.groupId, { title: `${groupTitle(task)} · ${reason}` }).catch(() => {});
 }
 
 async function stopAll(reason, tell = true) {
@@ -458,7 +515,7 @@ async function resume() {
   await setLocal({ stopped: false, ...(live() ? {} : { resumed: { of: policy?.stoppedAt ?? null, at: Date.now() } }) });
   const map = await agents();
   for (const task of Object.values(map.tasks)) if (task.groupId !== undefined)
-    await chrome.tabGroups.update(task.groupId, { title: `tavya #${task.num ?? '?'}` }).catch(() => {});
+    await chrome.tabGroups.update(task.groupId, { title: groupTitle(task) }).catch(() => {});
   if (live()) socket.send(JSON.stringify({ type: 'resume' }));
   await badge();
 }
@@ -478,357 +535,10 @@ async function badge() {
   await chrome.action.setTitle({ title });
 }
 
-// ── commands ──────────────────────────────────────────────────────────────
-async function pageInfo(tabId, pageId) {
-  const { url, title } = await cdp.location(tabId);
-  return { page_id: pageId, url, title };
-}
-
-/** Refuse a page that is now on a site agents may not use, before acting on it. A navigation
- * tavya stopped on the way to a site the person has allowed since goes on first (a GET: a form's
- * POST is not sent again), so the action happens on the page it was going to. */
-async function checkPage(tabId) {
-  const entry = cdp.state(tabId);
-  const blocked = entry.blocked;
-  let { url } = await cdp.location(tabId);
-  const target = blocked?.url ?? url;
-  const verdict = await access(target);
-  if (verdict.access !== 'allowed') throw refusal(verdict, target, { method: blocked?.method });
-  if (blocked) {
-    entry.blocked = undefined;
-    if (blocked.method === 'GET') {
-      entry.loading = true;
-      await cdp.send(tabId, 'Page.navigate', { url: blocked.url });
-      await cdp.settle(tabId);
-      // It may be stopped again on the way (a redirect to another site): asked about in turn.
-      ({ url } = await cdp.location(tabId));
-      const next = entry.blocked?.url ?? url;
-      const now = await access(next);
-      if (now.access !== 'allowed') throw refusal(now, next, { method: entry.blocked?.method });
-      return { url, site: now.site };
-    }
-  }
-  return { url, site: verdict.site };
-}
-
-/** After an action: where the page went, and what tavya stopped on the way (a blocked navigation, a download). */
-async function outcome(tabId, pageId) {
-  await cdp.settle(tabId);
-  const entry = cdp.state(tabId);
-  const notes = entry.notes.splice(0);
-  if (entry.blocked) {
-    const { url, method } = entry.blocked;
-    entry.blocked = undefined;
-    const verdict = await access(url);
-    if (verdict.access !== 'allowed') {
-      const error = refusal(verdict, url, { acted: true, method });
-      throw Object.assign(error, { extra: { ...error.extra, notes } });
-    }
-  }
-  return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}) };
-}
-
-/** Is `verdict` (a consequential action) the one tavya says the person approved? */
-const approves = (approved, verdict, site) => approved && approved.kind === verdict.kind && approved.label === verdict.label && approved.site === site;
-
-/** Does `verdict` ask the person first here (policy.js `actionAsks`, the same rule tavya applies), and has it not been approved? */
-async function unapproved(verdict, site, approved) {
-  if (!verdict || approves(approved, verdict, site)) return false;
-  const { policy } = await local('policy');
-  return actionAsks(await sensitiveSites(), policy, verdict, site);
-}
-
-/** What a flagged action did, for tavya's audit (it checks what ran without its approval). */
-const did = (verdict, site) => verdict ? { did: { kind: verdict.kind, label: verdict.label, site } } : {};
-
-/** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows, for a spend the person approved. */
-async function needsApproval(verdict, site, extra = {}, tabId) {
-  const totals = verdict.kind === 'purchase' && tabId !== undefined
-    ? await cdp.evaluate(tabId, `(${cdp.PAGE_TOTAL.toString()})()`).catch(() => undefined) : undefined;
-  return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`,
-    { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, rules: RULES, ...(Array.isArray(totals) ? { totals } : {}), ...extra });
-}
-
-/** What an action would land on (DESCRIBE), with a value tavya filled from the vault never among its words (a card or the log shows them). */
-async function describe(tabId, backendNodeId) {
-  const described = await cdp.callOn(tabId, backendNodeId, cdp.DESCRIBE);
-  if (described?.label) described.label = await cdp.shown(tabId, described.label);
-  if (described?.form?.submitLabel) described.form.submitLabel = await cdp.shown(tabId, described.form.submitLabel);
-  return described;
-}
-
-async function node(tabId, uid) {
-  const id = cdp.state(tabId).uids.get(String(uid ?? ''));
-  if (!id) throw refuse(`No element uid=${uid} in the last snapshot: take_snapshot again.`, { code: 'stale_uid' });
-  return id;
-}
-
-async function run({ name, args = {}, task, approved }) {
-  const { stopped } = await local('stopped');
-  if (stopped) throw refuse('The person stopped agents in this browser.', { code: 'stopped' });
-  if (!task?.id) throw refuse('No task', { code: 'bad_request' });
-  const logged = async (site, outcomeText = 'done', kind) => record({ taskId: task.id, num: task.num, site, action: name, ...(kind ? { kind } : {}), outcome: outcomeText });
-  try {
-    const result = await act(name, args, task, approved, logged);
-    return result;
-  } catch (error) {
-    const code = error?.extra?.code;
-    if (code === 'needs_approval' || code === 'needs_site' || code === 'blocked') await logged(error.extra.site ?? '', code === 'needs_approval' ? 'asked' : code === 'needs_site' ? 'asked for site' : 'refused', error.extra.kind);
-    throw error;
-  }
-}
-
-async function act(name, args, task, approved, logged) {
-  switch (name) {
-    case 'list_pages': {
-      const map = await agents();
-      const pages = [];
-      for (const [tabId, entry] of Object.entries(map.tabs)) {
-        if (entry.taskId !== task.id) continue;
-        const tab = await chrome.tabs.get(Number(tabId)).catch(() => undefined);
-        if (!tab) { await forget(Number(tabId)); continue; }
-        const info = await cdp.attach(Number(tabId)).then(() => pageInfo(Number(tabId), entry.pageId)).catch(() => ({ page_id: entry.pageId }));
-        pages.push({ ...info, selected: map.tasks[task.id]?.selected === entry.pageId });
-      }
-      return { pages };
-    }
-    case 'new_page': {
-      const url = String(args.url ?? 'about:blank');
-      const verdict = await access(url);
-      if (verdict.access !== 'allowed') throw refusal(verdict, url);
-      const { tabId, pageId } = await openPage(task);
-      if (url !== 'about:blank') {
-        cdp.state(tabId).loading = true;
-        await cdp.send(tabId, 'Page.navigate', { url });
-      }
-      const result = await outcome(tabId, pageId);
-      await logged(verdict.site);
-      return result;
-    }
-    case 'navigate_page': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const state = cdp.state(tabId);
-      let type = args.type ?? (args.url ? 'url' : 'reload');
-      let target;
-      // A navigation tavya stopped after its command returned (a page that went on by itself): reloading goes
-      // on to it (a GET; a form's POST is not sent again), going anywhere else leaves it behind.
-      const stopped = state.blocked;
-      state.blocked = undefined;
-      const resuming = type === 'reload' && stopped?.method === 'GET';
-      if (resuming) { type = 'url'; target = stopped.url; }
-      else if (type === 'url') target = String(args.url ?? '');
-      else if (type === 'back' || type === 'forward') {
-        const { history } = await cdp.location(tabId);
-        const entry = history.entries[history.currentIndex + (type === 'back' ? -1 : 1)];
-        if (!entry) throw refuse(`Nothing to go ${type} to.`, { code: 'bad_request' });
-        target = entry.url;
-        const verdict = await access(target);
-        if (verdict.access !== 'allowed') throw refusal(verdict, target);
-        state.loading = true;
-        await cdp.send(tabId, 'Page.navigateToHistoryEntry', { entryId: entry.id });
-        const result = await outcome(tabId, pageId);
-        await logged(verdict.site);
-        return result;
-      } else target = (await cdp.location(tabId)).url;
-      const verdict = await access(target);
-      // Not allowed yet: nothing happened, and the stopped navigation still waits for the person's answer.
-      if (verdict.access !== 'allowed') {
-        if (resuming) state.blocked = stopped;
-        throw refusal(verdict, target, resuming ? { method: stopped.method } : {});
-      }
-      state.loading = true;
-      if (type === 'reload') await cdp.send(tabId, 'Page.reload', {});
-      else await cdp.send(tabId, 'Page.navigate', { url: target });
-      const result = await outcome(tabId, pageId);
-      await logged(verdict.site);
-      return result;
-    }
-    case 'close_page': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      await cdp.detach(tabId);
-      await chrome.tabs.remove(tabId).catch(() => {});
-      await forget(tabId);
-      await logged('');
-      return { closed: pageId };
-    }
-    case 'take_snapshot': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      const text = await cdp.snapshot(tabId);
-      await logged(site);
-      return { ...(await pageInfo(tabId, pageId)), site, snapshot: text };
-    }
-    case 'click': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      const target = await node(tabId, args.uid);
-      const described = await describe(tabId, target);
-      const verdict = classifyAction('click', described, args.consequence);
-      if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
-      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
-      await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
-      const result = await outcome(tabId, pageId);
-      await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-      return { ...result, clicked: described.label || described.tag, ...did(verdict, site) };
-    }
-    case 'fill': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      const elements = Array.isArray(args.elements) ? args.elements : [{ uid: args.uid, value: args.value }];
-      const targets = [];
-      for (const element of elements) {
-        const target = await node(tabId, element.uid);
-        const described = await describe(tabId, target);
-        // Ticking a box is a click on it.
-        const verdict = classifyAction('fill', described, undefined)
-          ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
-        targets.push([target, element.value ?? '']);
-      }
-      for (const [target, value] of targets) await cdp.fill(tabId, target, value);
-      await logged(site, 'done');
-      return { ...(await pageInfo(tabId, pageId)), filled: targets.length };
-    }
-    case 'fill_credential': {
-      // A vault value tavya sends (never the agent): typed only into a text field whose own frame is on one of the
-      // item's domains, checked in that frame at the moment of writing. Refused → the value is dropped, nothing typed.
-      // Without `value`, only checked (tavya then resolves the value and sends it).
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      const target = await node(tabId, args.uid);
-      const domains = Array.isArray(args.domains) ? args.domains.map(String).filter(Boolean) : [];
-      if (!domains.length) throw refuse('No domains to check the field against.', { code: 'bad_request' });
-      const described = await describe(tabId, target).catch(() => undefined);
-      if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
-      // Asked about as typing it would be: a sign-in form's password never asks, a change-password form does.
-      const verdict = classifyAction('fill', described, undefined);
-      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
-      const value = typeof args.value === 'string' ? args.value : null;
-      const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
-      if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
-      if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
-      if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin });
-      if (written?.error || !written?.origin) {
-        throw refuse(`Refused: the field is on ${written?.origin ?? 'another page'}, which is not one of the credential's sites (${domains.join(', ')}).`,
-          { code: 'origin_mismatch', origin: written?.origin ?? '' });
-      }
-      if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin };
-      if (args.secret === true) await cdp.remember(tabId, target, value);
-      await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-      return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}), ...did(verdict, site) };
-    }
-    case 'type_text': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      if (args.text) await cdp.send(tabId, 'Input.insertText', { text: String(args.text) });
-      if (args.key) {
-        const { key, modifiers } = cdp.parseKey(args.key);
-        const active = await cdp.activeNode(tabId);
-        const described = active ? await describe(tabId, active) : { tag: 'body' };
-        const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId);
-        await cdp.press(tabId, args.key);
-        const result = await outcome(tabId, pageId);
-        await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
-        return { ...result, ...did(verdict, site) };
-      }
-      await logged(site);
-      return await pageInfo(tabId, pageId);
-    }
-    case 'take_screenshot': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      // Only the active tab of a window is painted: activate it in the agents' window (the person's own window keeps its focus).
-      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      const png = await cdp.screenshot(tabId, args.full_page === true);
-      await logged(site);
-      return { ...(await pageInfo(tabId, pageId)), site, png };
-    }
-    case 'list_console_messages': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      await logged(site);
-      return { ...(await pageInfo(tabId, pageId)), site, messages: cdp.state(tabId).console.slice(-100) };
-    }
-    case 'wait_for': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      const until = Date.now() + Math.min(Number(args.timeout_ms) || 10_000, 60_000);
-      const text = String(args.text ?? '');
-      for (;;) {
-        const found = await cdp.evaluate(tabId, `(document.body?.innerText ?? '').includes(${JSON.stringify(text)})`).catch(() => false);
-        if (found) break;
-        if (Date.now() > until) throw refuse(`“${text}” did not appear on the page.`, { code: 'timeout' });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-      await checkPage(tabId);
-      await logged(site);
-      return { ...(await pageInfo(tabId, pageId)), found: true };
-    }
-    case 'upload_file': {
-      const { tabId, pageId } = await page(task, args.page_id);
-      const { site } = await checkPage(tabId);
-      const target = await node(tabId, args.uid);
-      const name = String(args.name ?? 'file').slice(0, 200);
-      if (String(args.data ?? '').length * 0.75 > UPLOAD_MAX_BYTES) throw refuse('Files up to 10 MB can be uploaded.', { code: 'bad_request' });
-      const verdict = { kind: 'upload', label: name, why: 'a file from the agent' };
-      if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site);
-      await cdp.upload(tabId, target, name, String(args.type ?? ''), String(args.data ?? ''));
-      await logged(site, approved ? 'done (approved)' : 'done', 'upload');
-      return { ...(await pageInfo(tabId, pageId)), uploaded: name, ...did(verdict, site) };
-    }
-    default:
-      throw refuse(`Unknown action ${name}`, { code: 'bad_request' });
-  }
-}
-
 // ── what happens in the agents' tabs ──────────────────────────────────────
 const recentDownloads = new Map();
-chrome.debugger.onEvent.addListener((source, method, params) => {
-  const tabId = source.tabId;
-  if (tabId === undefined || !cdp.tabs.has(tabId)) return;
-  const entry = cdp.state(tabId);
-  if (method === 'Fetch.requestPaused') {
-    void (async () => {
-      const main = params.frameId === entry.mainFrameId;
-      const verdict = main ? await access(params.request.url) : { access: 'allowed' };
-      if (verdict.access === 'allowed') return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
-      entry.blocked = { url: params.request.url, method: params.request.method };
-      return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
-    })().catch(() => {});
-  } else if (method === 'Page.windowOpen') {
-    // The page itself opens a tab (a link to a new tab, window.open): tabs.onCreated claims it for the agent.
-    entry.openedAt = Date.now();
-    for (const waiter of entry.openWaiters.splice(0)) waiter();
-  } else if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
-    // Another document in the tab (a reload too): what was filled there is gone with it.
-    cdp.forgetSecrets(tabId);
-  } else if (method === 'Page.frameStartedLoading' && params.frameId === entry.mainFrameId) {
-    entry.loading = true;
-  } else if ((method === 'Page.loadEventFired') || (method === 'Page.frameStoppedLoading' && params.frameId === entry.mainFrameId)) {
-    entry.loading = false;
-    for (const waiter of entry.waiters.splice(0)) waiter();
-  } else if (method === 'Runtime.consoleAPICalled') {
-    const text = (params.args ?? []).map((a) => a.value !== undefined ? String(a.value) : a.description ?? a.type).join(' ').slice(0, 1000);
-    entry.console.push({ type: params.type, text });
-    if (entry.console.length > 200) entry.console.shift();
-  } else if (method === 'Runtime.exceptionThrown') {
-    entry.console.push({ type: 'error', text: String(params.exceptionDetails?.exception?.description ?? params.exceptionDetails?.text ?? 'error').slice(0, 1000) });
-    if (entry.console.length > 200) entry.console.shift();
-  } else if (method === 'Page.downloadWillBegin') {
-    void (async () => {
-      const { site } = await checkPage(tabId).catch(() => ({ site: '' }));
-      const { policy } = await local('policy');
-      // `downloads: 'allow'`: tavya's decide() lets every task here download, on any site it may open.
-      if (site && (policy?.downloads === 'allow' || siteRule(policy, site).downloads)) return;
-      entry.notes.push(`A download (${params.suggestedFilename || 'a file'}) was stopped: downloads are off for ${site || 'this site'}. The person can turn them on for it in the extension.`);
-      blockDownload(params.url);
-    })();
-  } else if (method === 'Page.fileChooserOpened') {
-    entry.notes.push('A file chooser opened and was dismissed: use upload_file with the file input’s uid.');
-  }
-});
+// `source.sessionId`: one of the tab's other sites' frames (driver.js § Other sites' frames; Chrome 125+).
+chrome.debugger.onEvent.addListener((source, method, params) => commands.onEvent(source.tabId, method, params, source.sessionId));
 
 /** Cancel a download an agent's page started (matched by address, either order of the two events). */
 function blockDownload(url) {
@@ -885,19 +595,24 @@ chrome.tabs.onCreated.addListener((tab) => {
     const map = await agents();
     const opener = map.tabs[tab.openerTabId];
     if (!opener || !(await pageOpenedTab(tab.openerTabId))) return;
-    const task = map.tasks[opener.taskId];
-    await cdp.attach(tab.id);
-    const pageId = await changeAgents((value) => {
-      const entry = value.tasks[opener.taskId];
-      const id = entry.next++;
-      value.tabs[tab.id] = { taskId: opener.taskId, pageId: id };
-      return id;
-    });
-    if (task?.groupId !== undefined) await chrome.tabs.group({ groupId: task.groupId, tabIds: [tab.id] }).catch(() => {});
-    // It may already be loading a site agents may not use: its next command is refused (checkPage).
-    cdp.state(tab.id).lastAt = Date.now();
-    void pageId;
-    void badge();
+    // The opener's answer waits for this one to be its page (commands.js outcome), to say which page it is.
+    const openerState = cdp.state(tab.openerTabId);
+    openerState.opening = (openerState.opening ?? 0) + 1;
+    try {
+      const task = map.tasks[opener.taskId];
+      await cdp.attach(tab.id);
+      const pageId = await changeAgents((value) => {
+        const entry = value.tasks[opener.taskId];
+        const id = entry.next++;
+        value.tabs[tab.id] = { taskId: opener.taskId, pageId: id };
+        return id;
+      });
+      openerState.notes.push(openedNote(pageId, tab.pendingUrl ?? tab.url));
+      if (task?.groupId !== undefined) await chrome.tabs.group({ groupId: task.groupId, tabIds: [tab.id] }).catch(() => {});
+      // It may already be loading a site agents may not use: its next command is refused (checkPage).
+      cdp.state(tab.id).lastAt = Date.now();
+      void badge();
+    } finally { openerState.opening -= 1; }
   })().catch(() => {});
 });
 chrome.windows.onRemoved.addListener((windowId) => { void changeAgents((value) => { if (value.windowId === windowId) value.windowId = undefined; }); });
@@ -999,13 +714,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         const map = await agents();
         const here = message.url ? await access(message.url) : undefined;
         return { signedIn: !!auth?.refresh, user, server: server ?? DEFAULT_SERVER, online: live(), link: (await chrome.storage.session.get('link')).link ?? null, stopped: !!stopped,
-          tabs: Object.keys(map.tabs).length, tasks: Object.values(map.tasks).map((t) => ({ num: t.num, title: t.title })),
+          tabs: Object.keys(map.tabs).length,
+          // Each task with a tab here: its chip shows it (Show tab), named by its group's title (its project too when two share a number).
+          tasks: Object.entries(map.tasks).filter(([id]) => Object.values(map.tabs).some((tab) => tab.taskId === id))
+            .map(([id, t]) => ({ id, num: t.num, title: t.title, project: t.project, group: groupTitle(t) })),
           policy: policy ?? { sites: {}, otherSites: 'allow' }, here, log: log.slice(0, 30) };
       }
       case 'sign-in': await signIn(message.server); return { ok: true };
       case 'sign-out': await signOut(); return { ok: true };
       case 'stop': await stopAll('stopped in the extension'); return { ok: true };
       case 'resume': await resume(); return { ok: true };
+      case 'show-task': return await reveal(String(message.taskId ?? ''));
       case 'show-window': {
         const { windowId } = await agents();
         if (windowId !== undefined) await chrome.windows.update(windowId, { focused: true }).catch(() => {});

@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, onTestFinished } from 'vitest';
 import { storeBackends, type StoreBackend } from './helpers/store-backends.js';
+import type { Store } from '../src/store/db.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { AuthorizationRequests } from '../src/platform/authorization-requests.js';
 import { TaskNeedsWatch, affectsNeeds, coarseNeeds } from '../src/platform/task-needs.js';
@@ -13,6 +14,24 @@ import { openTaskRequests } from '../src/platform/settled-requests.js';
  * closing event, so For me said "Needs you: approval · Critical" for good, and
  * rang after the approval, while the task's page said "Waiting".
  */
+
+/**
+ * Make `store`'s reads by `method` fail (for keys `when` matches) until
+ * `recover()`: every retry meanwhile fails too, so the retry that reads a
+ * decision runs only once it is made, however slow the machine. `healthy` is
+ * the same store with that read working, for the person deciding. (A single
+ * failure raced the 20 ms retry against the decision: CI run 51014258906.)
+ */
+function failingReads<K extends 'kvGet' | 'kvEntries'>(store: Store, method: K, when: (key: string) => boolean = () => true) {
+  const read = (store[method] as (key: string) => Promise<unknown>).bind(store);
+  let failing = true;
+  (store as any)[method] = async (key: string) => {
+    if (failing && when(key)) throw new Error('connection reset');
+    return read(key);
+  };
+  const healthy: Store = Object.assign(Object.create(store), { [method]: read });
+  return { healthy, recover: () => { failing = false; } };
+}
 
 async function fixture(open: StoreBackend['open']) {
   const store = await open();
@@ -231,6 +250,7 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     const store = await open();
     const f = await fixture(async () => store);
     const watch = new TaskNeedsWatch(f.store, { retryMs: [20] });
+    onTestFinished(() => watch.close());
     const requests = new AuthorizationRequests(f.store, f.organization.id);
     const request = await requests.request({ projectId: f.project.id, target: { kind: 'task', taskId: f.task.id } as any,
       authorization: { level: 'developer' } as any, capabilities: ['task:read' as any], missingCapabilities: ['task:read' as any],
@@ -239,47 +259,41 @@ describe.each(storeBackends)('task needs ($name)', ({ open }) => {
     await watch.refresh(f.task.id);
     expect(await f.needs()).toMatchObject({ kinds: ['authorization'], open: 1 });
     expect(await f.rows()).toHaveLength(1);
-    const get = f.store.kvGet.bind(f.store);
-    let failures = 1;
-    (f.store as any).kvGet = async (k: string) => {
-      if (k.startsWith('authorization:requests:') && failures > 0) { failures -= 1; throw new Error('connection reset'); }
-      return get(k);
-    };
+    const database = failingReads(f.store, 'kvGet', (key) => key.startsWith('authorization:requests:'));
     await expect(watch.refresh(f.task.id)).rejects.toThrow('connection reset');
     // The Do turn's count fails too (its activity retries), never reads 0.
-    failures = 1;
     await expect(openTaskRequests(f.store, f.organization.id, f.task.id)).rejects.toThrow('connection reset');
     expect(await f.needs()).toMatchObject({ kinds: ['authorization'], open: 1 });
     expect(await f.rows()).toHaveLength(1);
-    // Decided meanwhile: the retry reads it.
-    await requests.resolve(request.id, 'approve', 'user:reviewer');
-    await expect.poll(async () => f.needs(), { timeout: 2_000, interval: 20 }).toBeUndefined();
-    expect(await f.rows()).toEqual([]);
-    watch.close();
+    // Decided meanwhile: a retry after the database recovers reads it (its needs, then its rows).
+    await new AuthorizationRequests(database.healthy, f.organization.id).resolve(request.id, 'approve', 'user:reviewer');
+    database.recover();
+    await expect.poll(async () => ({ needs: await f.needs(), rows: await f.rows() }), { timeout: 5_000, interval: 20 })
+      .toEqual({ needs: undefined, rows: [] });
   });
 
   it('a failed read writes nothing and drops nothing, and is retried', async () => {
     const store = await open();
     const f = await fixture(async () => store);
     const watch = new TaskNeedsWatch(f.store, { retryMs: [20] });
+    onTestFinished(() => watch.close());
     const requests = new PermissionRequests(f.store, f.organization.id);
     const request = await requests.request({ taskId: f.task.id, projectId: f.project.id, role: 'developer', capabilities: ['task:read' as any],
       audience: ['user:reviewer'], recipients: ['user:reviewer'], reason: 'To read it', requestedBy: 'user:owner' });
     await f.event(f.task.id, 'permission.approval-requested', { requestId: request.id, recipients: ['reviewer'] });
     await watch.refresh(f.task.id);
     expect(await f.rows()).toHaveLength(1);
-    // The database fails once, mid-read.
-    const entries = f.store.kvEntries.bind(f.store);
-    let failures = 1;
-    (f.store as any).kvEntries = async (prefix: string) => { if (failures > 0) { failures -= 1; throw new Error('connection reset'); } return entries(prefix); };
+    // The database fails mid-read, retries included, until it recovers.
+    const database = failingReads(f.store, 'kvEntries');
     await expect(watch.refresh(f.task.id)).rejects.toThrow('connection reset');
     expect(await f.needs()).toMatchObject({ kinds: ['permission'], open: 1 });
     expect(await f.rows()).toHaveLength(1);
-    // Meanwhile the request was decided: the retry reads it.
-    await requests.resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
-    await expect.poll(async () => f.needs(), { timeout: 2_000, interval: 20 }).toBeUndefined();
-    expect(await f.rows()).toEqual([]);
-    watch.close();
+    // Meanwhile the request was decided: a retry after the database recovers reads it.
+    await new PermissionRequests(database.healthy, f.organization.id)
+      .resolve(request.id, { action: 'approve', by: 'user:reviewer', alreadyAuthorized: true });
+    database.recover();
+    await expect.poll(async () => ({ needs: await f.needs(), rows: await f.rows() }), { timeout: 5_000, interval: 20 })
+      .toEqual({ needs: undefined, rows: [] });
   });
 
   it('boot repair waits its turn behind a live read of the same task, never runs beside it', async () => {

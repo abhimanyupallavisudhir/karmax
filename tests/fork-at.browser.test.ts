@@ -39,7 +39,7 @@ it('forks at a message into a draft that keeps its point', async () => {
   // Its Review route as creating it records it, shared by every attempt (a
   // new attempt's form sends it back unchanged).
   const manifest = (api as any).resolveStart('software-dev', '1.27.0').manifest;
-  await store.setIntentConfirmer(source.intentId!, 'confirm', await (api as any).resolveTaskField(manifest, project, {}, 'confirm'), { inFlight: true });
+  await store.setAttemptConfirmer(source.id, 'confirm', await (api as any).resolveTaskField(manifest, project, {}, 'confirm'), { inFlight: true });
   await store.kvSet(`session:${source.id}:do`, 'native');
   await store.kvSet(`sessionmeta:${source.id}:do`, JSON.stringify({ provider: 'codex' }));
   // An agent's reply is drawn from its timeline item, not from its message.

@@ -9,7 +9,7 @@ import { afterEach, expect, it } from 'vitest';
 import { CodexAppServerClient } from '../src/agent/codex-app-server-client.js';
 import { CodexAdapter, ensureLocalCodexSessionTools } from '../src/agent/codex.js';
 import { localProviderCli } from '../src/agent/provider-cli.js';
-import { findProviderSession, materializeFork } from '../src/agent/fork.js';
+import { codexHistoryBase, findProviderSession, materializeFork } from '../src/agent/fork.js';
 import { ensureRemoteCodexSessionTools, materializeRemoteSession, remoteAgentHomeRelative,
   seedRemoteAgentHome, syncRemoteAgentHome } from '../src/agent/remote-process.js';
 import type { World } from '../src/world/types.js';
@@ -226,4 +226,50 @@ requires_openai_auth = false
   expect(JSON.stringify(requests)).toContain('inherited-marker-雪');
   expect(JSON.stringify(requests)).toContain('confirm_decision');
   expect(fs.readFileSync(sourceFile)).toEqual(original);
+}, 60_000);
+
+// tavya-error eb9924d765011385: an alias Codex left counted twice against what
+// one export takes, and every turn start sent the host's lineage back again.
+it('exports each sandbox rollout once and never sends back what the sandbox already holds', async () => {
+  const origin = temp();
+  const { child } = await history(origin);
+  const local = temp();
+  expect(materializeFork({ provider: 'codex', session: child, srcHome: origin, forkHome: local, worldPath: local })).toBe(true);
+  const world = diskWorld(temp());
+  const writes: string[] = [];
+  const write = world.writeFileBuffer!.bind(world);
+  world.writeFileBuffer = async (file: string, content: Buffer) => { writes.push(file); return write(file, content); };
+  const home = await seedRemoteAgentHome(world, 'codex', local, child);
+  const leaf = findProviderSession({ provider: 'codex', session: child, forkHome: home.absolute })!;
+  const root = findProviderSession({ provider: 'codex', session: codexHistoryBase(fs.readFileSync(leaf))!, forkHome: home.absolute })!;
+  const append = (file: string, text: string) => {
+    const last = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1)!).ordinal;
+    fs.appendFileSync(file, JSON.stringify({ ordinal: last + 1, timestamp: new Date().toISOString(), type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }) + '\n');
+  };
+  append(leaf, 'sandbox-only turn');
+  const alias = path.join(home.absolute, 'sessions', '2026', '12', '23', path.basename(leaf));
+  fs.mkdirSync(path.dirname(alias), { recursive: true });
+  fs.copyFileSync(leaf, alias);
+  // One copy of each rollout fits what one export takes; the alias again would not.
+  process.env.KARMAX_REMOTE_HISTORY_MAX_BYTES = String(fs.statSync(leaf).size + fs.statSync(root).size + 64);
+  try {
+    const durable = temp();
+    const relative = remoteAgentHomeRelative('codex', durable);
+    fs.mkdirSync(path.join(world.handle.root, path.dirname(relative)), { recursive: true });
+    fs.renameSync(home.absolute, path.join(world.handle.root, relative));
+    await syncRemoteAgentHome(world, 'codex', { relative, absolute: path.join(world.handle.root, relative) }, durable, child);
+    expect(readLocalCodexHistory(durable, child).content).toEqual(fs.readFileSync(path.join(world.handle.root, relative, path.relative(home.absolute, leaf))));
+
+    // The sandbox goes on; a later turn start sends none of the host's copies back.
+    const moved = (file: string) => path.join(world.handle.root, relative, path.relative(home.absolute, file));
+    append(moved(leaf), 'later sandbox-only turn');
+    writes.length = 0;
+    const again = await seedRemoteAgentHome(world, 'codex', durable, child);
+    expect(writes.filter((file) => file.includes('.karmax-history-staging'))).toEqual([]);
+    expect(fs.existsSync(moved(alias))).toBe(false);
+    expect(fs.readFileSync(moved(leaf)).toString()).toContain('later sandbox-only turn');
+    const { client } = await server(again.absolute);
+    await expect(client.request('thread/fork', { threadId: child })).resolves.toHaveProperty('thread.id');
+  } finally { delete process.env.KARMAX_REMOTE_HISTORY_MAX_BYTES; }
 }, 60_000);

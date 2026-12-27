@@ -128,7 +128,11 @@ async function failLeases(store: Store, entries: Array<{ lease: { id: string } }
   for (const { lease } of entries) (await store.updateResourceLease(lease.id, 'failed'));
 }
 
-interface ChangeCount { added: number; modified: number; deleted: number }
+interface ChangeCount { added: number; modified: number; deleted: number;
+  /** Parts of a copy saved in parts that its world does not hold (or holds
+   * only in part), whose newer snapshots came in without their files being
+   * compared: their files are not on its disk to count. */
+  unheldParts?: number }
 /** What a sub-task's delivery brought into its parent's world, or the files that conflict. */
 export interface ResourceRefresh extends ChangeCount { attachmentId: string; name: string; path: string; revisionId: string; conflicts?: string[];
   /** How the agent combines the conflicting files. */ guide?: string;
@@ -188,7 +192,7 @@ export interface StagingProgress { path: string; index: number; count: number; f
 /** How far a save of one resource has got. */
 export type ResourceSaveProgress = Omit<StagingProgress, 'index' | 'count'>;
 /** How far bringing data into a world has got: saving its copy, or restoring what comes in. */
-export interface SyncProgress extends ResourceSaveProgress { phase: 'save' | 'restore' }
+export interface SyncProgress extends ResourceSaveProgress { phase: 'save' | 'restore' | 'merge' }
 /** Bringing sub-tasks' or newer published data into a world. `verify`
  * compares contents, never trusting a copy's manifest (wiki
  * features/resource-storage § Fast sync): the escape hatch. */
@@ -674,7 +678,7 @@ export class ProjectResourceService {
                 { cwd: world.handle.root });
             // Its listing, not its bytes: what the task chose, or what it held when it last parked, comes back.
             const listing = await this.materializeOnDemand(world, taskId, attachment, target, lease.id, revisionId, otherPlaces(target, places),
-              options.signal, imageHolds ? 'held' : choice ?? (onDemand(attachment) ? 'none' : 'all'));
+              options.signal, imageHolds ? 'held' : choice ?? (onDemand(attachment) ? 'none' : 'all'), options.clock);
             projections[attachment.id] = { target, revisionId, access: attachment.access, onDemand: true, ...listing };
             await settle(attachment, lease, target, revisionId);
           } else if (revisionId) {
@@ -880,7 +884,7 @@ export class ProjectResourceService {
    * and `tavya-data` gets the listing and a grant to fetch the rest. `held`:
    * a ready image already holds all of it. */
   private async materializeOnDemand(world: World, taskId: string, attachment: ResourceAttachment, target: string, leaseId: string,
-    revisionId: string | undefined, others: OtherPlaces, signal: AbortSignal | undefined, choice: DataChoice | 'held')
+    revisionId: string | undefined, others: OtherPlaces, signal: AbortSignal | undefined, choice: DataChoice | 'held', clock?: SetupTime)
     : Promise<{ name: string; bytes: number; files: number; parts: number; held: number; chosen?: string; missing?: string[] }> {
     const revision = revisionId ? await this.store.getResourceRevision(revisionId) : undefined;
     if (revisionId && !revision) throw new Error(`resource "${attachment.name}" revision is missing`);
@@ -912,11 +916,28 @@ export class ProjectResourceService {
       const began = performance.now();
       await this.store.appendEvent({ taskId, type: 'world.resource-restoring', ts: startedAt, payload: { attachmentId: attachment.id, revisionId,
         bytes, files: whole.reduce((sum, name) => sum + parts[name]!.files, 0) } });
-      for (const name of whole) await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
-        { key: `restore:${leaseId}:${name}`, checkContinue: async () => { signal?.throwIfAborted(); } }), { itemId: attachment.id });
-      for (const [name, paths] of inPart) await timed('resource.restore', () => restorePartial(this.restic, { world, path: absolute }, repository,
-        parts[name]!.snapshot, name, paths, [], { key: `restore:${leaseId}:${name}:paths`, checkContinue: async () => { signal?.throwIfAborted(); } }),
-        { itemId: attachment.id });
+      await setupPhase('data', 'Restoring project data', bytes ? dataSize(bytes) : attachment.name);
+      // Restoring takes as long as the data needs, not setup's budget, as long
+      // as it keeps moving (setup-clock.ts), like every restore of the project's
+      // data. pramana #316 (tavya-error c0eed977e2a579f8): all of a 212 GB
+      // on-demand resource, restored on the clock, failed setup 16 times.
+      const restoreAll = async (moved: () => void) => {
+        let done = 0;
+        for (const name of whole) {
+          const watch = restoreMoves(moved, (reached) => { if (bytes) void setupProgress(`${dataSize(Math.min(done + reached, bytes))} of ${dataSize(bytes)}`); });
+          await timed('resource.restore', () => this.restic.restore({ world, path: absolute }, repository, parts[name]!.snapshot,
+            { key: `restore:${leaseId}:${name}`, checkContinue: async () => { signal?.throwIfAborted(); }, onProgress: watch }), { itemId: attachment.id });
+          done += parts[name]!.bytes;
+          moved();
+        }
+        for (const [name, paths] of inPart) {
+          await timed('resource.restore', () => restorePartial(this.restic, { world, path: absolute }, repository,
+            parts[name]!.snapshot, name, paths, [], { key: `restore:${leaseId}:${name}:paths`, checkContinue: async () => { signal?.throwIfAborted(); },
+              onProgress: restoreMoves(moved) }), { itemId: attachment.id });
+          moved();
+        }
+      };
+      await (clock ? clock.offClock(restoreAll) : restoreAll(() => {}));
       const durationMs = Math.round(performance.now() - began);
       await this.store.appendEvent({ taskId, type: 'world.resource-restored', ts: startedAt + durationMs,
         payload: { attachmentId: attachment.id, revisionId, durationMs } });
@@ -2667,9 +2688,11 @@ export class ProjectResourceService {
             const key = `deliver:${lease.id}:${delivery.revisionId}`;
             const work2 = work.checkContinue ? { checkContinue: work.checkContinue } : {};
             const mine = await this.saveWorldParts(world, handle, lease, attachment, baseline, { key, quota: false, ...work2 });
+            const label = attachment.target.kind === 'path' ? locationLabel(attachment.target) : attachment.name;
             const merged = await this.mergeWorldParts({ world, path: target }, attachment, mine.repository, delivery.baseRevisionId,
               delivery.revisionId, mine.capture, mine.fetched, { key: `${key}:merge`, quota: false, applied: report, source: 'a sub-task',
-                keepOwn: work.keepOwn, ...work2 });
+                keepOwn: work.keepOwn, ...work2,
+                ...(work.onProgress ? { onMerge: (done: ResticProgress) => work.onProgress!({ path: label, phase: 'merge', ...done }) } : {}) });
             await this.recordWorld(world, handle, lease, attachment, { ...mine,
               capture: merged.merged && merged.merged !== 'none' ? merged.merged : mine.capture, fetched: merged.fetched });
             await this.store.kvDelete(entry.key);
@@ -3096,7 +3119,8 @@ export class ProjectResourceService {
   private async mergeWorldParts(place: { world: World; path: string }, attachment: ResourceAttachment, repository: Repository,
     baseId: string | undefined, currentId: string | undefined, mine: PartsCapture, held: Set<string>,
     options: { key: string; quota: boolean; checkContinue?: () => Promise<void>; applied?: ChangeCount; source?: string;
-      keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; ownChangesOnly?: boolean }): Promise<{ merged?: PartsCapture | 'none'; fetched: Set<string> }> {
+      keepOwn?: boolean; kept?: Set<string>; merged?: Set<string>; ownChangesOnly?: boolean;
+      onMerge?: (progress: ResticProgress) => void }): Promise<{ merged?: PartsCapture | 'none'; fetched: Set<string> }> {
     const [base, current] = await Promise.all([baseId ? this.store.getResourceRevision(baseId) : undefined,
       currentId ? this.store.getResourceRevision(currentId) : undefined]);
     const here = (revision: ResourceRevision | undefined) => revision?.engine === RESTIC_ENGINE && this.restic.of(attachment, revision).name === repository.name;
@@ -3690,7 +3714,7 @@ export class ProjectResourceService {
       const progress = work.onProgress && ((phase: SyncProgress['phase']) => (done: ResticProgress) => work.onProgress!({ path: label, phase, ...done }));
       // Nothing of its own: nothing comes in (merged answers `none`).
       const merging = { key: `${key}:merge`, quota: false, applied: report, ownChangesOnly: true, ...going,
-        ...(progress ? { onRestore: progress('restore'), onProgress: progress('save') } : {}) };
+        ...(progress ? { onRestore: progress('restore'), onProgress: progress('save'), onMerge: progress('merge') } : {}) };
       const marked = { checkpoint: true, integrated: currentId };
       try {
         const baseline = await this.worldBase(handle, lease, attachment.id);
@@ -3911,6 +3935,7 @@ class EnvironmentWorld implements World {
   previewSocketTarget(port: number, requestPath: string) { return this.inner.previewSocketTarget?.(port, requestPath)
     ?? Promise.reject(new Error('world does not support preview sockets')); }
   desktopSession() { return this.inner.desktopSession?.() ?? Promise.reject(new Error('world does not support desktop sessions')); }
+  get desktop() { return this.inner.desktop ? () => this.inner.desktop!() : undefined; }
   destroy() { return this.inner.destroy(); }
 }
 
@@ -4021,6 +4046,25 @@ function sameParts(a: Parts, b: Parts): boolean {
 function sameSet<T>(a: Set<T>, b: Set<T>): boolean { return a.size === b.size && [...a].every((value) => b.has(value)); }
 /** Worlds get its listing, and fetch its parts themselves. */
 function onDemand(value: ResourceAttachment): boolean { return onDemandResource(value); }
+
+/**
+ * A restore's status lines as setup's clock reads them (setup-clock.ts):
+ * `moved` each time a line says something new. A remote restore's poll reads
+ * restic's last line again until it writes the next, and that is not
+ * progress, or a stuck restore would look alive for ever; a line lower than
+ * the last (the next of several restics starting) is. `reached`: the bytes it
+ * says are restored.
+ */
+function restoreMoves(moved: () => void, reached?: (bytes: number) => void): (progress: ResticProgress) => void {
+  let last: string | undefined;
+  return (progress) => {
+    const now = `${progress.bytes} ${progress.files}`;
+    if (now === last) return;
+    last = now;
+    moved();
+    reached?.(progress.bytes);
+  };
+}
 
 /**
  * A restore that failed because the world's disk filled: said as the

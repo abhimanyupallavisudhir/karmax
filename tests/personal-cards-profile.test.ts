@@ -5,7 +5,7 @@ import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { BudgetService, MockPaymentProvider, PaymentRegistry, VaultCardProvider } from '../src/autonomy/payments.js';
 
 /**
- * Profile → Personal → Cards through the gateway with real sessions (wiki
+ * Profile → Vault & payments → Saved cards through the gateway with real sessions (wiki
  * features/personal-items § Cards): a person registers and shares their own
  * cards; an agent acting for them may only narrow; the CLI, signed in as the
  * person, does what the page does, deciding payments asked of their card too.
@@ -38,7 +38,8 @@ describe('a person’s own cards', () => {
     const created = await f.call('POST', '/api/user/cards', { cookie: f.cookie }, { label: 'Visa', cap: 5_000, details: TEST_CARD });
     expect(created.status, JSON.stringify(created.body)).toBe(200);
     expect(created.body).toMatchObject({ scope: 'user', scopeId: f.user.id, label: 'Visa', cap: 5_000, last4: '4242', spent: 0, remaining: 5_000,
-      sharing: { visibility: 'organization', ownTasks: 'allow', decides: 'me' } });
+      // Balanced: Money asks, so her own tasks ask for each payment (the old field reads as her table says).
+      sharing: { visibility: 'organization', ownTasks: 'ask', decides: 'me' } });
     expect(JSON.stringify(created.body)).not.toContain('4242424242424242');
     const id = created.body.id as string;
     expect((await f.call('GET', '/api/user/cards')).body.map((card: any) => card.label)).toEqual(['Visa']);

@@ -12,7 +12,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const {
-  app, BaseWindow, BrowserWindow, WebContentsView, Menu, Notification, dialog, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, protocol,
+  app, BaseWindow, BrowserWindow, WebContentsView, Menu, Notification, dialog, Tray, globalShortcut, ipcMain, nativeImage, nativeTheme, net, powerMonitor, protocol,
   safeStorage, session, shell, systemPreferences,
 } = require('electron');
 const { SCHEME, serverFromEnvironment } = require('./config.cjs');
@@ -26,6 +26,7 @@ const { DeviceToken } = require('./device-token.cjs');
 const { Bridge } = require('./bridge.cjs');
 const { offlineFilesPlugin, registerOfflineScheme, SCHEME: OFFLINE_SCHEME } = require('./plugins/offline-files.cjs');
 const { createRelays, relayTrayItems, relayTooltip } = require('./plugins/relay.cjs');
+const { createBrowsers, browserTrayItem } = require('./plugins/tavya-browser.cjs');
 const { ownedSync } = require('./plugins/owned-sync.cjs');
 const { Accounts } = require('./accounts.cjs');
 const { routeLink } = require('./link-route.cjs');
@@ -342,6 +343,18 @@ function start() {
     const relayOf = (id) => relays.ensure(id, { deviceToken: slot(id).deviceToken, session: slot(id).ses });
     app.on('before-quit', () => relays.stopAll());
 
+    // ── tavya's browser (wiki features/computer-browser): a Chrome window of its own per account, for its agents ──
+    const browsers = createBrowsers({ origin: ORIGIN, settings, version: app.getVersion(), packaged: app.isPackaged, log,
+      onChange: () => refreshMenus() });
+    const browserOf = (id) => browsers.ensure(id, { deviceToken: slot(id).deviceToken, account: () => {
+      const accountId = accounts.accountOf(id);
+      const known = accountId ? accounts.state.accounts[accountId] : null;
+      return known ? { id: accountId, name: known.name, email: known.email } : null;
+    } });
+    app.on('before-quit', () => { void browsers.stopAll(); });
+    // A computer that wakes (or a screen unlocked after a night) reconnects its browsers now, not at the next check.
+    for (const event of ['resume', 'unlock-screen']) powerMonitor.on(event, () => browsers.nudgeAll());
+
     // ── the accounts: what each page is told, and what follows when they change ──
     function emitAccounts() {
       for (const [id, view] of views) bridge.emit(view.webContents, 'TavyaAccounts', 'accounts', accounts.list(id));
@@ -353,6 +366,7 @@ function start() {
       if (!accounts.accountOf(id)) return;
       accounts.signedOut(id);
       relays.get(id)?.stop();
+      void browsers.get(id)?.stop();
       log('signed out', accounts.accountOf(id));
       emitAccounts();
     }
@@ -363,6 +377,7 @@ function start() {
       views.delete(id);
       slots.delete(id);
       relays.drop(id);
+      void browsers.drop(id);
       accounts.forMe.delete(id);
       if (view) { win?.contentView.removeChildView(view); if (!view.webContents.isDestroyed()) view.webContents.close(); }
       for (const other of BrowserWindow.getAllWindows()) if (other.webContents.session.getStoragePath() === entry.storage) other.destroy();
@@ -452,7 +467,7 @@ function start() {
           try { return await attempt.promise; } finally { if (signIn === attempt) signIn = null; }
         },
         // Offered only where the OS keychain can hold it, so the console never asks for a token nobody can keep.
-        ...(keychain ? { saveDeviceToken: async ({ token }, id) => { await slot(id).deviceToken.save(token); relays.get(id)?.reconnect(); } } : {}),
+        ...(keychain ? { saveDeviceToken: async ({ token }, id) => { await slot(id).deviceToken.save(token); relays.get(id)?.reconnect(); browsers.get(id)?.signedIn(); } } : {}),
         // Signing out also takes this account's projects out of Finder / File Explorer (unregistering their sync
         // roots) and revokes their tokens; the other accounts' stay.
         clearDeviceToken: async (_options, id) => {
@@ -476,8 +491,8 @@ function start() {
             await plugin?.methods.remove({ projectId }).catch((error) => log('removing a project of an account gone', error.message));
           if (use) showSlot(accounts.slotOf(use));
           for (const gone of drop) await dropSlot(gone);
-          if (known.id && !use) relayOf(id).resume();
-          if (!known.id) relays.get(id)?.stop();
+          if (known.id && !use) { relayOf(id).resume(); browserOf(id).resume(); }
+          if (!known.id) { relays.get(id)?.stop(); void browsers.get(id)?.stop(); }
           emitAccounts();
           return use ? { use } : {};
         },
@@ -585,6 +600,8 @@ function start() {
         ...forMeItems,
         { type: 'separator' },
         ...relayItems,
+        browserTrayItem(signedIn.map((account) => { const id = accounts.slotOf(account); return [id, browserOf(id).view(), accountName(id)]; }),
+          (id, enabled) => { void browserOf(id).set({ enabled }).catch((error) => log('tavya’s browser', error.message)); }),
         { type: 'separator' },
         { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin.get(), click: (item) => { void Promise.resolve(launchAtLogin.set(item.checked)).finally(refreshMenus); } },
         ...(update ? [update] : []),
@@ -664,7 +681,7 @@ function start() {
       const adding = accounts.cancelAdd();
       void dropSlot(adding).catch((error) => log('dropping a slot', error.message));
     }
-    for (const account of accounts.signedIn()) relayOf(accounts.slotOf(account)).resume();
+    for (const account of accounts.signedIn()) { relayOf(accounts.slotOf(account)).resume(); browserOf(accounts.slotOf(account)).resume(); }
     if (!MAC) tray.on('click', () => showWindow());
     // The Store's copy learns its startup task's state from Windows (the menu shows it once known).
     void launchAtLogin.refresh().then(refreshMenus, () => {});
@@ -674,10 +691,23 @@ function start() {
     createWindow(initial?.path);
     refreshMenus();
     // What the tray and menus show, for diagnostics and tests (main process only; pages can't reach it).
+    let trayPopup = null;
     globalThis.tavyaDesktop = {
       tray: () => ({ tooltip: tooltip(), forMe, items: trayMenu().items.map((item) => item.label || item.type) }),
       relay: () => relays.get(shownSlot)?.view() ?? { enabled: false, status: 'stopped' },
       relays: () => Object.fromEntries(relays.entries().map(([id, relay]) => [accounts.accountOf(id) ?? id, relay.view()])),
+      browsers: () => Object.fromEntries(browsers.entries().map(([id, browser]) => [accounts.accountOf(id) ?? id, browser.view()])),
+      /** The tray's menu shown in the window, for a screen recording (a bare X server has no tray to click). */
+      popupTray: () => { trayPopup = trayMenu(); trayPopup.popup({ window: win, x: 430, y: 8 }); },
+      closeTrayPopup: () => { trayPopup?.closePopup(win); trayPopup = null; },
+      /** Click a tray item by its label (in a submenu too), as a person would (Electron toggles a checkbox first). */
+      clickTray: (label) => {
+        const find = (items) => { for (const item of items) { if (item.label === label) return item; const inner = item.submenu && find(item.submenu.items); if (inner) return inner; } };
+        const item = find(trayMenu().items);
+        if (!item) return false;
+        item.click({}, win, null);
+        return true;
+      },
       hotkey: () => hotkey.status(),
       deviceToken: () => ({ secure: slot(shownSlot).deviceToken.secure(), saved: slot(shownSlot).deviceToken.has() }),
       updates: () => updates.status(),

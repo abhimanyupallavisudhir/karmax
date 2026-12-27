@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, RUNAWAY_BACKSTOP } from './types.js';
-import { TOOL_SCHEMAS, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, platformToolHandlers } from './tools.js';
+import { TOOL_SCHEMAS, PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, turnToolHandlers } from './tools.js';
 import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarness } from './computerless.js';
 import { CLAUDE_DEFAULT_MODEL, claudeMaxTokens, claudeMessagesEffort } from './effort.js';
 import { anthropicPromptContent, anthropicUserContent } from './images.js';
@@ -41,6 +41,8 @@ import { spawn } from 'node:child_process';
 import { createCustodyEnv, registerAgent, releaseAgent, killAgent } from './custody.js';
 import { trackProcess } from '../util/processes.js';
 import { activityDetail, claudeToolActivity, toolActivityDetail } from './activity.js';
+import { forWorld } from './desktop-tool.js';
+import { isToolOutput, mcpContent, messagesToolResultContent, type ToolHandlers } from './tool-output.js';
 import { hasClaudeNativeCredential, platformMcpSpec } from '../autonomy/config-homes.js';
 import { isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome, spawnRemoteAgentProcess, type RemoteSpawnedProcess,
   syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
@@ -137,9 +139,9 @@ export class ClaudeAdapter implements AgentAdapter {
     try {
     // Without a computer, Ask's own tool set (more_tools turns on the rest).
     const toolset = computerless ? new AskToolset(computerlessToolHandlers(input.world, ctx)) : undefined;
-    const handlers: Record<string, (args: any) => Promise<string>> = toolset ? toolset.asHandlers()
-      : { ...platformToolHandlers(input.world, ctx, () => workEnvironment(input)), ...mcp.handlers };
-    const staticTools = [...MESSAGES_API_TOOLS, ...mcp.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))];
+    const handlers: ToolHandlers = toolset ? toolset.asHandlers()
+      : { ...turnToolHandlers(input.world, ctx, () => workEnvironment(input)), ...mcp.handlers };
+    const staticTools = [...forWorld(input.world, MESSAGES_API_TOOLS), ...mcp.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))];
     const tools = () => toolset ? toolset.schemas().map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) : staticTools;
 
     // The conversation the agent had (wiki features/messages-api-sessions):
@@ -299,7 +301,8 @@ export class ClaudeAdapter implements AgentAdapter {
           result = error instanceof Error ? error.message : String(error);
         }
         ctx.emitActivity(claudeToolActivity(use, 'completed', result));
-        toolResults.push({ type: 'tool_result', tool_use_id: use.id, ...(failed ? { is_error: true } : {}), content: typeof result === 'string' ? result : JSON.stringify(result) });
+        toolResults.push({ type: 'tool_result', tool_use_id: use.id, ...(failed ? { is_error: true } : {}),
+          content: typeof result === 'string' ? result : isToolOutput(result) ? messagesToolResultContent(result) : JSON.stringify(result) });
         if (!failed && use.name === 'signal_completion') completed = true;
       }
       session.append({ role: 'user', content: toolResults });
@@ -452,7 +455,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     const { query } = sdk;
     const zod = (await import('zod')).z;
-    const handlers = platformOnly ? computerlessToolHandlers(input.world, ctx) : platformToolHandlers(input.world, ctx, () => workEnvironment(input));
+    const handlers = platformOnly ? computerlessToolHandlers(input.world, ctx) : turnToolHandlers(input.world, ctx, () => workEnvironment(input));
     const remote = isRemoteAgentWorld(runtimeWorld);
     const surface = claudeToolSurface({ platformOnly, remote });
     const startupAt = Date.now();
@@ -513,7 +516,7 @@ export class ClaudeAdapter implements AgentAdapter {
     // A remote CLI cannot launch the control plane's absolute stdio-MCP path.
     // Keep every platform/control tool in the SDK host process instead; the
     // Claude wire protocol already supports SDK MCP servers across custom spawn.
-    const controls = controlMcpServer(zod, handlers, surface.controls);
+    const controls = controlMcpServer(zod, handlers, forWorld(input.world, surface.controls));
     const configuredMcp = input.profile.mcpConnections === undefined && !platformOnly ? configHomeMcpServers(input.resolvedAuth?.configHome) : {};
     if (input.profile.mcpConnections !== undefined) {
       delete configuredMcp['chrome-devtools']; delete configuredMcp.playwright;
@@ -1384,8 +1387,18 @@ export function jsonSchemaToZodShape(zod: any, schema: any): Record<string, any>
  * message, with our uuid, as the harness consumes it. A message sent while the agent
  * works joins the running model turn and is never named in an assistant frame's
  * `user_message_uuids`; without this receipt the turn waited out the whole settle
- * grace after the agent had finished (#438). */
-export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-messages': null };
+ * grace after the agent had finished (#438).
+ *
+ * `allow-account-switch`: the login that runs a turn is tavya's choice (the
+ * scheduler's; `carryClaudeSession` brings the session to it), so Claude Code
+ * is told to resume a session another account started instead of refusing it
+ * ("This session was started with another account…"). On 2026-12-22 `claude -p`
+ * refused such a session on 2.1.348 and 2.1.354 alike, a rollout on Anthropic's
+ * side, while the SDK's entrypoint still resumed it; without the flag that
+ * rollout reaching the SDK would stop every carried turn. tavya never runs
+ * Claude Code on a Console API key (the login rail empties `ANTHROPIC_API_KEY`),
+ * the other switch the flag lets through. */
+export const CLAUDE_EXTRA_ARGS: Record<string, string | null> = { 'replay-user-messages': null, 'allow-account-switch': null };
 
 /** How the SDK hands Claude Code the MCP servers. By default (`argv`) a host that
  * spawns Claude Code itself, as karmax does, puts them on its command line, where
@@ -1453,7 +1466,7 @@ function sdkStoppedAgent(reason: unknown): AgentChannelLost {
  */
 export function controlMcpServer(
   zod: any,
-  handlers: Record<string, (args: any) => Promise<string>>,
+  handlers: ToolHandlers,
   schemas = SDK_CONTROL_TOOL_SCHEMAS,
 ): { type: 'sdk'; name: string; instance: Server } {
   const exposed = schemas.filter((schema) => typeof handlers[schema.name] === 'function');
@@ -1468,7 +1481,7 @@ export function controlMcpServer(
     if (!input) return failed(`unknown tool ${request.params.name}`);
     const parsed = input.safeParse(request.params.arguments ?? {});
     if (!parsed.success) return failed(`Invalid arguments for ${request.params.name}: ${parsed.error.message}`);
-    try { return { content: [{ type: 'text' as const, text: await handlers[request.params.name]!(parsed.data) }] }; }
+    try { return { content: mcpContent(await handlers[request.params.name]!(parsed.data)) }; }
     catch (error) { return failed(error instanceof Error ? error.message : String(error)); }
   });
   return { type: 'sdk', name: 'karmax_control', instance: server };

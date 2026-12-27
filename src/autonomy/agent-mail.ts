@@ -108,8 +108,16 @@ export function normalizeInbound(b: Record<string, any>): InboundFields {
   return { to: b.to, from: b.from, subject: b.subject, text: looksLikeMime(text) ? extractMimeText(text) : String(text) };
 }
 
+/** Readable text of an HTML body. A web link keeps its target beside its label
+ * (`Activate (https://…)`): HTML-only mail often hides its one verify or
+ * activate link behind a button, and stripping the tag lost it. */
 export function htmlToText(html?: string): string {
-  return String(html ?? '').replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  return String(html ?? '').replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a\s*>/gi, (_, dq, sq, label) => {
+      const href = String(dq ?? sq ?? '').trim().replace(/&amp;/g, '&');
+      return /^https?:\/\//i.test(href) && !String(label).includes(href) ? `${label} (${href})` : label;
+    })
+    .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 }
 const stripHtml = htmlToText;
 

@@ -18,7 +18,7 @@ import type { Store } from '../../store/db.js';
 import type { AuthorizationService } from '../authorization.js';
 import { allows, type Capability } from '../capabilities.js';
 import { CapabilityError } from '../errors.js';
-import type { ScopedToken, TokenAuthority } from '../tokens.js';
+import type { FenceCause, ScopedToken, TokenAuthority } from '../tokens.js';
 import { allowed, refused, step, type Decision } from './decision.js';
 import { isPublicPrincipal, resolvePrincipal, type AnyPrincipal, type Principal } from './principal.js';
 import { PUBLIC_READ, publicReadRule } from './rules/public.js';
@@ -28,7 +28,7 @@ export type Scope = { projectId?: string; taskId?: string; organizationId?: stri
   audience?: ScopedToken['audience']; executionId?: string; worldGeneration?: number };
 
 /** What the capability step answers, in the shape callers of `TokenAuthority.check` always had. */
-export interface CapabilityCheck { ok: boolean; record?: ScopedToken; reason?: string; missing?: Capability }
+export interface CapabilityCheck { ok: boolean; record?: ScopedToken; reason?: string; missing?: Capability; fence?: FenceCause }
 
 export interface EngineDeps {
   store?: Store;
@@ -139,6 +139,24 @@ export class AuthorizationEngine {
       const entry = this.stats.byAction.capability ??= { calls: 0, totalMs: 0 };
       entry.calls++; entry.totalMs += ms;
     }
+  }
+
+  /**
+   * A refused check in words for its bearer (refusal-words.ts): a person's
+   * session gets what they can't do, where and who can fix it; anyone else the
+   * precise reason. Computed only for a refusal someone will read.
+   */
+  async refusalWords(bearer: string, capability: Capability, scope: Scope | undefined, checked: CapabilityCheck): Promise<string> {
+    const { refusalWords } = await import('./refusal-words.js');
+    return refusalWords(this, bearer, capability, scope, checked);
+  }
+
+  /** `check`, thrown as a 403 worded for its bearer when refused; the token record when allowed. */
+  async requireCapability(bearer: string, capability: Capability, scope?: Scope): Promise<ScopedToken> {
+    const checked = await this.check(bearer, capability, scope);
+    if (checked.ok) return checked.record!;
+    throw new CapabilityError(await this.refusalWords(bearer, capability, scope, checked),
+      { detail: checked.reason ?? `missing capability ${capability}`, ...(checked.missing ? { missing: checked.missing } : {}) });
   }
 
   /** Whether the bearer holds `capability` in `scope` (a flag for the console, or a guard). */

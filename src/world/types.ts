@@ -361,7 +361,10 @@ export type WorldLifecycleState = 'ready' | 'parked' | 'missing';
 
 export interface WorldHttpResponse {
   status: number;
+  /** One value per header name; `set-cookie` is never here (see setCookies). */
   headers: Record<string, string>;
+  /** Each `Set-Cookie` the service sent, unjoined. */
+  setCookies?: string[];
   body: Buffer;
 }
 
@@ -416,6 +419,9 @@ export interface World {
   /** Start (or reconnect to) the provider's desktop stack and return its
    * authenticated noVNC viewer. Present only for desktop-flavor worlds. */
   desktopSession?(): Promise<WorldDesktopSession>;
+  /** See and control that screen (wiki features/computer-use): the provider's
+   * own controls. Present only for desktop-flavor worlds. */
+  desktop?(): import('./desktop-control.js').DesktopControl;
   /** Add another checkout (another branch, hence another PR) to this world and
    * return the updated handle. The world mutates its own handle too, so a
    * caller holding the live world sees the new checkout immediately. */
@@ -464,6 +470,10 @@ export interface ProviderUsageEvent {
   /** The provider's own price for this execution, when it publishes one
    * (Fly's per-second formula, Hetzner's hourly price). Absent: karmax's rates. */
   costMicros?: number;
+  /** The id this row's whole run was booked under by a release that booked a
+   * run only once it ended (Fly before tavya-error 832ea345d0b219f9): while
+   * that id is booked, this slice is part of it and is not booked again. */
+  partOf?: string;
   /** `owner`: not a charge, never booked. Who owned a world deleted lately,
    * its shape and the days its last reading covered (`startedAt`–`endedAt`),
    * kept so a ledger that settles later can still be read for it (Agent37). */

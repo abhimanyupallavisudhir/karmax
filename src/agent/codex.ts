@@ -12,7 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { AdapterTurn, AgentAdapter, PlatformToolContext, TurnInput, RUNAWAY_BACKSTOP } from './types.js';
-import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS, COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, platformToolHandlers } from './tools.js';
+import { PLATFORM_TOOL_SCHEMAS, SDK_CONTROL_TOOL_SCHEMAS, TOOL_SCHEMAS, COMPUTERLESS_TOOL_SCHEMAS, computerlessToolHandlers, platformToolHandlers, turnToolHandlers } from './tools.js';
 import { AskToolset, isComputerlessWorld, loginNeedsComputer, platformOnlyHarness } from './computerless.js';
 import { CONTROL_SERVER_NAME, controlMcpServerSpec, startControlBridge } from './control-bridge.js';
 import { codexReasoningEffort } from './effort.js';
@@ -43,8 +43,10 @@ import {
   toolsUnavailableNotice,
 } from './limits.js';
 import { CodexAppServerClient } from './codex-app-server-client.js';
-import { activityDetail, codexItemActivity, toolActivityDetail } from './activity.js';
-import { ensureRemoteCodexSessionTools, isRemoteAgentWorld, remoteAgentEnv, seedRemoteAgentHome,
+import { activityDetail, codexItemActivity, toolActivityDetail, toolTitle } from './activity.js';
+import { forWorld } from './desktop-tool.js';
+import { codexContentItems, isToolOutput, responsesToolOutput, type ToolHandlers } from './tool-output.js';
+import { ensureRemoteCodexSessionTools, isRemoteAgentWorld, RemoteHistoryTooLarge, remoteAgentEnv, seedRemoteAgentHome,
   spawnRemoteAgentProcess, syncRemoteAgentHomeBestEffort, turnAgent } from './remote-process.js';
 import { worldWorkingDirectory } from '../world/types.js';
 import { prepareCodexHistory } from './codex-history.js';
@@ -351,10 +353,10 @@ export class CodexAdapter implements AgentAdapter {
     try {
     // Without a computer, Ask's own tool set (more_tools turns on the rest).
     const toolset = computerless ? new AskToolset(computerlessToolHandlers(input.world, ctx)) : undefined;
-    const handlers: Record<string, (args: any) => Promise<string>> = toolset ? toolset.asHandlers()
-      : { ...platformToolHandlers(input.world, ctx, () => workEnvironment(input)), ...mcp.handlers };
+    const handlers: ToolHandlers = toolset ? toolset.asHandlers()
+      : { ...turnToolHandlers(input.world, ctx, () => workEnvironment(input)), ...mcp.handlers };
     // Responses API function tools are flat ({type:'function', name, ...}).
-    const staticTools = [...RESPONSES_API_TOOLS, ...mcp.tools.map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters }))];
+    const staticTools = [...forWorld(input.world, RESPONSES_API_TOOLS), ...mcp.tools.map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters }))];
     const tools = () => toolset ? toolset.schemas().map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters })) : staticTools;
 
     // On a fresh session, replay the full conversation so a login switch (which
@@ -491,7 +493,7 @@ export class CodexAdapter implements AgentAdapter {
           id: String(call.call_id ?? `${call.name}-${i}`),
           kind: 'tool',
           phase: 'started',
-          title: String(call.name ?? 'Tool call'),
+          title: toolTitle(String(call.name ?? 'Tool call'), args),
           ...(startedDetail ? { detail: startedDetail } : {}),
         });
         let result: unknown;
@@ -508,10 +510,11 @@ export class CodexAdapter implements AgentAdapter {
           id: String(call.call_id ?? `${call.name}-${i}`),
           kind: 'tool',
           phase: 'completed',
-          title: String(call.name ?? 'Tool call'),
+          title: toolTitle(String(call.name ?? 'Tool call'), args),
           ...(doneDetail ? { detail: doneDetail } : {}),
         });
-        toolOutputs.push({ type: 'function_call_output', call_id: call.call_id, output: typeof result === 'string' ? result : JSON.stringify(result) });
+        toolOutputs.push({ type: 'function_call_output', call_id: call.call_id,
+          output: typeof result === 'string' ? result : isToolOutput(result) ? responsesToolOutput(result) : JSON.stringify(result) });
         if (!failed && call.name === 'signal_completion') completed = true;
       }
       nextInput = toolOutputs;
@@ -560,12 +563,20 @@ export class CodexAdapter implements AgentAdapter {
         toolsOptional: input.toolsOptional, agent: turnAgent(input, ctx) }))
       : undefined;
     const surface = codexToolSurface({ platformOnly, remote });
-    const dynamicTools = surface.dynamicTools;
+    const dynamicTools = forWorld(input.world, surface.dynamicTools);
     // Resume/fork cannot override dynamicTools. Migrate into a new rollout
     // identity instead of changing bytes referenced by existing descendants.
     let preparedSession = input.session;
     if (remoteHome && input.session)
-      preparedSession = await timed('bootstrap.session-tools', () => ensureRemoteCodexSessionTools(runtimeWorld, remoteHome, input.session!, dynamicTools)) ?? input.session;
+      preparedSession = await timed('bootstrap.session-tools', () => ensureRemoteCodexSessionTools(runtimeWorld, remoteHome, input.session!, dynamicTools)
+        .catch((error: unknown) => {
+          // A history too large for the host to check is resumed as Codex wrote
+          // it: its tools stay those it started with (tavya-error eb9924d765011385).
+          if (!(error instanceof RemoteHistoryTooLarge)) throw error;
+          ctx.emitActivity({ id: 'codex-session-tools', kind: 'status', phase: 'failed',
+            title: 'Resuming the Codex session as it is', detail: activityDetail(error.message) ?? error.message });
+          return undefined;
+        })) ?? input.session;
     else if (!remote && input.session && input.resolvedAuth?.configHome)
       preparedSession = await ensureLocalCodexSessionTools(input.resolvedAuth.configHome, input.session, dynamicTools) ?? input.session;
     let env = scrubbedEnv({ provider: 'codex', configHome: input.resolvedAuth?.configHome,
@@ -596,7 +607,7 @@ export class CodexAdapter implements AgentAdapter {
       : spawn(cmd, ['app-server', ...mcpFlags, ...gatewayFlags], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     if (child.pid) registerAgent({ pid: child.pid, cmd: path.basename(cmd), provider: 'codex', taskId: input.world.handle.id, role: input.role, owner: process.pid, ...(custody ? { custodyId: custody.custodyId } : {}), startedAt: Date.now() });
     const client = new CodexAppServerClient(child.stdin!, child.stdout!);
-    const platformHandlers = platformOnly ? computerlessToolHandlers(input.world, ctx) : platformToolHandlers(input.world, ctx, () => workEnvironment(input));
+    const platformHandlers = platformOnly ? computerlessToolHandlers(input.world, ctx) : turnToolHandlers(input.world, ctx, () => workEnvironment(input));
     let stderr = '';
     child.stderr?.on('data', (d: Buffer | string) => { stderr = utf8Tail(stderr + d.toString(), 64 * 1024); });
 
@@ -641,17 +652,18 @@ export class CodexAdapter implements AgentAdapter {
       const id = String(params?.callId ?? tool);
       // Credential-bearing tools never publish a detail (see SECRET_TOOL_NAMES).
       const startedDetail = toolActivityDetail(tool, params?.arguments);
-      ctx.emitActivity({ id, kind: 'tool', phase: 'started', title: tool,
+      const title = toolTitle(tool, params?.arguments);
+      ctx.emitActivity({ id, kind: 'tool', phase: 'started', title,
         ...(startedDetail ? { detail: startedDetail } : {}) });
       try {
         const result = await handler(params?.arguments ?? {});
         const doneDetail = toolActivityDetail(tool, result);
-        ctx.emitActivity({ id, kind: 'tool', phase: 'completed', title: tool,
+        ctx.emitActivity({ id, kind: 'tool', phase: 'completed', title,
           ...(doneDetail ? { detail: doneDetail } : {}) });
-        return { contentItems: [{ type: 'inputText', text: result }], success: true };
+        return { contentItems: codexContentItems(result), success: true };
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        ctx.emitActivity({ id, kind: 'tool', phase: 'failed', title: tool, detail });
+        ctx.emitActivity({ id, kind: 'tool', phase: 'failed', title, detail });
         return { contentItems: [{ type: 'inputText', text: detail }], success: false };
       }
     });
@@ -747,7 +759,7 @@ export class CodexAdapter implements AgentAdapter {
 
     const notificationTrace = await currentTiming();
     // A sub-agent's thread reports everything on this same connection — its items,
-    // and its own turn/started, turn/completed and error (Codex 0.177.3, recorded in
+    // and its own turn/started, turn/completed and error (Codex 0.180.0, recorded in
     // tests/fixtures/codex-subagent-events.json). Only the main thread's turn is the
     // turn this activity runs, steers and stops; a sub-agent finishing ends nothing.
     const bySubagent = (params: any) => !!threadId && !!params?.threadId && params.threadId !== threadId;

@@ -150,8 +150,8 @@ export async function retireJudgeRoutes(store: Store, log: (line: string) => voi
         if (!routeForksJudge(key, route, ids)) continue;
         const to = plainRoute(key, route, ids);
         await attempt(`task ${task.id} ${key}`, async () => {
-          // The Review route is shared by a task's attempts (task_intents).
-          if (key === 'confirm') await store.setIntentConfirmer(task.intentId ?? task.id, key, to, { inFlight: true });
+          // Each attempt has its own Review route (SPEC §13.1).
+          if (key === 'confirm') await store.setAttemptConfirmer(task.id, key, to, { inFlight: true });
           else await store.patchTaskParams(task.id, { [key]: to });
           report.tasks.push({ taskId: task.id, projectId: task.projectId, key, from: route, to });
         });

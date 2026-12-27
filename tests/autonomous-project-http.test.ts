@@ -50,14 +50,16 @@ describe('autonomous projects over HTTP', () => {
     expect(coordinator.params).toMatchObject({ draft: true, coordinator: { wakeHours: 24 } });
 
     const read = await f.call('GET', `/api/projects/${created.json.id}/autonomy`);
-    expect(read).toEqual({ status: 200, json: { autonomy: created.json.autonomy } });
+    expect(read).toMatchObject({ status: 200, json: { autonomy: created.json.autonomy } });
+    // It is its table's Full preset, stored (not “Same as organization”), the judge its Authorizer.
+    expect(read.json.table).toMatchObject({ scope: { kind: 'project', id: created.json.id }, preset: 'full', stored: true, inherit: false });
     const again = await f.call('POST', `/api/projects/${created.json.id}/autonomy`, {});
     expect(again.json.autonomy.coordinatorTaskId).toBe(coordinator.id);
 
     // An ordinary project has none until someone makes it autonomous.
     const plain = await f.call('POST', `/api/organizations/${f.organization.id}/projects`, { name: 'Blog', config: {} });
     expect(plain.json.autonomy).toBeUndefined();
-    expect((await f.call('GET', `/api/projects/${plain.json.id}/autonomy`)).json).toEqual({ autonomy: null });
+    expect((await f.call('GET', `/api/projects/${plain.json.id}/autonomy`)).json).toMatchObject({ autonomy: null, table: { inherit: true, stored: false } });
     expect((await f.call('POST', `/api/projects/${plain.json.id}/autonomy`, { scope: 'everything' })).status).toBe(400);
     expect((await f.call('POST', `/api/projects/${plain.json.id}/autonomy`, {})).json.autonomy.scope).toBe('project');
   });

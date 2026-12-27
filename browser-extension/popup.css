@@ -39,6 +39,10 @@ main { padding: 12px 14px 14px; display: grid; gap: 12px; }
 .group { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 6px; background: var(--gold); color: var(--gold-ink);
   font-size: 12px; font-weight: 600; letter-spacing: .01em; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group.stopped { background: var(--line); color: var(--ink-2); }
+/* A task's chip is a button: it brings that task's tab to the front. */
+button.group { border: 0; font-family: inherit; cursor: pointer; }
+button.group:hover { filter: brightness(.94); }
+button.group:focus-visible { outline: 2px solid var(--gold-ink); outline-offset: 1px; }
 .idle { color: var(--ink-3); }
 .stop { width: 100%; padding: 10px 12px; border-radius: 10px; border: 0; background: var(--stop); color: var(--stop-ink); font-weight: 650; cursor: pointer; }
 .stop:hover { filter: brightness(.95); }

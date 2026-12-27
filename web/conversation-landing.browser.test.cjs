@@ -81,7 +81,9 @@ const shows = (page, text) => page.evaluate((text) => {
     sockets.at(-1).send(JSON.stringify({ ...secondRound[2], projectId: 'p' }));
     sockets.at(-1).send(JSON.stringify({ seq: 8, type: 'view.updated', taskId: 't', projectId: 'p', ts: Date.now(), payload: { stage: 'do', status: 'waiting', waitingFor: 'human' } }));
     await page.locator('#ck-thread details.conv-fold:not([open])').last().waitFor(); // the work folded under its answer
+    // It lands, then scrolls to it: give a loaded runner up to 3 s, never less than the 300 ms a reader sees.
     await page.waitForTimeout(300);
+    for (let tries = 0; tries < 27 && !(await shows(page, 'Yes, the code supports all four')); tries++) await page.waitForTimeout(100);
     assert.equal(await shows(page, 'Yes, the code supports all four'), true, 'the answer opens at its first line when it lands');
     assert.deepEqual(errors, []);
     await context.close();

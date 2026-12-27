@@ -913,10 +913,16 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .notify-row .urgency-chip { justify-self:start; font-family:var(--font-ui); font-size:var(--fs-11); text-transform:none; letter-spacing:0; }
 .notify-off { display:inline-flex; align-items:center; gap:4px; }
 /* Per-urgency behaviour: one row per level, one column per behaviour. */
-.notify-grid { overflow-x:auto; display:grid; gap:2px; margin:6px 0 12px; }
-.notify-row { display:grid; grid-template-columns:90px repeat(var(--notify-columns, 4),minmax(62px,1fr)) auto; gap:12px; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); }
+/* One grid for every row (subgrid), so each header sits exactly over its column's boxes
+   whatever the last column holds (the head row has no Test button). */
+.notify-grid { overflow-x:auto; display:grid; grid-template-columns:90px repeat(var(--notify-columns, 4),minmax(62px,1fr)) auto; column-gap:12px; row-gap:2px; margin:6px 0 12px; }
+.notify-row { display:grid; grid-template-columns:subgrid; grid-column:1 / -1; align-items:center; padding:7px 0; border-bottom:1px solid var(--line); }
+.notify-row > span:not(:first-child) { justify-self:center; text-align:center; }
 .notify-row:last-child { border-bottom:0; }
 .notify-head { color:var(--ink-2); font-size:var(--fs-12); font-weight:600; border-bottom:1px solid var(--line); }
+/* Which columns are yours everywhere, which this device's: a caption over each pair. */
+.notify-scope { padding:0; border-bottom:0; color:var(--ink-3); font-size:var(--fs-11); }
+.notify-scope > span:nth-child(2), .notify-scope > span:nth-child(3) { grid-column:span 2; justify-self:stretch; border-top:1px solid var(--line-strong); padding-top:3px; }
 .settings-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px 14px; }
 .organization-settings { max-width:1080px; margin:0 auto; }
 .main-inner:has(> .organization-settings) { max-width:1160px; }
@@ -954,9 +960,6 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .settings-search .settings-search-result { display:flex; flex-direction:column; gap:1px; padding:6px 10px; border-radius:8px; color:var(--ink-2); font-size:var(--fs-13); text-decoration:none; }
 .settings-search .settings-search-result:hover { background:var(--surface-2); }
 .settings-search-result .ssr-label { color:var(--ink); }
-/* A page without a rail (Profile): the field sits in its header, results drop down. */
-.settings-search.floating { position:relative; flex:0 1 240px; margin:0 0 0 auto; }
-.settings-search.floating .settings-search-results { position:absolute; z-index:30; top:calc(100% + 4px); right:0; width:min(360px, 92vw); margin:0; padding:4px; max-height:60vh; background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,.12); }
 .settings-search-result .ssr-path { color:var(--ink-3); font-size:var(--fs-12); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .settings-search .settings-search-result[aria-selected="true"] { background:var(--surface-2); }
 .settings-search-empty { padding:8px 10px; color:var(--ink-3); font-size:var(--fs-12); }
@@ -969,8 +972,6 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
   .settings-search { position:sticky; left:0; z-index:1; flex:none; align-self:center; width:38px; margin:0; background:var(--paper); transition:width .15s; }
   .settings-search:focus-within, .settings-search.has-query { width:100%; }
   .settings-nav.searching { flex-wrap:wrap; overflow:visible; }
-  .profile-identity:has(.settings-search.floating) { flex-wrap:wrap; }
-  .settings-search.floating { position:relative; left:auto; flex:1 1 100%; width:auto; background:none; }
   .settings-search-results { max-height:60vh; overflow-y:auto; }
   .settings-search .settings-search-result { white-space:normal; }
 }
@@ -1002,14 +1003,12 @@ p.task-sub > .mono, p.task-sub > code { word-break: break-word; }
 .project-help-callout { display:flex; gap:10px; align-items:flex-start; margin:10px 0 14px; padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface-2); color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
 .project-help-callout b { color:var(--ink); }
 .project-help-callout .callout-mark { color:var(--accent); font-weight:700; }
-.vault-risk { display:flex; gap:10px; align-items:flex-start; margin:0 0 14px; padding:10px 12px; border:1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius:10px; background:var(--danger-weak); color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
+.vault-risk { display:flex; gap:8px; align-items:flex-start; margin:0 0 12px; color:var(--ink-2); font-size:var(--fs-12); line-height:1.5; }
 .vault-risk b { color:var(--ink); }
 .vault-risk ul { margin:4px 0; padding-left:18px; }
 .vault-risk li + li { margin-top:3px; }
-.vault-risk-mark { flex:none; display:grid; place-items:center; width:18px; height:18px; margin-top:1px; border-radius:50%; background:var(--danger); color:#fff; font-weight:800; line-height:1; }
+.vault-risk-mark { flex:none; display:grid; place-items:center; width:16px; height:16px; margin-top:1px; border-radius:50%; background:var(--danger); color:#fff; font-size:var(--fs-11); font-weight:800; line-height:1; }
 .vault-risk .info-dot { vertical-align:-1px; }
-.vault-import-h { display:flex; align-items:center; gap:6px; margin:16px 0 2px; color:var(--ink-2); font-size:var(--fs-12h); font-weight:600; }
-.vault-import-rows { margin-bottom:14px; }
 .vault-import-rows .chip.ok { background:var(--merged-weak); color:var(--merged); border-color:transparent; }
 .vault-import-rows .conn-secret { flex:1; min-width:140px; max-width:260px; }
 .vault-policy-field { display:inline-flex; align-items:center; gap:4px; font-size:var(--fs-12); color:var(--ink-2); }
@@ -1127,7 +1126,7 @@ a.git-repo-name:hover { color:var(--accent); }
 .team-rename-form[hidden] { display:none; }
 .inline-form { display:flex; gap:7px; flex-wrap:wrap; margin-top:12px; }
 .inline-form input, .inline-form select { min-width:0; flex:1; padding:7px 9px; border:1px solid var(--line); background:var(--surface-2); border-radius:7px; }
-@media (max-width: 850px) { .responsibility-editor { grid-template-columns:1fr; } .settings-disclosure > summary span { display:none; } .settings-layout { grid-template-columns:1fr; gap:14px; } .settings-nav { position:sticky; --nav-top:0px; z-index:4; flex-direction:row; overflow-x:auto; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:var(--paper); } .settings-nav > span { display:none; } .settings-nav a { white-space:nowrap; } .settings-nav a::before { display:none; } .tabs ~ * .settings-nav { --nav-top:calc(23px + 1.5 * var(--fs-14) + 1px); } }
+@media (max-width: 850px) { .responsibility-editor { grid-template-columns:1fr; } .settings-disclosure > summary span { display:none; } .settings-layout { grid-template-columns:1fr; gap:14px; } .settings-nav { position:sticky; --nav-top:0px; z-index:4; flex-direction:row; overflow-x:auto; padding:8px 0; border:0; border-bottom:1px solid var(--line); background:var(--paper); } .settings-nav > span { display:none; } .settings-nav a { flex:none; white-space:nowrap; } .settings-nav a::before { display:none; } .tabs ~ * .settings-nav { --nav-top:calc(23px + 1.5 * var(--fs-14) + 1px); } }
 @media (max-width: 560px) { .project-form-grid { grid-template-columns:1fr; } .project-form-grid .form-row.wide { grid-column:auto; } .new-repository-identity { grid-template-columns:1fr; } .new-repository-slash { display:none; } }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 
@@ -1155,7 +1154,6 @@ a.git-repo-name:hover { color:var(--accent); }
 /* A chip that takes you where it is fixed (Profile → Browser's “No Authorizer chosen” → My Authorizer). */
 button.chip.chip-link { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
 button.chip.chip-link:hover, button.chip.chip-link:focus-visible { color: var(--accent); border-color: var(--accent); }
-.personal-section.flash { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; transition: outline-color .6s; }
 /* A step under way (a pull request approved, landing): a pulsing dot says it is moving. */
 .chip.live::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 5px; vertical-align: 1px;
   border-radius: 50%; background: currentColor; animation: pulse 1.4s ease-in-out infinite; }
@@ -1413,7 +1411,7 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 /* A one-click request's buttons, on their own line under its title. */
 .todo-item:has(> .todo-ask-actions) { flex-wrap: wrap; }
 .todo-ask-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; padding: 2px 0 2px 21px; }
-.todo-ask-actions .ask-note { flex-basis: 100%; }
+.todo-ask-actions .ask-note, .todo-ask-actions .ask-why { flex-basis: 100%; margin-top: 0; }
 .todo-item.done .todo-text { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .todo-item.muted .todo-text, .todo-ov-item.muted .todo-ov-title { color: var(--ink-3); }
 .todo-h-tools { display: inline-flex; gap: 2px; }
@@ -1441,7 +1439,15 @@ a.tp-crumb { padding-top: 6px; margin-top: -6px; }
 .todo-ov-gh:first-child { margin-top: 4px; }
 .todo-ov-empty { padding: 14px 8px; }
 .todo-ov-item { border-radius: 8px; outline: none; }
-.todo-ov-item:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+/* The keyboard's place (wiki features/task-status § Keyboard): the item whose title has the focus is ringed whole,
+   and the controls on its line show as on hover. */
+.todo-ov-item:has(> .todo-ov-row > .todo-ov-title:focus-visible) { box-shadow: inset 0 0 0 2px var(--accent); }
+.todo-ov-title:focus-visible, .todo-text:focus-visible { outline: none; }
+.todo-item { border-radius: 6px; }
+.todo-item:has(> .todo-text:focus-visible) { box-shadow: 0 0 0 2px var(--accent); }
+.todo-done-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.todo-ov-item:has(.todo-ov-title:focus-visible) :is(.todo-delete, .status-seen-btn),
+.todo-item:has(> .todo-text:focus-visible) :is(.status-seen-btn, .status-reply:not(:disabled)) { opacity: 1; }
 .todo-ov-item.open { background: var(--surface-2); }
 .todo-ov-item.dragging { opacity: .45; }
 .todo-ov-item.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
@@ -1611,18 +1617,22 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-reply.on { opacity: 1; color: var(--accent); }
 /* Its box, right under the item: one line until the person types more; a send icon and ✕. */
 .todo-item:has(> .status-reply-box, > .status-reply-sent) { flex-wrap: wrap; }
-.status-reply-box { flex-basis: 100%; display: flex; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
+.status-reply-box { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 2px; box-sizing: border-box; min-width: 0; margin: 3px 0 4px 21px; padding: 2px 2px 2px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); }
 .status-reply-box:focus-within { border-color: var(--accent); }
 .todo-ov-item > .status-reply-box, .todo-ov-item > .status-reply-sent { margin: 0 12px 10px 41px; }
 .status-reply-input { flex: 1; min-width: 0; box-sizing: border-box; height: auto; min-height: 0; margin: 0; padding: 3px 0; border: 0; outline: none; background: none; box-shadow: none; resize: none; overflow-y: auto; color: var(--ink); font: var(--fs-13)/1.4 var(--font-ui); }
 .todo-ov-item .status-reply-input { font-size: var(--fs-14); }
-.status-reply-send, .status-reply-close { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
-.status-reply-send svg, .status-reply-close svg { width: 14px; height: 14px; }
+.status-reply-send, .status-reply-close, .status-reply-attach { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--ink-3); cursor: pointer; }
+.status-reply-send svg, .status-reply-close svg, .status-reply-attach svg { width: 14px; height: 14px; }
 .status-reply-send { color: var(--accent); }
-.status-reply-send:hover, .status-reply-close:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible { background: var(--tint, var(--surface-2)); }
-.status-reply-close:hover { color: var(--ink); }
+.status-reply-send:hover, .status-reply-close:hover, .status-reply-attach:hover, .status-reply-send:focus-visible, .status-reply-close:focus-visible, .status-reply-attach:focus-visible { background: var(--tint, var(--surface-2)); }
+.status-reply-close:hover, .status-reply-attach:hover { color: var(--ink); }
+.status-reply-attach:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .status-reply-box[aria-busy="true"] { opacity: .6; }
-@media (pointer: coarse) { .status-reply-send, .status-reply-close { width: 36px; height: 36px; } }
+.status-reply-box[aria-busy="true"] .status-reply-attach { pointer-events: none; }
+/* Its pictures and files: a row of their own under the text, as in the message box. */
+.status-reply-box > .composer-chips { flex-basis: 100%; margin: 2px 0 4px; }
+@media (pointer: coarse) { .status-reply-send, .status-reply-close, .status-reply-attach { width: 36px; height: 36px; } }
 /* Sent: a moment's line under the item, with the way to the message. */
 .status-reply-sent { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 1px 0 3px 21px; color: var(--merged); font: 500 var(--fs-12)/1.5 var(--font-ui); animation: status-reply-sent 8s ease-in forwards; }
 .status-reply-sent > span::before { content: '✓ '; }
@@ -1701,13 +1711,15 @@ button.status-quote:hover .status-quote-title { color: var(--accent); }
 .status-peek { display: none; }
 @media (max-width: 720px) {
   .status-peek { display: flex; align-items: center; gap: 8px; width: calc(100% - 16px); margin: 6px 8px max(6px, env(safe-area-inset-bottom)); padding: 8px 12px; box-sizing: border-box; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); color: var(--ink); font: var(--fs-13)/1.3 var(--font-ui); text-align: left; cursor: pointer; }
-  .status-peek-now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status-peek-now { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
   .status-peek-count { flex: none; padding: 1px 7px; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: var(--fs-11); font-weight: 600; }
   .status-peek-count.you { background: color-mix(in srgb, var(--attention) 16%, var(--surface)); color: var(--ink); }
   .status-peek-up { flex: none; color: var(--ink-3); font-size: var(--fs-11); }
 }
 .todo-done-toggle:hover { color: var(--ink); }
 .todo-alldone { display: flex; align-items: center; gap: 8px; }
+/* A Review waiting on others that the reader may confirm as a maintainer (#1704): one muted line, ellipsed on a phone. */
+.confirm-as-maintainer { display: block; align-self: center; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: var(--fs-12); }
 .todo-card .todo-list + .todo-alldone, .todo-card .todo-done-toggle + .todo-alldone, .todo-card .todo-group + .todo-alldone { margin-top: 8px; }
 .todo-alldone-text { color: var(--merged); font-size: var(--fs-13); font-weight: 600; }
 .todo-alldone-text::before { content: '✓ '; }
@@ -1939,6 +1951,8 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 /* A toolbar that would wrap shows its tools as icons (fitTaskBar), as a phone does. */
 .tp-bar.tools-compact .ck-tools .tool-label { display: none; }
 .tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; }
+/* ⋯ holds a phone's less used tools (openTaskToolsMenu); a computer shows them all. */
+.tp-more { display: none; }
 /* A phone: the tools as icons (each names itself in its tooltip), one line. */
 @media (max-width: 700px) {
   .ck-tools .tool-label, .tp-views .tool-label { display: none; }
@@ -1956,7 +1970,12 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
   .tp-bar .ck-tools { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .tp-bar .ck-tools::-webkit-scrollbar { display: none; }
   .tp-bar .ck-tools > * { flex: none; }
+  /* The views, Find and ⋯, each a thumb wide; Full screen is a computer's, the side panel is in ⋯ (Details). */
+  .tp-bar .in-more, .ck-tools .tool-sep, .ck-tools #conversation-fullscreen:not([aria-pressed="true"]), .tp-rail-sep { display: none; }
+  .tp-bar .tp-more { display: inline-flex; }
+  .tp-bar :is(.ck-tools .btn.tool, .tp-more), .tp-views .tab { width: 44px; }
 }
+@media (max-width: 700px) and (pointer: coarse) { .tp-bar .tp-views .tab { min-height: 44px; } }
 /* min-height:0 lets the thread SHRINK below its content (a flex item's default
    min-height is the content size) — without it a long conversation grows the
    pane instead of scrolling, pushing the compose box off-screen. */
@@ -2003,29 +2022,41 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
    paint changes while pinned — a backdrop, a lift — never its size, except
    that a long draft scrolls inside at 40% of the thread. Insets count from
    inside the thread's padding (--pin-pad), so it is taken back out. */
-.ck-thread { --pin-gap: 14px; }
-.ck-thread.pinned > .ck-end {
+.ck-thread { --pin-gap: 14px; --end-bg: var(--surface); }
+:is(.ck-thread, .status-tab).pinned > .ck-end {
   position: sticky; bottom: calc(var(--pin-gap) - var(--pin-pad, 0px) - var(--pin-below, 0px)); z-index: 3;
-  background: var(--surface); box-shadow: 0 0 0 12px var(--surface);
+  background: var(--end-bg); box-shadow: 0 0 0 12px var(--end-bg);
   animation: ck-pin-in .16s ease;
 }
 /* The conversation fades out under the box rather than ending at a hard edge. */
-.ck-thread.pinned > .ck-end::before {
+:is(.ck-thread, .status-tab).pinned > .ck-end::before {
   content: ''; position: absolute; left: -12px; right: -12px; bottom: calc(100% + 12px); height: 28px; pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--surface));
+  background: linear-gradient(to bottom, transparent, var(--end-bg));
 }
 .ck-thread.pinned > .ck-end > .tp-foot { visibility: hidden; }
-.ck-thread.pinned .ck-compose .prompt-field { box-shadow: var(--shadow); }
-.ck-thread.pinned .ck-compose .followup-input { max-height: max(48px, calc(var(--pin-room, 100dvh) * .4 - 56px)); overflow-y: auto; resize: none; }
+:is(.ck-thread, .status-tab).pinned .ck-compose .prompt-field { box-shadow: var(--shadow); }
+:is(.ck-thread, .status-tab).pinned .ck-compose .followup-input { max-height: max(48px, calc(var(--pin-room, 100dvh) * .4 - 56px)); overflow-y: auto; resize: none; }
 /* Reply here is ✕ while the box is pinned. Beside the reading column the
    buttons stay put, beside the box (pin-beside); where they would cover it,
    they rise above it. */
-.ck-thread.pinned:not(.pin-beside) > .ck-latest-dock { bottom: calc(var(--pin-gap) - var(--pin-pad, 0px) + var(--pin-box, 0px) + 12px); }
+:is(.ck-thread, .status-tab).pinned:not(.pin-beside) > .ck-latest-dock { bottom: calc(var(--pin-gap) - var(--pin-pad, 0px) + var(--pin-box, 0px) + 12px); }
 @keyframes ck-pin-in { from { transform: translateY(10px); opacity: .4; } }
 @media (prefers-reduced-motion: reduce) {
   .ck-fab, .ck-fab[hidden], .ck-latest-dock { transition: none; }
-  .ck-thread.pinned > .ck-end { animation: none; }
+  :is(.ck-thread, .status-tab).pinned > .ck-end { animation: none; }
 }
+/* The Status tab ends with the same box, under its rows (statusComposerHtml).
+   Its page body scrolls, with no padding of its own: the buttons float a
+   little above its bottom, Reply here alone where ↓ Latest would be, beside
+   the tab's column where the body leaves room (--end-gutter), as the thread's
+   sit beside its reading column. */
+.status-tab { --pin-gap: 14px; --end-bg: var(--paper); }
+.status-tab > .ck-end { max-width: none; margin: 16px 8px 0; }
+.status-tab > .ck-end:empty { display: none; }
+.status-tab > .ck-latest-dock { bottom: 12px; }
+/* At least 16px in from the body's edge (the thread's padding), at most 56px out beside the column. */
+.status-tab > .ck-latest-dock > .ck-reply { bottom: 0; right: calc(max(16px, var(--end-gutter, 0px) - 56px) - var(--end-gutter, 0px)); }
+.status-tab.pinned > .ck-end { box-shadow: 0 0 0 calc(var(--pin-gap) + 1px) var(--end-bg); }
 .ck-term { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 12px 20px 16px; min-height: 0; }
 .ck-term .term-screen { flex: 1; height: auto; max-height: none; outline: none; }
 .ck-term .empty { margin: auto; }
@@ -2700,6 +2731,8 @@ pre.term-screen:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(-
    floating surface only guides the user to the existing first-party controls. */
 body:has(#tf-page, .ck-compose) .hosted-onboarding { display: none; }
 .hosted-onboarding { position: fixed; z-index: 60; right: 22px; bottom: 20px; width: min(390px, calc(100vw - 28px)); }
+/* A short settings pane still scrolls clear of the open guide. */
+body:has(.hosted-onboarding .onboarding-card) .organization-settings { padding-bottom: min(720px, calc(100vh - 82px)); }
 .onboarding-card {
   max-height: min(720px, calc(100vh - 82px)); overflow-y: auto;
   border: 1px solid var(--line-strong); border-radius: 14px; padding: 18px;
@@ -3105,7 +3138,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .policy-acceptance .mono { font-size:var(--fs-10); color:var(--ink-3); }
 
 /* profile page */
-.profile-page { max-width: 720px; }
+.profile-page:not(.organization-settings) { max-width: 720px; }
+@media (min-width: 561px) { .profile-page .settings-pane .setting-label { width: 190px; } }
 .data-export-card { display:grid; grid-template-columns:44px minmax(0,1fr) auto; gap:14px; align-items:center; }
 .data-export-mark { width:42px; height:50px; border:1px solid var(--line-strong); border-radius:5px 10px 5px 5px; display:grid; place-items:center; position:relative; color:var(--ink-2); background:var(--surface-2); }
 .data-export-mark span { font:700 var(--fs-11)/1 ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:-1px; }
@@ -3113,12 +3147,12 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .data-export-copy .task-sub { margin:4px 0; line-height:1.45; }
 .data-export-note { margin:0; color:var(--ink-3); font-size:var(--fs-11); line-height:1.4; }
 @media (max-width: 620px) { .data-export-card { grid-template-columns:44px 1fr; } .data-export-card > .btn { grid-column:1 / -1; width:100%; } }
-.profile-identity { display: flex; align-items: center; gap: 16px; margin: 4px 0 20px; }
+.profile-identity { display: flex; align-items: center; gap: 12px; margin: 0 0 20px; }
 .profile-identity .page-title { margin: 0; }
 .profile-avatar {
-  width: 56px; height: 56px; border-radius: 50%; flex: none;
+  width: 40px; height: 40px; border-radius: 50%; flex: none;
   background: linear-gradient(135deg, var(--accent), #8a6cf0); color: #fff;
-  display: grid; place-items: center; font-size: 22px; font-weight: 700; overflow: hidden;
+  display: grid; place-items: center; font-size: 17px; font-weight: 700; overflow: hidden;
 }
 .profile-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .profile-name { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
@@ -3176,7 +3210,8 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .git-identity-dialog textarea { width: 100%; resize: vertical; }
 @media (max-width: 560px) {
   /* A phone's Profile uses the screen's width: its cards are ruled sections, not boxes inside the page's margin. */
-  .profile-page > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
+  .profile-page .settings-pane > .card { padding: 14px 0; border-width: 1px 0 0; border-radius: 0; background: none; }
+  .profile-page .settings-pane > .settings-section-title + .card { padding-top: 0; border-top: 0; }
   .profile-row-action { align-items: flex-start; }
   .profile-row-control { flex-wrap: wrap; }
   .profile-row-value { max-width: 100%; }
@@ -3913,7 +3948,8 @@ html[data-theme="dark"] .github-signin-btn:active,
   }
   .rail .rail-head { display:none; }
   .rail .rail-top { padding-top: 10px; }
-  .rail.mobile-open { transform:translateX(0); }
+  /* Open, no transform: a transformed sidebar would be the frame of its fixed menus (the organization list) and clip them. */
+  .rail.mobile-open { transform:none; }
   .rail-foot { padding-bottom:max(10px, env(safe-area-inset-bottom)); }
   .rail-scrim { position:fixed; z-index:70; inset:calc(52px + var(--inset-top)) 0 0; border:0; background:rgba(10,13,20,.38); }
   .rail-scrim.visible { display:block; }
@@ -3952,6 +3988,10 @@ html[data-theme="dark"] .github-signin-btn:active,
   /* Pinned, the box rests on the thread's padding, above the home indicator. */
   .ck-thread { --pin-gap: var(--pin-pad, 0px); }
   .ck-thread.pinned > .ck-end { box-shadow: 0 0 0 8px var(--surface); }
+  .status-tab { --pin-gap: 8px; }
+  /* Writing in the box opened where you read, the actions step aside, as they hang out of sight under the conversation's. */
+  .tp-col:has(> .tp-body .status-tab.pinned) > .tp-foot { display: none; }
+  .status-tab > .ck-latest-dock { bottom: 8px; }
   .ck-compose .prompt-field textarea.followup-input { resize: none; }
   .btn .kbd { display: none; }
   .tp-body[data-tab="checkin"] + .tp-foot { padding-bottom: 8px; }
@@ -4338,6 +4378,13 @@ html[data-theme="dark"] .github-signin-btn:active,
 @media (pointer: coarse) { .mic-button { width: 40px; height: 40px; } }
 .setting-label.nowrap { width: auto; white-space: nowrap; }
 #push-devices:empty { border: 0; }
+/* "Notify this device" and the other devices: one grid (subgrid rows), so every value starts at the
+   same x, on a phone too (beside its name, never wrapped under it). */
+#push-devices { display: grid; grid-template-columns: fit-content(50%) minmax(0, 1fr) auto; column-gap: 12px; }
+#push-devices > .setting-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
+#push-devices > .setting-row > .setting-label { width: auto; }
+#push-devices > .setting-row > .setting-value:empty { display: flex; }
+#push-devices > .setting-row > .setting-actions { justify-self: end; }
 .push-last-send.warn { color: var(--danger); }
 .attach-file-button:focus,
 .attach-file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
@@ -4752,8 +4799,10 @@ html[data-theme="dark"] .github-signin-btn:active,
   :is(.installation-settings, .profile-page) .setting-row:has(> .setting-value:empty) > .setting-label { width: auto; flex: 1; }
   :is(.installation-settings, .profile-page) .setting-row > .setting-value:empty { display: none; }
   /* The urgency grid fits a phone instead of scrolling sideways with no hint. */
-  .profile-page .notify-row { grid-template-columns: 58px repeat(4, minmax(38px, 1fr)) auto; gap: 6px; }
+  .profile-page .notify-grid { grid-template-columns: 58px repeat(var(--notify-columns, 4), minmax(38px, 1fr)) auto; column-gap: 6px; }
   .profile-page .notify-head { font-size: 9.5px; letter-spacing: 0; }
+  /* One light Test per row: a text control (same tap height), not a pill crowding the edge. */
+  .profile-page .notify-row .btn.sm { padding: 3px 2px; border-color: transparent; background: none; box-shadow: none; color: var(--accent); font-size: var(--fs-12); }
 }
 
 /* ── wiki (org/project skills, memories, prompts) ─────────────────────────── */
@@ -4900,13 +4949,10 @@ html[data-theme="dark"] .github-signin-btn:active,
 .vault-grant-policies select { max-width: 120px; font-size: var(--fs-11); }
 .vault-grant-empty { display: block; padding: 18px 4px; color: var(--ink-3); font-size: var(--fs-12); text-align: center; }
 .vault-grant-actions { display: flex; gap: 8px; justify-content: flex-end; }
-.vault-manage-button {
-  width: 100%; justify-content: flex-start; gap: 10px; margin-bottom: 14px; padding: 10px 12px;
-}
-.vault-manage-button > svg:first-child { color: var(--accent); }
-.vault-manage-button > span:first-of-type { flex: 1; text-align: left; }
-.vault-manage-count { color: var(--ink-3); font-size: var(--fs-12); font-weight: 500; }
-.vault-manage-button .vm-chevron { color: var(--ink-3); font-size: 16px; line-height: 1; }
+/* Items opens the whole vault: a row like the ones around it. */
+.vault-manage-button { width: 100%; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+.vault-manage-button:disabled { cursor: default; }
+.vault-manage-count { color: var(--ink-3); font-size: var(--fs-13); }
 
 /* The vault manager: a table whose head is Select all + column names, and the
    bulk bar once something is ticked. One grid template keeps head and rows in line. */
@@ -4954,8 +5000,24 @@ html[data-theme="dark"] .github-signin-btn:active,
 .vm-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .vm-label { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--fs-13); font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
 .vm-source { flex: none; font-size: var(--fs-10); font-weight: 600; letter-spacing: .02em; color: var(--ink-3); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; line-height: 16px; }
-.vm-meta { font-size: var(--fs-12); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vm-meta { font-size: var(--fs-12); color: var(--ink-3); overflow-wrap: anywhere; }
 .vm-meta .mono { font-size: var(--fs-11); }
+/* A vault item's id and store paths (vaultPlaceChips): quiet chips, a click copies one.
+   One line each: the head stays, the rest gives way from its start ("tavya/…c80014.login").
+   Its box is a whole number of characters (monospace), so the "…" meets the head with no
+   gap; what is left over falls at the chip's end, as padding. */
+.vault-place { font-family: var(--font-mono); font-size: var(--fs-11); font-weight: normal; line-height: inherit; color: inherit; background: var(--surface-2);
+  border: 0; border-radius: 3px; padding: 0 3px; margin: 0; cursor: copy; display: inline-flex; max-width: 100%; overflow: hidden; white-space: pre;
+  text-align: start; vertical-align: bottom; }
+.vault-place-head { flex: none; }
+.vault-place-rest { flex: 0 1 auto; min-width: 0; }
+.vault-place-cut { display: block; overflow: hidden; text-overflow: ellipsis; direction: rtl;
+  max-width: calc(round(down, calc(100% + .05ch), 1ch) + .05ch); }
+.vault-place-cut > span { unicode-bidi: isolate; }
+.vault-place-at { white-space: nowrap; }
+.vault-place-at .vault-place { max-width: calc(100% - 1.5em); }
+.vault-place:hover { color: var(--ink-2); background: var(--line); }
+.vault-place:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .vm-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
 .vm-act { width: 30px; height: 30px; }
 .vm-act:disabled { opacity: .35; cursor: default; }
@@ -4973,7 +5035,6 @@ html[data-theme="dark"] .github-signin-btn:active,
   .vm-headlabel, .vm-headrow:has(.vm-bulk:not([hidden])) .vm-headlabel { grid-column: 2; }
   .vm-headrow .vm-cols { display: none !important; }
   .vm-bulk { grid-column: 1 / -1; justify-content: flex-start; }
-  .vm-meta { white-space: normal; }
 }
 .vault-reveal-panel { flex-basis: 100%; padding: 10px; border-radius: 7px; background: var(--surface-2); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .vault-reveal-panel[hidden], .vault-reveal-value[hidden] { display: none !important; }
@@ -4987,8 +5048,6 @@ html[data-theme="dark"] .github-signin-btn:active,
    strip the native chrome that would otherwise show through the 15px dot. */
 .info-dot { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; padding: 0; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: var(--fs-10); font-family: inherit; line-height: 1; cursor: pointer; user-select: none; }
 .info-dot:hover { color: var(--accent); }
-.vault-custom summary { color: var(--ink-2); font-size: var(--fs-13); }
-.vault-custom summary:hover { color: var(--ink); }
 .totp-secret-control { position: relative; min-width: 0; }
 .totp-secret-control .vi-totp-input { box-sizing: border-box; width: 100%; transition: padding-right .14s ease; }
 .totp-secret-control.has-qr .vi-totp-input { padding-right: 136px; }
@@ -5463,8 +5522,6 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .payment-restrictions summary { font-size: var(--fs-12); color: var(--ink-3); cursor: pointer; margin-bottom: 6px; }
 .task-payments :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-.payment-add-card > summary { cursor: pointer; font-size: var(--fs-13); font-weight: 600; padding: 8px 0; }
-
 /* Resource decisions share one compact list; saving a row never replaces its siblings. */
 .resource-review-heading { display:flex; align-items:baseline; gap:10px; margin:12px 0 4px; }
 .resource-review-list { border-top:1px solid var(--line); }
@@ -5518,6 +5575,9 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .limits-off .info-dot { vertical-align: -2px; }
 .limits-plan { display: block; color: var(--ink-3); font-size: var(--fs-11h); line-height: 16px; }
 .limits-failed { display: block; color: var(--danger); font-size: var(--fs-11h); line-height: 16px; }
+/* A sign-in app's check: whether it works is all its row says. */
+.limits-usage > .limits-failed { display: inline; font-size: inherit; line-height: inherit; font-weight: 600; }
+.limits-ok { color: var(--ink-2); }
 .limits-measure { color: var(--ink-2); }
 /* The measure's own name opens its explanation (hover, or tap on a phone). */
 .limits-label.info-dot { display: inline; width: auto; height: auto; border-radius: 0; background: none; color: inherit;
@@ -5599,6 +5659,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-continue[hidden] { display: none; }
 .grant-msg { min-height: 16px; margin: 8px 0 0; color: var(--danger); font-size: var(--fs-12); }
 .app-grant-row .task-sub { margin: 2px 0 0; }
+.app-grant-row > .btn { flex: none; }
 .app-token-new:empty { display: none; }
 .app-token-form, .app-token-once { display: grid; gap: 8px; margin: 10px 0; }
 .app-token-value { display: flex; gap: 6px; }
@@ -5609,6 +5670,7 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .grant-msg:empty { display: none; }
 .app-token-form .grant-limit, .app-token-form .form-row { margin: 0; }
 .app-token-once > .btn { justify-self: start; }
+.app-token-never { margin: -4px 0 0; font-size: var(--fs-12); text-align: right; }
 
 /* ── One conversation, several agents (software-dev ≥1.27) ───────────────── */
 .msg-to { font-size: var(--fs-11); color: currentColor; opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40ch; }
@@ -5911,6 +5973,27 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .mf-effort-chip.mf-effort-none:hover { border-color: transparent; color: transparent; }
 .mf-effort-none::after { content: "–"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-3); }
 .mf-effort.mf-effort-off { background: none; color: var(--ink-3); text-decoration: line-through; }
+/* A phone has no room for a name beside six effort chips: the name wraps in full
+   on its own line and the chips go beneath it. */
+@media (max-width: 720px) {
+  .mf-row { grid-template-columns: 74px minmax(0, 1fr); row-gap: 2px; padding: 7px 8px; }
+  .mf-row-name { white-space: normal; overflow-wrap: anywhere; }
+  .mf-efforts { grid-column: 1 / -1; grid-auto-columns: minmax(0, 1fr); }
+  .mf-effort-chip { min-height: 30px; padding: 0 4px; }
+}
+/* On a phone the open list is a bottom sheet (wireModelField's toSheet): the field
+   above the keyboard, its input the search, the list beneath, over a scrim. */
+@media (max-width: 720px) {
+  .model-field.mf-sheet { position: fixed; left: 0; right: 0; bottom: var(--sheet-bottom, 0px); z-index: 81; display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: auto minmax(0, 1fr); align-items: stretch; max-height: var(--sheet-height, 70dvh); min-width: 0; box-sizing: border-box;
+    padding: 12px 12px max(8px, env(safe-area-inset-bottom)); border-radius: 14px 14px 0 0; background: var(--surface); box-shadow: 0 -8px 28px rgb(0 0 0 / .2); }
+  .model-field.mf-sheet > input { min-height: 40px; padding-right: 10px !important; }
+  .model-field.mf-sheet > .mf-face { display: none; }
+  .model-field.mf-sheet > :is(.mf-chart, .combo-caret) { position: static; width: 40px; height: auto; }
+  .model-field.mf-sheet > .mf-menu { position: static; grid-column: 1 / -1; min-width: 0; max-height: none; margin: 8px -12px 0; padding: 0 6px; border: 0; border-radius: 0; box-shadow: none; overscroll-behavior: contain; }
+  .model-field.mf-sheet .mf-row { min-height: 40px; }
+  .mf-sheet-spacer::before { content: ''; position: fixed; inset: 0; z-index: 80; background: rgb(0 0 0 / .45); }
+}
 .parameter-fields .agent-controls:has(.model-field) { grid-template-columns: minmax(0, 1fr); }
 .parameter-fields .agent-controls:has(.model-field):has(.pf-maxturns) { grid-template-columns: minmax(0, 1fr) 90px; }
 .parameter-fields .agent-field .agent-controls .model-field > input { font-family: var(--font-mono); font-size: var(--fs-12h); }
@@ -5968,12 +6051,66 @@ details.agent-authority:has(.payment-excluded:not([hidden])) > summary .aa-summa
 .setting-sep { color:var(--ink-3); }
 .setting-warn { color:var(--warn); }
 .setting-actions { flex:none; display:flex; align-items:center; gap:6px; }
+.setting-actions > .icon-btn svg { width:15px; height:15px; }
 /* A password store's items waiting to be written back: their own line under its row, never squeezed beside its actions. */
 .setting-row:has(> .conn-pending) { flex-wrap:wrap; }
 .conn-pending { flex-basis:100%; display:flex; flex-direction:column; gap:6px; padding-left:164px; font-size:var(--fs-13); }
 .conn-pending > span { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
 @media (max-width: 720px) { .conn-pending { padding-left:0; } }
 .setting-row.danger .setting-label { color:var(--danger); }
+/* A row that folds (foldRow): what it is, what matters about it now, › — its details and actions inside. */
+.setting-rows > * + :is(.fold-row, .setting-rows, .vault-manage-button), .setting-rows > .fold-row + * { border-top:1px solid var(--line); }
+.setting-rows > * + .setting-rows:empty { border-top:0; }
+.fold-row > summary { cursor:pointer; list-style:none; }
+.fold-row > summary::-webkit-details-marker { display:none; }
+.fold-row > summary::after, .vault-manage-button::after { content:'›'; flex:none; width:10px; color:var(--ink-3); font-size:18px; line-height:1; text-align:center; transition:transform .15s; }
+.fold-row[open] > summary::after { transform:rotate(90deg); }
+.fold-row > summary:hover > .fold-name, .vault-manage-button:hover:not(:disabled) > .fold-name { color:var(--accent); }
+.fold-name { flex:1 1 auto; min-width:0; display:flex; align-items:center; gap:6px; color:var(--setting-label); font-size:var(--setting-label-size); font-weight:var(--setting-label-weight); }
+.fold-name > svg { flex:none; }
+.fold-value { flex:0 1 auto; min-width:0; display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:2px 10px; font-size:var(--fs-13); text-align:right; }
+.fold-value:empty { display:none; }
+.fold-value > * { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fold-name > .mono { white-space:nowrap; }
+.fold-note { max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fold-inside { margin:0 0 10px 5px; padding-left:14px; border-left:2px solid var(--line); }
+.fold-inside > .setting-row, .fold-inside .app-account > .setting-row { min-height:38px; }
+.fold-actions { display:flex; flex-wrap:wrap; gap:6px; padding:6px 0 0; }
+@media (max-width:560px) { .fold-row > summary, .fold-plain, .vault-manage-button { flex-wrap:nowrap; } .fold-note, .card-cap { display:none; } }
+/* A card's own add action sits at the right of its heading; what it opens comes right under it. */
+.card.has-add { position:relative; }
+.card.has-add > .section-h:first-child { display:flex; align-items:center; gap:4px; min-height:30px; margin-right:120px; }
+.card-add > summary, .card-add-link { position:absolute; top:16px; right:16px; }
+.card-add > summary { display:inline-flex; align-items:center; padding:5px 10px; border:1px solid var(--btn-line, var(--line)); border-radius:999px; color:var(--ink); font-size:var(--fs-13); font-weight:600; list-style:none; cursor:pointer; }
+.card-add > summary::-webkit-details-marker { display:none; }
+.card-add > summary:hover { background:var(--surface-2); }
+.card-add[open] > summary { color:var(--ink-3); }
+.card-add[open] { padding:4px 0 14px; }
+@media (max-width:560px) {
+  .profile-page :is(.card-add > summary, .card-add-link) { right:0; }
+  .profile-page .settings-section-title + .card :is(.card-add > summary, .card-add-link) { top:0; }
+}
+@media (pointer:coarse) {
+  .card-add > summary { min-height:var(--tap); }
+  .card.has-add > .section-h:first-child { min-height:var(--tap); }
+}
+.pay-line { min-height:32px; }
+/* Connected apps: the field that connects one more sits beside the heading. */
+.apps-card { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,240px); align-items:center; gap:0 12px; }
+.apps-card > .section-h { margin:0; }
+.apps-card > div:not(.section-h) { display:contents; }
+.apps-card .mcp-picker { margin:0; }
+.apps-card .mcp-menu { left:auto; width:min(340px, 80vw); }
+.apps-card .connected-app-list { grid-column:1 / -1; margin-top:10px; }
+.app-account + .app-account { border-top:1px solid var(--line); }
+.app-account .setting-label { flex-direction:column; align-items:flex-start; gap:0; width:190px; min-width:0; }
+.app-account-note { font-size:var(--fs-12); font-weight:400; }
+.app-account > .fold-row > summary { min-height:32px; }
+.app-uses .fold-name { font-weight:400; color:var(--ink-2); }
+.app-uses .setting-row { min-height:32px; padding:2px 0; }
+.app-use { flex-wrap:nowrap; }
+.app-use-title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink-2); }
+@media (max-width:560px) { .apps-card { grid-template-columns:minmax(0,1fr); gap:8px; } .app-account .setting-label { width:100%; } }
 .card > .section-h + .setting-rows { margin-top:-4px; }
 @media (max-width:560px) {
   .setting-row { flex-wrap:wrap; gap:4px 12px; padding:8px 0; }
@@ -6001,21 +6138,10 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 :where(.card, .modal-card) :where(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="hidden"]), select, textarea):focus { border-color:var(--accent); }
 .btn.ghost { border-color:transparent; background:none; }
 .btn.ghost:hover { background:var(--surface-2); border-color:var(--line); }
-/* Profile: GitHub accounts sit inside their setting row, unboxed. */
-.profile-github-row { align-items:flex-start; }
-.profile-github-row > .setting-label { min-height:32px; }
-.profile-github { flex:1; min-width:0; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
-.profile-github .github-account-list { flex-basis:100%; gap:0; margin:0; }
-.profile-github .github-account-list:empty { display:none; }
-.profile-github .github-account-row { min-height:36px; padding:2px 0; border:0; border-radius:0; background:none; }
-.profile-github .github-account-row b { font-size:var(--fs-13); }
-.profile-github > .card { flex-basis:100%; }
 .notify-grid input[type="checkbox"] { width:15px; height:15px; margin:0; accent-color:var(--accent); cursor:pointer; }
 .notify-grid input[type="checkbox"]:disabled { cursor:not-allowed; }
 .notify-head span[title] { cursor:help; }
 .notify-sound-options { gap:8px; }
-.notify-note { margin:10px 0 0; color:var(--ink-3); font-size:var(--fs-12); }
-#notifications > #notify-permission { margin-top:12px; }
 .section-h-action { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .section-h-action .btn { text-transform:none; letter-spacing:0; }
 .app-grants-empty { margin:0; }
@@ -6061,10 +6187,10 @@ input.toggle:disabled { opacity:.45; cursor:not-allowed; }
 .workflow-line .setting-value > b { flex:none; white-space:nowrap; }
 #accounts-card .section-h + .account-add { margin-top:0; }
 /* Inline disclosures share one chevron instead of the browser triangle. */
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role) > summary { display:flex; align-items:center; gap:8px; list-style:none; cursor:pointer; font-weight:600; padding:6px 0; }
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role) > summary::-webkit-details-marker { display:none; }
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role) > summary::before { content:'›'; display:inline-block; width:10px; color:var(--ink-3); font-size:17px; line-height:1; transition:transform .15s; }
-:is(.payment-add-card, .pay-stripe, .pay-cardholder, .payment-restrictions, .vault-custom, .authorization-role)[open] > summary::before { transform:rotate(90deg); }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role) > summary { display:flex; align-items:center; gap:8px; list-style:none; cursor:pointer; font-weight:600; padding:6px 0; }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role) > summary::-webkit-details-marker { display:none; }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role) > summary::before { content:'›'; display:inline-block; width:10px; color:var(--ink-3); font-size:17px; line-height:1; transition:transform .15s; }
+:is(.pay-cardholder, .payment-restrictions, .authorization-role)[open] > summary::before { transform:rotate(90deg); }
 
 /* A task's own command: one folded row under the task's settings. */
 .tf-command > summary { cursor:pointer; color:var(--ink-2); font-size:var(--fs-13); padding:4px 0; list-style:none; }
@@ -6298,6 +6424,12 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 .files-crumb:hover { background: var(--surface-2); color: var(--ink); }
 .files-crumb[aria-current="page"] { color: var(--ink); font-weight: 600; }
 .files-crumb-root { color: var(--ink-3); }
+/* A path wider than its box (fitFilesCrumbs): the folders above fold into "…"; a last name too long alone ends in "…". */
+.files-address > .files-crumbs { min-width: 0; }
+.files-crumbs.clipped > .files-crumb:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.files-crumbs > .files-folded { display: none !important; }
+.files-crumbs-more { flex: none; padding: 3px 5px; border: 0; border-radius: 5px; background: none; color: var(--ink-2); font: inherit; cursor: pointer; }
+.files-crumbs-more:hover { background: var(--surface-2); color: var(--ink); }
 .files-sep { color: var(--ink-3); opacity: .7; }
 .files-path-input { width: 100%; height: 100%; padding: 0 12px; border: 0; border-radius: var(--r-field); background: transparent; color: var(--ink);
   font-family: var(--font-mono); font-size: var(--fs-12h); outline: none; }
@@ -6336,6 +6468,10 @@ pre.files-term-screen:focus { box-shadow: inset 0 0 0 2px var(--accent-weak); }
 /* The magnifier sits where search mode's glass does, and stays in view while a long path scrolls. */
 .files-search-open { position: sticky; left: 0; z-index: 1; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px;
   margin: 0 4px 0 -5px; padding: 0; border: 0; border-radius: 6px; background: var(--surface); color: var(--ink-3); cursor: pointer; }
+/* Beside it, the address's padding and its own margin, filled: the path scrolling beneath it shows on neither side. */
+.files-search-open::before, .files-search-open::after { content: ''; position: absolute; top: 0; bottom: 0; background: var(--surface); pointer-events: none; }
+.files-search-open::before { left: -12px; width: 12px; }
+.files-search-open::after { right: -4px; width: 4px; }
 .files-search-open:hover { color: var(--ink); background: var(--surface-2); }
 .files-search-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .files-search-input { flex: 1; min-width: 6em; height: 100%; border: 0; padding: 0; background: none; color: var(--ink); font: inherit; font-size: var(--fs-13); outline: none; box-shadow: none; }
@@ -6491,8 +6627,9 @@ button.files-col:focus-visible { outline: 2px solid var(--accent); outline-offse
 .files-lc { white-space: pre; padding-right: 24px; }
 .files-media { display: grid; place-items: center; padding: 20px; }
 .files-media video { max-width: 100%; max-height: min(70vh, max(200px, calc(100dvh - var(--files-above, 250px)))); }
-/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out. */
-@media (max-width: 640px) { .files-media video { --files-above: 340px; } }
+/* A video's bar shows without scrolling: what the page puts above it (header, path, file head) is left out.
+   A phone measures it (watchFilesMedia: the Files bar there takes one line or two). */
+@media (max-width: 640px) { .files-media video { --files-above: calc(var(--files-media-top, 300px) + 40px); } }
 .files-media audio { width: min(520px, 100%); }
 .files-image { background-color: var(--surface-2); background-image: linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%),
   linear-gradient(45deg, var(--line) 25%, transparent 25%, transparent 75%, var(--line) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
@@ -6661,7 +6798,19 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .files-to-default { flex: none; height: 28px; border-radius: 999px; }
 /* Images in rendered Markdown (wiki pages, READMEs, agents' messages) fit their column. */
 .md img { max-width: 100%; height: auto; border-radius: 6px; }
-@media (max-width: 720px) { .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; } }
+@media (max-width: 720px) {
+  .files-view-button { max-width: 40vw; } .files-view-state { display: none; } .files-view-menu { left: 0; }
+  /* A phone, with the path on a line of its own: the picker names its tree in full (only a name
+     longer than its line ends in "…"); what no longer fits beside it goes to the next line.
+     (Offline, the picker shares the path's line: it stays capped.) */
+  .files-page:not(.offline-view) > .files-bar > .files-view-button { flex: 0 1 auto; max-width: 100%; }
+}
+/* Touch: the 40 px buttons take most of the gaps between them, so the tools and the meter stay on one line. */
+@media (max-width: 720px) and (pointer: coarse) {
+  .files-bar { column-gap: 4px; }
+  .files-actions, .files-source { gap: 4px; }
+  .files-source:not(:has(> :not(.files-chip))) { display: none; }
+}
 
 /* Labels and status words read in sentence case, never tracked capitals:
    the first letter of a lowercase value ("high", "open", "running") is raised. */
@@ -6689,6 +6838,26 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
   /* ← stays centred on the title's first line (32px; 28px on a phone). */
   .tp-head .row1:has(> .tp-title) > .icon-btn { margin-top: -6px; margin-bottom: -6px; }
   .rail-row, .rail .project-link, .rail .folder-toggle, .btn.tool, .btn { min-height: 44px; }
+  /* What the phone audit (tests/mobile-layout.browser.test.ts) found under 24 px, or
+     tapped often and under 40: a finger-sized box. Marks that stay small (an ⓘ, a
+     source, a reset link) grow only up and down, into space no other control uses. */
+  .todo-ov-row input[type="checkbox"] { width: 24px; height: 24px; margin: -1px 0 -2px; }
+  .todo-ov-row :is(.status-seen-btn, .todo-delete) { width: 32px; height: 40px; margin: -11px 0; }
+  .todo-ov-row .todo-delete { margin: -9px 0 -13px; }
+  .todo-done-toggle, .rail-sec > summary.rail-h { min-height: 40px; }
+  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .files-crumbs-more, .plan-info-toggle) { position: relative; }
+  :is(.pf-src, .field-reset, a.tp-crumb, .files-crumb, .files-crumbs-more, .plan-info-toggle)::after { content: ''; position: absolute; inset: -8px 0; }
+  .authz-scope-chip { padding-top: 0; padding-bottom: 0; }
+  /* A switch keeps its look; the box a finger hits is padding around it. */
+  .switch > input[type="checkbox"] { box-sizing: content-box; padding: 11px; margin: -11px; }
+  .switch > input[type="checkbox"], .switch > input[type="checkbox"]:checked { background-clip: content-box; }
+  .switch > input[type="checkbox"]::after { top: 13px; left: 13px; }
+  .switch > input[type="checkbox"]:focus-visible { outline-offset: -9px; }
+  .files-more { width: 40px; height: 40px; margin: -7px -7px -7px -13px; }
+  .mobile-bar > .brand { padding: 10px; margin: -10px -2px -10px -10px; }
+  .mobile-bar .mobile-ask, .project-pick, .files-col, .agent-authority > summary, .tp-follow-ups > summary, .af-resume-toggle { min-height: 40px; }
+  .af-resume-toggle { margin-top: 0; }
+  .files-search-open { height: 34px; }
 }
 
 /* A For me row's own decision or quick question, answered in place. */
@@ -6708,6 +6877,24 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .search-box .search-x { min-width: 24px; min-height: 24px; }
 .tp-views .tab { height: 28px; }
 .prompt-attach-row { min-height: 30px; align-items: center; padding-top: 2px; }
+
+/* One touch size (task #1747): on a touch screen every tab, small button,
+   drop-down and chip is at least --tap (40 px) each way; a mouse keeps the
+   sizes above. A mark that stays small (ⓘ, ✕, a chip's ×) is drawn the same
+   inside its bigger box. tests/mobile-layout.browser.test.ts lists the same set. */
+@media (pointer: coarse) {
+  :root { --tap: 40px; }
+  :is(.tab, .segmented button, .ins-seg button, .settings-nav a,
+    .info-dot, .search-box .search-x, .toast-dismiss, .tex-toggle, .mf-chart,
+    select, .combo > input, .files-view-button, .tf-template,
+    :where(button, a[href], summary, label):is(.chip, [class*="-chip"]), .pc-chip-x, .mcp-chip > button, .authz-scope-chip button) { min-width: var(--tap); min-height: var(--tap); }
+  /* Buttons are 44 px tall on a touch screen already (.btn above): a small one gets the width. */
+  :is(.btn.sm, .btn.tool) { min-width: var(--tap); }
+  /* The marks keep their place in the line: the box grows into the space around them. */
+  .info-dot:not(.tip-chip) { margin: calc((15px - var(--tap)) / 2) calc((19px - var(--tap)) / 2); }
+  .search-box .search-x { margin-top: -8px; margin-bottom: -8px; }
+  .pc-chip:has(> .pc-chip-x) { padding-top: 0; padding-bottom: 0; }
+}
 
 /* A phone: a row's text and decisions get the full width; when it was, its
    stage and its archive button follow on one line beneath. */
@@ -6861,60 +7048,58 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 .approval-request.elicitation .ask-form { margin-top: 4px; }
 .approval-request-actions .elicitation-policy { display: inline-flex; align-items: center; gap: 2px; }
 
-/* ── Profile → Personal (wiki features/personal-items) ─────────────────── */
-#profile-personal .personal-section + .personal-section { margin-top: 14px; }
-#profile-personal .personal-row .setting-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-#profile-personal .personal-row .setting-label svg { flex: none; }
-#profile-personal .personal-row .setting-label,
-#profile-personal .personal-avatars .setting-label { width: 190px; }
-#profile-personal .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
-#profile-personal .personal-name,
-#profile-personal .personal-sites { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#profile-personal .personal-sites { font-size: var(--fs-12); font-weight: normal; }
-#profile-personal .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-#profile-personal .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
-#profile-personal .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-#profile-personal .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
-#profile-personal .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
-/* A card's note and "Only these merchants" (wiki features/payments § Card notes): one compact line. */
-.card-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; flex-basis: 100%; min-width: 0; }
-.card-rules input { font-size: var(--fs-12); padding: 2px 6px; min-width: 0; }
-.card-rules .card-note-input { flex: 2 1 12rem; max-width: 22rem; }
-.card-rules .card-lock-input { flex: 1 1 9rem; max-width: 16rem; }
-.card-rules.task-sub { gap: 8px; margin-top: 2px; }
+/* ── Profile → Vault & payments, Browser & computer (wiki features/personal-items) ─────────────────── */
+.profile-page .personal-row .setting-label svg { flex: none; }
+.profile-page .personal-row > .setting-label { width: 190px; }
+/* A browser's row has no value column: its name and detail take the free width (the full detail is also its tooltip). */
+.profile-page .browser-row .setting-label { width: auto; flex: 1 1 auto; }
+.profile-page .browser-row .setting-value:empty { display: none; }
+.profile-page .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.profile-page .personal-name,
+.profile-page .personal-sites > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.profile-page .personal-sites { display: flex; flex-wrap: wrap; gap: 2px 4px; font-size: var(--fs-12); font-weight: normal; }
+.profile-page .personal-row .setting-value { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* A phone: the item's name on its line, who sees it and its buttons on the next. */
+@media (max-width:560px) {
+  .profile-page .personal-row > .setting-label { width: 100%; }
+}
+.profile-page .personal-select { font-size: var(--fs-12); padding: 2px 4px; width: auto; max-width: 14rem; }
+.profile-page .personal-people { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.profile-page .chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 0 0 4px; min-width: 24px; min-height: 24px; }
+.profile-page .personal-add-row { display: flex; gap: 8px; flex-wrap: wrap; }
+/* A card's note and "Only these merchants" for someone who may not edit them (wiki features/payments § Card notes). */
+.card-rules { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; min-width: 0; }
 .card-rules .card-note-text { font-style: italic; overflow-wrap: anywhere; }
-/* Profile → Personal → Browser, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
-#profile-personal .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
-#profile-personal .personal-browser .presence-dot.on { background: var(--merged); }
-#profile-personal .personal-browser .setting-label:has(.presence-dot) { display: flex; align-items: center; }
-#profile-personal .browser-site .setting-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#profile-personal .browser-toggle { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; font-size: var(--fs-12); line-height: 1; color: var(--ink-3); display: inline-grid; place-items: center; }
-#profile-personal .browser-toggle[aria-pressed="true"] { background: color-mix(in srgb, #f9ab00 22%, var(--surface)); border-color: #f9ab00; color: var(--ink); }
-#profile-personal .browser-log summary { cursor: pointer; padding: 8px 0; color: var(--ink-2); }
-#profile-personal .browser-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); }
+/* Profile → Browser & computer, and the cards a person's browser raises: the agents' gold is their Chrome tab group's. */
+.profile-page .personal-browser .presence-dot { display: inline-block; margin-right: 8px; flex: none; }
+.profile-page .personal-browser .presence-dot.on { background: var(--merged); }
+.profile-page .personal-browser .setting-label:has(.presence-dot) { display: flex; align-items: center; }
+.profile-page .browser-site .setting-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-page .browser-toggle { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0; border-radius: 6px; font-size: var(--fs-12); line-height: 1; color: var(--ink-3); display: inline-grid; place-items: center; }
+.profile-page .browser-toggle[aria-pressed="true"] { background: color-mix(in srgb, #f9ab00 22%, var(--surface)); border-color: #f9ab00; color: var(--ink); }
+.profile-page .browser-log-row, .scope-autonomy .browser-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); }
 .approval-request.browser-ask { box-shadow: inset 3px 0 0 #f9ab00; }
-#profile-personal .personal-add-row input { flex: 1; min-width: 120px; }
+.profile-page .personal-add-row input { flex: 1; min-width: 120px; }
 /* My computer: the browsing relay (wiki features/browsing-relay) */
 /* This app → Route agents’ browsing through this computer: its label on one line where it fits */
 #app-relay-row > .setting-label { width: auto; flex: 0 1 auto; }
-#profile-personal .relay-dot { flex: none; width: 8px; height: 8px; margin-left: 3px; border-radius: 50%; background: var(--line-strong); }
-#profile-personal .relay-log-table .relay-refused { color: var(--danger); }
-#profile-personal .relay-dot.on { background: var(--merged); box-shadow: 0 0 0 3px var(--merged-weak); }
-#profile-personal :is(.relay-log, .relay-history) { margin-top: 6px; }
-#profile-personal .relay-note { margin: 2px 0 4px; font-size: var(--fs-12); overflow-wrap: anywhere; }
-#profile-personal .relay-update { color: var(--danger); }
-#profile-personal :is(.relay-log, .relay-history) > summary { cursor: pointer; font-size: var(--fs-12); color: var(--ink-2); padding: 4px 0; }
-#profile-personal :is(.relay-log-table, .relay-history-table) { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
-#profile-personal :is(.relay-log-table, .relay-history-table) th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
-#profile-personal :is(.relay-log-table, .relay-history-table) td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#profile-personal .relay-log-table th:first-child { width: 46%; }
-#profile-personal .relay-history-table th:first-child { width: 28%; }
-#profile-personal .relay-log-table .relay-host { font-family: var(--mono, ui-monospace, monospace); }
-@media (prefers-reduced-motion: no-preference) { #profile-personal .relay-dot.on { transition: box-shadow .3s; } }
-/* Password managers linked live (Profile → Personal and the Passwords page) */
+.profile-page .relay-dot { flex: none; width: 8px; height: 8px; margin-left: 3px; border-radius: 50%; background: var(--line-strong); }
+.profile-page .relay-log-table .relay-refused { color: var(--danger); }
+.profile-page .relay-dot.on { background: var(--merged); box-shadow: 0 0 0 3px var(--merged-weak); }
+.profile-page .relay-note { margin: 2px 0 4px; font-size: var(--fs-12); overflow-wrap: anywhere; }
+.profile-page .relay-update { color: var(--danger); }
+.profile-page :is(.relay-log-table, .relay-history-table) { width: 100%; border-collapse: collapse; font-size: var(--fs-12); table-layout: fixed; }
+.profile-page :is(.relay-log-table, .relay-history-table) th { text-align: left; font-weight: 500; color: var(--ink-3); padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); }
+.profile-page :is(.relay-log-table, .relay-history-table) td { padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.profile-page .relay-log-table th:first-child { width: 46%; }
+.profile-page .relay-history-table th:first-child { width: 28%; }
+.profile-page .relay-log-table .relay-host { font-family: var(--mono, ui-monospace, monospace); }
+@media (prefers-reduced-motion: no-preference) { .profile-page .relay-dot.on { transition: box-shadow .3s; } }
+/* Password managers linked live (Profile and Settings → Vault & payments) */
 /* The shared 6px gap: an ⓘ's 24px target reaches 4.5px past its mark (Target sizes, above). */
+.manager-link-row > .setting-label { width: auto; }
 .manager-link-row .setting-actions { display: inline-flex; flex-wrap: wrap; align-items: center; }
-.manager-link-form .manager-form-row { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
+.manager-link-form .manager-form-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 0; }
 .manager-link-form .manager-form-row input { flex: 1; min-width: 140px; }
 .manager-picker { width: min(560px, calc(100vw - 28px)); max-height: min(640px, calc(100vh - 28px)); display: grid; grid-template-rows: auto auto 1fr; gap: 10px; }
 .manager-picker .pm-results { overflow: auto; min-height: 0; }
@@ -7428,6 +7613,9 @@ a.ask-always-item { text-decoration: none; }
 .ask-always-item.armed { background: var(--surface-2); font-weight: 600; }
 .ask-always-item.armed .ask-always-preview { font-weight: 400; }
 .ask-why { color: var(--ink-3); font-size: var(--fs-12h); font-style: italic; margin-top: 2px; }
+/* An ask's one short line under its title (askLineHtml): For you, the Status card and tab. */
+.ask-line { display: block; color: var(--ink-3); font-size: var(--fs-12h); font-weight: 400; margin-top: 1px; text-decoration: none; }
+.todo-text:hover .ask-line { color: var(--ink-3); }
 .ask-note { color: var(--ink-3); font-size: var(--fs-12h); margin-top: 2px; }
 .row-ask-q .ask-why, .row-ask-q .ask-note { display: block; }
 
@@ -7435,10 +7623,99 @@ a.ask-always-item { text-decoration: none; }
 .autonomy-pane .setting-value { flex-wrap: wrap; }
 .autonomy-table { display: grid; grid-template-columns: max-content max-content; gap: 4px 16px; align-items: center; padding: 6px 0 2px; }
 .autonomy-table select, .autonomy-exceptions select { padding: 3px 8px; }
-.autonomy-exceptions .setting-row { min-height: 0; }
+.autonomy-exceptions .fold-inside .setting-row { min-height: 0; }
 .autonomy-add-site { width: 100%; min-width: 0; box-sizing: border-box; } /* inside its 152-px label column, never over the selects beside it */
 .autonomy-customized { color: var(--ink-3); font-size: var(--fs-12h); margin-left: 6px; }
 .autonomy-pane details > summary { cursor: pointer; color: var(--ink-2); font-size: var(--fs-12h); padding: 4px 0; }
 .autonomy-pane .autonomy-more { display: flex; gap: 0 24px; flex-wrap: wrap; }
 .autonomy-pane .autonomy-more > details[open] { flex-basis: 100%; }
 [data-row="autonomy"] select { max-width: 240px; } /* Autonomy [Same as mine ▾]: one short choice */
+/* Stop all: the button at the pane's top; stopped, one line with Resume (and one banner on every page). */
+.settings-section-title:has(.autonomy-stop-slot) > div { display: flex; align-items: center; gap: 6px; }
+.autonomy-stop-slot { margin-left: auto; }
+/* Authorizer: one line per organization: who decides for you there, and what you approve. */
+.authorizer-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 4px 14px; align-items: center; min-height: 42px; border-top: 1px solid var(--line); font-size: var(--fs-13); }
+.authorizer-row > * { min-width: 0; overflow-wrap: anywhere; }
+.authorizer-row > b { font-size: var(--setting-label-size); font-weight: var(--setting-label-weight); color: var(--setting-label); }
+.authorizer-head { min-height: 32px; border-top: 0; color: var(--ink-3); font-size: var(--fs-12); }
+.authorizer-row .ab-slot { gap: 6px; margin-left: 0; margin-right: 6px; }
+.personal-authorizers > .auto-approvals { margin-top: 0; border-top: 1px solid var(--line); }
+@media (max-width: 560px) {
+  .authorizer-head { display: none; }
+  .authorizer-row { grid-template-columns: minmax(0, 1fr); padding: 8px 0; }
+  .authorizer-row > [data-column] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .authorizer-row > [data-column]::before { content: attr(data-column); min-width: 118px; color: var(--ink-3); font-size: var(--fs-12); }
+}
+.autonomy-stop { display: inline-flex; align-items: center; gap: 6px; }
+.profile-page .autonomy-paused .personal-sites { white-space: normal; overflow: visible; text-overflow: clip; }
+.autonomy-stopped { display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 4px 0 6px; border-radius: 8px; background: var(--danger-weak); color: var(--danger); font-size: var(--fs-13); }
+.autonomy-stopped > span { flex: 1; color: var(--ink-1); }
+.autonomy-stopped .setting-muted { color: var(--ink-2); }
+.stopped-banner { background: var(--danger-weak); color: var(--danger); }
+.stopped-banner > span { color: var(--ink-1); }
+.icon-stop { flex: none; }
+/* What agents did as you: filters, then one line per action (when · task · what · Undo). */
+.autonomy-log-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0 6px; }
+.autonomy-log-filters select { padding: 3px 8px; max-width: 220px; }
+.autonomy-log-row { display: grid; grid-template-columns: 5.5rem 3rem 1fr auto; gap: 8px; align-items: center; padding: 3px 0; font-size: var(--fs-12); border-top: 1px solid var(--line); }
+.autonomy-log-row:first-child { border-top: 0; }
+.autonomy-log-what { min-width: 0; overflow-wrap: anywhere; }
+.autonomy-log-surface { display: inline-block; font-size: var(--fs-11); color: var(--ink-3); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-right: 2px; }
+.autonomy-no-undo { color: var(--ink-3); cursor: help; padding: 0 10px; }
+.autonomy-log-more { margin-top: 6px; }
+@media (max-width: 640px) {
+  .autonomy-log-row { grid-template-columns: 3.4rem 2.6rem 1fr auto; gap: 6px; }
+  .autonomy-log-filters select { flex: 1 1 45%; max-width: none; }
+}
+
+/* ── An organization's or project's Autonomy (Settings → People & authorization) ── */
+.scope-autonomy .segmented { flex-wrap: wrap; }
+.scope-autonomy-warning { padding: 6px 10px; margin: 2px 0 4px; border-radius: 8px; background: var(--danger-weak); color: var(--danger); font-size: var(--fs-12h); }
+.scope-autonomy-warning::before { content: '⚠ '; }
+.scope-autonomy .browser-log-row { grid-template-columns: 5.5rem 4.5rem 1fr auto; }
+/* A phone: when and who on one line (with Undo), the change below at full width. */
+@media (max-width: 640px) {
+  .scope-autonomy .browser-log-row { grid-template-columns: auto 1fr auto; grid-template-areas: 'when who undo' 'what what what'; row-gap: 0; }
+  .scope-autonomy .browser-log-row > :nth-child(1) { grid-area: when; }
+  .scope-autonomy .browser-log-row > :nth-child(2) { grid-area: who; }
+  .scope-autonomy .browser-log-row > :nth-child(3) { grid-area: what; }
+  .scope-autonomy .browser-log-row > :nth-child(4) { grid-area: undo; }
+}
+
+/* Show tab (wiki features/browser-extension § Show tab): a task's page open in your own browser, brought to the
+   front in one click, on its ask (conversation, Status card, For you row) and wherever an agent links the page. */
+.btn.show-tab { gap: 5px; white-space: nowrap; }
+.btn.show-tab svg { flex: none; }
+.msg-show-tab { margin-top: 8px; }
+.todo-item > .show-tab, .todo-item > .show-tab-menu, .todo-ov-row > .show-tab, .todo-ov-row > .show-tab-menu { margin-left: 6px; flex: none; }
+.todo-item > .show-tab-menu > summary.btn.sm, .todo-item > .btn.show-tab, .todo-ov-row > .show-tab-menu > summary.btn.sm, .todo-ov-row > .btn.show-tab { padding: 2px 8px; font-size: var(--fs-12); }
+.task-right > .show-tab, .task-right > .show-tab-menu { margin-right: 4px; }
+/* An agent's link to one of its task's pages reads as the same button. */
+.md a[href*="#tab-"], .msg .msg-text.md a[href*="#tab-"] { display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border: 1px solid var(--btn-line); border-radius: var(--r-btn);
+  background: var(--surface); color: var(--ink); font-weight: 550; text-decoration: none; line-height: 1.55; white-space: nowrap; }
+.md a[href*="#tab-"]:hover, .msg .msg-text.md a[href*="#tab-"]:hover { border-color: var(--line-strong); background: var(--surface-2); }
+.md a[href*="#tab-"]::before { content: ''; width: 12px; height: 12px; flex: none; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='15' rx='2'/%3E%3Cpath d='M3 10h18M9 5v5'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='15' rx='2'/%3E%3Cpath d='M3 10h18M9 5v5'/%3E%3C/svg%3E") center / contain no-repeat; }
+
+/* A credential request filled in where it shows (web/app.js credentialFillHtml):
+   one compact block — what it is, its name and site, the fields, Save. */
+.vreq-fill { display: grid; gap: 8px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: var(--r); background: var(--surface); font-size: var(--fs-13); }
+.vreq-fill-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; color: var(--ink-2); }
+.vreq-fill-head > svg { flex: none; color: var(--merged); }
+.vreq-fill-kind { flex: none; padding: 1px 8px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font-size: var(--fs-12); font-weight: 600; }
+.vreq-fill-type { flex: none; padding: 2px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); color: var(--ink); font: inherit; font-size: var(--fs-12); }
+.vreq-fill-head input { min-width: 0; padding: 2px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ink); font: inherit; }
+.vreq-fill-head input:hover { border-color: var(--line); }
+.vreq-fill-head input:focus { outline: 2px solid var(--accent-weak); border-color: var(--accent); background: var(--surface-2); }
+.vreq-fill-label { flex: 1 1 12em; font-weight: 600; }
+.vreq-fill-domain { flex: 1 1 12em; color: var(--ink-2); font-size: var(--fs-12); }
+.vreq-fill-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; }
+.vreq-fill .ask-input { padding: 6px 10px; font-size: var(--fs-13); }
+.vreq-fill-lines { grid-column: 1 / -1; min-height: 4em; }
+.vreq-fill-named { display: grid; gap: 2px; min-width: 0; }
+.vreq-fill-named > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: var(--fs-11); }
+.vreq-fill-foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.vreq-fill-foot .ask-error { margin-right: auto; }
+.row-decision > .vreq-fill { flex-basis: 100%; margin-top: 0; }
+.todo-form .vreq-fill { margin: 0; }

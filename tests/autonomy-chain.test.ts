@@ -164,7 +164,7 @@ describe('autonomy without friction: CEO → A → B, B’s requests decided wit
     const { project: hq } = await h.store.ensureOrganizationCoordinatorProject('org_personal');
     await h.store.setProjectMembership(hq.id, { kind: 'user', userId: 'owner' }, 'owner');
     const owner = await tokenFor('owner', hq.id);
-    const autonomy = await h.api.makeAutonomous(owner, hq.id, 'organization');
+    const autonomy = await h.api.makeAutonomous(owner, hq.id, 'organization', { mayLoosen: true });
     const shop = await project('Shop');
     const vault = new VaultItems(h.store, h.broker, undefined, 'org_personal');
     // An organization's own item: only an organization-wide authority can let a task use it.

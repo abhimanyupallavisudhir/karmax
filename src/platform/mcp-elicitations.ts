@@ -52,8 +52,9 @@ const answerHandle = (id: string) => `${ELICITATION_PREFIX}${id}`;
 /** Where the question comes from: the connection, as the person knows it. */
 export interface ElicitationSource {
   /** `account`: a Connected app (gateway); `tools`: a Tools connection running in the task's computer;
-   * `browser`: a person's own browser, asking them before an agent uses a site or acts there (wiki features/browser-extension). */
-  kind: 'account' | 'tools' | 'browser';
+   * `browser`: a person's own browser, asking them before an agent uses a site or acts there (wiki features/browser-extension);
+   * `autonomy`: the person's Autonomy itself (the burst brake's one card per spike, wiki features/autonomy § Burst brake): theirs alone. */
+  kind: 'account' | 'tools' | 'browser' | 'autonomy';
   connectionId: string;
   label: string;
   /** The server's host (or command, for a local process). */
@@ -116,7 +117,7 @@ export interface McpElicitation {
 
 /** What the one ask card (web/app.js askCard) shows beyond its message. */
 export interface AutonomyCard {
-  row: string; kind?: string; place?: { kind: string; key: string }; what: string; where?: string; amount?: string; why?: string; note?: string;
+  row: string; kind?: string; place?: { kind: string; key: string; label?: string }; what: string; where?: string; amount?: string; why?: string; note?: string;
   shortcuts: Array<{ kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true }>;
   noAuthorizer?: boolean;
 }
@@ -198,8 +199,11 @@ export class McpElicitations {
 
   /** The answer policy for a card: a person's browser's, as it was routed when asked (else the person);
    * else its app account's now; none without an account. */
-  async policy(card: { source: ElicitationSource; policy?: ElicitationPolicy }): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
+  async policy(card: { source: ElicitationSource; policy?: ElicitationPolicy; autonomy?: AutonomyCard }): Promise<{ policy: ElicitationPolicy; set: boolean; by?: string } | undefined> {
     if (card.source.kind === 'browser') return { policy: card.policy === 'avatar' ? 'avatar' : 'ask', set: true };
+    if (card.source.kind === 'autonomy') return { policy: 'ask', set: true };
+    // Routed by decide() (a person's app account, wiki features/autonomy § Apps): as it was when asked, never re-routed.
+    if (card.autonomy && card.policy) return { policy: card.policy, set: true };
     return card.source.accountId ? elicitationPolicy(this.deps.store, card.source.accountId) : undefined;
   }
 
@@ -223,7 +227,7 @@ export class McpElicitations {
       if (kept) { const answer = await this.use(kept); if (answer) return { answer, ...(kept.decidedBy ? { by: kept.decidedBy } : {}) }; }
     }
     // The account's answer policy (wiki features/mcp-elicitation § Answer policy); a question only the person may answer is theirs whatever it says.
-    const policy = (await this.policy({ source: input.source, ...(input.policy ? { policy: input.policy } : {}) }))?.policy;
+    const policy = (await this.policy({ source: input.source, ...(input.policy ? { policy: input.policy } : {}), ...(input.autonomy ? { autonomy: input.autonomy } : {}) }))?.policy;
     const only = personOnly(request);
     let record = records.find((r) => r.fingerprint === fingerprint && r.status === 'open');
     // A repeat of a call that stopped waiting waits again: its answer goes to this call, not to a message.
@@ -496,6 +500,9 @@ export class McpElicitations {
 
   private async waitingText(record: McpElicitation): Promise<string> {
     const who = await this.decidersText(record);
+    if (record.source.kind === 'autonomy') return `Paused: ${who}’s burst brake stopped this task acting as them. ${quoted(record.request.message)} `
+      + `Everything outward you do for them waits on their card ${record.id}; reading goes on. Don’t retry now and never answer it yourself: `
+      + 'continue what needs nothing outward, or end your turn with pause; you will be told when they answer.';
     const what = record.request.mode === 'url'
       ? `asked ${who} to finish something on ${hostOf(record.request.url)} (${quoted(record.request.message)})`
       : `asked ${who} to confirm: ${quoted(record.request.message)}`;
@@ -538,7 +545,9 @@ export class McpElicitations {
     if (!['accept', 'decline', 'cancel'].includes(action)) throw new ElicitationError('action must be accept, decline or cancel', 400);
     if (options.always) {
       if (!('userId' in who) || action !== 'accept') throw new ElicitationError('Only a person accepting can choose "Always allow"', 400);
-      if (!record.source.accountId || record.source.kind === 'browser') throw new ElicitationError(`${record.source.label} has no answer policy to set`, 400);
+      if (!record.source.accountId || record.source.kind === 'browser' || record.source.kind === 'autonomy') throw new ElicitationError(`${record.source.label} has no answer policy to set`, 400);
+      // A card decide() routed (a person's account): its Always ▾ changes their Autonomy; no answer policy of its own.
+      if (record.autonomy && 'userId' in record.deciders) throw new ElicitationError('Choose “Always ▾” on the card: it changes your Autonomy', 400);
       if (record.personOnly || !automaticAnswer(record.request))
         throw new ElicitationError(`${record.source.label}'s request can't be answered automatically${record.personOnly ? `: ${PERSON_ONLY_TEXT[record.personOnly.reason]}` : ''}; accept it yourself`, 400);
       const current = await elicitationPolicy(this.deps.store, record.source.accountId);
@@ -586,6 +595,9 @@ export class McpElicitations {
 
   private async answeredText(record: McpElicitation, action: ElicitAction, by: string): Promise<string> {
     const who = await this.decisionText(by, record);
+    if (record.source.kind === 'autonomy') return action === 'accept'
+      ? `${who} let this task go on acting as them (the burst brake). Repeat what was paused, once; keep to what they asked.`
+      : `${who} kept this task paused (the burst brake): what it does outward for them is refused until they let it go on. Don’t retry; tell them what you need.`;
     const call = record.tool ? `${record.tool} on ${record.source.label}` : `the ${record.source.label} call`;
     const asked = quoted(record.request.message);
     if (action === 'accept') return record.request.mode === 'url'
@@ -650,22 +662,29 @@ export const BROWSER_CARD_ALLOW: Readonly<Record<'site' | 'share' | 'action' | '
   signin: { label: 'Allow', tip: 'Opens Claude’s sign-in in your browser. tavya keeps it only if it is this same account; nothing else changes.' },
 };
 
+/** The burst brake's card (wiki features/autonomy § Burst brake): its Allow. */
+export const AUTONOMY_CARD_ALLOW = { label: 'Let it go on', tip: 'This task acts for you again; the count starts over.' } as const;
+
 /**
  * The answers a card takes in one click, each through its own answer route
  * (POST /api/tasks/:id/elicitations/:id), for wherever it is answered away from
  * its task (its Status item, a For you row): a browser card's Allow and Deny, an
- * app's plain confirmation (a form with no fields) Accept and Decline. A form
+ * app's plain confirmation (a form with no fields) Accept and Decline — Allow once
+ * and Deny when decide() asked it (the one ask card, wiki features/autonomy § Cards). A form
  * to fill or a page to open is answered on the task page: none.
  */
-export function elicitationAnswers(record: Pick<McpElicitation, 'id' | 'taskId' | 'source' | 'request'>):
+export function elicitationAnswers(record: Pick<McpElicitation, 'id' | 'taskId' | 'source' | 'request'> & Partial<Pick<McpElicitation, 'autonomy'>>):
   Array<{ label: string; primary?: boolean; tip?: string; route: { method: 'POST'; path: string; body: { action: 'accept' | 'decline' } } }> | undefined {
   if (record.request.mode !== 'form' || Object.keys(record.request.requestedSchema?.properties ?? {}).length) return undefined;
   const path = `/api/tasks/${encodeURIComponent(record.taskId)}/elicitations/${encodeURIComponent(record.id)}`;
   const route = (action: 'accept' | 'decline') => ({ method: 'POST' as const, path, body: { action } });
+  if (record.source.kind === 'autonomy') return [{ label: AUTONOMY_CARD_ALLOW.label, primary: true, tip: AUTONOMY_CARD_ALLOW.tip, route: route('accept') },
+    { label: 'Keep paused', tip: 'Its actions stay refused until you let it go on (Profile → Autonomy).', route: route('decline') }];
   if (record.source.kind === 'browser') {
     const kind = record.source.connectionId.match(/^browser-(site|share|action|resume|signin):/)?.[1] as keyof typeof BROWSER_CARD_ALLOW | undefined;
     const allow = BROWSER_CARD_ALLOW[kind ?? 'action'];
     return [{ label: allow.label, primary: true, tip: allow.tip, route: route('accept') }, { label: 'Deny', route: route('decline') }];
   }
+  if (record.autonomy) return [{ label: 'Allow once', primary: true, tip: BROWSER_CARD_ALLOW.action.tip, route: route('accept') }, { label: 'Deny', route: route('decline') }];
   return [{ label: 'Accept', primary: true, route: route('accept') }, { label: 'Decline', route: route('decline') }];
 }

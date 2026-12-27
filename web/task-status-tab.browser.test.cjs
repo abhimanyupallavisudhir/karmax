@@ -183,23 +183,25 @@ function fixture() {
     // The rail no longer repeats the card.
     assert.equal(await page.locator('#tp-rail #task-status').count(), 0, 'no card beside its own tab');
     assert.equal(await page.locator('#status-overlay, .todo-scrim').count(), 0, 'no overlay');
-    const last = pane.locator('.todo-ov-item[data-todo-id="a12"]');
+    // The item's title is its disclosure button and the keyboard's place (wiki features/task-status § Keyboard).
+    const last = pane.locator('.todo-ov-item[data-todo-id="a12"] .todo-ov-title');
+    const focusedItem = () => page.evaluate(() => document.activeElement?.closest?.('.todo-ov-title') && document.activeElement.closest('[data-todo-id]').dataset.todoId);
     assert.equal(await last.getAttribute('aria-expanded'), 'true');
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a12');
+    assert.equal(await focusedItem(), 'a12');
     const inView = await page.evaluate(() => {
       const list = document.getElementById('tp-body').getBoundingClientRect();
       const row = document.querySelector('.todo-ov-item[data-todo-id="a12"]').getBoundingClientRect();
       return row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
     });
     assert.ok(inView, 'the clicked item is scrolled into view');
-    assert.equal(await pane.locator('.todo-ov-item[aria-expanded="true"]').count(), 1, 'only that one is expanded');
+    assert.equal(await pane.locator('.todo-ov-title[aria-expanded="true"]').count(), 1, 'only that one is expanded');
     // Info's own sub-sections, under their names.
     assert.deepEqual(await pane.locator('.todo-ov-sub').allInnerTexts(), ['Design', 'Trade-offs']);
     // A repaint of the page (a refresh) keeps the tab's rows, the expanded item and the focus.
     await page.evaluate(() => window.todoTest.refreshTask());
     await page.waitForTimeout(100);
     assert.equal(await last.getAttribute('aria-expanded'), 'true');
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a12', 'focus stays on the row');
+    assert.equal(await focusedItem(), 'a12', 'focus stays on the row');
 
     // [ and ] cycle Chat → Status → Parameters, wrapping at the ends; the rail's card comes back off the tab.
     await page.keyboard.press(']');
@@ -289,7 +291,7 @@ function fixture() {
 
     // Not now on a question: the route the server named, then it folds as "Not now".
     const notNow = pane.locator('[data-todo-dismiss="question:wait"]');
-    assert.match(await notNow.getAttribute('title'), /^Not now: /);
+    assert.match(await notNow.getAttribute('title'), /^Not now \(e\): /, 'its key in its tooltip');
     requests.length = 0;
     await notNow.click();
     await page.waitForFunction(() => !document.querySelector('#todo-ov-list .todo-ov-item[data-todo-id="question:wait"]'));
@@ -323,17 +325,17 @@ function fixture() {
     await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="a3"] .status-glyph')?.title === 'Dropped');
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/a3', body: { status: 'dropped', note: 'Forms already answer in place' } });
 
-    // Keyboard on a row: ↑/↓ move, Enter opens, Space ticks a step; Alt+↑/↓ moves an item.
-    await pane.locator('.todo-ov-item[data-todo-id="a4"]').focus();
+    // Keyboard on a row: ↑/↓ move, Enter opens, x ticks a step; Alt+↑/↓ moves an item (the whole keymap: web/status-keyboard.browser.test.cjs).
+    await pane.locator('.todo-ov-item[data-todo-id="a4"] .todo-ov-title').focus();
     await page.keyboard.press('ArrowDown');
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a5');
+    assert.equal(await focusedItem(), 'a5');
     await page.keyboard.press('ArrowUp');
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.todoId), 'a4');
+    assert.equal(await focusedItem(), 'a4');
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="a4"]')?.getAttribute('aria-expanded') === 'true');
-    await pane.locator('.todo-ov-item[data-todo-id="redirect"]').focus();
+    await page.waitForFunction(() => document.querySelector('.todo-ov-item[data-todo-id="a4"] .todo-ov-title')?.getAttribute('aria-expanded') === 'true');
+    await pane.locator('.todo-ov-item[data-todo-id="redirect"] .todo-ov-title').focus();
     requests.length = 0;
-    await page.keyboard.press(' ');
+    await page.keyboard.press('x');
     await page.waitForFunction(() => /2 done/.test(document.querySelector('#status-tab [data-status-fold="seen:you"]')?.textContent || ''));
     assert.deepEqual(requests[0], { method: 'PATCH', path: '/api/tasks/t1/status/redirect', body: { done: true } });
 
@@ -350,7 +352,7 @@ function fixture() {
     assert.ok(put.body.order.indexOf('a6') === put.body.order.indexOf('a4') - 1, 'a6 just before a4');
     assert.ok(!put.body.order.some((id) => id.includes(':')), 'derived items keep their place');
     // …and with the keyboard: Alt+↓ moves the focused item one down.
-    await pane.locator('.todo-ov-item[data-todo-id="a6"]').focus();
+    await pane.locator('.todo-ov-item[data-todo-id="a6"] .todo-ov-title').focus();
     requests.length = 0;
     await page.keyboard.press('Alt+ArrowDown');
     const moved = await (async () => { for (let i = 0; i < 100; i++) { const found = requests.find((r) => r.method === 'PUT'); if (found) return found; await page.waitForTimeout(20); } })();
@@ -391,14 +393,14 @@ function fixture() {
     await pane.locator('[data-status-fold="seen:answers"]').waitFor();
     const answer = pane.locator('.todo-ov-item[data-todo-id="why"]');
     if (!(await answer.count())) await pane.locator('[data-status-fold="seen:answers"]').click();
-    if ((await answer.getAttribute('aria-expanded')) !== 'true') await pane.locator('[data-todo-toggle="why"]').click();
+    if ((await answer.locator('.todo-ov-title').getAttribute('aria-expanded')) !== 'true') await pane.locator('[data-todo-toggle="why"]').click();
     await answer.locator('[data-status-from="m2"]').click();
     await shows('checkin');
     await pane.waitFor({ state: 'detached' });
     // …and the message's "In Status" opens it again.
     await page.locator('.msg-status-link[data-status-item="why"]').click();
     await shows('status');
-    await pane.locator('.todo-ov-item[data-todo-id="why"][aria-expanded="true"]').waitFor();
+    await pane.locator('.todo-ov-item[data-todo-id="why"] .todo-ov-title[aria-expanded="true"]').waitFor();
     await page.locator('[data-tasktab="checkin"]').click();
     await shows('checkin');
 

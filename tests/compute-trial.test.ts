@@ -140,6 +140,15 @@ describe('free trial', () => {
       .toContain('Choose a plan: https://tavya.test/acme/settings#settings-plan');
     expect(message.text).not.toMatch(/renews/);
   });
+
+  it('tells a Free organization whose bought packs are spent to add credits, without a renewal or auto top-up', () => {
+    const message = computeNoticeEmail('Acme', 'tavya', { stage: 'spent', usedMicros: 10_000_000, creditMicros: 10_000_000,
+      renewsAt: Date.UTC(2026, 10, 1), prepaidOnly: true }, 'https://tavya.test/acme/settings#settings-plan');
+    expect(message.subject).toBe('Acme has used its tavya credits');
+    expect(message.text).toContain('add credits or choose a plan in Plan & billing');
+    expect(message.text).toContain('Add credits: https://tavya.test/acme/settings#settings-plan');
+    expect(message.text).not.toMatch(/renew|auto top-up|this month/);
+  });
 });
 
 describe('computers on the Free plan', () => {

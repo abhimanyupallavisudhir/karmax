@@ -2,13 +2,14 @@ import type { WorldReferenceKeys } from './reference-keys.js';
 import { isMissingSandbox } from './provider-errors.js';
 import { diagnoseMetrics } from './health.js';
 import { withTimeout } from '../util/timeout.js';
+import { daytonaDesktop, type DaytonaComputerUse, type DesktopControl } from './desktop-control.js';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type { ExecOptions, ExecResult, ProviderSandboxRef, World, WorldHandle, WorldHttpRequest, WorldHttpResponse,
   WorldDiagnosis, WorldLifecycleState, WorldProcess, WorldProcessSpec, WorldProvider, WorldPty, WorldPtySpec, WorldPtyTermination, WorldSpec } from './types.js';
 import { worldRelativePath, worldWorkingDirectory, WorldCheckoutSpec } from './types.js';
 import { addCheckoutViaExec } from './checkout.js';
-import { boundedResponseBody } from './http.js';
+import { worldHttpResponse } from './http.js';
 import { serviceHomeLabel } from './services.js';
 import { connectionScope, fundingRef, type ResolvedWorldProviderConnection } from './connections.js';
 import { provisionGitCredentials, provisionGitRepos, runOrThrow as provisionRun, type ProvisionTarget } from './provision-git.js';
@@ -77,7 +78,7 @@ export interface DaytonaSandboxLike {
   };
   getUserHomeDir(): Promise<string | undefined>;
   getSignedPreviewUrl(port: number, expiresInSeconds?: number): Promise<{ url: string; token?: string }>;
-  computerUse?: { start(): Promise<unknown>; getStatus?(): Promise<unknown> };
+  computerUse?: { start(): Promise<unknown>; getStatus?(): Promise<unknown> } & Partial<Omit<DaytonaComputerUse, 'start'>>;
   refreshData?(): Promise<void>;
   updateNetworkSettings?(settings: { networkBlockAll?: boolean; domainAllowList?: string; networkAllowList?: string }): Promise<void>;
   labels?: Record<string, string>;
@@ -612,9 +613,7 @@ class DaytonaWorld implements World {
     const method = request.method.toUpperCase();
     const response = await fetch(base, { method, headers: request.headers,
       ...(!['GET', 'HEAD'].includes(method) && request.body?.length ? { body: request.body } : {}), redirect: 'manual' });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => { headers[key] = value; });
-    return { status: response.status, headers, body: await boundedResponseBody(response) };
+    return worldHttpResponse(response);
   }
 
   async previewSocketTarget(port: number, requestPath: string) {
@@ -624,6 +623,16 @@ class DaytonaWorld implements World {
     target.protocol = target.protocol === 'http:' ? 'ws:' : 'wss:';
     applyPreviewPath(target, requestPath);
     return { url: target.toString() };
+  }
+
+  private screen?: DesktopControl;
+  desktop(): DesktopControl {
+    if (this.handle.meta?.environmentFlavor !== 'desktop') throw new Error('this is a headless world');
+    if (!this.sandbox.computerUse) throw new Error('the selected Daytona environment does not support Computer Use');
+    const computer = this.sandbox.computerUse;
+    if (!computer.mouse || !computer.keyboard || !computer.screenshot || !computer.display)
+      throw new Error('this Daytona SDK cannot control the screen');
+    return (this.screen ??= daytonaDesktop(computer as DaytonaComputerUse, (cmd, args, opts) => this.exec(cmd, args, opts)));
   }
 
   async desktopSession() {

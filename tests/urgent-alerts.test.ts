@@ -459,7 +459,7 @@ describe('what an agent is told about who its ask reached', () => {
   it('names each person and the channels that ring them', () => {
     expect(reachLine(reach({ devices: 2, pushDevices: 2 }))).toBe('Abhimanyu: push to 2 devices');
     expect(reachLine(reach({ devices: 1, pushDevices: 1, email: true }))).toBe('Abhimanyu: push to 1 device and email');
-    expect(reachLine(reach({}))).toBe('Abhimanyu: nothing can alert them (no device of theirs has push on; email off): they see it only when they open tavya');
+    expect(reachLine(reach({}))).toBe('Abhimanyu: nothing can alert them (no device of theirs has notifications on; email off): they see it only when they open tavya');
     expect(reachLine(reach({ urgency: 'normal', wanted: false, devices: 1 }))).toBe('Abhimanyu: in their inbox only (they don\'t get alerts for normal asks)');
   });
   it('warns only when nobody it asked can be interrupted', () => {

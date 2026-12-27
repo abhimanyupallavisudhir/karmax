@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/store/db.js';
-import { createBackup, restoreBackup, verifyBackup, recordRestores, signChecksums, verifyDeploymentBackup } from '../src/ops/backup.js';
+import { createBackup, restoreBackup, verifyBackup, recordRestores, signChecksums, verifyDeploymentBackup, snapshotTree } from '../src/ops/backup.js';
 import { localSigningFingerprint } from '../src/ops/backup-signing.js';
 import crypto from 'node:crypto';
 import { Vault } from '../src/autonomy/vault.js';
@@ -197,6 +197,68 @@ describe('control-plane backup', () => {
     (await restored.close());
     expect(fs.existsSync(`${copied}-wal`)).toBe(false);
     expect(fs.existsSync(`${copied}-shm`)).toBe(false);
+  });
+
+  /**
+   * A backup taken beside the running app (`--allow-running`, every deploy's
+   * pre-update snapshot) copies trees the app keeps changing. Promote run
+   * 50971726801 died when the Project Memory's lock directory
+   * (`content/wiki/project/.<project>.karmax-wiki.lock`) was released between
+   * the copy listing its folder and reading the entry: `fs.cpSync` failed the
+   * whole backup with ENOENT, and the deploy with it. Something gone by the time
+   * the copy reaches it was simply not there at the snapshot's instant.
+   */
+  it('snapshots a tree whose entries disappear while it is being copied', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-backup-vanish-'));
+    roots.push(root);
+    const source = path.join(root, 'content');
+    const folder = path.join(source, 'wiki', 'project');
+    fs.mkdirSync(path.join(folder, '.proj_x.karmax-wiki.lock'), { recursive: true });
+    fs.writeFileSync(path.join(folder, '.proj_x.karmax-wiki.lock', 'owner'), '{"pid":1}');
+    fs.mkdirSync(path.join(folder, 'proj_x', 'pages'), { recursive: true });
+    fs.writeFileSync(path.join(folder, 'proj_x', 'pages', 'a.md'), 'kept');
+    for (const name of ['b.tmp', 'c.tmp', 'd.tmp']) fs.writeFileSync(path.join(folder, name), name);
+    const before = new Set(fs.readdirSync(folder));
+    // The copy has listed `project`; the first child it visits makes the app
+    // release everything else in that folder before the copy reaches it.
+    let first: string | undefined;
+    const destination = path.join(root, 'payload');
+    snapshotTree(source, destination, (file) => {
+      if (path.dirname(file) === folder && first === undefined) {
+        first = path.basename(file);
+        for (const name of before) if (name !== first) fs.rmSync(path.join(folder, name), { recursive: true, force: true });
+      }
+      return true;
+    });
+    expect(first).toBeDefined();
+    expect(fs.readdirSync(path.join(destination, 'wiki', 'project'))).toEqual([first]);
+    if (first === 'proj_x') expect(fs.readFileSync(path.join(destination, 'wiki', 'project', 'proj_x', 'pages', 'a.md'), 'utf8')).toBe('kept');
+  });
+
+  it('keeps timestamps, modes and symbolic links (which listFiles then rejects) as it copies', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-backup-snapshot-'));
+    roots.push(root);
+    const source = path.join(root, 'src');
+    fs.mkdirSync(path.join(source, 'dir'), { recursive: true });
+    fs.writeFileSync(path.join(source, 'dir', 'file'), 'bytes', { mode: 0o640 });
+    fs.symlinkSync('file', path.join(source, 'dir', 'link'));
+    const when = new Date('2026-01-02T03:04:05Z');
+    fs.utimesSync(path.join(source, 'dir', 'file'), when, when);
+    fs.chmodSync(path.join(source, 'dir'), 0o750);
+    fs.utimesSync(path.join(source, 'dir'), when, when);
+    const destination = path.join(root, 'dst');
+    snapshotTree(source, destination, (file) => path.basename(file) !== 'skipped');
+    const file = fs.statSync(path.join(destination, 'dir', 'file'));
+    expect(fs.readFileSync(path.join(destination, 'dir', 'file'), 'utf8')).toBe('bytes');
+    expect(file.mode & 0o777).toBe(0o640);
+    expect(file.mtime.getTime()).toBe(when.getTime());
+    const dir = fs.statSync(path.join(destination, 'dir'));
+    expect(dir.mode & 0o777).toBe(0o750);
+    expect(dir.mtime.getTime()).toBe(when.getTime());
+    expect(fs.readlinkSync(path.join(destination, 'dir', 'link'))).toBe('file');
+    // A source that is not there at all is an empty snapshot, as before.
+    snapshotTree(path.join(root, 'absent'), path.join(root, 'none'));
+    expect(fs.existsSync(path.join(root, 'none'))).toBe(false);
   });
 
   it('refuses to snapshot a home with a live app unless allowed', async () => {

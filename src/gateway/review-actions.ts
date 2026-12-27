@@ -9,7 +9,8 @@ import type { Store } from '../store/db.js';
 import type { RunnerPoolService } from '../world/runners.js';
 import { newId } from '../util/id.js';
 import { hashPreviewToken, newPreviewToken, previewLeaseUrl } from './previews.js';
-import { reclaimPorts } from '../world/reclaim-ports.js';
+import { reclaimPorts, type BusyPort } from '../world/reclaim-ports.js';
+import { loopbackPort, loopbackPorts } from '../domain/loopback.js';
 
 /**
  * Runs a review "run" action's command in the task's on-disk world and streams
@@ -26,6 +27,14 @@ import { reclaimPorts } from '../world/reclaim-ports.js';
 
 const MAX_OUTPUT = 200_000; // ring-buffer cap per process (chars)
 const KILL_GRACE_MS = 3000;
+/** States of an execution that may still hold its process. */
+const LIVE_STATES = ['starting', 'running', 'stop-requested'];
+/** The owning gateway heartbeats each live execution every second
+ * (`commandPoll`); one silent this long has no owner left (a restart, a deploy). */
+const OWNERLESS_AFTER_MS = 15_000;
+/** How long a restart waits for the earlier run to end before starting anyway
+ * (the port reclaim then stops whatever it left listening). */
+const RESTART_WAIT_MS = KILL_GRACE_MS + 3000;
 
 export type ActionListener = (chunk: string, done: boolean, code: number | null) => void;
 
@@ -49,6 +58,11 @@ export interface RunningAction {
   world: WorldHandle;
   /** What the task received, scrubbed from stored and replayed output (SS-3). */
   secrets?: TaskSecrets;
+  /** The loopback ports a server declared, and whether starting it already said one was busy. */
+  ports?: number[];
+  portsReported?: boolean;
+  /** A plain line to add once the process has ended (addressInUseNote). */
+  exitNote?: string;
 }
 
 export interface ActionStatus {
@@ -70,6 +84,8 @@ export class ReviewActionRunner {
   private output = new Map<string, ExecutionOutput>();
   private endings = new Map<string, Promise<void>>();
   private cancelled = new Set<string>();
+  /** Server starts in flight, by task and action label: a second click joins the first. */
+  private starting = new Map<string, Promise<RunningAction>>();
 
   constructor(private worlds: WorldRegistry, private store: Store, private runners?: RunnerPoolService,
     private access?: import('../world/access.js').WorldAccessService,
@@ -85,17 +101,53 @@ export class ReviewActionRunner {
     this.commandPoll.unref();
   }
 
-  async start(opts: {
-    taskId: string;
-    world: WorldHandle;
-    label: string;
-    command: string;
-    server?: boolean;
-    openUrls?: string[];
-    /** `command`: one command run with `tavya exec`, not a review action. */
-    kind?: 'review-action' | 'command';
-    cwd?: string;
-  }): Promise<RunningAction> {
+  /**
+   * Start an action. A click on a server action always (re)starts it: an
+   * earlier run of the same action that still runs is stopped first, and a
+   * click while one is starting joins that start instead of racing it for the
+   * port (2026-10-18: a page started one server 195 times in two hours, all
+   * but one dying with EADDRINUSE). Restart rather than reuse, because a click
+   * means "show me it now": the agent may have changed what it serves since.
+   */
+  async start(opts: StartOptions): Promise<RunningAction> {
+    if (!opts.server || (opts.kind ?? 'review-action') !== 'review-action') return this.launch(opts);
+    const key = `${opts.taskId}\0${opts.label}`;
+    const pending = this.starting.get(key);
+    if (pending) return pending;
+    const started = (async () => this.launch(opts, await this.stopEarlierRuns(opts.taskId, opts.label)))();
+    this.starting.set(key, started);
+    try { return await started; } finally { if (this.starting.get(key) === started) this.starting.delete(key); }
+  }
+
+  /** Stop every live run of a server action, and say so in the new run's output. */
+  private async stopEarlierRuns(taskId: string, label: string): Promise<string> {
+    const earlier = (await this.store.listExecutions(taskId)).filter((execution) => execution.kind === 'review-action'
+      && execution.label === label && LIVE_STATES.includes(execution.state));
+    for (const execution of earlier) {
+      const rec = this.procs.get(execution.id);
+      if (rec?.running) {
+        // Ours: stop its process, and wait for it to let go of its ports.
+        this.cancelled.add(execution.id);
+        const note = 'Stopped: this action was started again.\n';
+        rec.output = (rec.output + note).slice(-MAX_OUTPUT);
+        this.notify(rec, note, false);
+        await this.store.appendExecutionFrame(execution.id, note, 'system').catch(() => undefined);
+        await this.stop(execution.id);
+        await waitFor(() => !this.procs.has(execution.id), RESTART_WAIT_MS);
+      } else if (Date.now() - execution.heartbeatAt > OWNERLESS_AFTER_MS) {
+        // Its gateway is gone: nothing can follow it any more. What it left
+        // listening is stopped by the port reclaim below.
+        await this.store.finishExecution(execution.id, null, 'lost');
+      } else {
+        // Another gateway's (beside this one during a deploy): its poll stops it.
+        await this.store.requestExecutionStop(execution.id);
+        await waitFor(async () => !LIVE_STATES.includes((await this.store.execution(execution.id))?.state ?? ''), RESTART_WAIT_MS);
+      }
+    }
+    return earlier.length ? 'Stopped the earlier run of this action.\n' : '';
+  }
+
+  private async launch(opts: StartOptions, earlierNotice = ''): Promise<RunningAction> {
     const procId = newId('execution');
     const secrets = await this.secretsFor?.(opts.taskId);
     const scrub = async (text: string) => secrets ? (await secrets.refresh()).scrub(text) : text;
@@ -141,17 +193,27 @@ export class ReviewActionRunner {
       throw error;
     }
     let process: WorldProcess;
-    let notice = '';
+    let notice = earlierNotice;
+    const ports = opts.server ? loopbackPorts(opts.openUrls) : [];
+    let busy: BusyPort[] = [];
     try {
       // A server owns the ports it declares. In an isolated world, a listener
-      // already there is a leftover (usually the agent's own check of this
-      // server), and it would make this start fail with EADDRINUSE (task 364).
-      if (opts.server && this.worlds.get(handle.kind).capabilities?.remote) {
-        const ports = (opts.openUrls ?? []).map(loopbackPort).filter((port): port is number => port !== undefined);
-        for (const stopped of await reclaimPorts(world, ports).catch(() => []))
-          notice += `Stopped an earlier process on port ${stopped.port}: ${stopped.command || `pid ${stopped.pid}`}\n`;
-        if (notice) (await this.store.appendExecutionFrame(procId, (await scrub(notice)), 'system'));
+      // already there is a leftover (the agent's own check of this server, a
+      // run whose gateway restarted), whoever owns it, and it would make this
+      // start fail with EADDRINUSE (task 364, xatra #18). What could not be
+      // freed is said in one plain line, never swallowed.
+      if (ports.length && this.worlds.get(handle.kind).capabilities?.remote) {
+        try {
+          const reclaimed = await reclaimPorts(world, ports);
+          for (const stopped of reclaimed.stopped)
+            notice += `Stopped an earlier process on port ${stopped.port}: ${stopped.command || `pid ${stopped.pid}`}\n`;
+          busy = reclaimed.busy;
+          for (const held of busy) notice += `${portInUse(held.port, held.command || (held.pid ? `pid ${held.pid}` : undefined))}\n`;
+        } catch (error) {
+          notice += `Could not free port${ports.length > 1 ? 's' : ''} ${ports.join(', ')}: ${error instanceof Error ? error.message : String(error)}\n`;
+        }
       }
+      if (notice) (await this.store.appendExecutionFrame(procId, (await scrub(notice)), 'system'));
       process = await world.startProcess({ command: opts.command, ...(opts.cwd ? { cwd: opts.cwd } : {}) });
     } catch (error) {
       (await this.store.appendExecutionFrame(procId, (await scrub(`${error instanceof Error ? error.message : String(error)}\n`)), 'system'));
@@ -179,6 +241,7 @@ export class ReviewActionRunner {
       previewLeaseIds,
       world: handle,
       ...(secrets ? { secrets } : {}),
+      ...(opts.server ? { ports, portsReported: busy.length > 0 } : {}),
     };
     const output = new ExecutionOutput(data => this.store.appendExecutionFrame(procId, data), undefined, secrets);
     this.output.set(procId, output);
@@ -190,6 +253,7 @@ export class ReviewActionRunner {
       this.notify(rec, data, false);
     });
     process.onExit(code => {
+      if (rec.server && code !== 0 && !this.cancelled.has(rec.procId)) rec.exitNote = addressInUseNote(rec);
       void this.finishAction(rec, code).catch(error => console.error('[review] execution completion failed:', error));
     });
     return rec;
@@ -288,6 +352,11 @@ export class ReviewActionRunner {
         rec.output = (rec.output + notice).slice(-MAX_OUTPUT);
         this.notify(rec, notice, false);
       }
+      if (rec.exitNote) {
+        rec.output = (rec.output + rec.exitNote).slice(-MAX_OUTPUT);
+        this.notify(rec, rec.exitNote, false);
+        await this.store.appendExecutionFrame(rec.procId, rec.exitNote, 'system').catch(() => undefined);
+      }
       try { await this.store.finishExecution(rec.procId, code, outputFailed ? 'failed' : state ?? (this.cancelled.has(rec.procId) ? 'cancelled' : undefined)); }
       finally {
         // Publishing command completion must not wait for remote sandbox parking.
@@ -343,17 +412,6 @@ async function reviewUrl(store: Store, taskId: string, world: WorldHandle, value
   }
 }
 
-/** The port of a URL on the world's own loopback, which is what a review
- * server's `openUrls` name. */
-function loopbackPort(value: string): number | undefined {
-  try {
-    const url = new URL(value);
-    if (!['localhost', '127.0.0.1', '0.0.0.0', '[::1]'].includes(url.hostname)) return undefined;
-    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
-    return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : undefined;
-  } catch { return undefined; }
-}
-
 function redactPreviewToken(value: string): string {
   try {
     const url = new URL(value, 'http://localhost');
@@ -369,6 +427,37 @@ function reviewPreviewTtlMs(): number {
 
 function toStatus(r: RunningAction): ActionStatus {
   const { process: _p, listeners: _l, runnerLeaseId: _r, leaseReleased: _x, provider: _provider, world: _world,
-    previewLeaseIds: _previewLeaseIds, secrets: _secrets, ...rest } = r;
+    previewLeaseIds: _previewLeaseIds, secrets: _secrets, ports: _ports, portsReported: _reported, exitNote: _note, ...rest } = r;
   return rest;
+}
+
+interface StartOptions {
+  taskId: string;
+  world: WorldHandle;
+  label: string;
+  command: string;
+  server?: boolean;
+  openUrls?: string[];
+  /** `command`: one command run with `tavya exec`, not a review action. */
+  kind?: 'review-action' | 'command';
+  cwd?: string;
+}
+
+function portInUse(port: number, holder: string | undefined): string {
+  return `Port ${port} is in use by ${holder || 'a process tavya cannot see'}; stopping it failed.`;
+}
+
+/** One plain line for a server that died because its address was taken, so
+ * the person reads what happened instead of a traceback alone. */
+export function addressInUseNote(rec: Pick<RunningAction, 'output' | 'ports' | 'portsReported'>): string | undefined {
+  if (rec.portsReported || !/EADDRINUSE|address already in use/i.test(rec.output.slice(-20_000))) return undefined;
+  const ports = rec.ports ?? [];
+  return ports.length
+    ? `A port this server needs is in use (not ${ports.join(', ')}, which tavya freed before starting it).\n`
+    : 'A port this server needs is in use. Its action names no http://localhost:<port>/ address, so tavya cannot free it.\n';
+}
+
+async function waitFor(done: () => boolean | Promise<boolean>, ms: number): Promise<void> {
+  const until = Date.now() + ms;
+  while (!(await done()) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
 }

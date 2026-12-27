@@ -19,7 +19,7 @@ function fn(name) {
   throw new Error(`unterminated ${name}`);
 }
 const line = (pattern) => src.match(pattern)[0];
-const ctx = vm.createContext({ S: {}, ICON: { reply: '<svg/>' }, esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;') });
+const ctx = vm.createContext({ S: {}, ICON: { reply: '<svg/>' }, commandHint: (label) => `${label} (r)`, esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;') });
 vm.runInContext([line(/^const STATUS_SECTIONS = .*$/m), line(/^const itemSection = .*$/m), line(/^const STATUS_QUOTE_EXCERPT_MAX = .*$/m), line(/^const oneLine = .*$/m),
   ...['statusQuoteExcerpt', 'statusQuoteOf', 'statusQuoteText', 'withStatusQuote', 'parseStatusQuote', 'statusReplyState', 'statusReplyButton'].map(fn)].join('\n'), ctx);
 
@@ -71,9 +71,9 @@ test('Reply follows the message box: offered, disabled or not there', () => {
   const item = { id: 'q-db', title: 'Which "DB"?' };
   assert.equal(ctx.statusReplyButton(item, 'hidden', 'card'), '');
   assert.equal(ctx.statusReplyButton({ id: 'pending-1', title: 'x' }, 'enabled', 'card'), '', 'not before the server has the item');
-  assert.match(ctx.statusReplyButton(item, 'enabled', 'card'), /^<button type="button" class="status-reply" data-status-reply="q-db" title="Reply" aria-label="Reply: Which &quot;DB&quot;\?" aria-expanded="false"><svg\/><\/button>$/);
-  assert.match(ctx.statusReplyButton(item, 'disabled', 'tab'), /title="Reply \(R\)".* disabled>/);
-  assert.match(ctx.statusReplyButton(item, 'enabled', 'tab'), /^<button type="button" class="btn sm status-reply-btn" data-status-reply="q-db" title="Reply \(R\)"[^>]*>Reply<\/button>$/, 'in the Status tab, a full button like Mark as seen');
+  assert.match(ctx.statusReplyButton(item, 'enabled', 'card'), /^<button type="button" class="status-reply" data-status-reply="q-db" title="Reply \(r\)" aria-label="Reply: Which &quot;DB&quot;\?" aria-expanded="false"><svg\/><\/button>$/);
+  assert.match(ctx.statusReplyButton(item, 'disabled', 'tab'), /title="Reply \(r\)".* disabled>/);
+  assert.match(ctx.statusReplyButton(item, 'enabled', 'tab'), /^<button type="button" class="btn sm status-reply-btn" data-status-reply="q-db" title="Reply \(r\)"[^>]*>Reply<\/button>$/, 'in the Status tab, a full button like Mark as seen');
   ctx.S.statusReply = { taskId: 't1', itemId: 'q-db', where: 'card' };
   assert.match(ctx.statusReplyButton(item, 'enabled', 'card'), /class="status-reply on".*aria-expanded="true"/, 'its box is open');
   assert.match(ctx.statusReplyButton(item, 'enabled', 'tab'), /aria-expanded="false"/, 'open on the card, not in the tab');

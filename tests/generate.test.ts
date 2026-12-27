@@ -14,6 +14,7 @@ import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { organizationScope } from '../src/autonomy/vault-keys.js';
 import { saveIncludedModel } from '../src/agent/included-model.js';
+import { setZeroDataRetention } from '../src/agent/openrouter-routing.js';
 import { ComputeCreditExhausted, computeCredit, startComputeTrial } from '../src/world/managed-compute.js';
 import { GENERATION_DEFAULT_MODELS as MEDIA_DEFAULT_MODELS, GenerationRequestError as MediaRequestError, GenerationUnavailable as MediaUnavailable,
   generate as generateMedia, generationJob as mediaJob, generationJobContent as mediaJobContent, generationModels as mediaModels,
@@ -26,6 +27,8 @@ import { TOOL_CAPABILITY } from '../src/platform/capabilities.js';
 import { createPlatformMcpServer, type PlatformOps } from '../src/platform/mcp.js';
 import { REMOTE_MCP_TOOLS } from '../src/platform/remote-mcp.js';
 import { MemoryWorldProvider } from '../src/world/memory.js';
+import { AttentionLedger, attentionJudge, JUDGE_MODEL } from '../src/platform/attention.js';
+import { touchesBetween } from '../src/store/attention.js';
 import type { World } from '../src/world/types.js';
 
 const PNG = Buffer.from('89504e470d0a1a0a-not-really-a-png');
@@ -40,6 +43,10 @@ const jobs = new Map<string, { status: string; polls: number; cost: number }>();
 let refuse: { status: number; message: string } | undefined;
 /** What the media APIs answer with (a test may make them large). */
 let imageBytes = PNG, videoBytes = MP4;
+/** What /chat/completions answers. */
+let chatReply = 'Four.';
+/** Make the next music stream fail part-way. */
+let musicFails = false;
 let server: http.Server;
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -53,6 +60,10 @@ beforeAll(async () => {
       // Public catalogues.
       if (url === '/models?output_modalities=speech') return send(200, { data: [
         { id: 'elevenlabs/eleven-flash-v2.5', name: 'Eleven Flash', pricing: { prompt: '0.00004' }, supported_voices: ['george', 'sarah'] }] });
+      // Chat models that answer in audio (Lyria: music), served by one provider with no zero-data-retention route.
+      if (url === '/models?output_modalities=audio') return send(200, { data: [
+        { id: 'google/lyria-4', name: 'Lyria 4', pricing: { prompt: '0', completion: '0', request: '0.1' }, architecture: { output_modalities: ['text', 'audio'] } },
+        { id: 'google/lyria-3-pro-preview', name: 'Lyria 3 Pro', pricing: { prompt: '0', completion: '0', request: '0.08' } }] });
       if (url === '/videos/models') return send(200, { data: [
         { id: 'bytedance/seedance-2.0-fast', supported_durations: [4, 5], supported_resolutions: ['480p'], pricing_skus: { video_tokens: '0.0000042' } },
         // $0.40 a second, 8 s: $3.20 at OpenRouter's prices, $6.40 of credit.
@@ -89,9 +100,25 @@ beforeAll(async () => {
         return send(200, { created: 0, data: Array.from({ length: body.n ?? 1 }, () => ({ b64_json: imageBytes.toString('base64'), media_type: 'image/png' })),
           usage: { cost: 0.04 * (body.n ?? 1) } });
       }
+      if (req.method === 'POST' && url === '/chat/completions' && /lyria/.test(body.model)) {
+        // As OpenRouter answers: no endpoint matches zero data retention (Lyria's one provider has none); audio comes only streamed.
+        if (body.provider?.zdr) return send(404, { error: { code: 404, message: 'No endpoints found matching your data policy (Zero data retention). Configure: https://openrouter.ai/settings/privacy' } });
+        if (!body.stream || !body.modalities?.includes('audio')) return send(400, { error: { message: 'audio output requires stream and modalities' } });
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const chunk = (value: unknown) => res.write(`data: ${JSON.stringify(value)}\n\n`);
+        chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: '<instrumental>' } }] });
+        res.write(': OPENROUTER PROCESSING\n\n');
+        if (musicFails) { chunk({ error: { message: 'The model produced no audio' }, choices: [{ index: 0, delta: {}, finish_reason: 'error' }] }); return res.end(); }
+        // Each chunk is its own base64 (decoding the joined text would corrupt it at a chunk's padding).
+        for (const part of [MP3.subarray(0, 4), MP3.subarray(4)]) chunk({ choices: [{ index: 0, delta: { audio: { data: part.toString('base64') } } }] });
+        if (spender) spender.usage += 0.1;
+        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { cost: 0.1 } });
+        res.write('data: [DONE]\n\n');
+        return res.end();
+      }
       if (req.method === 'POST' && url === '/chat/completions') {
         if (spender) spender.usage += 0.0001;
-        return send(200, { choices: [{ message: { content: 'Four.' }, finish_reason: 'stop' }], usage: { cost: 0.0001 } });
+        return send(200, { choices: [{ message: { content: chatReply }, finish_reason: 'stop' }], usage: { cost: 0.0001 } });
       }
       if (req.method === 'POST' && url === '/audio/speech') {
         if (spender) spender.usage += 0.001;
@@ -124,7 +151,7 @@ afterAll(async () => { delete process.env.KARMAX_OPENROUTER_API_URL; await new P
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; resetMediaCaches(); resetQuoteCache();
+  keys.clear(); jobs.clear(); calls.length = 0; refuse = undefined; imageBytes = PNG; videoBytes = MP4; chatReply = 'Four.'; musicFails = false; resetMediaCaches(); resetQuoteCache();
 });
 
 const T = Date.now();
@@ -146,7 +173,7 @@ const mediaCalls = () => calls.filter((call) => !call.path.startsWith('/keys') &
 
 describe('media requests', () => {
   it('are checked before anything is spent', () => {
-    expect(() => parseMediaRequest({ kind: 'sculpture', prompt: 'x' })).toThrow(/kind must be one of text, image, video, speech/);
+    expect(() => parseMediaRequest({ kind: 'sculpture', prompt: 'x' })).toThrow(/kind must be one of text, image, video, speech, music/);
     expect(() => parseMediaRequest({ kind: 'text', prompt: 'x', effort: 'max' })).toThrow(/effort must be/);
     expect(() => parseMediaRequest({ kind: 'image', prompt: '  ' })).toThrow(/prompt is required/);
     expect(() => parseMediaRequest({ kind: 'image', prompt: 'x', model: 'not a model' })).toThrow(/OpenRouter model id/);
@@ -210,7 +237,13 @@ describe('media generation', () => {
     const result = await generateMedia(f.deps, f.organization.id, { kind: 'image', prompt: 'x' });
     expect(result.funding).toBe('own');
     expect(mediaCalls()[0]!.auth).toBe('Bearer sk-or-own');
+    // Its own OpenRouter account's settings apply: tavya adds no routing of its own…
+    expect(mediaCalls()[0]!.body.provider).toBeUndefined();
     expect(keys.size).toBe(0);
+    // …except zero data retention, when the organization asked for it.
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await generateMedia(f.deps, f.organization.id, { kind: 'image', prompt: 'x' });
+    expect(mediaCalls()[1]!.body.provider).toEqual({ zdr: true });
     const self = await fixture({ hosted: false, included: false, credit: false, ownKey: true });
     expect((await generateMedia(self.deps, self.organization.id, { kind: 'image', prompt: 'x' })).funding).toBe('own');
   });
@@ -547,16 +580,84 @@ describe('holding the quote on the credit', () => {
   });
 });
 
+// tavya-error 4df2b63d71525784 (2026-12-23): with fal.ai and Unifically empty,
+// an agent tried OpenRouter's music models (Lyria) and got "No endpoints found
+// matching your data policy (Zero data retention)": its only way to them was
+// kind text, which asks for ZDR (Lyria's one provider has none) and keeps only
+// the reply's text, never its audio.
+describe('music', () => {
+  it('makes music on an audio model, streamed through chat completions with no training on it, and books what it cost', async () => {
+    const f = await fixture();
+    const result = await generateMedia(f.deps, f.organization.id, { kind: 'music', prompt: 'a calm piano loop' }, { taskId: 'task_m' });
+    expect(result).toMatchObject({ kind: 'music', model: MEDIA_DEFAULT_MODELS.music, status: 'completed', funding: 'credit', costUsd: 0.1,
+      quoteUsd: 0.1, quoteBasis: 'price-list', output: { text: '<instrumental>' }, files: [{ mediaType: 'audio/mpeg', base64: MP3.toString('base64') }] });
+    expect(result.text).toBeUndefined();
+    expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', body: { model: 'google/lyria-4', stream: true, modalities: ['audio', 'text'],
+      provider: { data_collection: 'deny' }, messages: [{ role: 'user', content: 'a calm piano loop' }] } });
+    expect(mediaCalls()[0]!.body.provider.zdr).toBeUndefined();
+    const credit = await computeCredit(f.store, f.organization.id);
+    expect(credit.byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200_000, seconds: 0 }]);
+    expect(credit.heldMicros).toBe(0);
+  });
+
+  // The owner, 2026-12-23: tavya itself must not require zero data retention;
+  // an organization may ask for it (Settings → Agents), and then Lyria is refused, saying why.
+  it('is refused, naming the setting, where the organization asked for zero data retention', async () => {
+    const f = await fixture();
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    const refused = await generateMedia(f.deps, f.organization.id, { kind: 'music', prompt: 'a calm piano loop' }).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(MediaRequestError);
+    expect((refused as Error).message).toMatch(/^No provider of google\/lyria-4 offers zero data retention, which this organization requires \(Settings → Agents → Zero data retention\): choose another model, or turn the setting off \(OpenRouter: No endpoints found matching your data policy/);
+    expect(mediaCalls()[0]!.body.provider).toEqual({ data_collection: 'deny', zdr: true });
+    // Asked as text it says the same, not "use kind music".
+    await expect(generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'a song', model: 'google/lyria-4' }))
+      .rejects.toThrow(/No provider of google\/lyria-4 offers zero data retention/);
+    expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
+  });
+
+  it('fails a stream that breaks off, releasing the hold', async () => {
+    const f = await fixture();
+    musicFails = true;
+    await expect(generateMedia(f.deps, f.organization.id, { kind: 'music', prompt: 'x', model: 'google/lyria-3-pro-preview' }))
+      .rejects.toThrow(/The model produced no audio/);
+    expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
+  });
+
+  it('lists the audio models, and says to use kind music when text is asked of one', async () => {
+    expect((await mediaModels('music')).map((model) => [model.id, model.default ?? false]))
+      .toEqual([['google/lyria-4', true], ['google/lyria-3-pro-preview', false]]);
+    const f = await fixture();
+    await expect(generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'a song', model: 'google/lyria-4' }))
+      .rejects.toThrow(/google\/lyria-4 makes audio: use kind music/);
+  });
+
+  it('is saved into the world by the tool, with what the model said beside it', async () => {
+    const world = await new MemoryWorldProvider().create({ taskId: 'generate-music', base: 'main' });
+    const handler = platformToolHandlers(world as any, { platformRequest: async () => ({ status: 'completed', kind: 'music', model: 'google/lyria-4',
+      costUsd: 0.1, funding: 'credit', output: { text: '[Verse] …' }, files: [{ mediaType: 'audio/mpeg', base64: MP3.toString('base64') }] }), emit: () => {} } as any).generate!;
+    expect(JSON.parse(await handler({ organization_id: 'org_1', kind: 'music', prompt: 'a song', path: 'audio/theme' })))
+      .toMatchObject({ status: 'completed', saved: ['audio/theme.mp3'], output: { text: '[Verse] …' } });
+    expect(await world.readFileBuffer('audio/theme.mp3')).toEqual(MP3);
+    const schema = TOOL_SCHEMAS.find((entry) => entry.name === 'generate')!;
+    expect((schema.parameters.properties as Record<string, { enum?: string[] }>).kind!.enum).toContain('music');
+  });
+});
+
 describe('text', () => {
-  it('asks any OpenRouter model, defaulting to the included model, with private routing, and books what it cost', async () => {
+  it('asks any OpenRouter model, defaulting to the included model, with the organization\'s routing, and books what it cost', async () => {
     const f = await fixture();
     const result = await generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'What is 2 + 2?', system: 'Be brief.', maxTokens: 100, effort: 'low' },
       { taskId: 'task_t' });
     expect(result).toMatchObject({ kind: 'text', model: 'deepseek/deepseek-v4.1-flash-1017', status: 'completed', text: 'Four.', costUsd: 0.0001, funding: 'credit' });
     expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', body: { model: 'deepseek/deepseek-v4.1-flash-1017', max_tokens: 100,
-      reasoning: { effort: 'low' }, provider: { zdr: true },
+      reasoning: { effort: 'low' }, provider: { data_collection: 'deny', quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] },
       messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'What is 2 + 2?' }] } });
     expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200, seconds: 0 }]);
+    // Zero data retention is not tavya's requirement, only the organization's choice.
+    expect(mediaCalls()[0]!.body.provider.zdr).toBeUndefined();
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await generateMedia(f.deps, f.organization.id, { kind: 'text', prompt: 'Again?' });
+    expect(mediaCalls()[1]!.body.provider).toEqual({ data_collection: 'deny', zdr: true, quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] });
   });
 
   it('answers in the tool result, and saves to path when one is given', async () => {
@@ -567,5 +668,74 @@ describe('text', () => {
     expect(JSON.parse(await handler({ organization_id: 'org_1', kind: 'text', prompt: '2+2?', path: 'answer.md' })).saved).toEqual(['answer.md']);
     expect(await world.readFile('answer.md')).toBe('Four.');
     await expect(handler({ organization_id: 'org_1', kind: 'image', prompt: 'x' })).rejects.toThrow(/path is required/);
+  });
+});
+
+// tavya-error 51e958ea22ef12ab (2026-12-23): 13 of the 14 organizations the
+// attention judge ran for stayed "no API key for its Explain model" — every one
+// of them had tavya's OpenRouter key on its credit, which the judge, reading the
+// retired Explain settings and agent account keys only, never considered.
+describe('the attention judge', () => {
+  /** A follow-up no rule can judge, recorded as a touch. */
+  async function touch(f: Awaited<ReturnType<typeof fixture>>) {
+    const project = await f.store.createProject('Web', {}, f.organization.id);
+    const task = await f.store.createTask({ projectId: project.id, title: 'Copy', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'Copy' } as any });
+    const ts = Date.now() - 86_400_000;
+    await f.store.appendEvent({ taskId: task.id, type: 'conversation.message', ts, payload: {
+      role: 'do', message: { id: 'u1', role: 'user', text: 'Use the blue logo', ts, author: 'user:owner', authorLabel: 'Owner' } } });
+    const ledger = new AttentionLedger(f.store);
+    await ledger.project();
+    return ledger;
+  }
+  const touches = async (f: Awaited<ReturnType<typeof fixture>>) => touchesBetween(f.store.db, f.organization.id, 0, Number.MAX_SAFE_INTEGER);
+
+  it('judges on the organization\'s key on tavya\'s account, with the organization\'s routing, booked to its credit', async () => {
+    const f = await fixture();
+    const ledger = await touch(f);
+    chatReply = '1 taste 0.7';
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(1);
+    expect((await touches(f)).map((t) => [t.cause, t.judgedBy])).toEqual([['taste', 'model']]);
+    expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', auth: 'Bearer sk-or-hash1',
+      body: { model: JUDGE_MODEL, provider: { data_collection: 'deny' }, messages: [{ role: 'system' }, { role: 'user', content: expect.stringMatching(/Use the blue logo/) }] } });
+    expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([{ provider: 'openrouter', usedMicros: 200, seconds: 0 }]);
+    expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ okAt: expect.any(Number) });
+  });
+
+  it('prefers the organization\'s own OpenRouter key, spending no credit', async () => {
+    const f = await fixture({ ownKey: true });
+    const ledger = await touch(f);
+    chatReply = '1 direction 0.6';
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(1);
+    expect(mediaCalls()[0]).toMatchObject({ path: '/chat/completions', auth: 'Bearer sk-or-own' });
+    expect((await computeCredit(f.store, f.organization.id)).byProvider).toEqual([]);
+  });
+
+  it('says calmly when nothing can pay, and holds the organization without a strike against its touches', async () => {
+    const f = await fixture({ included: false, credit: false });
+    const ledger = await touch(f);
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(0);
+    expect(await ledger.judgeStatus(f.organization.id)).toMatchObject({ noKey: true, heldUntil: expect.any(Number),
+      error: expect.stringMatching(/OpenRouter API key/) });
+    expect((await touches(f)).map((t) => t.judgeTries ?? 0)).toEqual([0]);
+    expect(mediaCalls()).toEqual([]);
+  });
+
+  it('reads a key OpenRouter refuses, or tavya\'s own balance running out, as an outage of the judge, not of the touches', async () => {
+    const f = await fixture({ ownKey: true });
+    const ledger = await touch(f);
+    refuse = { status: 401, message: 'User not found.' };
+    expect(await ledger.judge(attentionJudge(f.deps))).toBe(0);
+    const refused = await ledger.judgeStatus(f.organization.id);
+    expect(refused).toMatchObject({ error: expect.stringMatching(/User not found/), heldUntil: expect.any(Number) });
+    expect(refused.noKey).toBeUndefined();
+    expect((await touches(f)).map((t) => t.judgeTries ?? 0)).toEqual([0]);
+    // tavya's OpenRouter balance (not the customer's credit) ran out: the operator's to fix, so it is no "no key".
+    const g = await fixture();
+    const other = await touch(g);
+    refuse = { status: 402, message: 'Insufficient credits' };
+    expect(await other.judge(attentionJudge(g.deps))).toBe(0);
+    const broke = await other.judgeStatus(g.organization.id);
+    expect(broke).toMatchObject({ error: expect.stringMatching(/OpenRouter balance has run out/), heldUntil: expect.any(Number) });
+    expect(broke.noKey).toBeUndefined();
   });
 });

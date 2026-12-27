@@ -5,10 +5,11 @@
  *   its own grant's access token (sent as a WebSocket subprotocol: browsers
  *   cannot set headers on a WebSocket). Those tokens open nothing else.
  * - `POST /api/person-browser`: the `person_browser` tool, for a task's agent.
- * - `/api/user/browser…`: Profile → Personal → Browser (the person, their CLI,
+ * - `/api/user/browser…`: Profile → Browser & computer (the person, their CLI,
  *   or an agent acting for them, which may only narrow): always the caller's
  *   own browser, so nobody (an admin included) sets another person's, such as
- *   who answers its requests (`answeredBy`).
+ *   who answers its requests (`answeredBy`). `…/pages` and `…/pages/show`: Show
+ *   tab, the person themself only.
  * - `/api/organizations/:id/browser-settings`: admins may turn it off.
  */
 import type http from 'node:http';
@@ -16,19 +17,22 @@ import type { WebSocket } from 'ws';
 import type { Store } from '../store/db.js';
 import { onceGiven } from '../platform/browser-connections.js';
 import type { AppGrants } from '../auth/app-grants.js';
-import { BROWSER_CLIENT_ID } from '../auth/oauth-server.js';
+import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../auth/oauth-server.js';
 import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
 import type { ScopedToken } from '../platform/tokens.js';
 import { defaultParticipant } from '../platform/agent-authority.js';
 import type { AgentRole } from '../domain/types.js';
 import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
+import { queryNumber } from './query-params.js';
 import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
 import { personalAvatar } from '../platform/personal-owner.js';
-import type { BrowserConnection, BrowserHub } from './browser-hub.js';
+import type { BrowserConnection, BrowserHub, BrowserKind } from './browser-hub.js';
+import type { AppGrant } from '../auth/app-grants.js';
 import { hostOf } from '../../browser-extension/lib/policy.js';
 import type { SignInHandovers } from '../platform/sign-in-handover.js';
 import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
+import type { BrowserPages } from '../platform/browser-pages.js';
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -56,12 +60,42 @@ export interface PersonBrowserRouteDeps {
   handovers?: SignInHandovers;
   /** `renew_model_login` (src/platform/model-login-renewal.ts). */
   renewals?: ModelLoginRenewals;
+  /** Show tab: a task's pages in its person's own browser (src/platform/browser-pages.ts). */
+  pages?: BrowserPages;
+  /** Whether the caller may read a task (its pages are listed only then). */
+  mayReadTask?(token: string, taskId: string): Promise<boolean>;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
 type Body = (req: http.IncomingMessage) => Promise<any>;
 
-const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string }>();
+const grantsOnUpgrade = new WeakMap<http.IncomingMessage, { id: string; userId: string; kind: BrowserKind; app?: 'cli' | 'desktop' } | { refused: string }>();
+
+/**
+ * Which browser a sign-in may connect as (wiki features/computer-browser): the
+ * extension's own grant is the person's everyday browser; the person's own CLI or desktop app sign-in,
+ * whole (no ceiling) and approved by them (not minted by an agent), is tavya's browser on their computer.
+ * Anything else opens no browser socket (a task's token, an app password, a narrowed or agent-made grant).
+ */
+export function browserKindOf(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceiling' | 'createdBy'>): BrowserKind | undefined {
+  return browserAdmission(grant).kind;
+}
+
+/**
+ * Whether a sign-in may connect as one of its person's browsers, and why not when it is a CLI or desktop sign-in
+ * that may not (said to it as it is closed, so `tavya relay` stops trying and says why instead of retrying quietly).
+ */
+export function browserAdmission(grant: Pick<AppGrant, 'kind' | 'clientId' | 'ceiling' | 'createdBy'>): { kind?: BrowserKind; refused?: string; app?: 'cli' | 'desktop' } {
+  if (grant.clientId === BROWSER_CLIENT_ID && grant.kind === 'browser') return { kind: 'extension' };
+  const whole = !grant.ceiling || !Object.keys(grant.ceiling).length;
+  const computer = (grant.clientId === CLI_CLIENT_ID && grant.kind === 'cli') || (grant.clientId === DESKTOP_CLIENT_ID && grant.kind === 'app');
+  if (!computer) return {};
+  // A browser acts as its person everywhere: only a sign-in they made themselves, with nothing held back, may be one.
+  if (grant.createdBy?.kind === 'agent') return { refused: 'An agent approved this sign-in: sign in yourself (tavya login) to open tavya’s browser' };
+  if (!whole) return { refused: 'This sign-in is limited: sign in with full access (tavya login) to open tavya’s browser' };
+  // Which program opened it (the CLI's `tavya relay` or the desktop app), from its sign-in: the person's step names that one.
+  return { kind: 'computer', app: grant.clientId === DESKTOP_CLIENT_ID ? 'desktop' : 'cli' };
+}
 
 export class PersonBrowserRoutes {
   constructor(private deps: PersonBrowserRouteDeps) {}
@@ -72,8 +106,10 @@ export class PersonBrowserRoutes {
     if (!offered.includes(BROWSER_PROTOCOL)) return undefined;
     const token = offered.find((part) => part.startsWith('tva_'));
     const grant = token ? await this.deps.grants.authenticate(token) : undefined;
-    if (!grant || grant.clientId !== BROWSER_CLIENT_ID || grant.kind !== 'browser') return undefined;
-    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId });
+    const admission = grant ? browserAdmission(grant) : {};
+    if (grant && admission.refused) { grantsOnUpgrade.set(req, { refused: admission.refused }); return `browser:${grant.id}`; }
+    if (!grant || !admission.kind) return undefined;
+    grantsOnUpgrade.set(req, { id: grant.id, userId: grant.userId, kind: admission.kind, ...(admission.app ? { app: admission.app } : {}) });
     return `browser:${grant.id}`;
   }
 
@@ -85,6 +121,7 @@ export class PersonBrowserRoutes {
   connection(ws: WebSocket, req: http.IncomingMessage): void {
     const grant = grantsOnUpgrade.get(req);
     if (!grant) { ws.close(4001, 'unauthorized'); return; }
+    if ('refused' in grant) { ws.close(4003, grant.refused); return; }
     this.deps.hub.accept(ws, grant);
   }
 
@@ -96,11 +133,11 @@ export class PersonBrowserRoutes {
         await service.rememberDevice(connection.grantId, connection.device);
         // Stopped there while offline: everywhere now (the safe side).
         let settings = await service.settings(connection.userId);
-        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`);
+        if (stopped && !settings.stopped) settings = await service.setStopped(connection.userId, true, `user:${connection.userId}`, { mayLoosen: true });
         // Resumed there while offline (wiki features/person-devices § 5): that very stop is lifted, never a newer one made
         // elsewhere since (the extension names the stop it saw, by tavya's own clock, not the computer's).
         else if (!stopped && settings.stopped && said.resumed?.of === settings.stopped.at) {
-          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`);
+          settings = await service.setStopped(connection.userId, false, `user:${connection.userId}`, { mayLoosen: true });
           await store.appendAudit({ principalId: `user:${connection.userId}`, action: 'person-browser.resume',
             detail: { via: { kind: 'browser', grantId: connection.grantId }, offline: true } });
         }
@@ -109,7 +146,10 @@ export class PersonBrowserRoutes {
         await service.welcome(connection, { id: connection.userId, name });
         // Kept in its history, and the tasks refused while it was away woken (not awaited: commands waiting for it go on now).
         void service.connected(connection).catch((error) => console.warn('[browser] connect not recorded:', error?.message ?? error));
+        // Tabs closed while it was away no longer show (Show tab).
+        void this.deps.pages?.reconcile(connection).catch((error) => console.warn('[browser] pages not reconciled:', error?.message ?? error));
       },
+      pagesChanged: async (connection: BrowserConnection, taskId: string) => { await this.deps.pages?.remember(connection, taskId); },
       closed: (connection: BrowserConnection, close: { code: number; reason: string; endedBy?: string }) => service.disconnected(connection, close),
       message: async (connection: BrowserConnection, message: Record<string, unknown>) => {
         const by = `user:${connection.userId}`;
@@ -117,7 +157,8 @@ export class PersonBrowserRoutes {
           detail: { via: { kind: 'browser', grantId: connection.grantId }, ...detail } });
         try {
           if (message.type === 'stop' || message.type === 'resume') {
-            await service.setStopped(connection.userId, message.type === 'stop', by);
+            // The person's own extension (its grant is theirs): Stop and Resume both.
+            await service.setStopped(connection.userId, message.type === 'stop', by, { mayLoosen: true });
             await audit(message.type, {});
           } else if (message.type === 'set-site' && typeof message.site === 'string' && message.rule && typeof message.rule === 'object') {
             await service.setSite(connection.userId, message.site, message.rule as Parameters<PersonBrowser['setSite']>[2], by);
@@ -225,7 +266,7 @@ export class PersonBrowserRoutes {
             const next = normalizeSharing(b.sharing, prior.sharing);
             const widens = widensSharing(prior.sharing, next);
             if (widens && !themself) return json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` }), true;
-            await service.setSharing(userId, next);
+            await service.setSharing(userId, next, { by, mayLoosen: themself });
             await audit('sharing', { sharing: next });
           }
           if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }
@@ -244,7 +285,7 @@ export class PersonBrowserRoutes {
         const b = await ctx.body(req);
         const stopped = b?.stopped !== false;
         if (!stopped && !themself) return json(res, 403, { error: 'Only you can let agents back into your browser.' }), true;
-        await service.setStopped(userId, stopped, by);
+        await service.setStopped(userId, stopped, by, { mayLoosen: themself });
         await audit(stopped ? 'stop' : 'resume', {});
         return json(res, 200, await this.view(userId)), true;
       }
@@ -274,8 +315,30 @@ export class PersonBrowserRoutes {
         await this.deps.handovers.revoke(userId, decodeURIComponent(signIn[1]!), by);
         return json(res, 200, await this.view(userId)), true;
       }
+      // Show tab (src/platform/browser-pages.ts): only the person, about their own browser and the tasks acting for them.
+      if (p === '/api/user/browser/pages' || p === '/api/user/browser/pages/show') {
+        const pages = this.deps.pages;
+        if (!themself) return json(res, 403, { error: 'Only the person can see or show the tabs open in their browser.' }), true;
+        if (!pages) return json(res, 404, { error: 'not found' }), true;
+        const readable = async (taskId: string) => !this.deps.mayReadTask || await this.deps.mayReadTask(ctx.token, taskId).catch(() => false);
+        if (p === '/api/user/browser/pages') {
+          if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/browser/pages' }), true;
+          const tasks: Record<string, unknown> = {};
+          for (const [taskId, list] of Object.entries(await pages.forPerson(userId))) if (await readable(taskId)) tasks[taskId] = list;
+          return json(res, 200, { tasks }), true;
+        }
+        if (method !== 'POST') return json(res, 405, { error: 'POST {task, page?}' }), true;
+        const b = await ctx.body(req);
+        const taskId = typeof b?.task === 'string' ? b.task : '';
+        const page = b?.page === undefined || b?.page === null ? undefined : Number(b.page);
+        if (!taskId || (page !== undefined && !Number.isInteger(page))) return json(res, 400, { error: 'task (its id) and page (a number, optional)' }), true;
+        if (!(await readable(taskId))) return json(res, 200, { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }), true;
+        const answer = await pages.show(userId, taskId, page);
+        if (answer.shown) await audit('show-tab', { taskId, page: answer.page });
+        return json(res, 200, answer), true;
+      }
       if (p === '/api/user/browser/log') {
-        const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 100, 1), 500);
+        const limit = Math.min(Math.max(queryNumber(url.searchParams, 'limit') || 100, 1), 500);
         return json(res, 200, { log: await this.logView(userId, limit) }), true;
       }
       return json(res, 404, { error: 'not found' }), true;
@@ -285,7 +348,7 @@ export class PersonBrowserRoutes {
     }
   }
 
-  /** Profile → Personal → Browser: its browsers, sharing, sites, Stop, and recent activity. */
+  /** Profile → Browser & computer: its browsers, sharing, sites, Stop, and recent activity. */
   async view(userId: string) {
     const { service, store, hub, grants } = this.deps;
     const settings = await service.settings(userId);
@@ -297,6 +360,16 @@ export class PersonBrowserRoutes {
       const device = live?.device ?? stored;
       browsers.push({ id: grant.id, browser: device?.browser || 'Browser', version: device?.version ?? '', online: !!live,
         signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.lastUsedAt ?? grant.createdAt) });
+    }
+    // tavya's browser on their computers (`tavya relay`): a CLI or app sign-in that connected one. Its window stops it, not a sign-out here.
+    const computers = hub.online(userId, 'computer');
+    for (const grant of (await grants.list(userId)).filter((g) => browserKindOf(g) === 'computer')) {
+      const live = computers.find((connection) => connection.grantId === grant.id);
+      const stored = await service.device(grant.id);
+      if (!live && !stored) continue;
+      const device = live?.device ?? stored;
+      browsers.push({ id: grant.id, kind: 'computer' as const, browser: device?.browser || 'Chrome', version: device?.version ?? '', online: !!live,
+        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.createdAt) });
     }
     const people = Object.keys(settings.sharing.people ?? {});
     return { sharing: settings.sharing, otherSites: settings.otherSites, ordinaryActions: settings.ordinaryActions, sites: settings.sites, stopped: settings.stopped ?? null, browsers,

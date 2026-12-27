@@ -46,9 +46,8 @@
   // The landing (web/app.js renderLanding; src/gateway/public-pages.ts says the same for readers that run no script).
   const landing = {
     lede: 'Run Claude Code, Codex, and open models together. Give them your files, logins, and a budget — not your keys.',
-    // The hero's second button: [label, where]. When the live showcase opens, this one line becomes
-    // ['Explore a live project', '/tavya-demo/showcase'].
-    explore: ['See what’s built with it', '#built-with-tavya'],
+    // The hero's second button and the closing one: [label, where] — the public, read-only showcase project.
+    explore: ['Explore a live project', '/tavya-demo/showcase'],
     // What has been built with tavya (the launch film's closing gallery):
     // [picture (web/media/landing/built-<name>.webp), title, line, link or '', the picture's description].
     built: ['Built with tavya.io', [
@@ -266,8 +265,8 @@
     ]],
     ['Who decides', [
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
-      ['autonomy', 'Autonomy', 'How much agents do as you without asking: Do, your Authorizer decides, or Ask me, for each kind of action. A task can be stricter, never looser.', 'params.autonomy, /api/user/autonomy, preset, exception, Always ▾'],
-      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
+      ['autonomy', 'Autonomy', 'How much agents do without asking, per kind of action: Do, an Authorizer decides, or Ask. Yours; a task’s, only stricter; an organization’s for its things.', 'params.autonomy, /api/user/autonomy, /api/organizations/:id/autonomy, preset, Preset for new members, exception, Always ▾'],
+      ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Lending: Do (Approve all I hold before)'],
       ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
       ['request', 'Request', 'An agent asks for something it wasn’t given: access, a vault item, an app or money. Each says who decides it, and why.', 'approval, Access request, permission request, authorization request'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
@@ -294,7 +293,7 @@
       ['repository', 'Repository', 'A Git repository of the project. Each task works on its own branch and lands through a pull request.'],
       ['data', 'Data', 'A project’s datasets, databases and models: files kept outside Git. Versioned; a task takes all, some folders or none, and its changes land as the next version.', 'resource (API, CLI), tavya diff, tavya-data'],
       ['files', 'Files', 'The project’s repositories, Memory and data as one folder tree, as a task’s computer has them.'],
-      ['artifact', 'Artifact', 'What a task shows you to check its work: a report, an image, a video, a live preview or a command to run. It tops the task’s Status; Files lists the files under Artifacts.', 'review info, review files, preview, run action, create_review_info'],
+      ['artifact', 'Artifact', 'What a task shows you to check its work: a report, image, video, live preview or command to run. It tops the task’s Status; Files lists them under Artifacts.', 'review info, review files, preview, run action, create_review_info'],
       ['bookmark', 'Bookmark', 'A pin on a message, shared with everyone on the task and listed under Artifacts.'],
       ['app-password', 'App password', 'Lets one app or computer open your Files as you, and nothing else: a drive in Finder or Windows, rclone. Revoke it in Profile.', 'files-only personal token, files: true, WebDAV'],
     ]],

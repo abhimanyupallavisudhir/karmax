@@ -9,7 +9,11 @@ import { ContributionRegistry } from '../../src/contrib/registry.js';
 import { Overlays } from '../../src/store/overlays.js';
 import { WorldRegistry } from '../../src/world/registry.js';
 
-let nextPort = 48300;
+// Below Linux's ephemeral range (32768–60999): the kernel hands those ports
+// to outgoing connections (the Postgres client's) and port-0 listeners, so one
+// could take a port between findFreePortFrom's probe and the bind (EADDRINUSE
+// in CI run 51026835349). Clear of tavya's own defaults (4505, 7233–9233, 18233, 19222).
+let nextPort = 24300;
 
 /** Real HTTP boundary, with no Temporal or paid providers. */
 export async function stubGateway(overrides: Partial<GatewayDeps> = {}) {

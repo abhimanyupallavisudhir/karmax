@@ -1287,6 +1287,7 @@ describe('resource publication by sub-tasks', () => {
     wf.activities.refreshResourceForks = vi.fn(async () => [
       { attachmentId: 'r1', name: 'raw_data', path: 'resources/raw_data', revisionId: 'rev', added: 12, modified: 1, deleted: 0 },
       { attachmentId: 'r2', name: 'index', path: 'resources/index', revisionId: 'rev2', added: 0, modified: 0, deleted: 0, conflicts: ['a.txt'] },
+      { attachmentId: 'r3', name: 'corpus', path: 'resources/corpus', revisionId: 'rev3', added: 2, modified: 0, deleted: 0, unheldParts: 3 },
     ]);
     const prompts: string[] = [];
     wf.activities.runAgentTurn.mockImplementation(async (args: any) => {
@@ -1303,9 +1304,10 @@ describe('resource publication by sub-tasks', () => {
     // The agent reads them at the top of the turn after the sub-task landed.
     const texts = wf.handlers.get('view')!().messages.map((m: any) => m.text);
     const landed = texts.findIndex((text: string) => text.startsWith('Sub-task child finished: done'));
-    expect(texts.slice(landed + 1, landed + 3)).toEqual([
+    expect(texts.slice(landed + 1, landed + 4)).toEqual([
       'resources/raw_data now includes a sub-task\'s data: 12 new, 1 changed, 0 removed files.',
       'resources/index was not updated with a sub-task\'s data: a file you changed differs from the sub-task\'s (a.txt). Keep one version (rename or remove yours); it comes in when the next sub-task finishes, and your publication fails until it does.',
+      'resources/corpus now includes a sub-task\'s data: 2 new, 0 changed, 0 removed files, and newer versions of 3 parts this world does not hold (`tavya-data get` fetches them).',
     ]);
     expect(prompts).toHaveLength(3);
   });
@@ -2387,5 +2389,61 @@ describe('a message sent while Review sets up', () => {
     expect(await softwareDevV1_30(reviewed)).toEqual({ stage: 'cancelled' });
     expect(turns()).toBe(2);
     expect(log.some(([kind, view]) => kind === 'park' && view.stage === 'review' && view.waitingFor?.kind === 'human')).toBe(true);
+  });
+});
+
+// pramana#231 (2026-12-22): its person pressed Confirm at 01:59 while Review
+// was still merging newer published data in (until 02:55). Review then showed
+// "Waiting for you", which parked the world, and the next step woke it again:
+// the Confirm waited for the save and then for a park and a wake.
+describe('a Confirm sent while Review sets up', () => {
+  const reviewed = { ...input, confirm: { layers: [{ kind: 'human', audience: ['@creator'] }] } };
+
+  const drive = () => {
+    wf.activities.accountPoolSize.mockResolvedValue(0);
+    wf.activities.pendingResourceCandidates = vi.fn(async () => 0);
+    const log: [string, any][] = [];
+    wf.activities.publishView.mockImplementation(async (_id: string, view: any) => {
+      log.push(['publish', view]);
+      // Past Review: the Confirm was acted on; the test ends there.
+      if (view.stage !== 'review' && log.some(([, earlier]) => earlier.stage === 'review')) wf.handlers.get('cancel')!();
+      return 'fence';
+    });
+    wf.activities.parkWaitingWorld = vi.fn(async (_id: string, view: any) => { log.push(['park', view]); });
+    wf.activities.runAgentTurn.mockImplementation(async () => ({ openPrRequested: true, completed: true, output: 'Done.' }));
+    // The person confirms while published data is still being merged in.
+    wf.activities.integratePublishedResources = vi.fn(async () => {
+      log.push(['integrating', {}]);
+      wf.handlers.get('confirm')!({ by: 'user:person' });
+      return [];
+    });
+    wf.wait = () => wf.handlers.get('cancel')!();
+    return log;
+  };
+  const review = (log: [string, any][]) => {
+    const from = log.findIndex(([kind]) => kind === 'integrating');
+    const to = log.findIndex(([kind, view], i) => i > from && kind === 'publish' && view.stage !== 'review');
+    return { from, to, steps: log.slice(from, to === -1 ? undefined : to) };
+  };
+
+  it('goes on the moment setup ends, without showing a wait or parking the world', async () => {
+    const log = drive();
+    await softwareDevV1_30(reviewed);
+    const { from, to, steps } = review(log);
+    expect(from).toBeGreaterThan(-1);
+    // Review was left for the next stage: the Confirm was honoured.
+    expect(to).toBeGreaterThan(from);
+    expect(steps.some(([kind]) => kind === 'park')).toBe(false);
+    expect(steps.some(([, view]) => view.waitingFor?.kind === 'human' || view.status === 'waiting')).toBe(false);
+    expect(wf.activities.integratePublishedResources).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps histories recorded before it as they were', async () => {
+    wf.absentPatches = new Set(['software-dev-review-early-confirm-v1']);
+    const log = drive();
+    await softwareDevV1_30(reviewed);
+    const { to, steps } = review(log);
+    expect(to).toBeGreaterThan(-1);
+    expect(steps.some(([kind, view]) => kind === 'park' && view.waitingFor?.kind === 'human')).toBe(true);
   });
 });

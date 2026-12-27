@@ -55,9 +55,10 @@ export async function fixture(initial: Record<string, string>, options: { onDema
     await store.close(); fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  const worldFor = async (taskId: string, revisions: Record<string, string> = {}, generation = 1) => {
+  const worldFor = async (taskId: string, revisions: Record<string, string> = {}, generation = 1,
+    options?: Parameters<ProjectResourceService['materialize']>[5]) => {
     const world = await worlds.create('worktree', { taskId, repo, base: 'main' });
-    world.handle = await resources.materialize(project.id, taskId, world, generation, revisions);
+    world.handle = await resources.materialize(project.id, taskId, world, generation, revisions, options);
     world.handle = (await store.registerWorld(world.handle, project.id)) as typeof world.handle;
     opened.push(world);
     return world;

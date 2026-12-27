@@ -69,7 +69,7 @@ function constant(name) {
       };
     });
     await page.addScriptTag({ content: [
-      constant('URGENCY_LEVELS'), 'const systemNotifications = new Map();', 'const alertsHere = new Set();', 'function closeWorkerPopups() {}', 'function syncDocumentTitle() {}', 'function syncAppBadge() {}', 'function syncRailNav() {}', 'function resyncPushNotifications() {}',
+      constant('URGENCY_LEVELS'), 'const alertsHere = new Set();', 'function syncDocumentTitle() {}', 'function syncAppBadge() {}', 'function syncRailNav() {}', 'function resyncPushNotifications() {}',
       ...['updateBell', 'syncNotificationAlerts', 'urgencyRank', 'forMeCount', 'taskHasUnreadAsk', 'unreadRow', 'inboxRowLabel', 'inboxTitle', 'urgencyChip',
         'isInboxNotice', 'inboxNotices', 'inboxNoticesHtml', 'inboxNoticeRows', 'inboxNoticeHtml', 'withInboxNotices', 'rowUrgencyHtml', 'wireInboxNotices', 'isNewTabClick', 'wireRowLink', 'markInboxItemRead', 'slugify', 'projectSlug', 'projectPath', 'orgSlug', 'projectLabel',
         'rowKey', 'cursorRows', 'applyCursor', 'moveCursor', 'openListRow', 'isSeries', 'rowTime', 'fmtWhen', 'rowWhen', 'rowQuickQuestion', 'rowLoadsAsks', 'rowAskHtml', 'rowAskDecisionsHtml', 'rowQuickHtml', 'rowRequestsHtml', 'rowStatusSteps', 'plainStepHow', 'statusUnseenChip', 'accountWaitReason', 'stoppedHold', 'taskStatus', 'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'archiveTitle', 'archiveButtonHtml', 'taskRow'].map(fn),

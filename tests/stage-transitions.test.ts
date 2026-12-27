@@ -440,6 +440,47 @@ describe('task stage transitions', () => {
     expect((await f.store.worldLease(lease.id))?.state).toBe('released');
   });
 
+  // xatra#21 (karmax#1737): the cancelled Setup's run published `failed` (its
+  // provider's stopped provisioning failed with "… CANCELLED") in the seconds
+  // the cancel waited for it, and the task stayed failed. A cancel is final.
+  it('settles a Setup cancel as cancelled when the run failed while it stopped', async () => {
+    const f = (await fixture());
+    (await f.store.setTaskWorkflowVersion(f.task.id, '1.25.0'));
+    const setup = { ...f.view, stage: 'setup' as const, status: 'active' as const, state: {},
+      actions: [{ name: 'cancel', kind: 'signal' as const, label: 'Cancel', enabled: true, danger: true }] };
+    (await f.store.saveView(f.task.id, setup));
+    f.setGracefulResult(async () => {
+      (await f.store.saveView(f.task.id, { ...setup, stage: 'failed', status: 'failed', actions: [],
+        error: 'workflow failed: provisioning the Agent37 machine failed: CANCELLED',
+        state: { cancelled: true, failedFrom: 'setup' } }));
+      throw new Error('Workflow execution failed');
+    });
+
+    await f.api.signalTask(f.token, f.task.id, 'cancel');
+
+    const view = (await f.store.getTask(f.task.id))?.lastView;
+    expect(view).toMatchObject({ stage: 'cancelled', status: 'cancelled', state: { cancelled: true, cancelledFrom: 'setup' } });
+    expect(view?.error).toBeUndefined();
+    expect(view?.state.failedFrom).toBeUndefined();
+    // Who cancelled is recorded, as for a cancel in any other stage.
+    const events = (await f.store.eventsSince(f.task.id, 0)).filter((event) => event.type === 'task.cancel-requested');
+    expect(events).toHaveLength(1);
+  });
+
+  it('keeps a Setup that ended done before the cancel reached it', async () => {
+    const f = (await fixture());
+    (await f.store.setTaskWorkflowVersion(f.task.id, '1.25.0'));
+    const setup = { ...f.view, stage: 'setup' as const, status: 'active' as const, state: {},
+      actions: [{ name: 'cancel', kind: 'signal' as const, label: 'Cancel', enabled: true, danger: true }] };
+    (await f.store.saveView(f.task.id, setup));
+    f.setGracefulResult(async () => {
+      (await f.store.saveView(f.task.id, { ...setup, stage: 'done', status: 'done', actions: [] }));
+      return { stage: 'done' };
+    });
+    await f.api.signalTask(f.token, f.task.id, 'cancel');
+    expect((await f.store.getTask(f.task.id))?.lastView).toMatchObject({ stage: 'done', status: 'done' });
+  });
+
   it('binds restored approval to every multi-repository PR identity and head', () => {
     const reviewed = [
       { slug: 'Acme/App', number: 7, headSha: 'aaa' },
@@ -1048,12 +1089,16 @@ describe('task stage transitions', () => {
     expect(notes[0]!.args[0]).toMatchObject({ role: 'user', author: `task:${child.id}`, authorLabel: `Task #${child.num}`,
       to: ['@creator'], text: 'Finish the AWS sign-up, then tell me.' });
 
-    // The parent passing on its sub-task's request knows already; a parent from
-    // before shared conversations would read a note as a follow-up for its agent.
+    // The parent escalating its sub-task knows already; a parent from before
+    // shared conversations would read a note as a follow-up for its agent. A
+    // sub-task at work that asks it nothing is not stopped for it (#1668).
     const parentAgent = (await f.tokens.mint({ taskId: parent.id, profileId: 'do', role: 'do',
       principal: `task-agent:${parent.id}:do`, projectId: f.project.id, ceiling: ['task:escalate'], grantorCaps: ['task:escalate'] })).token;
     (await f.store.saveView(child.id, { ...f.view, taskId: child.id, title: 'Child' }));
-    (await f.api.escalateToHuman(parentAgent, { taskId: child.id, audience: ['user:test'], message: 'Over to you.' }));
+    const starts = f.starts.length;
+    await expect(f.api.escalateToHuman(parentAgent, { taskId: child.id, audience: ['user:test'], message: 'Over to you.' }))
+      .rejects.toThrow(`Task #${child.num} asks you nothing now`);
+    expect(f.starts).toHaveLength(starts);
     const legacy = (await f.store.createTask({ projectId: f.project.id, title: 'Legacy child', workflow: 'software-dev',
       workflowVersion: '1.4.0', parentTaskId: f.task.id, createdBy: { kind: 'task-agent', taskId: f.task.id, role: 'do' },
       params: { prompt: 'child work', base: 'main', target: 'main' } }));
@@ -1598,6 +1643,84 @@ describe('task stage transitions', () => {
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(2);
   });
 
+  // tavya-error 418ba394d9ba31f1 (News Platform #6, 2026-12-19): a Confirm sent
+  // to a task waiting in Do for its pull request to land was taken and recorded,
+  // so the task showed as confirmed, while its Review dropped it and the pull
+  // request still waited for its own Review.
+  it('refuses a Confirm on a task in Do, naming the pull request to confirm instead', async () => {
+    const f = (await fixture());
+    try {
+      const make = (title: string) => f.store.createTask({ projectId: f.project.id, title, workflow: 'software-dev',
+        workflowVersion: '1.30.0', createdBy: { kind: 'user', userId: 'test' }, params: { prompt: 'x', base: 'main', target: 'main' } });
+      const task = (await make('Newsroom'));
+      const pull = (await make('Newsroom: news-platform'));
+      (await f.store.saveView(task.id, { ...f.view, taskId: task.id, stage: 'do', status: 'waiting',
+        waitingFor: { kind: 'subtask', detail: 'Waiting for the pull request for "news-platform" to land' },
+        shipments: [{ checkout: 'news-platform', childTaskId: pull.id, branch: `tavya/${pull.id}`, fromBranch: `tavya/${task.id}`,
+          head: 'abc', target: 'main', state: 'open', requestId: 'finish-1:news-platform' }] }));
+      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow(`Confirm #${pull.num} instead`);
+      // Working in Do, it has nothing in Review either.
+      (await f.store.saveView(task.id, { ...f.view, taskId: task.id, stage: 'do', status: 'active' }));
+      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow('it is in Do');
+      expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
+      expect(await f.store.eventsOfType(task.id, 'task.transition-requested')).toHaveLength(0);
+      // The pull request in Review is confirmed as itself.
+      (await f.store.saveView(pull.id, { ...f.view, taskId: pull.id, stage: 'review', status: 'waiting',
+        waitingFor: { kind: 'human', audience: ['@creator'] },
+        actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }] }));
+      await f.api.signalTask(f.token, pull.id, 'confirm');
+      expect(f.signalled.filter((s) => s.signal === 'confirm').map((s) => s.id)).toEqual([pull.id]);
+    } finally { await f.store.close(); }
+  });
+
+  /** tavya-error 299527cd1d941826: News Platform #6 finished with its pull request in
+   * Review; nobody reading the task saw that Review, and its Open PR was taken and dropped. */
+  it('confirms the pull request a finished task waits on, refuses its Open PR, and names that Review in its wait', async () => {
+    const f = (await fixture());
+    try {
+      f.store.connectUserNames(() => [{ id: 'test', name: 'Ila Owner' }]);
+      const make = (title: string, extra: Record<string, unknown> = {}) => f.store.createTask({ projectId: f.project.id, title, workflow: 'software-dev',
+        workflowVersion: '1.30.0', createdBy: { kind: 'user', userId: 'test' }, params: { prompt: 'x', base: 'main', target: 'main' }, ...extra });
+      const task = (await make('Newsroom'));
+      const pull = (await make('Newsroom: news-platform', { parentTaskId: task.id,
+        params: { prompt: 'x', base: 'main', target: 'main', _shippedFrom: { taskId: task.id, checkout: 'news-platform' } } }));
+      const shipment = { checkout: 'news-platform', childTaskId: pull.id, branch: `tavya/${pull.id}`, fromBranch: `tavya/${task.id}`,
+        head: 'abc', target: 'main', state: 'open' as const, requestId: 'finish-1:news-platform' };
+      (await f.store.saveView(task.id, { ...f.view, taskId: task.id, stage: 'do', status: 'waiting',
+        waitingFor: { kind: 'subtask', detail: 'Waiting for the pull request for "news-platform" to land' }, shipments: [shipment],
+        actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }] }));
+      (await f.store.saveView(pull.id, { ...f.view, taskId: pull.id, stage: 'review', status: 'waiting',
+        waitingFor: { kind: 'human', audience: ['@creator'] },
+        actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }] }));
+
+      // Whoever reads the task learns that a Review waits, and on whom.
+      expect((await f.api.getTaskView(f.token, task.id))?.waitingFor?.detail)
+        .toBe('Waiting for the pull request for "news-platform" to land: it is in Review, waiting on Ila Owner');
+
+      // An agent's Open PR has nothing to open: refused, saying what holds the task, never taken and dropped.
+      const agent = (await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}:do`,
+        projectId: f.project.id, ceiling: ['task:*', 'review:approve'], grantorCaps: ['task:*', 'review:approve'] })).token;
+      await expect(f.api.signalTask(agent, task.id, 'openPr')).rejects
+        .toThrow('nothing to open: this task waits for the pull request for "news-platform" to land: it is in Review, waiting on Ila Owner. Confirm this task to approve it');
+      expect(f.signalled).toHaveLength(0);
+      expect(await f.store.eventsOfType(task.id, 'task.transition-requested')).toHaveLength(0);
+
+      // The task's Confirm is its pull request's: it reaches that Review, decided by the pull request's own rule.
+      await f.api.signalTask(f.token, task.id, 'confirm');
+      expect(f.signalled.map((s) => [s.id, s.signal])).toEqual([[pull.id, 'confirm']]);
+      expect(await f.store.eventsOfType(task.id, 'task.transition-requested')).toHaveLength(0);
+      expect((await f.store.eventsOfType(pull.id, 'task.transition-requested')).length).toBe(1);
+
+      // Landing, no Review waits: the wait is the workflow's, and a Confirm is still refused.
+      (await f.store.saveView(pull.id, { ...f.view, taskId: pull.id, stage: 'merge', status: 'active' }));
+      expect((await f.api.getTaskView(f.token, task.id))?.waitingFor?.detail).toBe('Waiting for the pull request for "news-platform" to land');
+      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow('nothing of this task is in Review');
+      await expect(f.api.signalTask(agent, task.id, 'openPr')).rejects
+        .toThrow('nothing to open: this task waits for the pull request for "news-platform" to land');
+      expect(f.signalled).toHaveLength(1);
+    } finally { await f.store.close(); }
+  });
+
   it('lets an agent confirm a Review gate only with review:approve (maintainer and above)', async () => {
     const f = (await fixture());
     (await f.store.saveView(f.task.id, {
@@ -1639,11 +1762,14 @@ describe('task stage transitions', () => {
       taskId: f.task.id, profileId: 'do', role: 'do', principal: `task-agent:${f.task.id}:do`,
       projectId: f.project.id, ceiling: ['task:*', 'review:approve'], grantorCaps: ['task:*', 'review:approve'],
     })).token;
-    // The task's creator is not the selected reviewer, and neither is their agent.
-    // Held for a named person (owner-based, task #1093): the refusal says whose it is.
+    // The task's creator is not the selected reviewer, and neither is their agent: an agent
+    // stands in only for its own person, never by rank (#1704), so the refusal says whose it is.
     f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }]);
-    await expect(f.api.signalTask(f.token, f.task.id, 'confirm')).rejects.toThrow('This is waiting on Quinn QA; only they can answer it.');
     await expect(f.api.signalTask(maintainerAgent, f.task.id, 'confirm')).rejects.toThrow('This is waiting on Quinn QA; only they can answer it.');
+    // A person below maintainer is told what is missing and who can.
+    const developer = (await f.tokens.mintPrincipal('user:dev', ['task:*'], f.project.id)).token;
+    await expect(f.api.signalTask(developer, f.task.id, 'confirm'))
+      .rejects.toThrow(/^It waits on Quinn QA\. To confirm it for them, you need to be a maintainer of this project; .*Quinn QA.* can\.$/);
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
     // An agent acting for the selected reviewer confirms.
     const reviewerTask = (await f.store.createTask({ projectId: f.project.id, title: 'QA helper', workflow: 'software-dev',
@@ -1654,6 +1780,48 @@ describe('task stage transitions', () => {
     })).token;
     await f.api.signalTask(reviewerAgent, f.task.id, 'confirm');
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(1);
+  });
+
+  /** #1704: routing decides who is notified, not who may decide. */
+  it('lets a maintainer the Review does not name confirm it in one step, recorded as theirs and noted for those it waited on', async () => {
+    const f = (await fixture());
+    (await f.store.setOrganizationMembership('org_personal', 'qa', 'member'));
+    (await f.store.saveView(f.task.id, {
+      ...f.view, stage: 'review', status: 'waiting',
+      waitingFor: { kind: 'human', audience: ['user:qa'] },
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+    }));
+    f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }, { id: 'test', name: 'Max Maintainer' }]);
+    // The project's owner (review:approve, from their own session) is not asked, and may.
+    expect((await f.api.getTaskView(f.token, f.task.id))!.humanSignals?.confirm).toEqual({ allow: true, waitingOn: 'Quinn QA', asMaintainer: true });
+    await f.api.signalTask(f.token, f.task.id, 'confirm');
+    const confirms = f.signalled.filter((s) => s.signal === 'confirm');
+    expect(confirms).toHaveLength(1);
+    // The workflow names who decided for whom in its conversation.
+    expect(confirms[0]!.args).toEqual([{ by: 'Max Maintainer', for: 'Quinn QA' }]);
+    expect((await f.store.eventsSince(f.task.id, 0)).filter((e) => e.type === 'task.confirmation-voted').at(-1)?.payload)
+      .toMatchObject({ userId: 'test', audience: ['user:qa'], satisfied: true, asMaintainer: true });
+  });
+
+  it('lets a maintainer override a named-reviewers policy, recorded as an override; a developer is refused plainly', async () => {
+    const f = (await fixture());
+    (await f.store.setOrganizationMembership('org_personal', 'qa', 'member'));
+    (await f.store.setOrganizationMembership('org_personal', 'qb', 'member'));
+    (await f.store.setTaskResponsibility(f.task.id, { confirmationPolicy: {
+      targets: [{ kind: 'user', userId: 'qa' }, { kind: 'user', userId: 'qb' }], rule: 'all' } as never }));
+    (await f.store.saveView(f.task.id, {
+      ...f.view, stage: 'review', status: 'active', waitingFor: undefined,
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+    }));
+    f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }, { id: 'qb', name: 'Quentin QB' }]);
+    const developer = (await f.tokens.mintPrincipal('user:dev', ['task:*'], f.project.id)).token;
+    await expect(f.api.signalTask(developer, f.task.id, 'confirm'))
+      .rejects.toThrow(/^It waits on its reviewers, Quinn QA.*Quentin QB\. To confirm it for them, you need to be a maintainer of this project\.$/);
+    expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
+    await f.api.signalTask(f.token, f.task.id, 'confirm');
+    expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(1);
+    expect((await f.store.eventsSince(f.task.id, 0)).filter((e) => e.type === 'task.confirmation-voted').at(-1)?.payload)
+      .toMatchObject({ userId: 'test', satisfied: true, asMaintainer: true, override: true, required: 2 });
   });
 
   it('consumes a current Review-hold confirmation once instead of restoring the hold again', async () => {

@@ -334,6 +334,8 @@ export interface ComputeNotice {
   computers?: number;
   /** Only free-trial credit, which does not renew. */
   trial?: boolean;
+  /** No monthly credit (Free): only packs bought, which do not renew, and no auto top-up. */
+  prepaidOnly?: boolean;
 }
 
 /** A login only a person can restore: its sign-in lapses soon, or already did. */
@@ -1730,12 +1732,18 @@ export interface ImageRef {
  * humans while the hash keeps storage deduplicated and immutable.
  */
 export interface FileRef {
-  /** Content hash (sha256, hex) — also the storage filename stem. */
+  /** Content hash (sha256, hex) — also the storage filename stem. A file kept in Files (`data`): a hash of where it is. */
   id: string;
   /** Sanitized basename supplied by the uploader. */
   name: string;
   mediaType: string;
   bytes: number;
+  /**
+   * A file too big to travel with a message, kept in the project's Files instead
+   * (src/domain/message-attachments.ts): where it is. Its bytes are never copied
+   * into a world by themselves; the agent fetches it with `tavya-data get <path>`.
+   */
+  data?: import('./message-attachments.js').DataFileLocation;
 }
 
 export interface Message {
@@ -2257,6 +2265,8 @@ export interface ChildTaskSummary {
   /** It is the parent's pull request of this checkout (SPEC §11.1), not a sub-task; `target` is where it lands,
    *  `pr` the provider's pull request it opened. */
   pullRequest?: { checkout: string; target?: string; pr?: Pick<TaskPullRequest, 'number' | 'url'> & Partial<Pick<TaskPullRequest, 'merged' | 'state'>> };
+  /** A pull request of its own in Review: its Confirm as the reader may send it (`TaskView.humanSignals`). */
+  humanSignals?: TaskView['humanSignals'];
 }
 
 /** A task in a fork lineage, as the Agent forks and Forked from panels show it;
@@ -2300,7 +2310,8 @@ export interface TaskView {
   taskId: string;
   /** Only on a `view` query asked without its conversation: the stored
    * conversation publication (`view-conversation:<task>:<ref>`) that holds
-   * exactly this run's conversation. Absent while a newer one is still saving. */
+   * exactly this run's conversation. Absent when the conversation has changed
+   * since (live-view.ts `LiveView.conversationPatch` then says how). */
   conversationRef?: string;
   /**
    * Human-facing sequential id (SPEC §10.6), mirrored onto the view from the task
@@ -2330,6 +2341,11 @@ export interface TaskView {
    * on: projected by the gateway until the workflow publishes its next view,
    * so the button it answered does not come back meanwhile (pramana#111). */
   acceptedAction?: { name: string; at: number };
+  /** Its Confirm and Open PR while it waits on people, as the reader may send them
+   * (the `confirmation` rule their route asks; projected per reader, never by
+   * workflows): `allow`, whom it waits on, and `asMaintainer` when the reader
+   * may only as a maintainer of its project (#1704). */
+  humanSignals?: Partial<Record<'confirm' | 'openPr', { allow: boolean; waitingOn?: string; asMaintainer?: true }>>;
   /** Messages said while the task could not take them, oldest first: each is
    * delivered when it can (wiki features/queued-messages). Projected by the
    * platform; workflows never see them. */
@@ -2508,7 +2524,9 @@ export interface TaskView {
    * (POST /api/tasks/:id/release-computer); added by the API. */
   heldComputer?: { provider: string; state: 'ready' | 'parked' | 'degraded';
     /** Its machine is stopped because its last save failed (world/save-failure.ts): why and when. */
-    saveFailed?: { error: string; at: number } };
+    saveFailed?: { error: string; at: number };
+    /** When someone asked to free it: it is being freed, in the background (world/release-request.ts). */
+    freeing?: number };
   /** Where the task's computer is (its current cloud world): the provider,
    * whether it is the installation's managed account, the machine's size, and
    * why provider "Any" chose it (wiki features/compute-routing); added by the API. */
@@ -2667,7 +2685,8 @@ export interface TaskRecoveryCheckpoint {
   pausedForHuman?: boolean;
   /** Exact routing and question for a cross-cutting human hold. This belongs to
    * the checkpoint because the replacement workflow republishes its own view. */
-  humanWait?: { audience: string[]; detail: string };
+  /** `reason: 'request'`: it waits on a request listed as itself (a permission), so its question is not listed again. */
+  humanWait?: { audience: string[]; detail: string; reason?: 'request' };
   /** The human already approved the Review represented by this checkpoint.
    * The replacement must still verify that the reopened PR heads match. */
   reviewConfirmed?: boolean;
@@ -2722,6 +2741,9 @@ export interface TaskContinuation {
   /** v1.30, a pull request: the commit its agent opened it at again that its
    * worktree has not moved to yet (the move happens in the next run). */
   pullRequest?: { pendingHead?: string };
+  /** The Do turn's wait for room or credit this run continued from: when it
+   * began (its day is wall-clock time) and how many rounds it has waited. */
+  capacityWait?: { since: number; rounds: number };
   collaborations: { pending: string[]; settled: string[] };
   consumed: string[];
   checkoutHeads: Record<string, string>;

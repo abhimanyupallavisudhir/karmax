@@ -749,9 +749,12 @@ describe('runner capacity and world lifecycle', () => {
     const project = (await store.createProject('Orphans', {}));
     const live = (await store.createTask({ projectId: project.id, title: 'Live', workflow: 'software-dev',
       workflowVersion: '1.0.0', params: { prompt: 'x' } as any }));
+    (await store.registerWorld({ version: 2, kind: 'daytona', provider: 'daytona', id: live.id, generation: 1,
+      root: '/w', workspaceRoot: '/w', branch: `tavya/${live.id}`, base: 'main', sealedProviderRef: 'sb-live', meta: {} }, project.id));
     const destroyed: string[] = [];
     const ref = (sandboxId: string, taskId?: string) => ({
       sandboxId, ...(taskId ? { taskId } : {}),
+      matches: (handle: any) => handle.sealedProviderRef === sandboxId,
       destroy: async () => { destroyed.push(sandboxId); },
     });
     const worlds = new WorldRegistry();
@@ -759,7 +762,7 @@ describe('runner capacity and world lifecycle', () => {
       async listSandboxes() {
         return [
           ref('sb-orphan', 'task-deleted-long-ago'), // task row gone → reap
-          ref('sb-live', live.id),                   // task still exists → keep
+          ref('sb-live', live.id),                   // its task's registered world → keep
           ref('sb-unlabelled'),                      // unattributable → never touch
         ];
       } } as any);
@@ -1035,6 +1038,141 @@ describe('a world\'s extra leases', () => {
     const w = await world('degraded');
     await w.sweep();
     expect(await w.state(w.own)).toBe('active');
+  });
+});
+
+// A setup cut short (pramana #316, 2026-12-23). Its setup on managed Google
+// Cloud was cut by a deploy before it registered a world: the reaper kept the
+// machine because its task lived and had no world (which it took for a setup
+// in flight), and no lease rule applied to a live task with no world, so the
+// 16-CPU machine billed ~8 h while later setups ran on AWS, and its lease (and
+// a later cut run's) stayed active. What is in flight is what holds the task's
+// operation (createWorld makes and registers its machine under it, on any
+// process of the host): that, not the absence of a world, spares a machine.
+describe('a setup cut short', () => {
+  const now = Date.now();
+
+  async function cutSetup(options: { worlds?: WorldRegistry } = {}) {
+    const store = (await Store.create(':memory:'));
+    const organization = (await store.createOrganization({ name: 'Cut setups', ownerUserId: 'owner' }));
+    const project = (await store.createProject('Cloud', { worldProvider: 'any' as any, resources: { cpu: 2, memoryMb: 2048 } }, organization.id));
+    const task = (await createTask(store, project.id, 'Setup cut by a deploy'));
+    (await store.createRunnerPool({ id: 'pool', organizationId: organization.id, name: 'Pool', provider: 'gcp',
+      mode: 'customer', capacity: { activeWorlds: 40, cpu: 80, memoryMb: 81_920, gpu: 0 }, enabled: true }));
+    const lease = async (age: number) => {
+      const requested = await store.requestWorldLease({ runnerPoolId: 'pool', organizationId: organization.id,
+        projectId: project.id, taskId: task.id, worldId: task.id });
+      (await store.db.prepare('UPDATE world_leases SET createdAt=?, acquiredAt=? WHERE id=?').run(now - age, now - age, requested.id));
+      return requested.id;
+    };
+    const destroyed: string[] = [];
+    // A VM provider's listing: a machine matches only a handle of its own kind (vm/provider.ts).
+    const machine = (kind: string, sandboxId: string) => ({ sandboxId, taskId: task.id,
+      matches: (handle: any) => handle.kind === kind && handle.sealedProviderRef === sandboxId,
+      destroy: async () => { destroyed.push(sandboxId); } });
+    const listed: { gcp: Array<ReturnType<typeof machine>>; aws: Array<ReturnType<typeof machine>> } = { gcp: [], aws: [] };
+    const worlds = options.worlds ?? new WorldRegistry();
+    for (const kind of ['gcp', 'aws'] as const)
+      worlds.register({ kind, parkable: true, capabilities: { remote: true }, async listSandboxes() { return listed[kind]; } } as any);
+    const runners = new RunnerPoolService(store);
+    const sweep = (at = now) => new WorldLifecycleManager(store, worlds, {} as any, 1_000, undefined, runners).sweep(at);
+    const state = async (leaseId: string) => (await store.worldLease(leaseId))?.state;
+    const audit = async () => (await store.auditSince(0)).filter((event: any) => event.action === 'world.orphanReaped');
+    return { store, project, task, worlds, listed, machine, destroyed, lease, sweep, state, audit };
+  }
+
+  it('destroys the machine of a setup that died before registering a world, on whichever provider it ran', async () => {
+    const s = await cutSetup();
+    s.listed.gcp.push(s.machine('gcp', 'kx-gcp-cut'));
+    await s.sweep();
+    expect(s.destroyed).toEqual(['kx-gcp-cut']);
+    expect((await s.audit())[0]?.detail).toMatchObject({ provider: 'gcp', sandboxId: 'kx-gcp-cut', taskId: s.task.id,
+      reason: 'setup-interrupted' });
+  });
+
+  it('destroys it too once a later setup registered its world on another provider', async () => {
+    const s = await cutSetup();
+    s.listed.gcp.push(s.machine('gcp', 'kx-gcp-cut'));
+    s.listed.aws.push(s.machine('aws', 'i-aws-live'));
+    (await s.store.registerWorld({ version: 2, kind: 'aws', provider: 'aws', id: s.task.id, generation: 1,
+      root: '/home/user', workspaceRoot: '/home/user', branch: `tavya/${s.task.id}`, base: 'main',
+      sealedProviderRef: 'i-aws-live', meta: {} }, s.project.id));
+    await s.sweep();
+    expect(s.destroyed).toEqual(['kx-gcp-cut']);
+  });
+
+  it('never touches the machine of a setup in flight, nor waits for it, and reaps it once that setup died', async () => {
+    const s = await cutSetup();
+    s.listed.gcp.push(s.machine('gcp', 'kx-gcp-making'));
+    // createWorld makes its machine and registers it under the task's operation.
+    let die!: () => void;
+    const setup = s.worlds.withOperation(s.task.id, () => new Promise<void>((resolve) => { die = resolve; }));
+    const started = Date.now();
+    await s.sweep();
+    // It skipped the busy task instead of waiting out the operation (30 s a task).
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(s.destroyed).toEqual([]);
+    die();
+    await setup;
+    await s.sweep();
+    expect(s.destroyed).toEqual(['kx-gcp-making']);
+  });
+
+  it('never touches a machine the setup in flight registered meanwhile', async () => {
+    const s = await cutSetup();
+    s.listed.gcp.push(s.machine('gcp', 'kx-gcp-made'));
+    (await s.store.registerWorld({ version: 2, kind: 'gcp', provider: 'gcp', id: s.task.id, generation: 1,
+      root: '/home/user', workspaceRoot: '/home/user', branch: `tavya/${s.task.id}`, base: 'main',
+      sealedProviderRef: 'kx-gcp-made', meta: {} }, s.project.id));
+    await s.sweep();
+    expect(s.destroyed).toEqual([]);
+  });
+
+  it('sees a setup another process of the host runs (shared world coordination)', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-coordination-'));
+    try {
+      const worker = new WorldRegistry({ coordinationDirectory: directory });
+      const s = await cutSetup({ worlds: new WorldRegistry({ coordinationDirectory: directory }) });
+      s.listed.gcp.push(s.machine('gcp', 'kx-gcp-making'));
+      const leaseId = await s.lease(45 * 60_000);
+      let die!: () => void;
+      const setup = worker.withOperation(s.task.id, () => new Promise<void>((resolve) => { die = resolve; }));
+      await vi.waitFor(async () => expect(await s.worlds.inUse(s.task.id)).toBe(true));
+      await s.sweep();
+      expect(s.destroyed).toEqual([]);
+      expect(await s.state(leaseId)).toBe('active');
+      die();
+      await setup;
+      await s.sweep();
+      expect(s.destroyed).toEqual(['kx-gcp-making']);
+      expect(await s.state(leaseId)).toBe('released');
+    } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  it('releases the leases of setups that died before registering a world, and keeps one admitted moments ago', async () => {
+    const s = await cutSetup();
+    // pramana #316's two: the 17:29 run's and the 22:54 run's, both cut by a deploy.
+    const first = await s.lease(9 * 60 * 60_000);
+    const second = await s.lease(3 * 60 * 60_000);
+    // Admitted moments ago: its setup has yet to take the task's operation.
+    const fresh = await s.lease(30_000);
+    await s.sweep();
+    expect(await s.state(first)).toBe('released');
+    expect(await s.state(second)).toBe('released');
+    expect(await s.state(fresh)).toBe('active');
+  });
+
+  it('keeps the lease of a setup in flight however long it runs', async () => {
+    const s = await cutSetup();
+    const leaseId = await s.lease(45 * 60_000);
+    let die!: () => void;
+    const setup = s.worlds.withOperation(s.task.id, () => new Promise<void>((resolve) => { die = resolve; }));
+    await s.sweep();
+    expect(await s.state(leaseId)).toBe('active');
+    die();
+    await setup;
+    await s.sweep();
+    expect(await s.state(leaseId)).toBe('released');
   });
 });
 

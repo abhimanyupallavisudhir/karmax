@@ -60,6 +60,20 @@ function failedView(base: TaskView): TaskView {
   return { ...base, status: 'failed', stage: 'failed', state: { ...base.state, ...(failedFrom ? { failedFrom } : {}) } };
 }
 
+/** The run had accepted a cancel (its view says so) when it closed: a cancel
+ * is final, so however the run ended after it, the task ends cancelled
+ * (karmax#1737). A lifecycle replacement also sets `cancelled`; its
+ * successor settles it, never this. */
+function cancelling(base: TaskView): boolean {
+  return base.state?.cancelled === true && !base.state?.lifecycleReplacement;
+}
+
+function cancelledView(base: TaskView): TaskView {
+  const { failedFrom: _failedFrom, ...state } = base.state ?? {};
+  return { ...base, status: 'cancelled', stage: 'cancelled', waitingFor: undefined, actions: [],
+    state: { ...state, cancelled: true, ...(TERMINAL.includes(base.stage) ? {} : { cancelledFrom: base.stage }) }, updatedAt: base.updatedAt };
+}
+
 /**
  * Reconcile the task index against live Temporal workflows on boot (SPEC §9
  * boundary: state survives a restart, but a workflow that was terminated or lost
@@ -183,13 +197,15 @@ export async function reconcileTasks(store: Store, client: Client): Promise<{ ch
         const next: TaskView =
           name === 'COMPLETED'
             ? { ...base, status: 'done', stage: 'done', updatedAt: base.updatedAt }
-            : { ...failedView(base), error: closeReason ?? base.error ?? `workflow ${name.toLowerCase()}`, updatedAt: base.updatedAt };
+            : cancelling(base)
+              ? cancelledView(base)
+              : { ...failedView(base), error: closeReason ?? base.error ?? `workflow ${name.toLowerCase()}`, updatedAt: base.updatedAt };
         (await settle(t.id, next));
         settled++;
       } catch (e) {
         if (e instanceof Error && e.message === 'operation timed out') return; // transient — don't fail a live task
         // workflow not found → lost (state reset) or never started (orphan row).
-        (await settle(t.id, {
+        (await settle(t.id, cancelling(base) ? cancelledView(base) : {
           ...failedView(base),
           error: v ? 'workflow not found (lost on restart)' : 'workflow never started (engine was unavailable when queued)',
           updatedAt: base.updatedAt,

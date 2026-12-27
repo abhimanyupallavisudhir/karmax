@@ -176,6 +176,26 @@ describe('a fal.ai request', () => {
       .rejects.toBeInstanceOf(GenerationRequestError);
   });
 
+  // fal answers an empty balance with 403 "User is locked", not 402
+  // (tavya-error b47d56be20546126): it is still the operator's balance, and
+  // fal's own top-up instruction is not the customer's to follow.
+  it('reads fal\'s 403 "User is locked. Reason: Exhausted balance" as the operator\'s empty balance', async () => {
+    const f = await fixture();
+    await saveTaskProvider(f.store, f.broker, 'fal', { apiKey: 'fal-key' });
+    refuse = { status: 403, body: { detail: 'User is locked. Reason: Exhausted balance. Top up your balance at fal.ai/dashboard/billing.' } };
+    const refused = await generate(f.deps, f.organization.id, parseGenerationRequest({ provider: 'fal', model: 'fal-ai/flux/dev', input: { prompt: 'x' } }))
+      .catch((error) => error);
+    expect(refused).toBeInstanceOf(GenerationUnavailable);
+    expect(refused.reason).toBe('balance');
+    expect(refused.message).toMatch(/fal\.ai balance has run out, not your credit: nothing was charged/);
+    expect(refused.message).not.toMatch(/dashboard\/billing/);
+    expect((await computeCredit(f.store, f.organization.id)).heldMicros).toBe(0);
+    // A refused credential is not a balance.
+    refuse = { status: 403, body: { detail: 'Access denied: this key cannot call fal-ai/flux/dev' } };
+    await expect(generate(f.deps, f.organization.id, parseGenerationRequest({ provider: 'fal', model: 'fal-ai/flux/dev', input: { prompt: 'x' } })))
+      .rejects.toBeInstanceOf(GenerationRequestError);
+  });
+
   it('is refused before anything runs when the credit cannot cover the quote', async () => {
     const f = await fixture({ credit: false });
     await saveTaskProvider(f.store, f.broker, 'fal', { apiKey: 'fal-key' });

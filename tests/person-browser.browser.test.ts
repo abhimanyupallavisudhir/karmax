@@ -62,6 +62,14 @@ const PAGES: Record<string, string> = {
   'mybank.example/': '<!doctype html><title>Bank</title><h1>bank</h1>',
   'mycreditunion.example/': '<!doctype html><title>Credit union</title><h1>credit union</h1>',
   'mine.example/': '<!doctype html><title>Mine</title><textarea aria-label="Draft"></textarea>',
+  // tavya-error 1e384b0e56bc63fa: a payment form that is another site's frame (its own process), opening its card check in a popup window.
+  'shop.example/checkout': `<!doctype html><title>Checkout</title><h1>Checkout</h1>
+    <iframe title="Complete your purchase" src="http://pay.example:PORT/form" width="500" height="240" style="margin:50px 0 0 80px;border:6px solid #ccc"></iframe>`,
+  'pay.example/form': `<!doctype html><title>Pay</title><p>Order total: $5.00</p>
+    <label>Name on card <input oninput="echo.textContent = 'Card holder: ' + this.value"></label>
+    <button onclick="window.open('/verify', 'verify', 'popup,width=420,height=480'); state.textContent = 'Waiting for the card check'">Check my card</button>
+    <p id="echo"></p><p id="state"></p>`,
+  'pay.example/verify': "<!doctype html><title>Verify it's you</title><h1>Verify it's you</h1>",
 };
 
 beforeAll(async () => {
@@ -198,7 +206,8 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   await mine.goto(`http://mine.example:${sitePort}/`);
   await mine.locator('textarea').fill('my private draft');
   const repo = await h.makeRepo(newId('browser'));
-  const project = await h.store.createProject(newId('Browser'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  // A short name: its tab group is titled "shop #N" (a long one falls back to "tavya #N").
+  const project = await h.store.createProject('Shop', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
   await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
   const shop = `http://shop.example:${sitePort}/`;
   const tool = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
@@ -347,13 +356,35 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   const uid = (name: string) => snapshot.snapshot.match(new RegExp(`uid=(\\d+) (?:button|link|textbox) "${name}"`))?.[1];
   for (const name of ['Add to cart', 'Place order', 'Partner', 'Invoice', 'Terms', 'Note']) expect(uid(name), name).toBeTruthy();
   const groups = await inExtension<any[]>('chrome.tabGroups.query({})');
-  expect(groups.map((g) => [g.title, g.color])).toEqual([[`tavya #${task.num}`, 'yellow']]);
+  expect(groups.map((g) => [g.title, g.color])).toEqual([[`shop #${task.num}`, 'yellow']]);
   const agentTabs = await inExtension<any[]>(`chrome.tabs.query({ groupId: ${groups[0].id} })`);
   expect(agentTabs).toHaveLength(1);
   // The person's tabs: in their own window, and the extension cannot even read their addresses or titles (no "tabs" permission).
   const theirs = (await inExtension<any[]>('chrome.tabs.query({})')).filter((t) => t.windowId !== agentTabs[0].windowId);
   expect(theirs.length, 'the agent works in a window of its own, beside the person’s').toBeGreaterThan(0);
   expect(theirs.every((t) => t.groupId === -1 && t.url === undefined && t.title === undefined)).toBe(true);
+
+  // Show tab: the person's console lists the task's page (title and site, never its address) and a click brings that
+  // exact tab to the front: its group expanded, the tab active, its window focused (wiki features/browser-extension § Show tab).
+  await mine.bringToFront();
+  await inExtension(`chrome.tabGroups.update(${groups[0].id}, { collapsed: true })`);
+  const listed = (await api('GET', '/api/user/browser/pages')).tasks[task.id];
+  expect(listed).toEqual([expect.objectContaining({ page: 1, kind: 'extension', title: 'Shop', site: 'shop.example', online: true })]);
+  expect(JSON.stringify(listed)).not.toContain('http');
+  expect(await api('POST', '/api/user/browser/pages/show', { task: task.id, page: 1 })).toMatchObject({ shown: true, page: 1 });
+  expect(await inExtension<any>(`chrome.tabs.get(${agentTabs[0].id})`)).toMatchObject({ active: true });
+  expect(await inExtension<any>(`chrome.tabGroups.get(${groups[0].id})`)).toMatchObject({ collapsed: false });
+  expect((await inExtension<any>('chrome.windows.getLastFocused()')).id).toBe(agentTabs[0].windowId);
+  expect(await api('POST', '/api/user/browser/pages/show', { task: task.id, page: 9 })).toMatchObject({ shown: false, code: 'closed', reason: 'That tab was closed.' });
+  // The popup's chip is that task's Show tab too.
+  {
+    const page = await popup();
+    const chip = page.locator('button.group', { hasText: `shop #${task.num}` });
+    await chip.waitFor();
+    expect(await chip.getAttribute('title')).toMatch(/^Show its tab/);
+    await shot(page, 'popup-show-tab');
+    await page.close();
+  }
 
   // 2. A harmless click just happens; filling a field too.
   let [clicked, filled] = await turn(`${tool({ action: 'click', uid: uid('Add to cart') })}\n${tool({ action: 'fill', uid: uid('Note'), value: 'gift wrap' })}`);
@@ -453,7 +484,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect(declinedSite).toMatchObject({ status: 'refused', code: 'declined' });
   expect(declinedSite.reason).toMatch(/^Ada said no to mycreditunion\.example\./);
 
-  // 6. Downloads are Act (wiki planned/autonomy § Decisions 7): with Act on Ask me, a download from an agent's page is stopped.
+  // 6. Downloads are Act (wiki features/autonomy § Decisions 7): with Act on Ask me, a download from an agent's page is stopped.
   await api('PATCH', '/api/user/autonomy', { cells: { read: 'ask', act: 'ask' } });
   const [, again] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
   const [downloaded] = await turn(tool({ action: 'click', uid: again.snapshot.match(/uid=(\d+) link "Invoice"/)?.[1] }));
@@ -508,23 +539,24 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
   expect((await extensionAttached()).filter((id) => mineId.includes(id))).toEqual([]);
   expect(requests.filter((r) => r.includes('mine.example') && !r.includes('favicon'))).toEqual(['GET mine.example/']);
 
-  await consoleShot('profile-browser', '/profile');
+  await consoleShot('profile-browser', '/profile#browser');
 
   // Profile → Autonomy: the preset, its table, the exceptions; and “No Authorizer” one click from choosing one.
   {
     const page = await context.newPage();
     await page.goto(`${url}/profile#autonomy`);
-    const pane = page.locator('#profile-autonomy');
+    const pane = page.locator('.settings-pane[data-pane="autonomy"]');
     const presets = pane.locator('[data-autonomy-preset]');
     await presets.first().waitFor();
     expect(await presets.allInnerTexts()).toEqual(['Careful', 'Balanced', 'Delegated', 'Full']);
-    // Balanced, with Read and browse set to Ask me (above): customized, its table open.
+    // Balanced, with Read and browse set to Ask me (above): it says customized; the table opens below.
     expect(await pane.locator('[data-autonomy-preset][aria-pressed="true"]').innerText()).toBe('Balanced');
     expect(await pane.locator('.autonomy-customized').innerText()).toContain('customized');
-    expect(await pane.locator('details.autonomy-customize').evaluate((d) => (d as unknown as { open: boolean }).open)).toBe(true);
+    await pane.locator('details.autonomy-customize > summary').click();
     expect(await pane.getByLabel('Read and browse', { exact: true }).inputValue()).toBe('ask');
-    // No Burst brake switch until phase 3 makes the brake act (a control with no effect is not shown).
-    expect(await pane.locator('[data-autonomy-brake]').count()).toBe(0);
+    // The Burst brake's switch, on (wiki features/autonomy § Burst brake), and Stop all at the pane's top.
+    expect(await pane.locator('[data-autonomy-brake]').isChecked()).toBe(true);
+    expect(await pane.locator('[data-autonomy-stop="stop"]').count()).toBe(1);
     const act = pane.getByLabel('Act', { exact: true });
     expect(await act.inputValue()).toBe('do');
     await act.selectOption('ask');
@@ -543,7 +575,7 @@ it('an agent works in its own tab group, asks for a site, a consequential click 
     }
     await pane.locator('[data-autonomy-preset="balanced"]').click();
     await expect.poll(async () => (await api('GET', '/api/user/autonomy')).preset).toBe('balanced');
-    const mine = page.locator('[data-personal="avatars"]');
+    const mine = page.locator('.personal-authorizers');
     await expect.poll(async () => mine.evaluate((section) => { const r = section.getBoundingClientRect(); return r.height > 0; })).toBe(true);
     await page.close();
   }
@@ -642,9 +674,9 @@ it('a VPN switch silently kills its socket: it notices within a minute, says so,
     expect(history[dropAt - 1]).toMatchObject({ event: 'online' });
     expect(history[dropAt]).toMatchObject({ grant: expect.any(String), device: expect.any(String), browser: expect.any(String), version: manifest.version, code: 1006 });
     expect(history[dropAt].heard).toBeLessThanOrEqual(switched + 1_000);
-    // Profile → Browser shows it.
+    // Profile → Browser & computer shows it.
     const profilePage = await context.newPage();
-    await profilePage.goto(`${url}/profile`);
+    await profilePage.goto(`${url}/profile#browser`);
     const box = profilePage.locator('[data-personal="browser"]');
     await box.locator('details.browser-history > summary').click();
     await expect.poll(() => box.locator('.browser-history tbody').innerText()).toMatch(/Dropped \(network, VPN or sleep\)[\s\S]*Connected/);
@@ -772,6 +804,45 @@ it('types a vault login blind into the person’s browser: only on the item’s 
   expect(log.map((e: any) => e.outcome)).toEqual(expect.arrayContaining(['done']));
   await h.client.workflow.getHandle(task.id).cancel();
 }, 300_000);
+
+it('reads and drives another site’s frame (a payment form) through chrome.debugger, and the window it opens is the task’s (tavya-error 1e384b0e56bc63fa)', async () => {
+  const repo = await h.makeRepo(newId('frame'));
+  const project = await h.store.createProject(newId('Pay'), { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
+  const call = (args: Record<string, unknown>) => `@tool person_browser ${JSON.stringify(args)}`;
+  const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Pay the fee', workflow: 'software-dev',
+    params: { 'agent:do': { provider: 'mock' }, prompt: `${call({ action: 'new_page', url: `http://shop.example:${sitePort}/checkout` })}\n${call({ action: 'take_snapshot' })}\n@pause 60` } });
+  const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
+  const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
+  let seen = 0;
+  const turn = async (text?: string) => {
+    if (text) await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text: `${text}\n@pause 60` });
+    try { await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(seen); } catch (error) {
+      throw new Error(`no reply: cards ${JSON.stringify(await api('GET', `/api/tasks/${task.id}/elicitations`))}`, { cause: error });
+    }
+    const all = await replies();
+    seen = all.length;
+    return all.at(-1)!.split('\n').filter((line: string) => line.startsWith('person_browser: ')).map((line: string) => JSON.parse(line.slice('person_browser: '.length)));
+  };
+  const uid = (snapshot: string, name: RegExp) => snapshot.split('\n').find((l) => name.test(l))?.match(/uid=(\d+)/)?.[1];
+
+  // The frame's contents, read through its own session: before, an empty Iframe.
+  const [opened, snap] = await turn();
+  expect(opened).toMatchObject({ status: 'done' });
+  expect(snap.snapshot, snap.snapshot).toMatch(/Iframe "Complete your purchase"[\s\S]*Order total: \$5\.00[\s\S]*button "Check my card"/);
+  const [filled, typed] = await turn([call({ action: 'fill', uid: uid(snap.snapshot, /textbox "Name on card"/), value: 'Ada' }), call({ action: 'take_snapshot' })].join('\n'));
+  expect(filled).toMatchObject({ status: 'done' });
+  expect(typed.snapshot).toContain('Card holder: Ada');
+  // A click in the frame opens the card check: the task's next page, which the click's answer names.
+  const [clicked, waited, pages] = await turn([call({ action: 'click', uid: uid(typed.snapshot, /button "Check my card"/) }),
+    call({ action: 'wait_for', text: 'Waiting for the card check' }), call({ action: 'list_pages' })].join('\n'));
+  expect(clicked, JSON.stringify(clicked)).toMatchObject({ status: 'done' });
+  expect(waited).toMatchObject({ status: 'done' });
+  const verify = pages.pages.find((page: any) => /Verify it's you/.test(page.title ?? ''));
+  expect(verify, JSON.stringify(pages)).toMatchObject({ page_id: 2, selected: false });
+  expect(JSON.stringify(clicked.notes ?? [])).toMatch(/It opened a new tab or window.*page 2 of this task/);
+  await h.client.workflow.getHandle(task.id).cancel();
+}, 240_000);
 
 it('signs out: its tokens are revoked and forgotten, the popup offers Sign in, and it stays offline', async () => {
   const { auth } = await inExtension<{ auth: { refresh: string } }>(`chrome.storage.local.get('auth')`);

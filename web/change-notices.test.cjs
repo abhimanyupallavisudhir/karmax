@@ -136,8 +136,10 @@ test('coming back reads what waited and has the socket prove itself; it reads th
     Date: { now: () => now },
     checkWsLiveness: (force) => calls.push(`ping ${force}`), reconnectWs: () => calls.push('reconnect'), releaseHeldReads: () => calls.push('held reads'),
     flushBgRender: () => {}, updateLiveBubble: () => {}, readAsksOnScreen: () => calls.push('read'),
+    // An outdated page going out of sight may reload (web/outdated-reload.browser.test.cjs): not this one.
+    reloadWhenSafe: () => {}, clearTimeout: () => {},
     setTimeout: (run, ms) => { timers.push([run, ms]); } });
-  vm.runInContext(`const AWAY_REFRESH_MS = 15_000; const RESUME_PONG_WAIT_MS = 3_000; let hiddenSince = 0; let wsPingSentAt = 0;\n${fn('resumeVisibleUpdates')}\n${fn('catchUp')}`, ctx);
+  vm.runInContext(`const AWAY_REFRESH_MS = 15_000; const RESUME_PONG_WAIT_MS = 3_000; let hiddenSince = 0; let wsPingSentAt = 0; let outdatedRetry = 0;\n${fn('resumeVisibleUpdates')}\n${fn('catchUp')}`, ctx);
   const away = (ms) => { document.hidden = true; ctx.resumeVisibleUpdates(); now += ms; document.hidden = false; calls.length = 0; timers.length = 0; ctx.resumeVisibleUpdates(); return [...calls]; };
   assert.deepEqual(away(2_000), ['ping true', 'held reads', 'read'], 'a glance away: only what waited');
   assert.equal(timers.length, 0);

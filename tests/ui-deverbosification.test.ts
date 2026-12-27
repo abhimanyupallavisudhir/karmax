@@ -82,6 +82,7 @@ describe('concise settings UI', () => {
     } });
     await ui.run(`document.getElementById('main').innerHTML = passwordsCard(); wireVaultCards('o')`);
     const row = ui.page.locator('[data-conn="bitwarden"]');
+    await ui.page.locator('.vault-import > summary').click();
     await row.locator('.conn-secret').fill('session-key');
     await row.locator('[data-conn-connect]').click();
     await expect.poll(() => ui.calls.some((call) => call.path.startsWith('/api/vault/connectors/bitwarden/connect'))).toBe(true);

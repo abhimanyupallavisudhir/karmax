@@ -226,11 +226,44 @@ describe('multiple task attempts', () => {
     const f = (await choiceFixture());
     (await f.store.claimAttempt(f.first.id));
     (await f.store.saveView(f.first.id, { ...f.mergeView(f.first.id), stage: status === 'failed' ? 'merge' : 'cancelled', status }));
-    expect((await f.store.attemptGroup(f.first.id))).toMatchObject({
-      committedAttemptId: f.first.id, principalAttemptId: f.second.id, otherAttempts: 'keep',
-    });
+    // A failed attempt keeps the commitment (Retry may still land it); a cancelled
+    // one landed nothing and gives it up, with its Keep/Cancel choice.
+    expect((await f.store.attemptGroup(f.first.id))).toMatchObject(status === 'failed'
+      ? { committedAttemptId: f.first.id, principalAttemptId: f.second.id, otherAttempts: 'keep' }
+      : { committedAttemptId: undefined, principalAttemptId: f.second.id, otherAttempts: undefined });
     expect((await f.store.listTasks(f.project.id)).map((task) => task.id)).toEqual([f.second.id]);
     expect((await f.store.claimAttempt(f.second.id))).toEqual({ accepted: true, cancel: [] });
+    if (status === 'cancelled') expect((await f.store.attemptGroup(f.first.id))?.committedAttemptId).toBe(f.second.id);
+    (await f.store.close());
+  });
+
+  // xatra #17 (2026-12-23): a route edit on attempt 2 auto-confirmed attempt 1,
+  // which took the Merge commitment; its person cancelled it before it landed.
+  // Under Keep attempt 2 still landed. Under Cancel the commitment of a cancelled
+  // attempt refused every other attempt, and no new one could be added: the task
+  // could never land.
+  it('releases the Merge commitment of an attempt cancelled before it landed anything', async () => {
+    const f = (await choiceFixture());
+    (await f.store.setSettings(f.project.id, '__common__', { otherAttempts: 'cancel' }));
+    expect((await f.store.claimAttempt(f.first.id))).toEqual({ accepted: true, cancel: [f.second.id] });
+    (await f.store.saveView(f.second.id, { ...f.mergeView(f.second.id), stage: 'cancelled', status: 'cancelled' }));
+    (await f.store.saveView(f.first.id, { ...f.mergeView(f.first.id), stage: 'cancelled', status: 'cancelled' }));
+    expect((await f.store.attemptGroup(f.first.id))).toMatchObject({ committedAttemptId: undefined, otherAttempts: undefined });
+    // Another attempt can be added, and it lands.
+    const third = await f.api.addAttempt(f.maintainer, f.first.id);
+    expect((await f.store.claimAttempt(third.id))).toEqual({ accepted: true, cancel: [] });
+    expect((await f.store.attemptGroup(f.first.id))?.committedAttemptId).toBe(third.id);
+    (await f.store.close());
+  });
+
+  it('keeps the Merge commitment of an attempt cancelled after it landed a pull request', async () => {
+    const f = (await choiceFixture());
+    (await f.store.setSettings(f.project.id, '__common__', { otherAttempts: 'cancel' }));
+    (await f.store.claimAttempt(f.first.id));
+    (await f.store.saveView(f.first.id, { ...f.mergeView(f.first.id), stage: 'cancelled', status: 'cancelled',
+      prs: [{ repo: 'app', number: 1, url: 'https://example.test/pull/1', state: 'closed', merged: true }] } as any));
+    expect((await f.store.attemptGroup(f.first.id))).toMatchObject({ committedAttemptId: f.first.id, otherAttempts: 'cancel' });
+    expect((await f.store.claimAttempt(f.second.id))).toEqual({ accepted: false, cancel: [f.second.id] });
     (await f.store.close());
   });
 
@@ -292,20 +325,27 @@ describe('multiple task attempts', () => {
       },
     };
     const core = makeCoreActivities({ store, worlds, adapters: new Map([['mock', adapter]]), profiles: new ProfileResolver(store, 'mock') });
-    const task = { intentId: 'intent-1', projectId: 'p', title: 'X', prompt: 'x', project: {}, workflow: 'software-dev' } as any;
+    const project = (await store.createProject('Reviews'));
+    const a = (await store.createTask({ projectId: project.id, title: 'X', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' } }));
+    const b = (await store.createTask({ projectId: project.id, title: 'X', workflow: 'software-dev', workflowVersion: '1.0.0', params: { prompt: 'x' }, intentId: a.intentId }));
+    const task = { intentId: a.intentId, projectId: project.id, title: 'X', prompt: 'x', project: {}, workflow: 'software-dev' } as any;
     const results = await Promise.all([
-      core.runAgentTurn({ taskId: 'attempt-a', role: 'confirm', agentTurnId: 'attempt-a#0', worldHandle: world.handle, messages: [{ id: 'c-in-0', role: 'user', text: 'review A', ts: 0 }], task }),
-      core.runAgentTurn({ taskId: 'attempt-b', role: 'confirm', agentTurnId: 'attempt-b#0', worldHandle: world.handle, messages: [{ id: 'c-in-0', role: 'user', text: 'review B', ts: 0 }], task }),
+      core.runAgentTurn({ taskId: a.id, role: 'confirm', agentTurnId: `${a.id}#0`, worldHandle: world.handle, messages: [{ id: 'c-in-0', role: 'user', text: 'review A', ts: 0 }], task }),
+      core.runAgentTurn({ taskId: b.id, role: 'confirm', agentTurnId: `${b.id}#0`, worldHandle: world.handle, messages: [{ id: 'c-in-0', role: 'user', text: 'review B', ts: 0 }], task }),
     ]);
-    expect((await store.kvGet('attempt-choice:attempt-a'))).toBe('keep');
-    expect((await store.kvGet('attempt-choice:attempt-b'))).toBe('keep');
+    expect((await store.kvGet(`attempt-choice:${a.id}`))).toBe('keep');
+    expect((await store.kvGet(`attempt-choice:${b.id}`))).toBe('keep');
     expect(maxActive).toBe(1);
-    expect(seen).toEqual([['review A'], ['review A', 'review B']]);
+    // Each review in the shared transcript names the attempt it is about (xatra #17).
+    expect(seen).toEqual([['[Attempt 1]\nreview A'], ['[Attempt 1]\nreview A', '[Attempt 2]\nreview B']]);
     expect(results.map((result) => result.finalActivity)).toEqual([
-      { turnId: 'attempt-a#0', id: 'final-1', attempt: 1 },
-      { turnId: 'attempt-b#0', id: 'final-2', attempt: 1 },
+      { turnId: `${a.id}#0`, id: 'final-1', attempt: 1 },
+      { turnId: `${b.id}#0`, id: 'final-2', attempt: 1 },
     ]);
-    expect(JSON.parse((await store.kvGet('confirm-transcript:intent-1'))!)).toHaveLength(6); // request/output/verdict × 2
+    const transcript = JSON.parse((await store.kvGet(`confirm-transcript:${a.intentId}`))!) as { role: string; text: string }[];
+    expect(transcript).toHaveLength(6); // request/output/verdict × 2
+    expect(transcript.filter((m) => m.role === 'system').map((m) => m.text))
+      .toEqual(['[Attempt 1] confirm_decision: confirm; other attempts: keep', '[Attempt 2] confirm_decision: confirm; other attempts: keep']);
     await world.destroy();
   });
   // pramana #231 (2026-12-13): attempt 3, made from attempt 1 and run at Any,

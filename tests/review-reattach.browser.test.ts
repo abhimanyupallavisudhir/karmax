@@ -15,7 +15,7 @@ import { Overlays } from '../src/store/overlays.js';
 import { WorldRegistry } from '../src/world/registry.js';
 import { KarmaxApi } from '../src/platform/api.js';
 import { seedProfiles } from '../src/agent/profiles.js';
-import { preserveReviewArtifacts } from '../src/store/review-artifacts.js';
+import { preserveReviewArtifacts, recordArtifactChanges } from '../src/store/review-artifacts.js';
 import type { ReviewAction, TaskView } from '../src/domain/types.js';
 
 const svg = (width: number) => `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="100"><rect width="${width}" height="100" fill="#2a6"/></svg>`;
@@ -72,10 +72,12 @@ describe('a file attached again', () => {
     const view: TaskView = { taskId, title: task.title, workflow: task.workflow, stage: 'done', status: 'done',
       state: {}, messages: [], actions: [], updatedAt: Date.now(), world: world.handle };
     await store.saveView(taskId, view);
-    // What create_review_info does (onReviewInfo in runAgentTurn), but for telling open pages.
+    // What create_review_info does (onReviewInfo in runAgentTurn), but for telling open pages:
+    // its files saved, which Artifacts changed recorded (each is new again then), its info kept.
     attach = async (files, actions) => {
       for (const [file, text] of Object.entries(files)) await world.writeFileBuffer!(file, Buffer.from(text));
       await preserveReviewArtifacts(store, objects, world, taskId, { actions });
+      await recordArtifactChanges(store, taskId, { actions }, actions);
       await store.checkpointReviewInfo(taskId, { actions });
     };
     announce = async () => { await store.appendEvent({ type: 'review.updated', taskId, ts: Date.now(), payload: {} }); };
@@ -89,9 +91,9 @@ describe('a file attached again', () => {
       if (String(payload).includes('"review.updated"')) heard++;
     }));
     page.on('pageerror', (error) => errors.push(error.message));
-    // A finished task's review files are in its Status tab's Review section.
+    // A finished task's review files are the Artifacts at the top of its Status tab, new to this reader.
     await page.goto(`${running.url}/personal/papers/tasks/${task.num}/status`);
-    await page.getByRole('button', { name: PAPER.label }).waitFor();
+    await page.getByRole('button', { name: PAPER.label, exact: true }).waitFor();
   }, 60_000);
 
   afterEach(async () => {
@@ -110,7 +112,7 @@ describe('a file attached again', () => {
   };
   /** The PDF the viewer shows, as this browser reads it (its HTTP cache included), and its URL. */
   const openPaper = async () => {
-    await page.getByRole('button', { name: PAPER.label }).click();
+    await page.getByRole('button', { name: PAPER.label, exact: true }).click();
     // Drawn by pdf.js from the URL its "Open in a new tab" names.
     await viewer().locator('.pdf-view:is([data-state="ready"], [data-state="error"])').waitFor();
     const url = await viewer().locator('[data-new-tab]').evaluate((el: any) => el.href);
@@ -142,7 +144,7 @@ describe('a file attached again', () => {
 
   it('opens as attached last, in a page no event ever reached', async () => {
     expect((await openPaper()).text).toContain('Correction of the Ackermann example');
-    await page.getByRole('button', { name: NOTE.label }).click();
+    await page.getByRole('button', { name: NOTE.label, exact: true }).click();
     await expect.poll(() => viewer().locator('.artifact-reader-content').innerText()).toContain('First note');
     await closeViewer();
 
@@ -150,7 +152,7 @@ describe('a file attached again', () => {
     await attach({ 'paper/main.pdf': pdf('Rebuilt'), 'paper/note.md': 'Second note' }, [NOTE, PAPER, CHART]);
     const after = await openPaper();
     expect(after.text).toContain('Rebuilt');
-    await page.getByRole('button', { name: NOTE.label }).click();
+    await page.getByRole('button', { name: NOTE.label, exact: true }).click();
     await expect.poll(() => viewer().locator('.artifact-reader-content').innerText()).toContain('Second note');
     await closeViewer();
     // Unchanged, it keeps its URL, so the browser reuses the bytes it has.
@@ -158,7 +160,7 @@ describe('a file attached again', () => {
 
     // Taken down meanwhile: said, rather than another file shown for it.
     await attach({}, [NOTE, CHART]);
-    await page.getByRole('button', { name: PAPER.label }).click();
+    await page.getByRole('button', { name: PAPER.label, exact: true }).click();
     await expect.poll(() => page.locator('.toast').allInnerTexts()).toEqual([expect.stringContaining('no longer attached')]);
     expect(await viewer().count()).toBe(0);
     expect(errors).toEqual([]);
@@ -181,12 +183,18 @@ describe('a file attached again', () => {
   it('shows its new thumbnail in an open page, keeping the row and an unchanged thumbnail', async () => {
     await expect.poll(thumbnailWidth).toEqual([100]);
     const image = page.locator('.review-tile[data-tile="image"] img');
+    const rebuild = async (text: string) => {
+      await attach({ 'paper/main.pdf': pdf(text) }, [PAPER, NOTE, CHART]);
+      const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/tasks/${taskId}`);
+      await announce();
+      await refreshed;
+      await page.waitForTimeout(300);
+    };
+    // Attached again, the PDF is new again and takes its place among the Artifacts as the latest change.
+    await rebuild('Rebuilt');
     await image.evaluate((el: any) => { el.marker = 'first'; });
-    await attach({ 'paper/main.pdf': pdf('Rebuilt') }, [PAPER, NOTE, CHART]);
-    const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/tasks/${taskId}`);
-    await announce();
-    await refreshed;
-    await page.waitForTimeout(300);
+    // Rebuilt once more, the row and the chart's unchanged thumbnail stay as they are.
+    await rebuild('Rebuilt again');
     expect(await image.evaluate((el: any) => el.marker)).toBe('first');
 
     await attach({ 'paper/chart.svg': svg(300) }, [PAPER, NOTE, CHART]);

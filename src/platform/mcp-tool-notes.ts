@@ -93,7 +93,7 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   store_credential: changes('Save a credential to the vault'),
   check_agent_mail: reads('Read agent mail'),
   // Spends the organization's credit.
-  generate: changes('Generate text, an image, video or speech', { openWorld: true }),
+  generate: changes('Generate text, an image, video, speech or music', { openWorld: true }),
   enroll_passkey: changes('Enroll a passkey', { openWorld: true }),
   save_passkey: changes('Save a passkey'),
   use_passkey: changes('Sign in with a passkey', { openWorld: true }),

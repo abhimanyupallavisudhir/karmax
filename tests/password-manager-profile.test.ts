@@ -26,7 +26,7 @@ async function delegatedAgent(userId: string) {
     organizationId: f.organization.id, ceiling: ['task:read'], grantorCaps: ['task:read'], delegationId: delegation.id })).token;
 }
 
-describe('Profile → Personal → Password managers', () => {
+describe('Profile → Vault & payments → Password managers', () => {
   it('links, browses, references and unlinks; an agent acting for the person never links', async () => {
     const bearer = await delegatedAgent(f.user.id);
     expect((await f.call('POST', '/api/user/password-managers', { bearer }, { kind: '1password', token: ONE_PASSWORD_TOKEN })).body.error)

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import WebSocket from 'ws';
 import { stubGateway } from './helpers/stub-gateway.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -98,10 +101,10 @@ describe('what a write addressed', () => {
   });
 });
 
-async function fixture(open: StoreBackend['open']) {
+async function fixture(open: StoreBackend['open'], overrides: Parameters<typeof stubGateway>[0] = {}) {
     const store = await open(), tokens = new TokenAuthority(store);
     // Archive (the write these tests make) is decided by the API (KarmaxApi.setArchived).
-    const h = await stubGateway({ store, tokens, api: new KarmaxApi({ store, tokens, client: {} as any, taskQueue: 'test' }) });
+    const h = await stubGateway({ store, tokens, api: new KarmaxApi({ store, tokens, client: {} as any, taskQueue: 'test' }), ...overrides });
     const organization = await h.store.createOrganization({ name: 'Team', ownerUserId: 'ana' });
     const elsewhere = await h.store.createOrganization({ name: 'Elsewhere', ownerUserId: 'eve' });
     const project = await h.store.createProject('App', {}, organization.id);
@@ -228,6 +231,24 @@ describe.each(storeBackends)('a reconnecting socket ($name)', ({ open }) => {
     return heard;
   };
   const passed = () => new Promise((resolve) => setTimeout(resolve, 700)); // the gateway's log has read it (it polls every 500 ms)
+
+  it('hello names the console the server serves, as /api/meta does: a page out of sight hears of a deploy as it reconnects (#1691)', async () => {
+    const web = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-console-'));
+    fs.writeFileSync(path.join(web, 'app.js'), '// the console');
+    const f = await fixture(open, { staticDir: web });
+    try {
+      const ana = await f.mint('ana', f.organization.id);
+      const before = (await connect(f, ana)).find((message) => message.type === 'hello');
+      const meta = await (await fetch(`${f.h.base}/api/meta`)).json() as { consoleRevision?: string };
+      expect(before.consoleRevision).toMatch(/\S/);
+      expect(before.consoleRevision).toBe(meta.consoleRevision);
+      f.sockets.at(-1)!.terminate();
+      fs.writeFileSync(path.join(web, 'app.js'), '// the console, deployed again');
+      const after = (await connect(f, ana)).find((message) => message.type === 'hello');
+      expect(after.consoleRevision).toMatch(/\S/);
+      expect(after.consoleRevision).not.toBe(before.consoleRevision);
+    } finally { await f.close(); fs.rmSync(web, { recursive: true, force: true }); }
+  });
 
   it('a socket resuming from its cursor hears the events and notices it missed, then hello; one it cannot resume, resync', async () => {
     const f = await fixture(open);

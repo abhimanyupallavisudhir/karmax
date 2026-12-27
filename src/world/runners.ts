@@ -1,5 +1,6 @@
 import { setupWait } from './setup-log.js';
 import { WorldBusy } from './shared-coordination.js';
+import { ComputerInUse, RELEASE_REQUEST_PREFIX, ReleaseNotApplicable, releaseRequestKey, releaseRequested } from './release-request.js';
 import { reportError } from '../platform/error-reports.js';
 import { branchUnpublished, checkpointStale } from './checkpoint-staleness.js';
 import { leavesWorldIdle, lifecyclePublication } from '../domain/view-publication.js';
@@ -27,6 +28,7 @@ import { taskProvider } from './task-provider.js';
 import { sizedTaskConfig } from './auto-size.js';
 import { assertComputeCredit, assertManagedRoom } from './managed-compute.js';
 import { MANAGED_COMPUTE, worldAccountLimits } from './connections.js';
+import { isKeyRefused } from './provider-errors.js';
 import { clearSaveFailure, growForSave, saveFailure, stopAfterFailedSave, type SaveFailureDeps } from './save-failure.js';
 import { WAKE_RELOCATE_AFTER_MS, wakeFullKey } from './compute-queue.js';
 import { MACHINE_WAIT_EVENT, MachineQueued, forgetPlace, keepPlace, keptPlace, machineWaits, type MachineWait } from './machine-wait.js';
@@ -59,6 +61,9 @@ const DEFAULT_CAPACITY = { activeWorlds: 20, cpu: 40, memoryMb: 81_920, gpu: 0 }
 const STALE_PARKED_LEASE_MS = 2 * 60_000;
 /** The disk size a world's own account refused (WorldLifecycleManager.noteRefused). */
 const refusedKey = (worldId: string) => `disk-refused:${worldId}`;
+/** How long Free computer waits to answer with its result before it answers `freeing`. */
+export const RELEASE_ANSWER_MS = 15_000;
+type ReleaseOutcome = { state: 'hibernated' | 'released' } | { pending: string } | { error: string };
 /** Providers whose own control plane reports billable time (`listUsageEvents`):
  * a runner lease there only reserves capacity, and billing it too would charge twice. */
 export const PROVIDER_METERED = new Set(['e2b', 'fly', 'hetzner', 'aws', 'gcp', 'agent37']);
@@ -244,7 +249,9 @@ export class RunnerPoolService {
    * took: a lease taken before that generation existed, which it does not name
    * and nothing borrows, is a setup attempt that died with its worker (a
    * deploy). Left active it reads as another user of the world, which then
-   * never parks, so never moves to a new size (pramana#39).
+   * never parks, so never moves to a new size (pramana#39). A live task's
+   * lease with no world at all, that nothing holds, is a setup cut short
+   * before it registered one (pramana #316).
    *
    * A world's extra lease — one its handle does not name, while the lease it
    * names is live or the world is degraded (a passive world's go by the rule
@@ -283,11 +290,17 @@ export class RunnerPoolService {
         && Number(lease.createdAt) < snapshot.createdAt
         && stale
         && await unheld();
+      // A live task's lease with no world at all: a setup admitted, then cut
+      // short (a deploy, a dead worker) before it registered a world or gave
+      // the lease back (pramana #316: two such leases active for days). A
+      // setup in flight holds its task's operation from just after admission
+      // until it registers or releases (createWorld), so `unheld` spares it.
+      const abandonedSetupLease = lease.state === 'active' && !terminal && !world && stale && await unheld();
       const extraLease = lease.state === 'active' && unnamed && stale
         && (snapshot?.state === 'degraded'
           || (typeof named === 'string' && (await this.store.worldLease(named))?.state === 'active'))
         && await unheld();
-      if (!terminalWorkflowLease && !stalePassiveLease && !deadSetupLease && !extraLease) continue;
+      if (!terminalWorkflowLease && !stalePassiveLease && !deadSetupLease && !abandonedSetupLease && !extraLease) continue;
       // Reconciliation fixes an internal reservation leak; it must not bill the
       // tenant for wall time in which the provider world was already parked.
       (await this.store.releaseWorldLease(String(lease.id)));
@@ -511,6 +524,7 @@ export class WorldLifecycleManager {
     for (const [key, probedAt] of this.probedAt)
       if (probedAt < now - Math.max(2 * reconcileAfter, 60_000)) { this.probedAt.delete(key); this.strayRunning.delete(key); }
     await this.step('missed parks', () => this.parkMissedWaits(now));
+    await this.step('requested releases', () => this.resumeReleases());
     if (this.loginSandboxes) await this.step('login sandboxes', async () => { await this.loginSandboxes!.housekeep(); });
     await this.step('orphan sandboxes', () => this.reapOrphanSandboxes());
     if (this.readyImages) await this.step('ready images', () => this.readyImages!.housekeep());
@@ -713,13 +727,7 @@ export class WorldLifecycleManager {
    * the task works or something uses its world.
    */
   async release(taskId: string): Promise<{ state: 'hibernated' | 'released' }> {
-    const task = await this.store.taskMetadata(taskId);
-    if (!task) throw new Error(`no task ${taskId}`);
-    if (task.lastView?.status === 'active') throw new Error('the task is working; stop it or wait until it pauses');
-    const handle = await this.store.currentWorld(taskId);
-    const snapshot = await this.store.worldStateSnapshot(taskId);
-    if (!handle || !snapshot || !['ready', 'parked', 'degraded'].includes(snapshot.state))
-      throw new Error('this task holds no computer');
+    const { handle, snapshot } = await this.releasable(taskId);
     const lost = async () => {
       // Already lost at its provider; whatever is left is deleted.
       const world = handle as WorldHandle;
@@ -735,7 +743,7 @@ export class WorldLifecycleManager {
     const failed = await saveFailure(this.store, handle);
     if (failed && snapshot.state === 'parked') return this.worlds.withOperation(taskId, async () => {
       if (await this.worlds.hasActiveAccess(taskId) || (await this.store.activeWorldLeaseCount(taskId)) > 0)
-        throw new Error('something is using this computer (a terminal, a preview or a job); try again when it is idle');
+        throw new ComputerInUse();
       const world = handle as WorldHandle;
       const provider = this.worlds.get(world.kind);
       if (provider.destroy) await provider.destroy(world);
@@ -752,9 +760,115 @@ export class WorldLifecycleManager {
     const freed = await this.hibernate({ handle, updatedAt: snapshot.updatedAt },
       { expect: snapshot.state as 'ready' | 'parked', released: true, onFailure: async (error) => { failure = error; } });
     if (!freed && (await this.store.worldState(taskId)) === 'degraded') return lost();
-    if (!freed) throw new Error(failure instanceof Error ? `could not free it: ${failure.message}`
-      : 'something is using this computer (a terminal, a preview or a job); try again when it is idle');
+    if (!freed && failure instanceof WorldBusy) throw failure;
+    if (!freed && failure !== undefined) throw new Error(`could not free it: ${failure instanceof Error ? failure.message : String(failure)}`);
+    if (!freed) {
+      // Its state moved under the save (the task woke, or something else freed it) or something holds it.
+      await this.releasable(taskId);
+      throw new ComputerInUse();
+    }
     return { state: (await this.store.worldState(taskId)) === 'released' ? 'released' : 'hibernated' };
+  }
+
+  /** The task and the world Free computer would free, or why it does not apply. */
+  private async releasable(taskId: string) {
+    const task = await this.store.taskMetadata(taskId);
+    if (!task) throw new ReleaseNotApplicable(`no task ${taskId}`);
+    if (task.lastView?.status === 'active') throw new ReleaseNotApplicable('the task is working; stop it or wait until it pauses');
+    const handle = await this.store.currentWorld(taskId);
+    const snapshot = await this.store.worldStateSnapshot(taskId);
+    if (!handle || !snapshot || !['ready', 'parked', 'degraded'].includes(snapshot.state))
+      throw new ReleaseNotApplicable('this task holds no computer');
+    return { task, handle, snapshot };
+  }
+
+  /** Releases running in this process, one per task. */
+  private releasing = new Map<string, Promise<ReleaseOutcome>>();
+
+  /**
+   * Free computer (POST /api/tasks/:id/release-computer) as a standing
+   * request (src/world/release-request.ts): recorded, then carried out in the
+   * background — now, and by every sweep after — until the computer is freed.
+   * Answers with the result when it comes within `answerWithinMs`, else
+   * `freeing`: a running world's save may take an hour, and another
+   * operation (the task's own park saving it) may hold the world meanwhile.
+   * Refused at once only when it does not apply (no computer, task working)
+   * or its first try failed for good.
+   */
+  async requestRelease(taskId: string, options: { answerWithinMs?: number } = {}): Promise<{ state: 'hibernated' | 'released' | 'freeing' }> {
+    let handle: WorldHandleRef;
+    try { ({ handle } = await this.releasable(taskId)); }
+    catch (error) {
+      // Asked again after it lapsed: nothing stands.
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      throw error;
+    }
+    const generation = handle.generation ?? 1;
+    if ((await releaseRequested(this.store, taskId))?.generation !== generation) {
+      await this.store.kvSet(releaseRequestKey(taskId), JSON.stringify({ generation, at: Date.now() }));
+      await this.recordLifecycle(handle, 'world.release-requested', {});
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([this.releaseNow(taskId),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), options.answerWithinMs ?? RELEASE_ANSWER_MS); })])
+      .finally(() => clearTimeout(timer));
+    if (outcome && 'state' in outcome) return { state: outcome.state };
+    if (outcome && 'error' in outcome) throw new Error(outcome.error);
+    return { state: 'freeing' };
+  }
+
+  /** The standing release of a task, started here unless one runs already. */
+  private releaseNow(taskId: string): Promise<ReleaseOutcome> {
+    let running = this.releasing.get(taskId);
+    if (!running) {
+      running = this.tryRelease(taskId).finally(() => this.releasing.delete(taskId));
+      this.releasing.set(taskId, running);
+    }
+    return running;
+  }
+
+  private async tryRelease(taskId: string): Promise<ReleaseOutcome> {
+    const request = await releaseRequested(this.store, taskId);
+    if (!request) return { error: 'nobody asked to free this computer' };
+    const handle = await this.store.currentWorld(taskId);
+    const lapse = async (why: string) => {
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      if (handle) await this.recordLifecycle(handle, 'world.release-lapsed', { why });
+      return { error: why };
+    };
+    // Restored since (the task woke): a computer it uses again, not the one freed.
+    if (!handle || (handle.generation ?? 1) !== request.generation) return lapse('its computer was replaced since');
+    try {
+      const freed = await this.release(taskId);
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      return freed;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof ReleaseNotApplicable) return lapse(message);
+      // Another operation holds the world (its park saving it) or something uses it: the next sweep tries again.
+      if (error instanceof WorldBusy || error instanceof ComputerInUse) return { pending: message };
+      await this.store.kvDelete(releaseRequestKey(taskId));
+      await this.recordLifecycle(handle, 'world.release-failed', { error: message.slice(0, 500) });
+      return { error: message };
+    }
+  }
+
+  /** Carry on every standing Free computer of this installation that no
+   * release in this process works on: started, never awaited, so a long save
+   * holds up no other step of the sweep. */
+  private async resumeReleases(): Promise<void> {
+    for (const { key } of await this.store.kvEntries(RELEASE_REQUEST_PREFIX)) {
+      const taskId = key.slice(RELEASE_REQUEST_PREFIX.length);
+      if (this.releasing.has(taskId)) continue;
+      void this.releaseNow(taskId).then((outcome) => {
+        if ('error' in outcome) console.warn(`[world lifecycle] free computer ${taskId}: ${outcome.error}`);
+      }, (error) => console.warn(`[world lifecycle] free computer ${taskId}: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  /** Settle the releases running in this process (tests; a stop does not wait for them). */
+  async releasesSettled(): Promise<void> {
+    await Promise.allSettled(this.releasing.values());
   }
 
   /**
@@ -1039,16 +1153,22 @@ export class WorldLifecycleManager {
           const fullScan = pending ? pending.since === undefined : !lastFullScanAt || now - lastFullScanAt >= 24 * 60 * 60_000;
           const cursor = Number(previous.lastSuccessfulAt);
           const since = pending ? pending.since : !fullScan && Number.isFinite(cursor) ? cursor - 60 * 60_000 : undefined;
-          const { events, resumeAt } = await provider.listUsageEvents!(organization.id, since, pending?.resumeAt);
+          const page = await this.keyCheck(organization.id, provider.kind, () => provider.listUsageEvents!(organization.id, since, pending?.resumeAt));
+          // The organization's key was refused: recorded on its connection; its feed is read once a key works.
+          if (!page) continue;
+          const { events, resumeAt } = page;
           // Providers return a rolling history. Check immutable execution IDs
           // in batches before doing attribution or writes, including after a
           // restart. A timestamp cursor would lose late-arriving executions.
           const attribution = new Map<string, Awaited<ReturnType<Store['taskAttribution']>>>();
           for (let offset = 0; offset < events.length; offset += 100) {
             const batch = events.slice(offset, offset + 100);
-            const recorded = (await this.store.recordedUsageEvents(batch.map(event => `usage:${provider.kind}:${event.id}`)));
+            const recorded = (await this.store.recordedUsageEvents([...new Set(batch.flatMap(event =>
+              [`usage:${provider.kind}:${event.id}`, ...(event.partOf ? [`usage:${provider.kind}:${event.partOf}`] : [])]))]));
             for (const event of batch) {
               const id = `usage:${provider.kind}:${event.id}`;
+              // A slice of a run an earlier release booked whole is booked already.
+              if (event.partOf && !recorded.has(id) && recorded.has(`usage:${provider.kind}:${event.partOf}`)) continue;
               const existing = recorded.get(id);
               if (existing?.taskId) {
                 if (managedFeed && existing.fundingSource === 'managed'
@@ -1133,12 +1253,19 @@ export class WorldLifecycleManager {
    * so any sandbox whose task was deleted before `destroyWorld` ran billed
    * forever, with nothing on either side ever collecting it.
    *
-   * A live task with no registered world is still provisioning, so every
-   * matching sandbox remains ambiguous and is preserved. Once a durable handle
-   * exists, however, the provider can compare its sealed id: exactly that object
-   * is live and any sibling carrying the same task label is a timed-out create
-   * duplicate. Providers without the comparison hook retain the conservative
-   * legacy behavior. A reaper must never guess at an opaque provider id.
+   * A setup makes its machine and registers it in one operation on its task
+   * (createWorld, a restore: `WorldRegistry.withOperation`), which every
+   * process of the host sees (`inUse`). So a task anything works on is left
+   * alone, unwaited for (back-to-back setups held it for hours, and each wait
+   * cost the sweep 30 s). Otherwise, under that operation, nothing is making a
+   * machine for it: a live task with no registered world has none of its own,
+   * so any machine labelled with it is one a setup cut short left behind (a
+   * deploy, a dead worker: pramana #316's 16-CPU Google Cloud machine billed
+   * ~8 h while later setups ran on AWS). With a durable handle, the provider
+   * compares its sealed id: exactly that object is live and any sibling with
+   * the same task label is a duplicate, on any provider. A provider without
+   * the comparison hook keeps a registered world's siblings: a reaper must
+   * never guess at an opaque provider id.
    */
   private async reapOrphanSandboxes(): Promise<void> {
     for (const provider of this.worlds.enumerable()) {
@@ -1161,11 +1288,14 @@ export class WorldLifecycleManager {
           // No task id means karmax cannot attribute it — never destroy blind.
           if (!sandbox.taskId) continue;
           const taskId = sandbox.taskId;
+          // A setup, restore or access under way: its machine, or one it may adopt. The next sweep looks again.
+          if (await this.worlds.inUse(taskId)) continue;
           await this.step(`orphan ${sandbox.sandboxId}`, () => this.worlds.withOperation(taskId, async () => {
             const task = (await this.store.taskMetadata(taskId));
             const current = task ? (await this.store.currentWorld(taskId)) : undefined;
             const duplicate = Boolean(task && current && sandbox.matches && sandbox.matches(current) === false);
-            if (task && !duplicate) return;
+            const interrupted = Boolean(task && !current);
+            if (task && !duplicate && !interrupted) return;
             // A task without a computer's login sandbox, or one pooled for the next, is no world of its own (login-sandbox.ts).
             if (await this.loginSandboxes?.protects(taskId, sandbox.matches)) return;
             // A ready image's builder while its build runs (ready-images.ts); a lost build's is reaped.
@@ -1174,7 +1304,7 @@ export class WorldLifecycleManager {
               await sandbox.destroy();
               (await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world.orphanReaped',
                 detail: { provider: provider.kind, sandboxId: sandbox.sandboxId, taskId: sandbox.taskId,
-                  reason: duplicate ? 'duplicate' : 'task-deleted' } }));
+                  reason: duplicate ? 'duplicate' : interrupted ? 'setup-interrupted' : 'task-deleted' } }));
             } catch {
               // Transient control-plane failure — the next sweep tries again.
             }
@@ -1189,9 +1319,38 @@ export class WorldLifecycleManager {
     for (const provider of this.worlds.housekept()) {
       for (const organization of [{ id: MANAGED_COMPUTE }, ...(await this.store.listOrganizations())]) {
         if (!(await this.store.getWorldProviderConnection(organization.id, provider.kind))?.enabled) continue;
-        await this.step(`upkeep ${provider.kind} ${organization.id}`, () => provider.housekeep!(organization.id));
+        await this.step(`upkeep ${provider.kind} ${organization.id}`, () => this.keyCheck(organization.id, provider.kind,
+          () => provider.housekeep!(organization.id)));
       }
     }
+  }
+
+  /**
+   * `work` with an organization's own provider key, its outcome kept on the
+   * connection: a key the provider no longer accepts (revoked, expired,
+   * deleted with its project) is the organization's to replace, so it marks
+   * the connection failing, with the provider's words (Settings → Computers
+   * shows it, Any ranks it last), once, instead of failing the sweep step and
+   * reporting a bug of tavya's (tavya-error 75a4ffded305f588). A call that
+   * works again marks it working. The installation's managed account is
+   * tavya's own key: its refusal is thrown, and reported.
+   */
+  private async keyCheck<T>(organizationId: string, provider: string, work: () => Promise<T>): Promise<T | undefined> {
+    let result: T;
+    try { result = await work(); } catch (error) {
+      if (organizationId === MANAGED_COMPUTE || !isKeyRefused(error)) throw error;
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+      const connection = await this.store.getWorldProviderConnection(organizationId, provider);
+      if (connection?.status === 'error' && connection.lastError === message) return undefined;
+      console.warn(`[world lifecycle] ${provider} refused ${organizationId}'s key: ${message}`);
+      await this.store.setWorldProviderConnectionStatus(organizationId, provider, 'error', message);
+      await this.store.appendAudit({ principalId: 'system:lifecycle', action: 'world-provider.key-refused',
+        scopeKey: organizationId, detail: { organizationId, provider, error: message.slice(0, 500) } });
+      return undefined;
+    }
+    if (organizationId !== MANAGED_COMPUTE && (await this.store.getWorldProviderConnection(organizationId, provider))?.status === 'error')
+      await this.store.setWorldProviderConnectionStatus(organizationId, provider, 'ready');
+    return result;
   }
 
   /** What a failed save of `handle` needs (save-failure.ts). */

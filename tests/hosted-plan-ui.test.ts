@@ -127,12 +127,31 @@ describe('Plan & billing', () => {
       autoTopUp: { ...auto, offered: false } }))).not.toContain('auto-top-up');
   });
 
-  it('says Free has no managed compute, and that an over-limit organization\'s agents are paused', () => {
+  it('sells Free $10 packs where it shows its credits, and that an over-limit organization\'s agents are paused', () => {
     const html = markup(entitlements({ currentMemberCount: 3, overMemberLimit: true,
-      compute: { usedMicros: 0, creditMicros: 0, from: 0, to: Date.UTC(2026, 10, 1), providers: ['hetzner'] } }), status());
-    expect(text(html)).toMatch(/tavya credits ⓘ With a paid plan/);
+      compute: { usedMicros: 0, creditMicros: 0, from: 0, to: Date.UTC(2026, 10, 1), providers: ['hetzner'] } }), status({ credit: { method: 'checkout', maxPacks: 100 } }));
+    expect(text(html)).toMatch(/tavya credits ⓘ None Buy \$10 packs/);
+    expect(html).toContain('class="btn sm billing-credit"');
+    // Not for sale (terms not yet approved) or not an owner: no button.
+    const notSold = markup(entitlements({ compute: { usedMicros: 0, creditMicros: 0, from: 0, to: Date.UTC(2026, 10, 1), providers: ['hetzner'] } }),
+      status({ credit: { method: null, reason: 'credit packs are not offered yet' } }));
+    expect(text(notSold)).toMatch(/tavya credits ⓘ None/);
+    expect(notSold).not.toContain('billing-credit');
+    // Storage packs stay with a plan: no stepper on Free.
+    expect(html).not.toContain('data-kind="storage"');
     expect(text(html)).toMatch(/3 of 1 over the limit: agents are paused/);
     expect(text(html)).toContain('$5 tavya credits a month');
+  });
+
+  it('shows Free\'s bought packs without a month\'s credit of $0 or a renewal', () => {
+    const html = markup(entitlements({ compute: { usedMicros: 6_400_000, heldMicros: 0, topUpMicros: 20_000_000, from: Date.UTC(2026, 11, 1),
+      to: Date.UTC(2027, 0, 1), providers: ['e2b'] } }), status({ credit: { method: 'checkout', maxPacks: 100 },
+      prepaid: { balanceMicros: 13_600_000, grants: [{ id: 'topup_1', kind: 'manual', packs: 2, creditMicros: 20_000_000, settledAt: Date.UTC(2026, 11, 21),
+        expiresAt: Date.UTC(2027, 11, 21), leftMicros: 13_600_000 }], upcoming: [] } }));
+    expect(text(html)).toMatch(/tavya credits ⓘ \$6\.40 of \$20\.00 this month Buy \$10 packs/);
+    const credits = info(html, 'compute');
+    expect(credits).toMatch(/Packs \$13\.60 expires Dec 21, 2027/);
+    expect(credits).not.toMatch(/with Free|Renews|This month/);
   });
 
   it('lets only an owner change the plan, and shows the operator\'s gifts folded away', () => {

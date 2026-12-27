@@ -223,6 +223,16 @@ ok(hostFiles.length >= 20, 'the Files keys are host commands');
 for (const id of hostFiles)
   ok(registry.includes(`{ id: '${id}',`), `${id} is in CORE_COMMANDS too`);
 
+// …and every Status key (wiki features/task-status § Keyboard).
+const hostStatus = [...src.matchAll(/\{ id: '(status\.[A-Za-z.]+)', title: '[^']*', key: /g)].map((m) => m[1]);
+ok(hostStatus.length >= 6, 'the Status keys are host commands');
+for (const id of hostStatus)
+  ok(registry.includes(`{ id: '${id}',`), `${id} is in CORE_COMMANDS too`);
+// With an item of Status focused, its moves come before the list's and the task page's (j/k, { }): the first available key wins.
+const allSource = extractFn('allCommands');
+ok(allSource.indexOf('statusMoveCommands().forEach(add)') < allSource.indexOf("id: 'list.next'") && allSource.indexOf('statusMoveCommands().forEach(add)') < allSource.indexOf("id: 'task.attempt.prev'"),
+  'the Status moves are added before j/k and { } of the list and the task page');
+
 // ── fmtKeys ──
 ok(fmtKeys('meta+k') === 'Ctrl+k', 'meta renders as Ctrl+ on non-mac');
 ok(fmtKeys('meta+shift+F') === 'Ctrl+⇧F', 'a three-key chord renders in full');
@@ -283,7 +293,7 @@ ok(openTaskFormSource.includes("activeFormToken !== formToken || !root.querySele
 global.S = { selected: 'one', view: {}, tab: 'tasks' };
 global.HOST_COMMANDS = [];
 // The numbered families read the page; this model page has neither views nor tools.
-global.viewCommands = global.toolbarCommands = global.templateCommands = global.filesMoveCommands = () => [];
+global.viewCommands = global.toolbarCommands = global.templateCommands = global.filesMoveCommands = global.statusMoveCommands = () => [];
 global.filesTypeAhead = () => false;
 global.showChordHints = () => 0;
 global.hideChordHints = () => {};
@@ -372,7 +382,7 @@ const composerSource = extractFn('wireComposer');
 ok(composerSource.includes('if (!isSendKey(event)) return;') && !/key === 'Enter'/.test(composerSource), 'the composer sends only on isSendKey, never on a bare Enter');
 ok(askSource.includes('wireComposer(dialog,') && askSource.includes('send: () => form.requestSubmit()') && !/key === 'Enter'/.test(askSource), 'Ask is the composer: it sends on isSendKey');
 ok(askSource.includes('title="Ask (${esc(fmtKeys(SEND_KEYS))})"'), 'Ask\'s button names its shortcut');
-ok(/wireComposer\(box, \{[^]*?send: \(\) => ta\.closest\('\.followup-box'\)/.test(extractFn('wireFollowups')), 'a follow-up is the composer: it sends on isSendKey');
+ok(/wireComposer\(box, \{[^]*?send: \(\) => ta\.closest\('\.followup-box'\)/.test(extractFn('wireFollowupBox')), 'a follow-up is the composer: it sends on isSendKey');
 ok(src.includes('`Send (${esc(fmtKeys(SEND_KEYS))})`'), 'a follow-up\'s Send names its shortcut');
 setPlatform('Linux x86_64');
 ok(fmtKeys('meta+Enter') === 'Ctrl+↵', 'the shortcut reads Ctrl+↵ off a Mac');

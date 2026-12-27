@@ -182,13 +182,13 @@ export class Api {
       return this.request(method, path, body, { ...options, retried: true });
     }
     if (options.raw) {
-      if (!response.ok) throw this.named(await httpError(response));
+      if (!response.ok) throw this.named(await httpError(response, path));
       return response as T;
     }
     const text = await response.text();
     let parsed: unknown = undefined;
     try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
-    if (!response.ok) throw this.named(errorFrom(response.status, parsed, response.headers));
+    if (!response.ok) throw this.named(errorFrom(response.status, parsed, response.headers, path));
     // Lists read anyway are what Tab offers later (src/cli/completion-cache.ts).
     if (method.toUpperCase() === 'GET' && this.accountId && !this.fromEnvironment) remember(this.server, this.accountId, path, parsed);
     return parsed as T;
@@ -202,7 +202,7 @@ export class Api {
    */
   private named(error: HttpError): HttpError {
     const account = this.account;
-    if (error.status !== 403 || !account) return error;
+    if ((error.status !== 403 && error.status !== 404) || !account) return error;
     const all = this.credentials.accounts(this.server);
     const others = all.filter((other) => other.id !== account.id && !other.signedOut);
     if (!others.length) return error;
@@ -255,11 +255,11 @@ export function tokenCredential(body: Record<string, unknown>, clientId: string)
     ...(typeof body.expires_in === 'number' ? { expiresAt: Date.now() + body.expires_in * 1000 } : {}), clientId };
 }
 
-async function httpError(response: Response): Promise<HttpError> {
+async function httpError(response: Response, path?: string): Promise<HttpError> {
   const text = await response.text().catch(() => '');
   let parsed: unknown = text;
   try { parsed = JSON.parse(text); } catch { /* plain text */ }
-  return errorFrom(response.status, parsed, response.headers);
+  return errorFrom(response.status, parsed, response.headers, path);
 }
 
 /** The longest a command waits for a limit by itself; beyond, it says when to try again. */
@@ -284,9 +284,11 @@ export function statusWords(status: number, headers: Headers, said?: string): st
   return status === 404 ? 'not found, or you cannot see it' : status === 403 ? 'you do not have permission to do that' : 'the server refused the request';
 }
 
-function errorFrom(status: number, body: unknown, headers = new Headers()): HttpError {
+function errorFrom(status: number, body: unknown, headers = new Headers(), path?: string): HttpError {
   const record = body && typeof body === 'object' ? body as Record<string, unknown> : {};
-  const said = typeof record.error === 'string' ? record.error : typeof body === 'string' && body && !/^\s*</.test(body) ? body.slice(0, 300) : undefined;
+  let said = typeof record.error === 'string' ? record.error : typeof body === 'string' && body && !/^\s*</.test(body) ? body.slice(0, 300) : undefined;
+  // The server's bare "Not found" says nothing a person can act on: say what was asked for.
+  if (status === 404 && (!said || /^not found\.?$/i.test(said.trim()))) said = `${path ? `${path.split('?')[0]}: ` : ''}not found, or you cannot see it`;
   const message = statusWords(status, headers, said);
   return new HttpError(status, status === 401 ? `${message}; run \`tavya login\``
     : status === 426 ? `${message}\nUpdate: ${updateCommand()}` : message, record);

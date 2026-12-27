@@ -1,12 +1,18 @@
 import { IMPORT_FILES, importFilesRequest } from '../platform/import-files-tool.js';
+import { CREDENTIAL_GRANTS_TEXT } from '../domain/credential-grants.js';
 import { explainQuery } from '../domain/authorization-explain.js';
 import { LIST_PAYMENTS_DESCRIPTION, REPORT_PAYMENT_FAILED_DESCRIPTION, REQUEST_SPEND_DESCRIPTION } from '../domain/payment-tools.js';
 import { boundedExec } from '../world/bounded-exec.js';
 import { currentTiming, timed, withTiming } from '../timing/index.js';
 import { PlatformToolContext } from './types.js';
 import { parseTransition } from '../resolve/transitions.js';
-import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, validateReviewInfoCall } from './review-info.js';
+import { MAX_REVIEW_TEXT_LENGTH, ReviewInfoRejected, serverActionWarnings, validateReviewInfoCall } from './review-info.js';
 import { World, worldWorkingDirectory } from '../world/types.js';
+import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopHandler, worldHasDesktop } from './desktop-tool.js';
+import type { ToolHandlers } from './tool-output.js';
+
+/** Handlers that answer text, as every platform tool but the desktop tool does. */
+export type StringToolHandlers = Record<string, (args: any) => Promise<string>>;
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { assertMessageForms } from '../domain/message-forms.js';
@@ -17,13 +23,14 @@ import { startJob, jobStatuses, describeJobs, listJobs, stopJobs, MAX_JOB_NAME }
 import { ACTIONS_REPOSITORY, GITHUB_TOOL, GITHUB_TOOL_PATH, GITHUB_TOOL_UPLOAD, PLATFORM_API_CATALOG } from '../platform/catalog.js';
 import { updateTodos } from '../platform/todo-tool.js';
 import { openAgentTodosNote, type TodoItem } from '../domain/todos.js';
+import { pullRequestsInReviewNote } from '../domain/pull-request-wait.js';
 import {
-  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS,
+  PLATFORM_REQUEST_BODY_SCHEMA, PRIORITY_NAMES, AGENT_ROLE_NAMES, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS, CREDENTIAL_ITEM_NOTE, CREDENTIAL_ITEM_PARAMETER_DESCRIPTION,
   QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   compactSearch, compactOrganizationSearch, compactTags, normalizeRequestBody, platformRequestPathError,
   FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView,
 } from '../platform/platform-request.js';
-import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, type SubTaskAction, type Urgency } from '../domain/types.js';
+import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, type SubTaskAction, type TaskView, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
 import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
@@ -75,7 +82,7 @@ export const OPEN_PR_WITHDRAWN = 'This replaces your open_pr from earlier in thi
 /** generate: how often a waiting video is polled (tests shorten it). */
 const mediaPollMs = () => Number(process.env.KARMAX_MEDIA_POLL_MS) || 15_000;
 const MEDIA_EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
-  'image/svg+xml': 'svg', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/pcm': 'pcm', 'audio/wav': 'wav', 'video/mp4': 'mp4', 'video/webm': 'webm' };
+  'image/svg+xml': 'svg', 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/pcm': 'pcm', 'audio/wav': 'wav', 'audio/ogg': 'ogg', 'audio/flac': 'flac', 'video/mp4': 'mp4', 'video/webm': 'webm' };
 const mediaTypeOf = (file: string) => Object.entries(MEDIA_EXTENSIONS)
   .find(([, extension]) => file.toLowerCase().endsWith(`.${extension}`) || (extension === 'jpg' && /\.jpeg$/i.test(file)))?.[0] ?? 'application/octet-stream';
 /** Where generate saves file `index` of `count`: the path asked for,
@@ -566,7 +573,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'request_credential',
     description:
-      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
+      `Ask for access to a credential in the user's vault (a site login, API key, SSH key, or .env bag) that list_credentials does not show, identified by item_id or the site's domain. Returns granted (proceed with fill_credential/get_credential), needs_approval or not_in_vault (a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision), or denied (do not re-ask). If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + CREDENTIAL_ITEM_NOTE + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
     parameters: {
       type: 'object',
       properties: {
@@ -575,6 +582,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         mode: { type: 'string', enum: ['use', 'reveal'], description: 'use = fill/inject without seeing the secret (default); reveal = you need the plaintext.' },
         kind: { type: 'string', enum: ['access', 'reset'], description: 'reset = the stored secret appears invalid; always parks for the human.' },
         why: { type: 'string', description: 'Why you need it / what failed (shown to the human).' },
+        item: { type: 'object', description: CREDENTIAL_ITEM_PARAMETER_DESCRIPTION, properties: {
+          type: { type: 'string', enum: ['login', 'api-key', 'env', 'ssh-key'] },
+          label: { type: 'string' },
+          env_var: { type: 'string', description: 'api-key / ssh-key: e.g. "OPENAI_API_KEY".' },
+          env_names: { type: 'array', items: { type: 'string' }, description: 'env: e.g. ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"].' },
+        }, required: ['type'] },
         urgency: URGENCY_PARAMETER,
       },
       required: ['why'],
@@ -583,7 +596,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_credential',
     description:
-      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person) → a field in a person's own browser, the uid from person_browser take_snapshot (their tavya extension types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
     parameters: {
       type: 'object',
       properties: {
@@ -594,6 +607,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         uid: { type: 'string', description: 'A person’s browser: the field’s uid from person_browser take_snapshot (instead of selector).' },
         page_id: { type: 'number', description: 'With uid: the person_browser page (default: the last one used).' },
         person: { type: 'string', description: 'With uid: whose browser (as person_browser’s person).' },
+        browser: { type: 'string', enum: ['extension', 'computer'], description: 'With uid: which of their browsers (as person_browser’s browser).' },
       },
     },
   },
@@ -692,16 +706,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'generate',
     description:
-      'Use any model OpenRouter serves (or fal.ai / Unifically, below), paid from your organization\'s credit (or its own OpenRouter key), with no account at the lab: text (ask another model: GPT, Gemini, DeepSeek, …; bulk work on a cheap one), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…) or speech (ElevenLabs…). Before it runs, what it can cost at most is worked out from the model\'s price list and held on the credit; it is refused when the credit cannot cover that (Out of credits: give your people the Plan & billing link it names), or when it is above max_cost_usd. Text comes back in the result (and is saved at path if given); media is saved into this world at path. A video waits up to wait_minutes, else returns its job_id: call again with job_id and path to collect it. Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech.',
+      'Use any model OpenRouter serves (or fal.ai / Unifically, below), paid from your organization\'s credit (or its own OpenRouter key), with no account at the lab: text (ask another model: GPT, Gemini, DeepSeek, …; bulk work on a cheap one), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…), speech (ElevenLabs…) or music (Lyria). Before it runs, what it can cost at most is worked out from the model\'s price list and held on the credit; it is refused when the credit cannot cover that (Out of credits: give your people the Plan & billing link it names), or when it is above max_cost_usd. Text comes back in the result (and is saved at path if given); media is saved into this world at path. A video waits up to wait_minutes, else returns its job_id: call again with job_id and path to collect it. Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech|music.',
     parameters: {
       type: 'object',
       properties: {
         organization_id: { type: 'string', description: 'Your organization id (named in your prompt).' },
-        kind: { type: 'string', enum: ['text', 'image', 'video', 'speech'] },
+        kind: { type: 'string', enum: ['text', 'image', 'video', 'speech', 'music'] },
         provider: { type: 'string', enum: ['openrouter', 'fal', 'unifically'], description: 'Default openrouter. fal: ~1,500 models OpenRouter lacks (music, sound effects, 3D, upscaling, lip-sync, background removal…); unifically: Suno and others. Each only where the operator turned it on. With these, pass model and input; kind is optional.' },
         input: { type: 'object', description: 'fal/unifically: the model\'s own input object, as its docs give it (find models with platform_request GET /api/generation-models?provider=fal&q=music).' },
-        prompt: { type: 'string', description: 'The question or what to make; for speech, the text to say.' },
-        path: { type: 'string', description: 'Where to save it in this world, e.g. assets/hero.png (several images get -2, -3, … before the extension). Required for image, video and speech.' },
+        prompt: { type: 'string', description: 'The question or what to make; for speech, the text to say; music: style, mood, lyrics.' },
+        path: { type: 'string', description: 'Where to save it in this world, e.g. assets/hero.png (several images get -2, -3, … before the extension). Required for image, video, speech and music.' },
         model: { type: 'string', description: 'OpenRouter model id; default: a good, cheap one for the kind.' },
         max_cost_usd: { type: 'number', description: 'Refuse unless it can cost at most this much (USD at OpenRouter\'s prices).' },
         system: { type: 'string', description: 'Text: instructions for the model.' },
@@ -805,6 +819,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       },
     },
   },
+  // This computer's screen, on a Desktop computer only (wiki features/computer-use; forWorld drops it elsewhere).
+  DESKTOP_TOOL_SCHEMA,
   // A person's own browser through their tavya extension (wiki features/browser-extension).
   { name: 'person_browser', description: PERSON_BROWSER_DESCRIPTION, parameters: PERSON_BROWSER_PARAMETERS },
   // A model login's sign-in renewed in its signer's browser (task #1624; wiki features/model-logins).
@@ -821,7 +837,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description:
       'Create a new task on a project task list. It is queued and started immediately unless `draft` is true. '
       + '`params` carries the full task-form field values for the chosen workflow (including `triggers`, which arm it to start later instead of now: '
-      + '{kind:"schedule", at:"2027-11-18T10:00:00Z"} (an ISO 8601 time with its zone, or epoch ms) once, or cron:"0 9 * * *" (UTC) recurring; {kind:"dependency", tasks:[id]}; {kind:"event", type}); '
+      + '{kind:"schedule", at:"2027-11-18T10:00:00Z"} (an ISO 8601 time with its zone, or epoch ms) once, or cron:"0 9 * * *" (UTC) recurring; {kind:"dependency", tasks:[id]}, which on your own task waits for your attempt (exactAttempt:false: whichever attempt lands); {kind:"event", type}); '
       + 'Its Review comes to you: to you yourself while you still work (answer it with respond_to_sub_task), to a fork of you once you have finished; '
       + '`params.confirm` routes it otherwise, e.g. {"layers": [{"kind": "human", "audience": ["@creator"]}]} for the person you work for, {"layers": []} for none. '
       + '`tags` accepts names or `a/b` paths and creates missing ones. '
@@ -848,7 +864,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           },
           required: ['level', 'scope'],
         },
-        credential_grants: { type: 'array', items: { type: 'string' } },
+        credential_grants: { type: 'array', items: { type: 'string' }, description: CREDENTIAL_GRANTS_TEXT },
         credential_policies: { type: 'object', description: 'Per granted vault item id: {"use"?: "auto"|"ask", "reveal"?: "auto"|"ask"|"never"}, overriding its policy for this task.' },
         authorization_audience: { type: 'array', items: { type: 'string' }, description: 'Whom to ask for what you cannot grant (default: the lowest level that can).' },
         authorization_reason: { type: 'string', description: 'Why the task needs what you cannot grant, for whoever approves it.' },
@@ -1228,10 +1244,10 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'escalate',
     description:
-      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as a ' +
-      'Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app requests ' +
-      'that came through you go to them with your note, the context they lack. The request waits for them instead; your own ' +
-      'work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+      'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as ' +
+      'a Responder, or a sub-task\'s request routed to you (pass its task_id). Its open requests go to them as ' +
+      'themselves (Allow/Deny), with your note; neither it nor you is stopped. One already decided is answered ' +
+      '"already …; nothing to do". Audience selectors as for notify (people, teams, Authorizers).',
     parameters: {
       type: 'object',
       properties: {
@@ -1571,8 +1587,8 @@ export const WORLD_TOOL_NAMES = new Set([
   'start_job', 'stop_job', 'create_branch', 'open_pr',
   'publish_task_branch', 'import_task_branch', 'refresh_upstream',
   'verify_resource_revision', 'propose_project_resource', 'propose_environment_change',
-  // They drive the browser in the world.
-  'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
+  // They drive the browser in the world, or its screen.
+  DESKTOP_TOOL_NAME, 'fill_payment_card', 'fill_credential', 'save_session', 'use_session', 'enroll_passkey', 'save_passkey', 'use_passkey',
 ]);
 
 /** Every tool a task without a computer has: tavya's platform tools only. */
@@ -1591,9 +1607,19 @@ export function uploadPath(world: World, file: string): string {
 
 /** The handlers of exactly {@link COMPUTERLESS_TOOL_SCHEMAS}: nothing that
  * runs, reads or writes in a world can be called, whatever the model names. */
-export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): Record<string, (args: any) => Promise<string>> {
+export function computerlessToolHandlers(world: World, ctx: PlatformToolContext): StringToolHandlers {
   const all = platformToolHandlers(world, ctx);
   return Object.fromEntries(COMPUTERLESS_TOOL_SCHEMAS.flatMap((tool) => all[tool.name] ? [[tool.name, all[tool.name]!]] : []));
+}
+
+/**
+ * What an agent's turn can call: the platform tools, and on a Desktop computer
+ * the desktop tool, which answers with a screenshot (wiki features/computer-use).
+ * Every rail builds its handlers here; `forWorld` gives the matching schemas.
+ */
+export function turnToolHandlers(world: World, ctx: PlatformToolContext, workEnv?: () => Record<string, string>): ToolHandlers {
+  const handlers: ToolHandlers = platformToolHandlers(world, ctx, workEnv);
+  return worldHasDesktop(world) ? { ...handlers, [DESKTOP_TOOL_NAME]: desktopHandler(() => world.desktop!()) } : handlers;
 }
 
 /** Returns name → executor for the platform tools, bound to a world + context. */
@@ -1602,7 +1628,7 @@ export function platformToolHandlers(
   ctx: PlatformToolContext,
   /** Read per command: project secrets can change mid-turn. */
   workEnv?: () => Record<string, string>,
-): Record<string, (args: any) => Promise<string>> {
+): StringToolHandlers {
   /** Whose working memory a read_working_memory/update_working_memory call names (absent: the caller's own). */
   const notesAgentQuery = (agent: unknown) => typeof agent === 'string' && agent.trim() ? `?agent=${encodeURIComponent(agent.trim())}` : '';
   const platformRequest = (method: string, requestPath: string, body?: unknown) => {
@@ -1645,7 +1671,7 @@ export function platformToolHandlers(
     const headline = typeof args?.headline === 'string' && args.headline.trim() ? args.headline.trim().slice(0, 120) : undefined;
     return { ...(message ? { message } : {}), ...(audience ? { audience } : {}), ...(urgency ? { urgency } : {}), ...(headline ? { headline } : {}) };
   };
-  const handlers: Record<string, (args: any) => Promise<string>> = {
+  const handlers: StringToolHandlers = {
     async bash(args) {
       const cmd = String(args?.command ?? '');
       const env = workEnv?.();
@@ -1675,8 +1701,9 @@ export function platformToolHandlers(
         return `review info rejected: ${NO_COMPUTER_MESSAGE} Attach only open actions with an https:// URL, or a caption.`;
       // The runtime re-checks the accumulated total; either rejection goes back
       // to the agent as a correctable tool result, never a lost attachment.
+      let warnings: string[] = [];
       try {
-        await ctx.createReviewInfo(validateReviewInfoCall({
+        const call = validateReviewInfoCall({
           caption: args?.caption,
           actions: args?.actions,
           remove: args?.remove,
@@ -1684,13 +1711,15 @@ export function platformToolHandlers(
           links: args?.links,
           diff: args?.diff,
           html: args?.html,
-        }));
+        });
+        await ctx.createReviewInfo(call);
+        warnings = serverActionWarnings(call.actions);
       } catch (error) {
         if (error instanceof ReviewInfoRejected || (error as Error)?.name === 'ReviewInfoRejected')
           return `review info rejected: ${(error as Error).message}`;
         throw error;
       }
-      return 'review info recorded';
+      return ['review info recorded', ...warnings.map((warning) => `Warning: ${warning}`)].join('\n');
     },
     async create_sub_task(args) {
       const draft = args?.draft === true;
@@ -1729,7 +1758,8 @@ export function platformToolHandlers(
         // Only this task's own children, and tasks waiting for it to review them, receive it
         // (ownSubTaskResponses drops the rest after the turn): say so now.
         if (child?.stage && child.parentTaskId !== self && !reviewedBy(child, self))
-          return `${named} is not one of this task's sub-tasks and is not waiting for this task's review, so nothing was sent. To tell another task something, use message_agent.`;
+          // Also a task whose Review it held but a person (or its fork) decided first.
+          return `${named} is not waiting for this task's review now${child.stage === 'review' ? '' : ` (${['done', 'cancelled', 'failed'].includes(child.status ?? '') ? `it is ${child.status}` : `it has moved on to ${child.stage === 'do' ? 'Do' : child.stage === 'merge' || child.stage === 'pr' ? 'Landing' : child.stage}`})`} and is not one of this task's sub-tasks, so nothing was sent. To tell another task something, use message_agent.`;
         const applicable = child?.stage ? applicableSubTaskActions(child) : undefined;
         if (applicable && !applicable.includes(action as SubTaskAction))
           return `"${action}" does not apply now: that sub-task is at ${child!.stage === 'escalated' || child!.status === 'blocked' ? 'a failed step' : child!.stage === 'review' ? 'Review' : 'the end of a turn'}. Answer with ${applicable.join(' | ')}.`;
@@ -1986,18 +2016,19 @@ export function platformToolHandlers(
     async request_credential(args) {
       const r: any = await platformRequest('POST', '/api/vault/requests', {
         itemId: args?.item_id, domain: args?.domain, mode: args?.mode, kind: args?.kind, why: args?.why ? String(args.why) : undefined,
+        ...(args?.item ? { item: args.item } : {}),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
       });
       // Mirror request_spend: a parked request surfaces at the Review gate.
       if (r?.status === 'needs_approval' || r?.status === 'not_in_vault') {
-        await ctx.createReviewInfo({ summary: `Credential access requested: ${args?.item_id ?? args?.domain ?? ''} (${r.status === 'not_in_vault' ? 'not in the vault — add it or ask me to create the account' : 'approval needed'}). ${args?.why ?? ''}`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
+        await ctx.createReviewInfo({ summary: `Credential access requested: ${args?.item_id ?? args?.domain ?? ''} (${r.status === 'not_in_vault' ? 'not in the vault — fill it in on its card' : 'approval needed'}). ${args?.why ?? ''}`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
       }
       return JSON.stringify(r);
     },
     async fill_credential(args) {
       return JSON.stringify(await platformRequest('POST', '/api/vault/fill', {
         itemId: args?.item_id, domain: args?.domain, field: args?.field,
-        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person } : { selector: String(args?.selector ?? '') }),
+        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser } : { selector: String(args?.selector ?? '') }),
       }));
     },
     async get_credential(args) {
@@ -2594,7 +2625,12 @@ export function platformToolHandlers(
         ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}/status`) as Promise<{ items?: TodoItem[] }>)
           .then((list) => openAgentTodosNote(list.items ?? []), () => undefined)
         : undefined;
-      return `pull request requested;${replaced} ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
+      // Pull requests of its own still in Review hold the task (SPEC §11.1): said, so its reply does not promise a Confirm here.
+      const reviews = ctx.taskId && ctx.platformRequest
+        ? await (platformRequest('GET', `/api/tasks/${encodeURIComponent(ctx.taskId)}`) as Promise<Pick<TaskView, 'shipments' | 'subTaskSummaries'>>)
+          .then(pullRequestsInReviewNote, () => undefined)
+        : undefined;
+      return `pull request requested;${replaced}${reviews ? ` ${reviews}` : ''} ${open ? `${open} Then finish this turn.` : 'finish this turn now.'} ${REPLY_ONCE}`;
     },
     async resolve_decision(args) {
       const t = parseTransition(args);

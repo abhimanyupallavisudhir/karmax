@@ -10,8 +10,9 @@ import { askDismissalsKey, readAskDismissals } from '../domain/task-asks.js';
 import type { RequestKind } from '../domain/decision-kinds.js';
 import { ELICITATION_OPEN_FOR_MS, ELICITATION_PREFIX, type McpElicitation } from './mcp-elicitations.js';
 import { personalAskText } from '../domain/personal-items.js';
+import { credentialFill } from '../domain/credential-fill.js';
 import { personalSpendAsk } from './personal-owner.js';
-import { fillReportKey, type FillReport } from '../domain/fill-reports.js';
+import { fillReportAsk, fillReportKey, type FillReport } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
@@ -35,7 +36,7 @@ export type RawRequest =
   | { kind: 'environment'; request: EnvironmentChange };
 
 /** For an open request: whether the reader may decide it, whom it waits on otherwise, and its Ignore if theirs to use. */
-export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions'>>;
+export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'dismissRoute' | 'actions' | 'fillRoute'>>;
 
 /**
  * A task's requests of people, every kind of task #1093's catalogue
@@ -50,7 +51,7 @@ export type DecideRequest = (raw: RawRequest) => Promise<Pick<RequestRecord, 'ma
  * (KarmaxApi.authorizationAskOf).
  */
 export async function taskRequests(store: Store, organizationId: string, taskId: string, decide?: DecideRequest,
-  authorizationTitle?: (request: AuthorizationRequest) => Promise<string>, options: TaskRequestsOptions = {}): Promise<RequestRecord[]> {
+  titles: RequestTitles = {}, options: TaskRequestsOptions = {}): Promise<RequestRecord[]> {
   const records: RequestRecord[] = [];
   const { strict = false, lean = false } = options;
   const actor = (by?: string) => !by ? undefined : by.includes(':') ? by : `user:${by}`;
@@ -58,13 +59,14 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     ? { decidedBy: actor(resolution.by), decidedAt: resolution.at, ...(resolution.action === 'deny' ? { declined: true } : {}) } : {};
   // A failed read is not "nothing asked": strict readers (task_needs) fail rather than clear what a task needs.
   const read = async <T>(load: () => Promise<T[]>): Promise<T[]> => strict ? load() : load().catch(() => []);
-  const push = async (record: RequestRecord, raw: RawRequest) => {
+  const push = async (record: RequestRecord, raw: RawRequest, later = false) => {
     // Put off ("Not now"/Ignore) while still pending: no longer asking, yet decidable from its folded item.
     const off = record.state === 'closed' ? putOffOf(raw) : undefined;
     if (off) record = { ...record, putOff: off };
     if (lean) { records.push(record); return; }
-    // An Authorizer called in to decide it: its chip on the item (avatar-decisions.ts, task #1205).
-    const avatar = record.state === 'closed' ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
+    // An Authorizer called in to decide it: its chip on the item (avatar-decisions.ts, task #1205) —
+    // not on a later question about the same request (a reported payment): that decision is history.
+    const avatar = record.state === 'closed' || later ? undefined : await avatarDecision(store, { taskId, requestId: record.id },
       { open: record.state === 'open', ...(record.decidedBy ? { by: record.decidedBy } : {}), ...(record.declined ? { declined: true } : {}) }).catch(() => undefined);
     const shown = avatar ? { ...record, avatarDecision: avatar } : record;
     // Decided, a payment may still offer its decider something: a settled one's Not charged (wiki features/payments § Payments that didn't go through).
@@ -75,26 +77,29 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
   };
 
   for (const request of await read(() => new PermissionRequests(store, organizationId).requests({ taskId }))) {
-    await push({ kind: 'permission', id: request.id, title: `Allow ${capabilityWords(request.capabilities)}`, why: request.reason,
+    // The words every other place shows it in ("Let its agent work in indike.org too (as Developer)?").
+    const title = (lean ? undefined : await titles.permission?.(request).catch(() => undefined)) ?? `Allow ${capabilityWords(request.capabilities, request.projectIds)}`;
+    await push({ kind: 'permission', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'permission', request });
   }
   const vault = new VaultItems(store, undefined, undefined, organizationId);
   for (const request of await read(() => vault.requests({ taskId }))) {
-    const what = request.name || request.domain || request.itemId || 'a vault item';
+    const what = request.wants?.label || request.name || request.domain || request.itemId || 'a vault item';
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
     const personal = !lean && request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
     const title = personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
       : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
+    const fill = credentialFill(request);
     await push({ kind: 'credential', id: request.id, title,
-      ...(request.why ? { why: request.why } : {}),
+      ...(request.why ? { why: request.why } : {}), ...(fill ? { fill } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
   }
   for (const request of await read(() => new AuthorizationRequests(store, organizationId).requests({ taskId }))) {
     if (request.target.kind !== 'task') continue;
     const fallback = `Authorize this task as ${request.authorization.level}`;
-    const title = (lean ? undefined : await authorizationTitle?.(request).catch(() => undefined)) ?? fallback;
+    const title = (lean ? undefined : await titles.authorization?.(request).catch(() => undefined)) ?? fallback;
     await push({ kind: 'authorization', id: request.id, title, why: request.reason,
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'authorization', request });
@@ -129,7 +134,8 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const question = r.request.message.replace(/\s+/g, ' ').trim();
     // A person's browser asks in its own words ("Click “Send” on … in your browser?", wiki features/browser-extension);
     // what follows the question (what the action does, a sensitive site's warning) is its why.
-    const browser = r.source.kind === 'browser' ? question.replace(/\*\*/g, '') : undefined;
+    // So does decide()'s card for a call through a person's account ("Let task #1 send email to … in Gmail?"); an app's own question is its words.
+    const browser = r.source.kind === 'browser' || r.source.kind === 'autonomy' || (r.autonomy && r.autonomy.kind !== 'answer') ? question.replace(/\*\*/g, '') : undefined;
     const then = browser ? /^[^?]*\?\s+(\S[\s\S]*)$/.exec(browser)?.[1] : undefined;
     await push({ kind: 'elicitation', id: r.id, title: browser ?? `${r.source.label}: ${question}`,
       ...(r.request.mode === 'url' ? { why: `Opens ${hostOf(r.request.url)}` } : then ? { why: then } : {}),
@@ -156,21 +162,24 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const card = !lean && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
     // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
     const cardAsk = card && asking && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
-    const title = report ? `Never charged: release ${amount}${card ? ` with “${card.label}”` : ''}?`
+    // A payment its agent reported failed asks about the real world: was the card charged, and where
+    // (the site it paid, not the checkout's processor), the agent's words under it (domain/fill-reports.ts).
+    const reported = report ? fillReportAsk({ amount: money(request.amount, request.currency), merchant: request.merchant, why: request.why,
+      ...(card ? { card: card.label } : {}), reason: report.reason }) : undefined;
+    const title = reported ? reported.title
       : cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
       : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : spendAskTitle(request);
-    // Whoever decides reads the card owner's note beside the agent's reason; a payment that
-    // the merchant never charged says so (reversed: released, wiki features/payments § Payments that didn't go through).
-    const why = [report ? `The agent reports: “${report.reason}”. It still counts until it is released; check the statement first.` : '',
-      card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String((request as { reason?: unknown }).reason ?? '') : '', request.why ?? '']
+    // Whoever decides reads the card owner's note beside the agent's reason; one that was released says why
+    // (reversed, wiki features/payments § Payments that didn't go through). A reported one has only its line.
+    const why = reported ? '' : [card?.note ? `Card note: “${card.note}”` : '', request.status === 'reversed' ? String((request as { reason?: unknown }).reason ?? '') : '', request.why ?? '']
       .filter(Boolean).join(' — ');
     await push({ kind: 'spend', id: request.id, title,
-      ...(why ? { why } : {}),
+      ...(why ? { why } : {}), ...(reported ? { line: reported.line } : {}),
       state: asked ? 'open' : off || ['expired', 'canceled', 'reversed'].includes(request.status) ? 'closed' : 'done',
       ...(!asked && !off && person ? { decidedBy: actor(request.resolvedBy), decidedAt: request.updatedAt } : {}),
       ...(request.status === 'denied' ? { declined: true } : {}), createdAt: request.createdAt },
-    { kind: 'spend', request: off ? { ...request, dismissed: off, ...(report ? { fillReported: true } : {}) } as typeof request : request });
+    { kind: 'spend', request: off ? { ...request, dismissed: off, ...(report ? { fillReported: true } : {}) } as typeof request : request }, !!report);
   }
   // Browsing through another person's computer (wiki features/browsing-relay): its owner decides.
   for (const request of await read(() => relayRequests(store, { taskId }))) {
@@ -200,6 +209,12 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       createdAt: change.createdAt }, { kind: 'environment', request: change });
   }
   return records.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** A request's title as everywhere else words it (KarmaxApi.permissionAskOf / authorizationAskOf); without one, a few words of its own. */
+export interface RequestTitles {
+  permission?: (request: PermissionRequest) => Promise<string>;
+  authorization?: (request: AuthorizationRequest) => Promise<string>;
 }
 
 /** How taskRequests reads: `strict` fails on a failed read instead of reading it as none; `lean` skips the words and chips only a reader needs. */
@@ -264,18 +279,19 @@ export function spendAskTitle(request: Pick<SpendRequestRow, 'amount' | 'currenc
   return request.cardId ? `Fund the card for ${amount}` : `Choose a card for ${amount}`;
 }
 
-/** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts). */
-function money(amount: number, currency: string): string {
+/** `amount` in minor units of `currency`, with that currency's digits (src/util/currency.ts): as every ask words it. */
+export function money(amount: number, currency: string): string {
   const digits = minorUnitDigits(currency);
   try {
     return new Intl.NumberFormat('en', { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount / 10 ** digits);
   } catch { return `${formatMinorUnits(amount, currency)} ${currency.toUpperCase()}`; }
 }
 
-/** What a permission request asks for, in a few words. */
-function capabilityWords(capabilities: readonly string[]): string {
+/** What a permission request asks for, in a few words (its projects when it adds only those). */
+function capabilityWords(capabilities: readonly string[], projectIds: readonly string[] = []): string {
   const shown = capabilities.slice(0, 2).join(', ');
-  return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more` : shown || 'a permission';
+  return capabilities.length > 2 ? `${shown} and ${capabilities.length - 2} more`
+    : shown || (projectIds.length ? `access to ${projectIds.length === 1 ? 'another project' : `${projectIds.length} more projects`}` : 'a permission');
 }
 
 /** "Let Jane's task #42 use Abhimanyu's GitHub login?" (wiki features/personal-items). */

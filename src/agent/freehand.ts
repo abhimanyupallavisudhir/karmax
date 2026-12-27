@@ -24,7 +24,8 @@ import { openStoredSession, saveSession, storedSession } from './session-store.j
 import { sessionSaveNotice } from './session-notice.js';
 import { writeLocalFileStream } from '../world/stream-to-world.js';
 import { sessionFiles } from './acp-harnesses.js';
-import { PLATFORM_TOOL_SCHEMAS, platformToolHandlers } from './tools.js';
+import { PLATFORM_TOOL_SCHEMAS, turnToolHandlers } from './tools.js';
+import { forWorld } from './desktop-tool.js';
 import { workEnvironment } from './work-environment.js';
 import { runChatCompletionsTurn } from './computerless.js';
 import { ClaudeAdapter } from './claude.js';
@@ -169,7 +170,7 @@ export class FreehandAdapter implements AgentAdapter {
     if (!key) throw new Error(`Freehand needs a ${vendor} API key for ${input.profile.model}`);
     const agent = turnAgent(input, ctx);
     const homeId = agentRecordId(agent);
-    const handlers = platformToolHandlers(input.world, ctx, () => workEnvironment(input));
+    const handlers = turnToolHandlers(input.world, ctx, () => workEnvironment(input));
     const session = input.session && validAcpSessionId(input.session) ? input.session : undefined;
     const effort = freehandEffort(vendor, model, input.profile.effort);
     const servers: Record<string, Record<string, unknown>> = {};
@@ -195,7 +196,7 @@ export class FreehandAdapter implements AgentAdapter {
       if (remote) {
         instructions = freehandInstructions(input.systemPrompt, serverNames,
           `${path.posix.join(freehandRemoteDirectory(runtimeWorld), 'bin', 'python')} -m freehand`);
-        remoteBridge = remoteControlBridge(handlers, PLATFORM_TOOL_SCHEMAS);
+        remoteBridge = remoteControlBridge(handlers, forWorld(input.world, PLATFORM_TOOL_SCHEMAS));
         remoteTurn = await prepareRemoteAcpTurn(runtimeWorld, { provider: 'freehand', home: `${REMOTE_ROOT}/freehand/${homeId}`,
           ...(session ? { session } : {}), systemPrompt: instructions, ...(remoteBridge ? { controlTools: remoteBridge.tools } : {}) });
         home = remoteTurn.home.absolute;
@@ -211,7 +212,7 @@ export class FreehandAdapter implements AgentAdapter {
         home = path.join(karmaxHome(), 'agent-homes', 'freehand', homeId);
         fs.mkdirSync(home, { recursive: true, mode: 0o700 });
         if (session) await restoreLocalSession(home, session);
-        control = await startControlBridge(handlers, PLATFORM_TOOL_SCHEMAS);
+        control = await startControlBridge(handlers, forWorld(input.world, PLATFORM_TOOL_SCHEMAS));
         if (control) servers[CONTROL_SERVER_NAME] = controlMcpServerSpec(control);
         turnDir = fs.mkdtempSync(path.join(home, 'karmax-turn-'));
         promptFile = path.join(turnDir, 'system-prompt.md');

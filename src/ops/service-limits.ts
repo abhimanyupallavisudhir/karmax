@@ -20,10 +20,12 @@ import type { WorkerHeap } from '../temporal/worker-process.js';
 import { readReconciliation } from '../store/object-reconciliation.js';
 import { DIRECT_SAVES_METER } from '../world/resource-edge.js';
 import { INCLUDED_MODEL_MANAGEMENT_HANDLE } from '../agent/included-model.js';
+import { taskProviderEnabled, taskProviderKeyHandle, type TaskProviderId } from '../agent/generation-providers.js';
 import { GITHUB_CALLS_METER, GITHUB_SAVED_METER, githubCallLabel } from '../integrations/github-http.js';
 import {
-  agentMailUsage, openRouterUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage,
-  hostUsage, managedStorageUsage, NotConnected, NotNeeded, ProbeRefused, ProbeUnavailable, retryingFetch, type ProbeReading, type ProbeResult,
+  agentMailUsage, openRouterUsage, falUsage, unificallyUsage, cloudflareR2Usage, cloudflareWorkersUsage, composioUsage, daytonaUsage, e2bUsage, githubUsage,
+  githubSignInCheck, googleSignInCheck, hostUsage, managedStorageUsage, NotConnected, NotNeeded, ProbeRefused, ProbeUnavailable, retryingFetch,
+  type ProbeReading, type ProbeResult, type SignInClient,
 } from './service-limit-probes.js';
 
 export type MeterUnit = 'count' | 'bytes' | 'hours' | 'usd';
@@ -35,6 +37,9 @@ export type LimitSource = 'published' | 'api' | 'entered';
 export interface MeterSpec { id: string; label: string; unit: MeterUnit; window: MeterWindow; source: UsedSource; limit?: number; tip: string }
 export interface ServiceSpec {
   id: string; name: string; tip: string; plan?: string;
+  /** `check`: nothing to measure, only whether it works (a sign-in app). Its
+   *  probe failing is the alert: "broken" when the provider refuses it. */
+  kind?: 'check';
   link?: { url: string; label: string };
   /** What to do when it isn't connected. */
   connect: string;
@@ -47,7 +52,21 @@ export const ALERT_THRESHOLDS = [0.8, 0.95] as const;
 /** Cloudflare's free R2 storage, 10 GB, read as binary gigabytes (the console's unit). */
 const GB = 1024 ** 3;
 
+const GOOGLE_CLIENTS = { url: 'https://console.cloud.google.com/auth/clients', label: 'Google Cloud' };
 export const SERVICE_CATALOG: ServiceSpec[] = [
+  { id: 'google-sign-in', name: 'Sign in with Google', kind: 'check', link: GOOGLE_CLIENTS,
+    tip: 'The Google app people sign in with. Checked by asking Google whether it still accepts the app, its secret and its return address.',
+    connect: 'Set KARMAX_GOOGLE_CLIENT_ID and KARMAX_GOOGLE_CLIENT_SECRET to offer it.',
+    status: 'https://www.google.com/appsstatus/dashboard/', meters: [] },
+  { id: 'github-sign-in', name: 'Sign in with GitHub', kind: 'check',
+    link: { url: 'https://github.com/settings/apps', label: 'GitHub Apps' },
+    tip: 'The GitHub App people sign in with. Checked by asking GitHub whether it still accepts the app and its secret.',
+    connect: 'Set up the GitHub App under Installation → GitHub.',
+    status: 'https://www.githubstatus.com', meters: [] },
+  { id: 'google-agent-app', name: 'Google app for agents', kind: 'check', link: GOOGLE_CLIENTS,
+    tip: 'The Google app people connect Gmail, Drive and Google’s other tools to agents through (Installation → Sign-in apps). Checked like Sign in with Google.',
+    connect: 'Register an app for accounts.google.com under Installation → Sign-in apps.',
+    status: 'https://www.google.com/appsstatus/dashboard/', meters: [] },
   { id: 'cloudflare-workers', name: 'Cloudflare Workers', plan: 'Free',
     link: { url: 'https://dash.cloudflare.com/?to=/:account/workers/plans', label: 'Upgrade' },
     tip: 'Project data is saved through Cloudflare Workers. The Free plan serves 100,000 requests a day; above that, saves go through tavya itself, more slowly, until midnight UTC. Workers Paid is $5/month.',
@@ -95,6 +114,18 @@ export const SERVICE_CATALOG: ServiceSpec[] = [
     connect: 'Save the OpenRouter management key under Installation → Managed compute → Included model.',
     meters: [{ id: 'openrouter.credits', label: 'Credits spent', unit: 'usd', window: 'now', source: 'api',
       tip: 'Spent of all the credits bought on the account. A top-up raises the limit.' }] },
+  { id: 'fal', name: 'fal.ai', plan: 'Prepaid',
+    link: { url: 'https://fal.ai/dashboard/billing', label: 'Add credits' },
+    tip: 'generate’s fal.ai models (music, sound, 3D, upscaling…) are paid from this fal.ai balance. When it runs out fal locks the key and they stop for every organization. Turn on auto top-up at fal.ai to refill it from a card.',
+    connect: 'Save the fal.ai key under Installation → Managed compute → Generation.',
+    meters: [{ id: 'fal.balance', label: 'Spent, 30 days', unit: 'usd', window: 'now', source: 'api',
+      tip: 'What tavya spent on fal.ai in the last 30 days, of that plus the balance left. At 80% the balance lasts about a week at that rate; an empty balance is 100%.' }] },
+  { id: 'unifically', name: 'Unifically', plan: 'Prepaid',
+    link: { url: 'https://unifically.com', label: 'Add credits' },
+    tip: 'generate’s Unifically models (Suno and others) are paid from this Unifically balance. When it runs out they stop for every organization.',
+    connect: 'Save the Unifically key under Installation → Managed compute → Generation.',
+    meters: [{ id: 'unifically.balance', label: 'Spent, 30 days', unit: 'usd', window: 'now', source: 'api',
+      tip: 'What tavya spent on Unifically in the last 30 days, of that plus the balance left. At 80% the balance lasts about a week at that rate; an empty balance is 100%.' }] },
   { id: 'e2b', name: 'E2B', plan: 'Hobby',
     link: { url: 'https://console.e2b.dev/?tab=billing', label: 'Upgrade' },
     tip: 'Task sandboxes run on this E2B account. Hobby runs 20 at once and pauses each after an hour; Pro runs 100 for 24 hours.',
@@ -249,9 +280,15 @@ export interface AlertInput {
   serviceId: string; serviceName: string;
   meterId?: string; label?: string; window?: MeterWindow;
   used?: number; limit?: number; unit?: MeterUnit;
+  /** What the reading adds in words, e.g. "$3.20 left". */
+  detail?: string;
   /** A probe that kept failing: the alert is about not being able to read it. */
   error?: string;
   failure?: ProbeFailure;
+  /** What to do about a refused credential, when the probe knows (ProbeRefused's `fix`). */
+  fix?: string;
+  /** Where the service's credential is saved (its catalog entry's `connect`). */
+  connect?: string;
   /** When the probe started failing. However long it lasts, one failure is
    * one incident, announced once. */
   since?: number;
@@ -260,12 +297,15 @@ export interface AlertInput {
   /** The provider's status page. */
   statusPage?: string;
   link?: string;
+  /** A check (a sign-in app): its failure means it is broken, not unread. */
+  check?: boolean;
 }
 export interface ServiceLimitAlert extends AlertInput {
   level: AlertLevel; period: string;
   /** First time this level is reached in this period: notify (push and email). */
   fresh: boolean;
-  /** When a `recovered` probe read again. */
+  /** When the run that raised it read (for `recovered`, when the probe read again): its event's time, on the
+   * service's own clock, so a failure and its recovery are ordered as they happened. */
   at?: number;
 }
 /** key → level → the last period that level was announced in (for `failed`,
@@ -320,7 +360,7 @@ export function evaluateAlerts(memory: AlertMemory, inputs: AlertInput[], now: n
       if (level === 95) announced['80'] = period;
       next[input.key] = announced;
     }
-    alerts.push({ ...input, level, period, fresh });
+    alerts.push({ ...input, level, period, fresh, at: now });
   }
   // Forget announcements older than any period still running.
   const oldest = isoDay(now - 40 * 86_400_000);
@@ -338,7 +378,7 @@ interface StoredReading { used: number; limit?: number; label?: string; unit?: M
 interface StoredService {
   status: 'ok' | 'not-connected' | 'not-needed' | 'failed'; checkedAt: number; plan?: string; note?: string;
   /** While failing: why, how many runs in a row, and since when. */
-  error?: string; failure?: ProbeFailure; failures?: number; failingSince?: number;
+  error?: string; failure?: ProbeFailure; fix?: string; failures?: number; failingSince?: number;
 }
 export interface ServiceLimitState {
   checkedAt?: number;
@@ -359,12 +399,18 @@ export interface ServiceLimitMeterView {
 }
 export interface ServiceLimitServiceView {
   id: string; name: string; tip: string;
+  /** A check, not a meter: its status is all there is (ServiceSpec.kind). */
+  check?: boolean;
   plan?: string; planSource?: LimitSource;
   link?: { url: string; label: string };
   /** `entered`: the operator's own link, shown in the editor so a save keeps it. */
   linkSource?: LimitSource;
   status: 'ok' | 'not-connected' | 'not-needed' | 'failed' | 'unchecked';
   error?: string; connect?: string;
+  /** A failed probe that knows what to do about it (ProbeRefused's `fix`). */
+  fix?: string;
+  /** Why it failed: for a check, `refused` means broken. */
+  failure?: ProbeFailure;
   /** Why the limit doesn't apply here (`not-needed`). */
   note?: string;
   checkedAt?: number;
@@ -378,6 +424,7 @@ export interface ServiceLimitsView {
   services: ServiceLimitServiceView[];
 }
 
+export interface SignInClients { google?: SignInClient; github?: SignInClient; googleAgents?: SignInClient }
 export interface ServiceLimitsDeps {
   store: Store;
   broker?: CredentialBroker;
@@ -390,6 +437,10 @@ export interface ServiceLimitsDeps {
   /** A directory on the disk that holds tavya's data. */
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
+  /** The OAuth clients people sign in with (and the Google app agents sign in
+   *  through), with their secrets: each is checked for whether its provider
+   *  still accepts it. Absent ones are not connected. */
+  signInClients?: () => Promise<SignInClients>;
   /** Receives every standing alert after each check (an empty list clears them). */
   notify?: (alerts: ServiceLimitAlert[]) => Promise<void>;
   probeTimeoutMs?: number;
@@ -400,6 +451,7 @@ const DAY = 24 * HOUR;
 /** History: one point per hour for 7 days, at most 168 per meter. */
 const HISTORY_MS = 7 * DAY;
 const HEAP_FRESH_MS = 2 * 60_000;
+const CHECK_SOON_MS = 60_000;
 
 export class ServiceLimitsService {
   private running?: Promise<ServiceLimitsView>;
@@ -445,6 +497,16 @@ export class ServiceLimitsService {
     return this.running ??= this.sample().finally(() => { this.running = undefined; });
   }
 
+  /** Something just met an operator account's limit (a generation refused
+   * for tavya's balance): check now rather than at the next sample, so the
+   * operators hear of it at once. At most one check a minute. */
+  async checkSoon(): Promise<void> {
+    if (this.running) return void await this.running.catch(() => undefined);
+    const { checkedAt } = await this.state();
+    if (checkedAt !== undefined && this.now() - checkedAt < CHECK_SOON_MS) return;
+    await this.run().catch((error) => console.warn(`[karmax] service limits: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
   private async secret(handle: string | undefined, used?: Set<string>): Promise<string | undefined> {
     if (!handle || !await this.deps.broker?.hasHandle(handle)) return undefined;
     const value = await this.deps.broker!.resolve(handle, { caps: [`use-credential:${handle}`] });
@@ -485,7 +547,38 @@ export class ServiceLimitsService {
       secrets.add(resolved.apiKey);
       return resolved;
     };
+    // What tavya spent with a prepaid generation provider in the last 30 days.
+    let costs: ReturnType<Store['managedComputeCosts']> | undefined;
+    const spent = async (provider: TaskProviderId) => (await (costs ??= store.managedComputeCosts(now - 30 * DAY, now)))
+      .filter((row) => row.provider === provider).reduce((total, row) => total + row.costMicros, 0) / 1e6;
+    const generationProvider = async (provider: TaskProviderId) => {
+      const apiKey = await secret(taskProviderKeyHandle(provider));
+      if (!apiKey) throw new NotConnected();
+      if (!await taskProviderEnabled(store, provider)) throw new NotNeeded('Switched off under Managed compute, so nothing is paid from it.');
+      return { apiKey, spent: await spent(provider) };
+    };
+    // Every sign-in check reads the clients once a run; their secrets are redacted like any other.
+    let clients: Promise<SignInClients> | undefined;
+    const signIn = async (which: keyof SignInClients) => {
+      const client = (await (clients ??= (this.deps.signInClients?.() ?? Promise.resolve<SignInClients>({}))))[which];
+      if (!client?.clientId) throw new NotConnected();
+      if (client.clientSecret) secrets.add(client.clientSecret);
+      return client;
+    };
+    const newGoogleClient = (client: SignInClient, where: string) =>
+      `Restore the Google Cloud project it belongs to, or make a new OAuth client (Web application${client.redirectUri ? `, redirect URI ${client.redirectUri}` : ''}) and ${where}.`;
     return {
+      'google-sign-in': async (fetcher) => {
+        const client = await signIn('google');
+        return googleSignInCheck({ fetch: fetcher, client,
+          fix: newGoogleClient(client, 'set KARMAX_GOOGLE_CLIENT_ID and KARMAX_GOOGLE_CLIENT_SECRET to it') });
+      },
+      'github-sign-in': async (fetcher) => githubSignInCheck({ fetch: fetcher, client: await signIn('github'),
+        fix: 'Check that the GitHub App still exists and that its client secret matches the one saved under Installation → GitHub.' }),
+      'google-agent-app': async (fetcher) => {
+        const client = await signIn('googleAgents');
+        return googleSignInCheck({ fetch: fetcher, client, fix: newGoogleClient(client, 'save it under Installation → Sign-in apps') });
+      },
       'cloudflare-workers': async (fetcher) => {
         const usage = await cloudflareWorkersUsage({ fetch: fetcher, now, ...await cloudflare() });
         const direct = await store.serviceUsageSince(DIRECT_SAVES_METER, day);
@@ -510,6 +603,10 @@ export class ServiceLimitsService {
         if (!apiKey) throw new NotConnected();
         return openRouterUsage({ fetch: fetcher, apiKey, base: this.env.KARMAX_OPENROUTER_API_URL });
       },
+      fal: async (fetcher) => falUsage({ fetch: fetcher, ...await generationProvider('fal'),
+        base: this.env.KARMAX_FAL_API_URL }),
+      unifically: async (fetcher) => unificallyUsage({ fetch: fetcher, ...await generationProvider('unifically'),
+        base: this.env.KARMAX_UNIFICALLY_API_URL }),
       e2b: async (fetcher) => {
         if (!this.deps.providerConnections) throw new NotConnected();
         const { apiKey } = await connection('e2b');
@@ -628,8 +725,10 @@ export class ServiceLimitsService {
       }
       if (error || !result) {
         const failing = previous?.status === 'failed';
-        state.services[spec.id] = { ...previous, status: 'failed', checkedAt: now, error: probeError(error, secrets),
-          failure: probeFailure(error), failures: (failing ? previous.failures ?? 1 : 0) + 1,
+        const { fix: _fix, ...rest } = previous ?? {};
+        const fix = error instanceof ProbeRefused ? error.fix : undefined;
+        state.services[spec.id] = { ...rest, status: 'failed', checkedAt: now, error: probeError(error, secrets),
+          failure: probeFailure(error), ...(fix ? { fix } : {}), failures: (failing ? previous.failures ?? 1 : 0) + 1,
           failingSince: failing ? previous.failingSince ?? now : now };
         continue;
       }
@@ -693,11 +792,12 @@ export class ServiceLimitsService {
         });
         const link = entered?.link ? { url: entered.link, label: spec.link?.label ?? 'Upgrade' } : spec.link;
         return {
-          id: spec.id, name: spec.name, tip: spec.tip,
+          id: spec.id, name: spec.name, tip: spec.tip, ...(spec.kind === 'check' ? { check: true } : {}),
           ...(plan ? { plan, planSource: entered?.plan ? 'entered' as const : stored?.plan ? 'api' as const : 'published' as const } : {}),
           ...(link ? { link, linkSource: entered?.link ? 'entered' as const : 'published' as const } : {}),
           status: stored?.status ?? 'unchecked',
-          ...(stored?.status === 'failed' ? { error: stored.error } : {}),
+          ...(stored?.status === 'failed' ? { error: stored.error, ...(stored.fix ? { fix: stored.fix } : {}),
+            ...(stored.failure ? { failure: stored.failure } : {}) } : {}),
           ...(stored?.status === 'not-connected' && spec.connect ? { connect: spec.connect } : {}),
           ...(stored?.status === 'not-needed' && stored.note ? { note: stored.note } : {}),
           checkedAt: stored?.checkedAt,
@@ -725,16 +825,17 @@ function alertInputs(view: ServiceLimitsView, state: ServiceLimitState): AlertIn
   return view.services.flatMap((service): AlertInput[] => {
     const statusPage = SPECS.get(service.id)?.status;
     const base = { serviceId: service.id, serviceName: service.name, ...(service.link ? { link: service.link.url } : {}),
-      ...(statusPage ? { statusPage } : {}) };
+      ...(statusPage ? { statusPage } : {}), ...(service.check ? { check: true } : {}) };
     const stored = state.services[service.id];
     const probe = service.status === 'failed' && (stored?.failures ?? 0) >= FAILURES_BEFORE_ALERT
       ? [{ ...base, key: `${service.id}:probe`, error: service.error ?? 'no answer', failure: stored?.failure ?? 'error',
+        ...(stored?.fix ? { fix: stored.fix } : {}), ...(SPECS.get(service.id)?.connect ? { connect: SPECS.get(service.id)!.connect } : {}),
         ...(stored?.failingSince ? { since: stored.failingSince } : {}) }]
       : service.status === 'ok' ? [{ ...base, key: `${service.id}:probe`, readable: true }] : [];
     // A failed probe keeps its last readings: an alert it raised stands until a
     // reading shows usage has dropped.
     return [...probe, ...service.meters.map((meter) => ({ ...base, key: meter.id, meterId: meter.id, label: meter.label,
-      window: meter.window, used: meter.used, limit: meter.limit, unit: meter.unit }))];
+      window: meter.window, used: meter.used, limit: meter.limit, unit: meter.unit, ...(meter.detail ? { detail: meter.detail } : {}) }))];
   });
 }
 

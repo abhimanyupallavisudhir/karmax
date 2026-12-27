@@ -19,6 +19,9 @@ describe('pass and gopass formats', () => {
     expect(passSecrets(body).totp).toBe(seed);
     const updated = updatePassSecret(body, 'totp', next);
     expect(passSecrets(updated).totp).toBe(next);
+    // Moved to a bare line before the `---`, where pass-otp reads it too.
+    expect(updated.split('\n').slice(0, 3)).toEqual(['pw', next, '---']);
+    expect(updated).not.toContain('totp:');
     expect(updated).toContain('# keep comment');
     expect(updated).toContain('username: alice');
     expect(updated).toContain('  nested: true');
@@ -46,7 +49,30 @@ it('supports gopass key-value TOTP and otpauth fields without a YAML separator',
   expect(passSecrets(`pw\ntotp: ${seed}\nusername: alice\n`).totp).toBe(seed);
   expect(passSecrets(`pw\notpauth: ${uri}\n`).totp).toBe(uri);
   const updated = updatePassSecret(`pw\ntotp: ${seed}\nusername: alice\n`, 'totp', next);
-  expect(updated).toBe(`pw\ntotp: ${next}\nusername: alice\n`);
+  expect(updated).toBe(`pw\n${next}\nusername: alice\n`);
+  expect(updatePassSecret(`pw\notpauth: ${uri}\n`, 'totp', next)).toBe(`pw\n${next}\n`);
+});
+
+// pass-otp takes only a line whose first word starts `otpauth://`; gopass reads
+// such a line too, before a `totp` field. So every TOTP tavya writes is one.
+it('writes the TOTP of a login with a YAML note as a bare line before the `---`', () => {
+  const body = createPassBody({ password: 'pw', note: '---\nurl: https://example.com\n', totp: uri });
+  expect(body).toBe(`pw\n${uri}\n---\nurl: https://example.com\n`);
+  expect(passSecrets(body)).toMatchObject({ password: 'pw', totp: uri });
+  expect(passSecrets(updatePassSecret(body, 'totp', next)).totp).toBe(next);
+  expect(updatePassSecret(body, 'totp', next)).toBe(`pw\n${next}\n---\nurl: https://example.com\n`);
+  // A YAML note holding only the token keeps no empty mapping behind.
+  expect(updatePassSecret(`pw\n---\ntotp: ${seed}\n`, 'totp', next)).toBe(`pw\n${next}\n`);
+});
+
+it('keeps a login’s username beside its note', () => {
+  expect(createPassBody({ password: 'pw', note: 'keep\n' }, 'alice')).toBe('pw\nusername: alice\nkeep\n');
+  expect(createPassBody({ password: 'pw' }, 'alice')).toBe('pw\nusername: alice\n');
+  expect(createPassBody({ password: 'pw', note: 'username: bob\nkeep\n' }, 'alice')).toBe('pw\nusername: bob\nkeep\n');
+  expect(createPassBody({ password: 'pw', note: '---\nusername: 42\n' }, 'alice')).toBe('pw\n---\nusername: 42\n');
+  expect(createPassBody({ password: 'pw', note: '---\nurl: x\n', totp: uri }, 'alice')).toBe(`pw\n${uri}\n---\nurl: x\nusername: alice\n`);
+  // A note written over an entry is the entry's text: it says the username or not.
+  expect(updatePassSecret('pw\nusername: alice\nkeep\n', 'note', 'Username: admin\n')).toBe('pw\nUsername: admin\n');
 });
 
 it('uses the same token precedence as gopass when several representations coexist', () => {

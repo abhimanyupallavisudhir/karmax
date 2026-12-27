@@ -1,4 +1,5 @@
 import { openPage } from './cdp.js';
+import { registerBrowserSecrets } from './browser-secrets.mjs';
 
 /**
  * Broker-side browser fill (wiki plans/PLAN-passwords §5B): the gateway — not the
@@ -42,6 +43,13 @@ export interface CdpFillArgs {
   describe?: boolean;
   /** Mask the field once written, so a screenshot or accessibility snapshot does not show it. */
   mask?: boolean;
+  /**
+   * The value is secret (a password, a key, a card number; not a username):
+   * the browser's tool launcher is told before it is typed, so no browser tool
+   * answer carries it, whatever the page then does with it (browser-secrets.mjs).
+   * A masked field's value is secret too.
+   */
+  secret?: boolean;
   /** How long `@tab` waits for a checkout to move focus by itself. */
   advanceWaitMs?: number;
 }
@@ -158,6 +166,7 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; f
     const field = args.describe || args.mask ? await element(selector) : undefined;
     const text = (await args.resolveText?.({ attributes: field?.attributes ?? {} })) ?? args.text;
     if (text === undefined) throw new Error('credential fill has no value resolver');
+    if (args.secret || args.mask) await registerBrowserSecrets(new URL(args.cdpUrl).port, [text]);
     const { origin } = await inPage(selector, text);
     let masked: boolean | undefined;
     if (args.mask) {

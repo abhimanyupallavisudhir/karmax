@@ -85,3 +85,16 @@ test('bringing data in shows what comes in, and how far, never a bare line for m
   S.taskEvents.forEach((event) => { event.ts = Date.now() - 61_000; });
   assert.equal(label({ refreshingResources: true }), 'Bringing in sub-tasks’ data…');
 });
+
+// pramana#231 (2026-12-22): Review read a bare "Bringing in newer data…" for
+// an hour while newer published data was merged in part by part.
+test('merging newer data into a copy saved in parts says how far it has got', () => {
+  const S = { taskEvents: [] };
+  const context = vm.createContext({ S });
+  vm.runInContext([esc, fn('formatBytes'), fn('liveOnlyEvent'), fn('stagingProgress'), fn('taskActionLabel'), fn('taskActionTip'), fn('stuckProviderStop'), fn('hasOpenPullRequest'), fn('biggerDiskButton'), fn('taskActions')].join('\n'), context);
+  const label = (state) => context.taskActions({ taskId: 'task', status: 'active', state, actions: [] }).match(/<button[^>]*>([^<]*)<\/button>/)[1];
+  S.taskEvents.push({ type: 'staging.progress', ts: Date.now(),
+    payload: { path: 'raw_data', phase: 'merge', files: 2, totalFiles: 5, bytes: 3 * 1024 ** 3, totalBytes: 9.5 * 1024 ** 3 } });
+  assert.equal(label({ integratingResources: true }), 'Merging raw_data · 3 GB of 9.5 GB');
+  assert.equal(label({ refreshingResources: true }), 'Merging raw_data · 3 GB of 9.5 GB');
+});

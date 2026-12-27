@@ -27,7 +27,7 @@ import { AVATAR_CALL_PREFIX, afterAvatarCall, avatarCallKey, type AvatarCall } f
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 
-async function fixture() {
+async function fixture(options: { hosted?: boolean } = {}) {
   const contentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-avatar-calls-'));
   dirs.push(contentDir);
   const store = await Store.create(':memory:');
@@ -50,7 +50,8 @@ async function fixture() {
       query: async () => (await store.getTask(id))?.lastView ?? [] }),
     start: async () => ({}),
   } } as any;
-  const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization, contentDir, worlds: new WorldRegistry() });
+  const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization, contentDir, worlds: new WorldRegistry(),
+    ...(options.hosted ? { hosted: true } : {}) });
   const owner = await tokenFor('owner', null);
   const avatar = await api.runStoreTask(owner, project.id, JUDGE_TEMPLATE_ID);
   return { store, project, authorization, tokens, tokenFor, api, owner, avatar };
@@ -199,6 +200,53 @@ describe('an Authorizer’s decide call that ends without a decision', () => {
     expect(asked.payload.recipients).toEqual(routed.recipients);
     expect((await events(f, draft.id, 'avatar.decision-missing'))[0]!.payload).toMatchObject({
       subject: { kind: 'authorization', id: request.id }, audience: [routed.audience.find((selector) => !selector.startsWith('avatar:'))] });
+  });
+
+  /** The Authorizer's agent as the person chose it: Claude, whose rail the organization's keys decide. */
+  async function onClaude(f: Fixture) {
+    await f.store.patchTaskParams(f.avatar.id, { 'agent:do': { provider: 'claude', model: 'claude-sonnet-5-5' } });
+    expect((await f.store.getAvatar(f.avatar.id))?.runtime).toMatchObject({ provider: 'claude' });
+  }
+  async function withAnthropicKey<T>(key: string | undefined, run: () => Promise<T>): Promise<T> {
+    const saved = process.env.ANTHROPIC_API_KEY;
+    if (key === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = key;
+    try { return await run(); } finally { if (saved === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = saved; }
+  }
+
+  // tavya-error e30f388ccb4bb74f (tavya-demo/showcase #14): an organization on
+  // compute credit has no model key, so its Authorizer's Claude runs through a
+  // model gateway, whose CLI needs a computer. The first, computerless call
+  // always failed ("A Claude Code login or an API key is needed: there is
+  // neither here") and left a Failed task behind; only the second decided.
+  it('decides on a computer from the start when its agent has no rail that runs without one', async () => {
+    await withAnthropicKey(undefined, async () => {
+      const f = await fixture();
+      await onClaude(f);
+      await askPermission(f);
+      const [decider] = await deciders(f);
+      expect(decider!.params.computer).toBeUndefined();
+      expect(JSON.parse((await f.store.kvGet(avatarCallKey(decider!.id)))!)).toMatchObject({ attempt: 1, computerless: false });
+    });
+  });
+
+  it('decides without a computer when its agent has an API key, as the turn will spend it', async () => {
+    await withAnthropicKey('sk-ant-operator', async () => {
+      const f = await fixture();
+      await onClaude(f);
+      await askPermission(f);
+      const [decider] = await deciders(f);
+      expect(decider!.params.computer).toMatchObject({ provider: 'none' });
+    });
+  });
+
+  it('on hosted, the worker\'s own key is no rail: the call gets a computer', async () => {
+    await withAnthropicKey('sk-ant-operator', async () => {
+      const f = await fixture({ hosted: true });
+      await onClaude(f);
+      await askPermission(f);
+      const [decider] = await deciders(f);
+      expect(decider!.params.computer).toBeUndefined();
+    });
   });
 
   it('keeps a computer for an app connection request, whose sign-in it may complete in a browser', async () => {

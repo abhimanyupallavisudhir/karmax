@@ -242,7 +242,7 @@ describe.skipIf(!sshdAvailable)('VM world over SSH', () => {
     // Ports the OS chose, which the servers report once they listen: a random
     // one could be taken under CI's load, and the wait is for the report (CI #2041, #2283).
     const ports = `/tmp/vm-preview-ports-${process.pid}-${Date.now()}`;
-    const server = await world.startProcess({ command: `exec node -e "const fs=require('fs'); const h=require('http').createServer((q,s)=>s.end('hi '+q.url)).listen(0,'127.0.0.1',()=>{ const e=require('net').createServer(c=>c.pipe(c)).listen(0,'127.0.0.1',()=>{ fs.writeFileSync('${ports}.new',h.address().port+' '+e.address().port); fs.renameSync('${ports}.new','${ports}'); }); })"` });
+    const server = await world.startProcess({ command: `exec node -e "const fs=require('fs'); const h=require('http').createServer((q,s)=>{ s.setHeader('set-cookie',['a=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT','b=2']); s.end('hi '+q.url); }).listen(0,'127.0.0.1',()=>{ const e=require('net').createServer(c=>c.pipe(c)).listen(0,'127.0.0.1',()=>{ fs.writeFileSync('${ports}.new',h.address().port+' '+e.address().port); fs.renameSync('${ports}.new','${ports}'); }); })"` });
     try {
       let listening = '';
       for (let waited = 0; !listening && waited < 20_000; waited += 100) {
@@ -253,6 +253,7 @@ describe.skipIf(!sshdAvailable)('VM world over SSH', () => {
       const response = await world.fetchPort!(port, '/path?q=1');
       expect(response?.status).toBe(200);
       expect(response?.body.toString()).toBe('hi /path?q=1');
+      expect(response?.setCookies).toEqual(['a=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT', 'b=2']);
       const target = await world.previewSocketTarget!(echo, '/ws');
       const url = new URL(target.url);
       expect(url.hostname).toBe('127.0.0.1');

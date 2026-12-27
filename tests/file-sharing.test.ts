@@ -219,16 +219,26 @@ describe('with people', () => {
 
   it('stops at its expiry without anything running, and changes when its owner changes it', async () => {
     const f = await fixture();
-    // Far enough ahead that a loaded machine still reaches the server before it passes.
-    const expiresAt = Date.now() + 5_000;
-    const made = await f.share('site/docs', ['user:bob'], 'read', { expiresAt });
+    // Made with an expiry no runner, however slow, reaches before the checks below (a 5 s one was refused as
+    // already past on a loaded CI runner); the expiry itself is tested by moving it close and waiting it out.
+    const made = await f.share('site/docs', ['user:bob'], 'read', { expiresAt: Date.now() + 10 * 60_000 });
     expect(made.status).toBe(200);
     expect((await f.files(f.bob, 'site/docs')).status).toBe(200);
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, expiresAt - Date.now()) + 100));
+    const shareId = made.body.people[0].id;
+    let endsAt = 0;
+    // Moved close: a date that passed before the request arrived is refused as past, so try a fresh one.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      endsAt = Date.now() + 2_000;
+      const moved = await f.call('PATCH', f.projectRoute(`/file-shares/people/${shareId}`), f.maintainer, { expiresAt: endsAt });
+      if (moved.status === 200) break;
+      expect(moved.status).toBe(400);
+      expect(Date.now()).toBeGreaterThan(endsAt);
+    }
+    while (Date.now() <= endsAt) await new Promise((resolve) => setTimeout(resolve, endsAt - Date.now() + 50));
     expect((await f.files(f.bob, 'site/docs')).status).toBe(403);
     // A date already past is refused; no expiry at all is fine.
     expect((await f.share('site/docs', ['user:bob'], 'read', { expiresAt: Date.now() - 1 })).status).toBe(400);
-    const grantId = made.body.people[0].id;
+    const grantId = shareId;
     expect((await f.call('PATCH', f.projectRoute(`/file-shares/people/${grantId}`), f.maintainer, { expiresAt: null, access: 'write' })).status).toBe(200);
     expect((await f.files(f.bob, 'site/docs')).body.writable).toBe(true);
     // The dialog lists who it is shared with.

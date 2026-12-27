@@ -231,7 +231,8 @@ export class AskToolset {
 
 /**
  * OpenRouter routing for one host-side turn: the organization's own
- * (`modelOptions.provider`: zero data retention, no 4-bit builds) with the
+ * (`modelOptions.provider`, includedModelOptions: no provider that trains on
+ * prompts, with Zero data retention on none that keeps them, no 4-bit builds) with the
  * cheapest provider first — the same model costs up to 6× more on another
  * (ask-eval 2026-11-19: MiMo-V2.6-Pro $0.0037 an Ask on DeepInfra, $0.022 on
  * PrimaLabs) — and, once one has answered, that one first for the rest of the

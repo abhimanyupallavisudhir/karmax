@@ -244,6 +244,7 @@ const ICON = {
   compose: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg>',
   arrowDown: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>',
   download: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>',
+  tab: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18M9 5v5"/></svg>',
   external: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   // Sidebar navigation: organization views at the top (with their names),
   // installation-wide tools at the foot (icons; the name is the aria-label and tooltip).
@@ -1743,7 +1744,7 @@ const featureOn = (flag, organizationId = S.organizationId) => !flag || (organiz
 /** The harnesses this organization may pick. */
 const offeredHarnesses = () => AGENT_PROVIDERS.filter((provider) => featureOn(PLAN_FLAGS.harness[provider]));
 const MODELS = {
-  claude: ['default', 'opus[1m]', { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
+  claude: ['default', 'opus[1m]', { id: 'claude-opus-5-6', displayName: 'Opus 5.6' }, { id: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { id: 'claude-fable-5-2', displayName: 'Fable 5.2' }, { id: 'claude-fable-5-1', displayName: 'Fable 5.1' }, { id: 'claude-sonnet-5-6', displayName: 'Sonnet 5.6' }, { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', displayName: 'Haiku 5.5' }, 'sonnet', 'haiku'],
   codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
   opencode: ['kimi/k3', 'kimi/kimi-for-coding', 'openai/gpt-5.5', 'anthropic/claude-sonnet-5', 'google/gemini-3-pro', 'xai/grok-code-fast-1'],
   kimi: [{ id: 'kimi-for-coding', displayName: 'Kimi for coding' }],
@@ -2154,8 +2155,40 @@ function wireModelField(field, { fallbackProvider } = {}) {
       : '<div class="combo-empty">No matching models — any harness:model:effort works</div>';
     menu.querySelector('.mf-row.active')?.scrollIntoView({ block: 'nearest' });
   };
-  const open = () => { draw(); menu.hidden = false; };
-  const close = () => { menu.hidden = true; active = -1; typed = false; };
+  // A phone opens the list as a bottom sheet: the field (its input the search)
+  // pinned above the keyboard, the list beneath it, up to 70% of what the
+  // keyboard leaves. A spacer keeps the form's place and is the scrim.
+  let spacer = null;
+  const fitSheet = () => {
+    const viewport = window.visualViewport;
+    const height = viewport?.height || window.innerHeight;
+    field.style.setProperty('--sheet-bottom', `${Math.max(0, window.innerHeight - height - (viewport?.offsetTop || 0))}px`);
+    field.style.setProperty('--sheet-height', `${Math.round(height * 0.7)}px`);
+  };
+  const toSheet = () => {
+    if (spacer || !window.matchMedia?.('(max-width: 720px)').matches) return;
+    spacer = document.createElement('div');
+    spacer.className = 'mf-sheet-spacer';
+    spacer.style.height = `${field.offsetHeight}px`;
+    spacer.addEventListener('pointerdown', (event) => { event.preventDefault(); input.blur(); });
+    field.before(spacer);
+    fitSheet();
+    field.classList.add('mf-sheet');
+    window.visualViewport?.addEventListener('resize', fitSheet);
+    window.visualViewport?.addEventListener('scroll', fitSheet);
+    window.addEventListener('resize', fitSheet);
+  };
+  const fromSheet = () => {
+    if (!spacer) return;
+    spacer.remove();
+    spacer = null;
+    field.classList.remove('mf-sheet');
+    window.visualViewport?.removeEventListener('resize', fitSheet);
+    window.visualViewport?.removeEventListener('scroll', fitSheet);
+    window.removeEventListener('resize', fitSheet);
+  };
+  const open = () => { draw(); menu.hidden = false; toSheet(); };
+  const close = () => { menu.hidden = true; active = -1; typed = false; fromSheet(); };
   const commit = (spec) => {
     setModelField(field, spec);
     recordModelUse(spec);
@@ -2615,6 +2648,9 @@ function runsOnChip(v) {
 }
 // Free computer: a task that is not working gives back the machine and disk
 // it holds at its provider, which count against that account's limits.
+const FREEING_TIP = 'Its files are being saved, then its machine and disk deleted. A large computer can take a while.';
+// What Free answered: freed now, or still going on in the background.
+const freedToast = (result) => result?.state === 'freeing' ? 'Freeing computer…' : 'Computer freed';
 function freeComputerButton(v) {
   const held = v?.heldComputer;
   if (!held) return '';
@@ -2627,6 +2663,8 @@ function freeComputerButton(v) {
     ? `Delete this task's computer at ${label} now.`
     : `Delete this task's computer at ${label} now. Its files are saved and come back if it runs again; installed packages and running programs do not.`;
   const badge = failed ? `<span class="chip warn save-failed" title="${esc(tip)}" aria-label="${esc(tip)}">Not saved</span>` : '';
+  // Asked already: it is saved, then deleted, in the background.
+  if (held.freeing) return `<button type="button" class="chip free-computer" id="free-computer" disabled title="${esc(FREEING_TIP)}" aria-label="${esc(FREEING_TIP)}">Freeing…</button>`;
   return `${badge}<button type="button" class="chip free-computer" id="free-computer" title="${esc(tip)}" aria-label="${esc(tip)}">Free computer</button>`;
 }
 // Bigger disk: the Out of disk fix, to what the task needs, within the account's ceiling.
@@ -2907,7 +2945,7 @@ function renderField(f, own, inherited, withChips, alt, agentOpts) {
       // with the default [[proj:tag:default]] / [[org:tag:default]]), so the user
       // sees (and can remove) what's inlined by default; [[ adds more.
       return `<div class="form-row" data-row="${esc(f.name)}">${label}${composerHtml({ field: ta, id: 'tf', mic: 'prompt',
-        tip: 'Drop or paste files here (25 MB each, 50 MB per task). Type [[ to add a Memory page.',
+        tip: COMPOSER_TIP,
         // Files picked in Files (Start a task with it…): the task is about them.
         inner: '<div class="img-chips attachment-chips file-ref-chips" id="tf-project-files" role="list" aria-label="Files this task is about" hidden></div>',
         after: `<div class="prompt-context-row"><span class="pc-prefix">Context</span>${policyTip('Memory pages the agent reads before it starts.')}<input type="hidden" id="tf-context"><span class="pc-chips" id="tf-context-chips"></span><textarea id="tf-context-add" class="prompt-context" rows="1" spellcheck="false" aria-label="Add Memory context" placeholder="type [[ to attach a Memory page, label, or folder"></textarea></div>` })}</div>`;
@@ -3804,7 +3842,7 @@ function readResponder(box) {
 // task's agent, an Authorizer) and a small + picker. Stored as selectors
 // (`@creator`, `user:<id>`, `@team:<slug>`, `task:<id>`, `authorizer:<id>`).
 const AUTHORIZER_LEVELS = { '@creator': 'Creator', '@maintainers': 'Maintainers', '@admins': 'Administrators', '@superadmins': 'Super-administrators', '@owners': 'Owners' };
-const AUTHORIZER_AUTO_TIP = 'You approve automatically what you hold, for your own tasks (Profile → Personal).';
+const AUTHORIZER_AUTO_TIP = 'Your Autonomy’s Lending is Do: what your own tasks ask for that you hold is approved at once (Profile → Autonomy).';
 function authorizerLabel(selector) {
   if (AUTHORIZER_LEVELS[selector]) return AUTHORIZER_LEVELS[selector];
   const [kind, ...rest] = String(selector).split(':');
@@ -3929,9 +3967,10 @@ function approvalPrincipal(selector) {
   return APPROVAL_PRINCIPAL.test(value) ? value : '';
 }
 // `add`: an unlimited one shows a quiet "+" for whoever may set it a budget (Settings → People, Profile).
-function approvalPillSlot(selector, { organizationId = '', add = false } = {}) {
+// `words`: an unlimited one says so (Profile, where the line is about it).
+function approvalPillSlot(selector, { organizationId = '', add = false, words = false } = {}) {
   const principal = approvalPrincipal(selector);
-  return principal ? `<span class="ab-slot" data-ab="${esc(principal)}"${organizationId ? ` data-ab-org="${esc(organizationId)}"` : ''}${add ? ' data-ab-add' : ''}></span>` : '';
+  return principal ? `<span class="ab-slot" data-ab="${esc(principal)}"${organizationId ? ` data-ab-org="${esc(organizationId)}"` : ''}${add ? ' data-ab-add' : ''}${words ? ' data-ab-words' : ''}></span>` : '';
 }
 function approvalDay(ts) { return new Date(ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
 function approvalPillTip(view) {
@@ -3972,7 +4011,8 @@ async function fillApprovalPills(root = document) {
     if (!slot.isConnected) continue;
     const org = approvalOrg(slot);
     slot.dataset.abFilled = '1';
-    slot.innerHTML = approvalPillHtml(approvalCache.get(`${org}|${slot.dataset.ab}`)?.view, { add: slot.hasAttribute('data-ab-add'), organizationId: slot.dataset.abOrg || '' });
+    const view = approvalCache.get(`${org}|${slot.dataset.ab}`)?.view;
+    slot.innerHTML = (view?.unlimited && slot.hasAttribute('data-ab-words') ? '<span class="setting-muted">Any amount</span>' : '') + approvalPillHtml(view, { add: slot.hasAttribute('data-ab-add'), organizationId: slot.dataset.abOrg || '' });
   }
 }
 /** Forget what is shown (after a top-up, a decision): every slot reads it again. */
@@ -4137,10 +4177,19 @@ function wireOrganizationCombo(root, selectedId, onSelect, discover = false, hre
   let query = '';
   let busy = false;
   const sync = () => { input.value = organizationById(selectedId())?.name || ''; };
-  const dismissOnScroll = (event) => { if (!menu.contains(event.target)) hide(); };
+  // An open menu follows its field as the page scrolls or resizes, and closes once
+  // the field is off the screen: on a phone, focusing the field opens the keyboard,
+  // which resizes the window and scrolls it, and closing on that shut the menu a
+  // second after it opened, leaving the links beneath under the next tap.
+  const follow = (event) => {
+    if (menu.hidden || (event?.target instanceof Node && menu.contains(event.target))) return;
+    const at = root.getBoundingClientRect();
+    if (!root.isConnected || !at.width || at.bottom < 0 || at.top > window.innerHeight) hide();
+    else place();
+  };
   const hide = () => {
-    document.removeEventListener('scroll', dismissOnScroll, true);
-    window.removeEventListener('resize', hide);
+    document.removeEventListener('scroll', follow, true);
+    window.removeEventListener('resize', follow);
     menu.hidden = true;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
@@ -4172,6 +4221,10 @@ function wireOrganizationCombo(root, selectedId, onSelect, discover = false, hre
     </${tag}>`;
     }).join('') : '<div class="combo-empty" role="status">No matching organizations</div>';
     paint();
+    place();
+  };
+  // Under the field (above it when there is more room there), inside the window.
+  const place = () => {
     const rect = root.getBoundingClientRect();
     const width = Math.min(Math.max(rect.width, 320), window.innerWidth - 16);
     menu.style.width = `${width}px`;
@@ -4181,13 +4234,17 @@ function wireOrganizationCombo(root, selectedId, onSelect, discover = false, hre
     const upwards = below < Math.min(220, menu.scrollHeight) && above > below;
     menu.style.maxHeight = `${Math.max(0, Math.min(220, upwards ? above : below))}px`;
     menu.style.top = `${upwards ? rect.top - menu.getBoundingClientRect().height - 3 : rect.bottom + 3}px`;
+    // A transformed ancestor (the phone's sliding sidebar) is a fixed menu's frame instead of the window.
+    const drawn = menu.getBoundingClientRect();
+    const dx = drawn.left - parseFloat(menu.style.left), dy = drawn.top - parseFloat(menu.style.top);
+    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) { menu.style.left = `${parseFloat(menu.style.left) - dx}px`; menu.style.top = `${parseFloat(menu.style.top) - dy}px`; }
   };
   const show = () => {
     if (busy) return;
     menu.hidden = false;
     input.setAttribute('aria-expanded', 'true');
-    document.addEventListener('scroll', dismissOnScroll, true);
-    window.addEventListener('resize', hide);
+    document.addEventListener('scroll', follow, true);
+    window.addEventListener('resize', follow);
     draw();
   };
   const choose = async (index) => {
@@ -5301,14 +5358,15 @@ function api(path, opts = {}) {
   const defaults = api.defaults ||= new Map();
   const method = String(opts.method || 'GET').toUpperCase();
   if (S.publicView) {
-    // A public view reads /api/public only, and writes nothing (fail-closed: never sent).
-    const mapped = method === 'GET' ? publicApiPath(path) : null;
-    if (!mapped) return Promise.reject(Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 }));
+    const mapped = publicRequestPath(path, method);
+    if (mapped instanceof Error) return Promise.reject(mapped);
     path = mapped;
   }
   if (method !== 'GET') {
     pending.clear(); defaults.clear();
-    return fetchApi(path, opts).finally(() => { pending.clear(); defaults.clear(); });
+    // The person's writes on their way (api.writes): an outdated page does not reload under them (unsentWork).
+    api.writes = (api.writes || 0) + 1;
+    return fetchApi(path, opts).finally(() => { api.writes--; pending.clear(); defaults.clear(); });
   }
   if (opts.signal) return fetchApi(path, opts);
   const key = JSON.stringify([S.token, typeof S.user === 'object' ? S.user?.id : S.user, path, opts]);
@@ -5465,7 +5523,19 @@ function sessionUnsure() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) now(); }, { once: true });
 }
 
+// A public view reads /api/public only, and writes nothing (fail-closed: never sent).
+// Checked here, where every request passes, not only in api(): a refused member
+// route would read as signed out, and signedOut() reloads the page, for ever.
+function publicRequestPath(path, method) {
+  const mapped = method === 'GET' ? publicApiPath(path) : null;
+  return mapped || Object.assign(new Error(method === 'GET' ? 'Not found' : 'This is read-only.'), { status: 404 });
+}
 async function fetchApi(path, { timeoutMs, retried, ...opts } = {}) {
+  if (S.publicView) {
+    const mapped = publicRequestPath(path, String(opts.method || 'GET').toUpperCase());
+    if (mapped instanceof Error) throw mapped;
+    path = mapped;
+  }
   const res = await feedbackFetch(path, {
     ...opts,
     ...(timeoutMs && !opts.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
@@ -5592,13 +5662,51 @@ function formatAttachmentBytes(bytes) {
   return n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
-function assertCanAttachFile(file, current) {
-  const maxFile = 25 * 1024 * 1024;
-  const maxPrompt = 50 * 1024 * 1024;
-  if (file.size > maxFile) throw new Error(`${file.name} is larger than the 25 MB file limit`);
-  if (current.length >= 8) throw new Error('A prompt can attach at most 8 files');
-  if (current.reduce((sum, ref) => sum + Number(ref.bytes || 0), 0) + file.size > maxPrompt)
-    throw new Error('Attached files would exceed the 50 MB prompt limit');
+// Where an attached file goes (wiki features/message-attachments). Nobody meets
+// a cap: a file that fits the message's limits travels with it, as always; one
+// over them (25 MB, or the 9th file, or past 50 MB in all) is uploaded into the
+// project's Files in resumable parts, and the message carries a reference.
+const INLINE_FILE_LIMITS = { bytes: 25 * 1024 * 1024, files: 8, total: 50 * 1024 * 1024 }; // src/store/attachments.ts
+const INLINE_IMAGES_MAX = 8; // MAX_IMAGES_PER_MESSAGE
+// `inline`: the files travelling with the message already (FileRefs, or uploads with `bytes`).
+function attachmentRoute(size, inline) {
+  const bytes = inline.reduce((sum, ref) => sum + Number(ref.bytes || 0), 0);
+  return size <= INLINE_FILE_LIMITS.bytes && inline.length < INLINE_FILE_LIMITS.files && bytes + size <= INLINE_FILE_LIMITS.total ? 'inline' : 'data';
+}
+// A file kept in Files: its chip opens it there.
+function keptInFiles(ref) { return !!ref?.data?.path; }
+function keptFileHref(ref) { return filesRoute(ref.data.projectId, ref.data.path, ''); }
+
+// A large file into the project's Attachments, in resumable parts (web/resumable-upload.js:
+// progress, a dropped connection resumed, ✕ gives it up); the reference the message carries.
+// Choosing the same file again after a reload goes on from what the server has.
+const ATTACHMENT_UPLOADS_STORE = 'tavya.attachmentUploads.v1';
+async function postAttachmentToData(file, projectId, upload) {
+  const R = resumableEngine();
+  const records = R.records(ATTACHMENT_UPLOADS_STORE);
+  const key = [projectId, file.name, file.size, file.lastModified].join('\n');
+  const controller = new AbortController();
+  upload.abort = () => {
+    controller.abort();
+    records.forget(key);
+    if (upload.location) dropFileUpload(projectId, upload.location.split('/').pop());
+  };
+  const id = await R.send({ file, request: tusRequest, signal: controller.signal, isReadable: fileReadable,
+    location: upload.location = records.all().find((record) => record.key === key)?.location || null,
+    gone: () => { records.forget(key); upload.location = null; },
+    onProgress: (at) => paintUploadProgress(upload, file.size ? at / file.size : 1),
+    onState: (state) => paintUploadState(upload, state),
+    create: async (abort) => {
+      const made = await tusRequest('POST', `/api/projects/${encodeURIComponent(projectId)}/attachments/uploads`, { headers: { 'upload-length': String(file.size),
+        'upload-metadata': R.metadataHeader({ filename: file.name || 'attachment', type: file.type }) }, signal: abort });
+      if (made.status !== 201) throw R.refused(made);
+      upload.location = made.header('location');
+      records.remember({ key, location: upload.location, at: Date.now() });
+      return { location: upload.location, answer: made };
+    } });
+  const ref = await api(`/api/projects/${encodeURIComponent(projectId)}/attachments`, { method: 'POST', body: JSON.stringify({ upload: id }) });
+  records.forget(key);
+  return ref;
 }
 
 // Uploads in flight, per attachment list (a form's `images`, or a follow-up
@@ -5619,9 +5727,19 @@ function paintUploadProgress(upload, fraction) {
     chip.querySelector('[role="progressbar"]')?.setAttribute('aria-valuenow', String(Math.round(fraction * 100)));
   });
 }
+// A resumable upload waiting on its connection: its chip says so (its tooltip), and goes on by itself.
+const UPLOAD_STATE_TITLE = { retrying: 'Reconnecting…', offline: 'Offline: goes on when you’re back', waiting: 'Waiting to go on…', paused: 'Paused' };
+function paintUploadState(upload, state) {
+  upload.waiting = UPLOAD_STATE_TITLE[state] || '';
+  document.querySelectorAll(`[data-upload="${upload.key}"]`).forEach((chip) => {
+    if (upload.waiting) chip.title = upload.waiting; else chip.removeAttribute('title');
+    chip.classList.toggle('upload-waiting', !!upload.waiting);
+  });
+}
 
 function pendingAttachmentChip(upload) {
-  const attrs = `data-upload="${upload.key}" data-state="${upload.progress == null ? 'preparing' : 'uploading'}" style="--progress:${upload.progress ?? 0}"`;
+  const attrs = `data-upload="${upload.key}" data-state="${upload.progress == null ? 'preparing' : 'uploading'}" style="--progress:${upload.progress ?? 0}"${
+    upload.waiting ? ` title="${esc(upload.waiting)}"` : ''}`;
   const ring = `<span class="upload-ring" role="progressbar" aria-label="Uploading ${esc(upload.name)}" aria-valuemin="0" aria-valuemax="100"${
     upload.progress == null ? '' : ` aria-valuenow="${Math.round(upload.progress * 100)}"`}></span>`;
   const cancel = (cls) => `<button class="${cls}" data-cancel="${upload.key}" title="Cancel upload">✕</button>`;
@@ -5638,9 +5756,11 @@ function renderAttachmentChips(container, images = [], files = [], onChange, pro
       (ref, i) =>
         `<span class="img-chip" title="${esc(ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><img src="${esc(attachmentPreviews.get(ref.id) || attachmentUrl(ref.id, undefined, projectId))}" alt="attachment"/><button class="img-chip-x" data-i="${i}" title="Remove">✕</button></span>`,
     )
-    .join('') + files.map((ref, i) =>
-      `<span class="file-chip" title="${esc(ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><span class="file-chip-icon" aria-hidden="true">${ICON.form}</span><span class="file-chip-name">${esc(ref.name)}</span><span class="file-chip-size">${formatAttachmentBytes(ref.bytes)}</span><button class="file-chip-x" data-file-i="${i}" title="Remove ${esc(ref.name)}">✕</button></span>`,
-    ).join('') + pending.map(pendingAttachmentChip).join('');
+    .join('') + files.map((ref, i) => {
+      const name = keptInFiles(ref) ? `<a class="file-chip-name" href="${esc(keptFileHref(ref))}" target="_blank" rel="noopener">${esc(ref.name)}</a>`
+        : `<span class="file-chip-name">${esc(ref.name)}</span>`;
+      return `<span class="file-chip" title="${esc(keptInFiles(ref) ? `In Files: ${ref.data.path}` : ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><span class="file-chip-icon" aria-hidden="true">${ICON.form}</span>${name}<span class="file-chip-size">${formatAttachmentBytes(ref.bytes)}</span><button class="file-chip-x" data-file-i="${i}" title="Remove ${esc(ref.name)}">✕</button></span>`;
+    }).join('') + pending.map(pendingAttachmentChip).join('');
   container.style.display = images.length || files.length || pending.length ? 'flex' : 'none';
   container.querySelectorAll('.img-chip-x[data-i]').forEach((b) =>
     b.addEventListener('click', () => {
@@ -5686,15 +5806,10 @@ if (typeof window !== 'undefined') window.addEventListener('beforeunload', (even
 // go one at a time, so they arrive in the order given. `projectId` may be a
 // promise (Ask's project, still being read).
 function attachToPrompt(file, { images, files, onChange, projectId, fromClipboard }) {
-  const image = !!file.type?.startsWith('image/');
-  try {
-    if (!image) assertCanAttachFile(file, [...files, ...pendingAttachments(images).filter((upload) => !upload.image)]);
-  } catch (error) {
-    toast(error.message, true);
-    return;
-  }
   const list = attachmentUploads.get(images) || [];
   attachmentUploads.set(images, list);
+  // An image goes as one while the message has room for it (8); else as a file.
+  const image = !!file.type?.startsWith('image/') && images.length + list.filter((entry) => entry.image).length < INLINE_IMAGES_MAX;
   const upload = { key: `upload-${++attachmentUploadSeq}`, image, name: file.name || (image ? 'image' : 'attachment'),
     bytes: file.size, progress: null, preview: image ? URL.createObjectURL(file) : null };
   const previous = list.at(-1)?.done ?? Promise.resolve();
@@ -5703,18 +5818,25 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
     let kept = null;
     try {
       if (upload.cancelled) return;
-      const body = image ? await compactImage(file, fromClipboard) : file;
+      let body = image ? await compactImage(file, fromClipboard) : file;
       const project = await projectId;
       if (upload.cancelled) return;
+      // A picture still over the image limit goes as an ordinary file, with the original bytes.
+      const asImage = image && body.size <= IMAGE_LIMIT_BYTES;
+      if (!asImage) body = file;
+      // One at a time, so what travels with the message is known exactly here.
+      const route = asImage ? 'image' : attachmentRoute(body.size, files.filter((ref) => !keptInFiles(ref)));
       upload.bytes = body.size;
+      upload.route = route;
       paintUploadProgress(upload, 0);
-      const ref = await postAttachment(image ? 'attachments' : 'files', body, project, upload);
+      const ref = route === 'data' ? await postAttachmentToData(body, project, upload)
+        : await postAttachment(route === 'image' ? 'attachments' : 'files', body, project, upload);
       if (upload.cancelled) return;
-      if (image) {
+      if (route === 'image') {
         kept = body === file ? upload.preview : URL.createObjectURL(body);
         attachmentPreviews.set(ref.id, kept);
       }
-      (image ? images : files).push(ref);
+      (route === 'image' ? images : files).push(ref);
     } catch (error) {
       if (!upload.cancelled) toast(error.message, true);
     } finally {
@@ -5784,7 +5906,7 @@ function wireAttachmentPicker(input, getImages, getFiles, onChange, projectOf = 
 // chosen with Attach files, as chips (a preview, progress while uploading, ✕);
 // the mic; Enter is a new line and ⌘/Ctrl+Enter sends. One markup and one
 // wiring, so the three cannot drift apart again.
-const COMPOSER_TIP = 'Drop or paste files here (25 MB each, 50 MB per message). Type [[ to add a Memory page.';
+const COMPOSER_TIP = 'Drop or paste files of any size here: large ones are kept in the project’s Files. Type [[ to add a Memory page.';
 // `field`: its textarea's HTML; `id`: ids for the chips and file input (`<id>-chips`,
 // `<id>-files`); `mic`: the dictation key; `buttons`: the end of its bottom row
 // (Send); `inner`: between the text and the chips; `after`: below the bottom row.
@@ -5802,8 +5924,9 @@ function composerHtml(options) {
 // row, which a repaint may have replaced. `send()`: what ⌘/Ctrl+Enter does.
 // `wiki: false` leaves [[ alone (a shell command's field).
 // Kept fields (retainedComposer) are wired once; a call again repaints the chips.
+// A box of its own shape (a Status reply's) is `root` itself: its text, chips and file input inside.
 function wireComposer(root, { images, files, project, changed = () => {}, chips, send, wiki = true }) {
-  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field');
+  const box = root.matches('.prompt-field') ? root : root.querySelector('.prompt-field') || root;
   const field = box.querySelector(':scope > textarea, :scope > .wiki-ref-editor > textarea');
   const chipRow = () => chips?.() || root.querySelector('.composer-chips');
   const known = () => { const id = project(); return typeof id === 'string' ? id : S.projectId; };
@@ -5839,10 +5962,11 @@ function renderMessageImages(images) {
     .join('')}</div>`;
 }
 
+// A file kept in Files (too big to travel with the message) opens there; the rest download.
 function renderMessageFiles(files) {
   if (!files?.length) return '';
   return `<div class="msg-files">${files.map((ref) =>
-    `<a class="msg-file" href="${attachmentUrl(ref.id, ref.name)}"><span aria-hidden="true">${ICON.form}</span><span>${esc(ref.name)}</span><small>${formatAttachmentBytes(ref.bytes)}</small></a>`,
+    `<a class="msg-file" href="${esc(keptInFiles(ref) ? keptFileHref(ref) : attachmentUrl(ref.id, ref.name))}"${keptInFiles(ref) ? ` title="In Files: ${esc(ref.data.path)}"` : ''}><span aria-hidden="true">${ICON.form}</span><span>${esc(ref.name)}</span><small>${formatAttachmentBytes(ref.bytes)}</small></a>`,
   ).join('')}</div>`;
 }
 
@@ -6197,7 +6321,10 @@ function plainError(error) {
   if (/^HTTP 403$/.test(text)) return 'You don’t have permission to do that.';
   if (/^HTTP 413$/.test(text)) return 'That’s too big to send.';
   if (/^HTTP (?!429)\d{3}$/.test(text)) return 'That didn’t work. Refresh the page and try again.';
-  if (/missing capability |^denied: [\w:*.-]+$|capability_denied/.test(text) || error?.code === 'capability_denied') return permissionSentence(text);
+  // A refusal the server already worded for a person ("You can’t … in project X. Ann can give you access.") is shown as it is;
+  // only an agent-style reason (a capability, token jargon) is put in plain words here.
+  if (/missing capability |^denied: [\w:*.-]+$|capability_denied|token is scoped|scoped to (?:project|organization)/.test(text)) return permissionSentence(text);
+  if (error?.code === 'capability_denied') return text;
   if (/\btry again in \d+ (?:second|minute|hour)s?\.$/i.test(text)) return text; // a limit that says when it lifts
   if (/^HTTP 429$|too many requests/i.test(text)) return 'Too many requests at once. Wait a few seconds and try again.';
   const tooLarge = /upload too large \(> (\d+) bytes\)/i.exec(text);
@@ -6702,7 +6829,7 @@ function consoleRevisionChanged(current, next) {
 // reloaded, and people acted on what it showed (#1585, #1623). So once the
 // server serves a newer one, a chip says so at the top of the page (the
 // sidebar's head; a phone's bar; beside ☰ with the sidebar folded) until the
-// page is reloaded. It never reloads by itself: an unsent draft stays.
+// page is reloaded — unless nobody would notice a reload (reloadWhenSafe).
 // `compact`: ↻ alone, under the folded sidebar's button, where only it fits.
 function outdatedChipHtml(compact = false) {
   if (!S.consoleOutdated) return '';
@@ -6719,6 +6846,111 @@ function showConsoleOutdated() {
 // Every Reload of an outdated page (the chip, a form that needs the new console).
 document.addEventListener('click', (event) => { if (event.target?.closest?.('[data-reload-console]')) location.reload(); });
 
+/** The server serves `next`: a newer console than this page runs? Then the chip, and a reload if nobody would notice. */
+function noteConsoleRevision(next) {
+  if (!consoleRevisionChanged(S.meta?.consoleRevision, next)) return false;
+  outdatedRevision = next;
+  // A form this console refused may be one the new console shows (formProblemHtml).
+  if (!S.consoleOutdated) {
+    S.consoleOutdated = true;
+    showConsoleOutdated();
+    if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
+  }
+  reloadWhenSafe();
+  return true;
+}
+
+// ── Reloading by itself where nobody would notice (#1691) ────────────────────
+// tavya.io deploys several times a day, so most open pages would wear the
+// chip. A page out of sight — another tab, a minimised or hidden window, a
+// phone's screen off or its app in the background — holding nothing the
+// person typed or started reloads itself instead: at once, or on its next
+// hide; at the same address, its conversation scrolled where it was. One that
+// is looked at, or holds a draft (kept in this browser or not), keeps the
+// chip. Once per new console: a reload that brings back the same console (a
+// cache) shows the chip and never reloads again for it.
+const OUTDATED_RELOAD_KEY = 'tavya:outdated-reload';
+const OUTDATED_RETRY_MS = 30_000;
+let outdatedRevision = '';
+let outdatedRetry = 0;
+// The phone apps' web view may stay "visible" in the background: the app says it paused.
+let appPaused = false;
+// A page being left (a reload, another address) is hidden too as it goes: not by the person.
+let pageLeaving = false;
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', () => { pageLeaving = true; });
+  window.addEventListener('pageshow', () => { pageLeaving = false; });
+}
+
+const outOfSight = () => (document.hidden || appPaused) && !pageLeaving;
+function outdatedReload() {
+  try { return JSON.parse(sessionStorage.getItem(OUTDATED_RELOAD_KEY) || 'null'); } catch { return null; }
+}
+/** A select whose chosen options differ from the ones it was drawn with. */
+function selectEdited(select) {
+  const options = [...select.options];
+  if (select.multiple || select.size > 1) return options.some((option) => option.selected !== option.defaultSelected);
+  const drawn = options.findLastIndex((option) => option.defaultSelected);
+  return options.length > 0 && select.selectedIndex !== Math.max(0, drawn);
+}
+const UNEDITED_INPUTS = new Set(['button', 'submit', 'reset', 'image', 'hidden']);
+/** A field holding something other than what the page drew in it: typed, picked, ticked, a file chosen. */
+function controlEdited(el) {
+  if (el.disabled || el.readOnly) return false;
+  if (el.tagName === 'SELECT') return selectEdited(el);
+  if (el.tagName === 'INPUT' && UNEDITED_INPUTS.has(el.type)) return false;
+  if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
+  return el.value !== el.defaultValue;
+}
+/** What reloading now would lose that the person typed or started ('' when nothing). */
+function unsentWork() {
+  // A write on its way (api.writes): a reload would drop it, or its answer.
+  if (uploadsInFlight.size || filesTrays.size || api.writes || S.dictation) return 'busy';
+  // A message box's draft is kept in this browser, but where it was, half a thought, is not: it counts.
+  if (Object.values(S.messageDrafts || {}).some((draft) => draft.text?.trim() || draft.images?.length || draft.files?.length || draft.projectFiles?.length)
+    || Object.keys(S.paramEditDrafts || {}).length || Object.keys(S.formDrafts || {}).length) return 'draft';
+  // An editor open (a file's, a Status item's, a page's name, a terminal) is work under way, typed or not yet.
+  if (document.querySelector('[contenteditable=""], [contenteditable="true"], #files-editor, .todo-editor, .term-screen:not(.hidden)')) return 'editor';
+  if ([...document.querySelectorAll('input, textarea, select')].some(controlEdited)) return 'edited';
+  return '';
+}
+/** Where the conversation on screen is scrolled, to put it back after the reload. */
+function conversationScrollToKeep() {
+  const thread = document.getElementById('ck-thread');
+  const state = thread && captureConversationScroll(thread);
+  return state ? { taskId: thread.dataset.taskId, role: thread.dataset.role, ...state } : null;
+}
+function reloadWhenSafe() {
+  clearTimeout(outdatedRetry);
+  if (!outdatedRevision || !outOfSight() || outdatedReload()?.revision === outdatedRevision) return;
+  // Something unsent, or the server not reachable (offline, mid-deploy): look again later, while still out of sight.
+  if (unsentWork() || !navigator.onLine || !S.wsOnline) { outdatedRetry = setTimeout(reloadWhenSafe, OUTDATED_RETRY_MS); return; }
+  const marker = { revision: outdatedRevision, build: CONSOLE_BUILD, at: `${location.pathname}${location.search}${location.hash}`, scroll: conversationScrollToKeep() };
+  // No reload without the guard against reloading again.
+  try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify(marker)); } catch { return; }
+  location.reload();
+}
+/** At boot: a page this reload brought. The same build again (a cache kept it) is still outdated: the chip. */
+function arriveFromOutdatedReload() {
+  const marker = outdatedReload();
+  if (!marker) return;
+  if (!CONSOLE_BUILD.startsWith('__') && marker.build === CONSOLE_BUILD) { outdatedRevision = marker.revision; S.consoleOutdated = true; }
+  if (marker.scroll && marker.at === `${location.pathname}${location.search}${location.hash}`) S.reloadScroll = { ...marker.scroll, until: Date.now() + 10_000 };
+  if (marker.scroll) try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify({ ...marker, scroll: null })); } catch { /* the guard stays */ }
+}
+/** The conversation the reload left, once its row has arrived (within 10 s): scrolled back where it was. */
+function keepScrollAcrossReload(thread) {
+  const kept = S.reloadScroll;
+  if (!kept) return;
+  if (Date.now() > kept.until || thread.dataset.taskId !== kept.taskId || thread.dataset.role !== kept.role) { S.reloadScroll = null; return; }
+  if (!kept.atBottom && kept.key !== 'end' && ![...thread.querySelectorAll('[data-conversation-key]')].some((row) => row.dataset.conversationKey === kept.key)) return;
+  S.reloadScroll = null;
+  restoreConversationScroll(thread, kept);
+  // Where the page put the reader: a later render leaves them there (settleConversation).
+  const landing = thread.querySelector('[data-land]')?.dataset.conversationKey;
+  (S.conversationLandings ||= {})[`${kept.taskId}/${kept.role}`] = { key: landing, top: thread.scrollTop };
+}
+
 async function checkConsoleRevision() {
   if (document.hidden) return false;
   try {
@@ -6728,15 +6960,7 @@ async function checkConsoleRevision() {
       S.meta.messageForms = meta.messageForms;
       if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
     }
-    if (consoleRevisionChanged(S.meta?.consoleRevision, meta.consoleRevision)) {
-      // A form this console refused may be one the new console shows (formProblemHtml).
-      if (!S.consoleOutdated) {
-        S.consoleOutdated = true;
-        showConsoleOutdated();
-        if (S.selected && document.querySelector('#ck-thread .ask-form-problem')) scheduleTaskPageRender();
-      }
-      return true;
-    }
+    if (noteConsoleRevision(meta.consoleRevision)) return true;
     applyTimingSetting(meta.timingEnabled);
     if (!S.meta?.consoleRevision && meta.consoleRevision) S.meta.consoleRevision = meta.consoleRevision;
   } catch {}
@@ -6757,7 +6981,8 @@ const AWAY_REFRESH_MS = 15_000;
 const RESUME_PONG_WAIT_MS = 3_000;
 let hiddenSince = 0;
 function resumeVisibleUpdates() {
-  if (document.hidden) { hiddenSince ||= Date.now(); return; }
+  if (document.hidden) { hiddenSince ||= Date.now(); reloadWhenSafe(); return; }
+  clearTimeout(outdatedRetry);
   const away = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
   catchUp(away >= AWAY_REFRESH_MS);
@@ -6800,7 +7025,8 @@ function watchConsoleRevision() {
   document.addEventListener('visibilitychange', resumeVisibleUpdates);
   // A page the browser froze and thawed (Chrome's page lifecycle), and the phone app brought back.
   document.addEventListener('resume', () => catchUp());
-  nativePlugin('App')?.addListener?.('resume', () => catchUp());
+  nativePlugin('App')?.addListener?.('resume', () => { appPaused = false; clearTimeout(outdatedRetry); catchUp(); });
+  nativePlugin('App')?.addListener?.('pause', () => { appPaused = true; reloadWhenSafe(); });
   // Back at this window: what arrived for the task on screen has now been seen.
   window.addEventListener('focus', readAsksOnScreen);
 }
@@ -6840,7 +7066,7 @@ function siteView(render) {
 // would read, which never look at a session), sends nothing else (api() refuses
 // any other request before it leaves the page), and draws no control that
 // writes. One mode per page load: leaving the organization loads the page anew.
-const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
+const PUBLIC_READS = /^\/api\/(?:organizations\/[^/?]+(?:\/(?:wiki|memory)(?:\/(?:page|file|search))?)?|projects\/[^/?]+(?:\/(?:tasks(?:\/by-num\/\d+)?|search|tags|files(?:\/raw)?|(?:wiki|memory)(?:\/(?:page|file|search))?))?|tasks\/[^/?]+(?:\/(?:transcript|address|runs|file-location|artifacts\/[^?]+))?|search\/fields)(?:\?|$)/;
 const PUBLIC_PROJECT_TABS = ['tasks', 'files', 'wiki'];
 function publicApiPath(path) {
   const value = String(path);
@@ -6956,6 +7182,7 @@ function publicHomeView() {
 }
 
 async function boot() {
+  arriveFromOutdatedReload();
   // Public pages need no session, and must not read one: that provisions a
   // personal workspace and consumes the one-time git-onboarding flag. The
   // emailed password-reset link lands signed out, so it is one of them.
@@ -7004,6 +7231,8 @@ async function boot() {
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
   S.missedAlert = session.missedAlert || null;
+  // Stop all (wiki features/autonomy § Stop all): one banner on every page while it is on.
+  S.autonomyStopped = session.autonomyStopped || null;
   // Accounts linked to this one (Profile → Notifications): their urgent asks alert here too.
   S.linkedAccounts = session.linkedAccounts || 0;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
@@ -7285,7 +7514,8 @@ async function loadCollaboration() {
   const [members, teams, users, catalog] = await Promise.allSettled([
     read(`/api/organizations/${organizationId}/members`),
     read(`/api/organizations/${organizationId}/teams`),
-    read('/api/users'),
+    // The installation's directory only fills in names; only its operator may read it (else a refusal on every load).
+    S.installationAccess ? read('/api/users') : Promise.resolve(null),
     read(`/api/organizations/${organizationId}/roles`),
   ]);
   if (S.collaborationLoadEpoch !== epoch || S.organizationId !== organizationId) return;
@@ -7294,7 +7524,7 @@ async function loadCollaboration() {
   S.authorizationCatalog = value(catalog, S.authorizationCatalog, null);
   S.organizationMembers = value(members, S.organizationMembers, []);
   S.teams = value(teams, S.teams, []);
-  S.users = users.status === 'fulfilled' ? users.value || [] : S.users || [];
+  S.users = users.status === 'fulfilled' ? users.value || S.users || [] : S.users || [];
   S.authorizationCatalogOrganization = organizationId;
   // The installation's user directory only fills in names the members already
   // carry, and an organization owner may not read it (hosted): not a failure.
@@ -7652,6 +7882,8 @@ const LIST_MAX = 2000;
 // S.searchPending is "the rows on screen do not answer this query yet": a
 // refresh of the result already shown never puts "Searching…" up.
 function runSearch() {
+  // Which listed tasks have pages open in the reader's browser (Show tab), alongside: once a minute at most.
+  void loadBrowserPages();
   const scope = listScope();
   const store = scope && taskStoreForQuery();
   const query = effectiveQuery(S.search); // adds the default -is:folded unless overridden
@@ -8160,6 +8392,8 @@ function connectWs() {
     if (ev.type === 'pong') return;
     if (ev.type === 'hello') {
       wsReplaying = false;
+      // Which console the server serves: a reconnect is most often a deploy, and a page out of sight hears it here.
+      if (ev.consoleRevision) noteConsoleRevision(ev.consoleRevision);
       releaseHeldReads();
       if (ev.resync || ws.readsAgain) reloadShown();
       return;
@@ -8520,7 +8754,7 @@ function homeScreenForPush() {
   return ios && !standalone && typeof window.PushManager === 'undefined';
 }
 function homeScreenLineHtml() {
-  return `<span class="home-screen-line">Add ${esc(siteName())} to your Home Screen to get alerts ${policyTip(`In Safari: Share → Add to Home Screen, then open ${siteName()} from there and turn push on. iOS 16.4 or later.`)}</span>`;
+  return `<span class="home-screen-line">Add ${esc(siteName())} to your Home Screen to get alerts ${policyTip(`In Safari: Share → Add to Home Screen, then open ${siteName()} from there and turn on Notify this device. iOS 16.4 or later.`)}</span>`;
 }
 function alertBannerHtml({ missed, ask }) {
   const item = missed || ask;
@@ -8528,11 +8762,11 @@ function alertBannerHtml({ missed, ask }) {
   const who = item.task?.num ? `#${item.task.num}` : 'An agent';
   const what = route ? `<a data-spa href="${esc(route)}">${esc(who)}</a>` : esc(who);
   const here = pushSupported() && !homeScreenForPush();
-  const text = missed ? `${what} asked you urgently, and nothing could alert you: no device of yours has push on.`
+  const text = missed ? `${what} asked you urgently, and nothing could alert you: no device of yours has notifications on.`
     : `${what} needs you. Get alerts here when you’re away?`;
   return `<div class="verify-banner alert-banner" id="alert-banner" role="status" data-reason="${missed ? 'missed' : 'ask'}">
     <span>${text}</span>
-    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Asks will ring this device, even with ' + siteName() + ' closed.')}">Turn on push here</button>`
+    ${here ? `<button class="btn sm primary" id="alert-push-here" type="button" title="${esc('Asks will ring this device, even with ' + siteName() + ' closed.')}">Notify this device</button>`
       : homeScreenForPush() ? homeScreenLineHtml() : ''}
     ${missed ? `<a class="btn sm" data-spa href="${profileRoute()}#notifications" id="alert-settings">${here ? 'Other devices' : 'Set up alerts'}</a>` : ''}
     <button class="verify-dismiss" id="alert-dismiss" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
@@ -8551,7 +8785,7 @@ function showAlertBanner(reason) {
   const button = $('#alert-push-here');
   button?.addEventListener('click', async () => {
     button.disabled = true;
-    try { await enablePush(); close(); toast('Push is on for this device.'); }
+    try { await enablePush(); close(); toast('This device will notify you.'); }
     catch (error) { toast(error.message, true); button.disabled = false; }
   });
 }
@@ -8830,6 +9064,7 @@ function renderShell() {
       <button class="btn primary mobile-ask" id="mobile-ask" type="button" aria-haspopup="dialog" title="Ask ${esc(siteName())} — no computer, starts in seconds">${ICON.chat}<span>Ask</span></button>
     </div>
     ${verificationBanner()}
+    ${stoppedBanner()}
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
@@ -10489,13 +10724,38 @@ function priorityFlag(t) {
 // not hold (deleted, or not yet loaded) counts as unsatisfied — the honest guess,
 // since the dispatcher is still waiting on it.
 function dependencySatisfied(trigger, taskId) {
-  const status = (S.tasks || []).find((t) => t.id === taskId)?.lastView?.status;
+  // Pinned to one attempt: that attempt's own outcome (SPEC §3.3).
+  const status = trigger.exactAttempt ? pinnedAttempt(taskId)?.lastView?.status
+    : (S.tasks || []).find((t) => t.id === taskId)?.lastView?.status;
   if (!status) return false;
   switch (trigger.on || 'success') {
     case 'failed': return status === 'failed';
     case 'settled': return status === 'done' || status === 'failed' || status === 'cancelled';
     default: return status === 'done'; // 'done' | 'success'
   }
+}
+
+// The record of an attempt a dependency is pinned to: other attempts than a
+// task's principal are not in the lists, so it is read once and the page redrawn.
+function pinnedAttempt(id) {
+  const known = taskRecord(id) || S.pinnedAttempts?.[id];
+  if (known || (S.pinnedAttempts ||= {})[id] === null) return known || null;
+  S.pinnedAttempts[id] = null;
+  loadTaskRecord(id).then((rec) => {
+    if (!rec) return;
+    S.pinnedAttempts[id] = rec;
+    // An open form is never redrawn under its editor: only a waiting task's heading.
+    if (!$('#tf-page')) return bgRenderMain();
+    const heading = $('#tf-page h2');
+    const open = taskRecord(S.selected);
+    if (heading?.querySelector('.task-num') && open?.params?.triggerState === 'armed') heading.innerHTML = taskFormTitle(open);
+  }).catch(() => {});
+  return null;
+}
+
+// "#18 attempt 3" (HTML: not escaped).
+function attemptRef(rec) {
+  return `${rec.num != null ? `#${rec.num} ` : ''}attempt ${rec.attemptNumber || 1}`;
 }
 
 // A one-line human summary of a task's triggers (armed-row subtitle).
@@ -10506,8 +10766,16 @@ function triggerSummary(triggers) {
       if (t.kind === 'dependency') {
         // What's still outstanding, not the whole list: a task declared "after 3
         // tasks" with two of them done is waiting on one.
-        const n = (t.tasks || []).filter((id) => !dependencySatisfied(t, id)).length;
+        const open = (t.tasks || []).filter((id) => !dependencySatisfied(t, id));
+        const n = open.length;
         if (!n) return 'dependencies met';
+        if (t.exactAttempt) {
+          // Pinned to attempts: name them ("after #18 attempt 3 lands").
+          const refs = open.map((id) => pinnedAttempt(id)).map((rec) => (rec ? attemptRef(rec) : null));
+          const named = refs.every(Boolean) ? refs.join(', ') : `${n} attempt${n === 1 ? '' : 's'}`;
+          const verb = { failed: ['fails', 'fail'], settled: ['ends', 'end'] }[t.on] || ['lands', 'land'];
+          return `after ${named} ${verb[n === 1 ? 0 : 1]}`;
+        }
         return `after ${n} task${n === 1 ? '' : 's'}`;
       }
       if (t.kind === 'schedule') return t.cron ? `cron ${t.cron}` : t.at ? `at ${new Date(t.at).toLocaleString()}` : 'schedule';
@@ -10692,7 +10960,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${viewStatusHtml(v, needs)}</div>
-      <div class="task-right">${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
+      <div class="task-right">${label.human && !S.publicView ? showTabHtml(t.id) : ''}${pipeline(v)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
 }
@@ -10744,6 +11012,8 @@ function rowQuickQuestion(t) {
 }
 // One answer on a Status ask: a call through its request's route, or a page it
 // opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
+// An ask's one short line under its title (a reported payment: the agent's words, where to look), wherever it shows.
+function askLineHtml(item) { return item?.line ? `<span class="ask-line">${esc(item.line)}</span>` : ''; }
 function askActionHtml(action, attrs) {
   if (action.href) return `<a class="btn sm${action.primary ? ' primary' : ''}" href="${esc(safeHref(action.href))}" target="_blank" rel="noopener"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)} ↗</a>`;
   return `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" ${attrs}${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`;
@@ -10817,7 +11087,10 @@ function rowRequestsHtml(t) {
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
-  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || 'a saved credential';
+  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
+  // A request with its person's Always ▾: the row is its ask card (its once button is what Always then answers).
+  const askAttrs = (request) => loaded.always?.[request.id] ? ` data-ask-card="${esc(request.id)}" data-ask-task="${esc(t.id)}"` : '';
+  const always = (request) => askAlwaysHtml(loaded.always?.[request.id]);
   const decisions = [
     ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
@@ -10826,10 +11099,13 @@ function rowRequestsHtml(t) {
       // Choosing a credential, or fixing one, happens on the task page.
       const answers = request.itemId && request.kind !== 'reset'
         ? credentialChoices(request, item).filter(([act]) => act !== 'always')
-          .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}">${label}</button>`).join('')
+          .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}"${act === 'once' ? ' data-ask-once' : ''} title="${esc(tip)}">${label}</button>`).join('')
         : '';
-      return `<div class="row-decision" data-vreq="${esc(request.id)}"><span class="row-ask-q">${request.itemId ? esc(question) : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers || '<span class="task-sub">Open to choose</span>'}</span></div>`;
+      // Not in the vault: filled in on the row itself.
+      const fill = !request.itemId && request.fill ? credentialFillHtml(request.fill, request.id, credentialFillPath(request)) : '';
+      const asked = request.itemId ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
+      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"${answers ? askAttrs(request) : ''}><span class="row-ask-q"${request.why ? ` title="${esc(request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
+        <span class="row-ask-actions">${answers ? answers + always(request) : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
@@ -10840,15 +11116,15 @@ function rowRequestsHtml(t) {
       <span data-connection-result hidden></span></div>`;
     }),
     // Anyone who may decide answers here, routed or not (task #1093).
-    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
+    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}"${askAttrs(request)}>
       ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button>${always(request)}</span></div>`),
+    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}"${askAttrs(request)}>
       ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button>${always(request)}</span></div>`),
+    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}"${askAttrs(request)}>
       <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
+      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button>${always(request)}</span></div>`),
     // Answered with its Status item's own answers; an app's form or page is answered on the task page.
     // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
     ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
@@ -10866,7 +11142,7 @@ function rowRequestsHtml(t) {
         buttons: (item.actions || []).map((action, index) => ({ label: action.label, primary: action.primary, tip: action.tip, attr: `data-ask-act="${index}"${action.disabled ? ' disabled' : ''}` })),
         shortcuts: item.shortcuts });
       const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
-      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}</span>
+      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
         <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
     }),
   ];
@@ -10902,7 +11178,9 @@ async function loadRowDecisions(t) {
     // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
     const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
       || todoIsReview(item) || isArtifact(item));
-    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
+    // A request's Always ▾ (its person's shortcuts), from its Status item: the same one ask card here (wiki features/autonomy § Cards).
+    const always = Object.fromEntries((status?.items || []).filter((item) => item.requestId && item.open && item.shortcuts?.length).map((item) => [item.requestId, item.shortcuts]));
+    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items, always });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
   rowDecisionLoads.set(t.id, load);
@@ -10963,7 +11241,7 @@ function wireRowAsks(root = $('#main')) {
     box.addEventListener('click', (event) => {
       const pressed = event.target.closest('button');
       const row = pressed?.closest('.row-decision');
-      if (!row || pressed.disabled || !rowDecisionId(row) || pressed.closest('.status-att')) return;
+      if (!row || pressed.disabled || !rowDecisionId(row) || pressed.closest('.status-att, .vreq-fill')) return;
       rowAnswering.add(rowDecisionId(row));
       // One answer per ask: its handler disables the button pressed, this the others.
       row.querySelectorAll('button').forEach((button) => { if (button !== pressed) button.disabled = true; });
@@ -10991,7 +11269,7 @@ function wireRowAsks(root = $('#main')) {
       const row = button.closest('[data-ask]');
       const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
       if (!action?.route?.path) return failed(row);
-      const reason = action.reason ? await promptText(action.reason) : undefined;
+      const reason = action.reason ? await promptText(action.reason, action.reasonInitial || '') : undefined;
       if (action.reason && !reason?.trim()) return;
       button.disabled = true;
       const feedback = beginActionFeedback(button);
@@ -12896,7 +13174,19 @@ function selectedDepIds() {
 function collectTriggers(existing) {
   const trigs = [];
   const deps = selectedDepIds();
-  if (deps.length) trigs.push({ kind: 'dependency', tasks: deps });
+  // Each stored dependency trigger keeps its shape (an attempt pinned by
+  // `exactAttempt`, its `on`, its `mode`) for the chips still chosen; chips
+  // added here join a plain one.
+  const placed = new Set();
+  for (const t of (Array.isArray(existing) ? existing : []).filter((x) => x.kind === 'dependency')) {
+    const tasks = (t.tasks || []).filter((id) => deps.includes(id) && !placed.has(id));
+    tasks.forEach((id) => placed.add(id));
+    if (tasks.length) trigs.push({ ...t, tasks });
+  }
+  const fresh = deps.filter((id) => !placed.has(id));
+  const plain = trigs.find((t) => !t.exactAttempt && !t.on && !t.mode);
+  if (fresh.length && plain) plain.tasks.push(...fresh);
+  else if (fresh.length) trigs.push({ kind: 'dependency', tasks: fresh });
   const cron = readCronCells().join(' ');
   if (cron !== '* * * * *') trigs.push({ kind: 'schedule', cron }); // all-* ⇒ no schedule set
   const at = $('#trig-at')?.value;
@@ -12912,9 +13202,11 @@ function collectTriggers(existing) {
   return trigs;
 }
 
-function dependencyChipHtml(task) {
+function dependencyChipHtml(task, exact) {
   const project = task.projectId && task.projectId !== S.projectId ? projectLabel(task) : '';
-  return `<span class="dep-chip" data-depid="${esc(task.id)}">${project}${esc(numberedTaskTitle(task))}<button type="button" class="dep-x" data-depx="${esc(task.id)}" title="Remove">✕</button></span>`;
+  // Pinned to that attempt: it starts only if this very attempt lands.
+  const label = exact && task.num != null ? `${attemptRef(task)} ${task.title || ''}` : numberedTaskTitle(task);
+  return `<span class="dep-chip" data-depid="${esc(task.id)}"${exact ? ' title="Waits for this attempt only"' : ''}>${project}${esc(label)}<button type="button" class="dep-x" data-depx="${esc(task.id)}" title="Remove">✕</button></span>`;
 }
 
 // Wire the dependency chips: ✕ removes; "＋ Add a task…" opens the full task-picker
@@ -12923,6 +13215,9 @@ function dependencyChipHtml(task) {
 // "Also add as dependency?" for it: it is another try at the same task.
 function wireDepPicker(values, selfId, siblings = []) {
   const isSelf = (id) => id === selfId || siblings.includes(id);
+  // Every stored dependency trigger's tasks are chips; those pinned to an attempt say which.
+  const dependencyTriggers = (Array.isArray(values.triggers) ? values.triggers : []).filter((t) => t.kind === 'dependency');
+  const pinned = new Set(dependencyTriggers.filter((t) => t.exactAttempt).flatMap((t) => t.tasks || []));
   const box = $('#dep-chips');
   const btn = $('#dep-add');
   if (!box || !btn) return;
@@ -12959,7 +13254,7 @@ function wireDepPicker(values, selfId, siblings = []) {
       ids.filter((id) => !before.includes(id)).forEach((id) => announce(id, true));
       before.filter((id) => !ids.includes(id)).forEach((id) => announce(id, false));
     }
-    box.innerHTML = ids.map((id) => dependencyChipHtml(taskById(id) || { id, title: id })).join('');
+    box.innerHTML = ids.map((id) => dependencyChipHtml(taskById(id) || { id, title: id }, pinned.has(id))).join('');
     resolve(ids);
     box.querySelectorAll('[data-depx]').forEach((b) => (b.onclick = (e) => { e.preventDefault(); paint(selectedDepIds().filter((x) => x !== b.dataset.depx), true); }));
     if (changed) box.dispatchEvent(new Event('change', { bubbles: true })); // the form's auto-save listens for change
@@ -12997,8 +13292,7 @@ function wireDepPicker(values, selfId, siblings = []) {
       root._syncForkDependencies();
     });
   }
-  const existing = (Array.isArray(values.triggers) ? values.triggers : []).find((t) => t.kind === 'dependency');
-  paint(existing?.tasks || []);
+  paint([...new Set(dependencyTriggers.flatMap((t) => t.tasks || []))]);
   root?._syncForkDependencies();
 }
 
@@ -13018,10 +13312,57 @@ function sortVaultItems(items, selectedIds = new Set(), now = Date.now()) {
 
 function vaultItemSearchText(item) {
   return [
-    item.label, item.type, item.username, item.envVar,
-    ...(item.domains || []), ...(item.tags || []),
+    item.label, item.type, item.username, item.envVar, item.id,
+    ...(item.domains || []), ...(item.tags || []), ...vaultItemPlaces(item).map((place) => place.path),
   ].filter(Boolean).join(' ').toLowerCase();
 }
+
+// Where a vault item is kept outside tavya, to find it there: the entry of each
+// password store it is written to or mirrored from, or the password manager it
+// refers to — each as that store's own tool takes it (`pass show <path>`,
+// `op read <ref>`). A file import is a snapshot, in no store. One chip per
+// path; the stores holding it are its tooltip.
+const VAULT_STORE_NAMES = { pass: 'unix pass', 'pass-git': 'unix pass (Git)', bitwarden: 'Bitwarden', '1password': '1Password' };
+function vaultItemPlaces(item) {
+  const places = [];
+  const add = (path, store) => {
+    if (typeof path !== 'string' || !path) return;
+    const known = places.find((place) => place.path === path);
+    if (!known) places.push({ path, store });
+    else if (!known.store.split(', ').includes(store)) known.store += `, ${store}`;
+  };
+  const { source = '', externalId, externalIds } = item?.provenance || {};
+  const storeName = (name) => VAULT_STORE_NAMES[name] || name;
+  if (source.startsWith('connector:')) add(externalId, storeName(source.slice('connector:'.length)));
+  for (const [name, path] of Object.entries(externalIds || {})) add(path, storeName(name));
+  // The legacy single write-back binding names no store.
+  if (!source.startsWith('connector:') && !source.startsWith('import:') && !places.some((place) => place.path === externalId)) add(externalId, 'Password store');
+  if (item?.reference?.ref) add(item.reference.ref, item.reference.ref.startsWith('op://') ? '1Password' : 'Bitwarden');
+  return places;
+}
+
+// The item's id and its places as quiet monospace chips for a meta line, each
+// after a " · " that wraps with it (`dot: false` where a flex row spaces them);
+// a click copies one (the listener below). A chip keeps to one line: one too
+// long for it keeps its first segment (`tavya/`, `vi_`) and cuts the rest from
+// its start, so the distinctive end (`…c80014.login`) stays; the tooltip names
+// the store and holds the whole value.
+function vaultPlaceChips(item, { dot = true } = {}) {
+  return [{ path: item.id, store: 'Vault item id' }, ...vaultItemPlaces(item)].map(({ path, store }) => {
+    const folder = path.match(/^[^/]{1,12}\/+/)?.[0];
+    const head = folder && folder.length < path.length ? folder : path.slice(0, 3);
+    const chip = `<button type="button" class="vault-place mono" data-copy-place="${esc(path)}" title="${esc(`${store}: ${path}`)}" aria-label="Copy ${esc(store)}: ${esc(path)}"><span class="vault-place-head">${esc(head)}</span><span class="vault-place-rest"><span class="vault-place-cut"><span dir="ltr">${esc(path.slice(head.length))}</span></span></span></button>`;
+    return dot ? ` <span class="vault-place-at">·&nbsp;${chip}</span>` : chip;
+  }).join('');
+}
+document.addEventListener('click', (event) => {
+  const chip = event.target?.closest?.('[data-copy-place]');
+  if (!chip) return;
+  // Inside a row's <label> or a clickable row: copy, and nothing else.
+  event.preventDefault();
+  event.stopPropagation();
+  copyToClipboard(chip.dataset.copyPlace).then(() => toast('Copied'), () => toast('Could not copy', true));
+});
 
 // The keyboard of the vault credential dialogs, as in the other pickers: focus
 // stays in the search box while ↑/↓ move a highlighted row (kept in view); from a
@@ -13107,7 +13448,7 @@ function openVaultGrantPicker(items, selectedIds, policyOverrides, onApply, { si
                 <input type="${single ? 'radio' : 'checkbox'}" ${single ? 'name="vault-grant-pick"' : ''} class="vault-grant-pick" value="${esc(item.id)}" ${selectedIds.has(item.id) ? 'checked' : ''} />
                 <span class="vault-grant-item-text">
                   <span>${esc(item.label)}</span>
-                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}</span>
+                  <span class="vault-grant-meta mono">${esc(item.type)}${item.username ? ` · ${esc(item.username)}` : ''}${item.domains?.length ? ` · ${esc(item.domains.join(', '))}` : ''}${vaultPlaceChips(item)}</span>
                 </span>
               </label>
               ${single ? '' : `<span class="vault-grant-policies">
@@ -13624,7 +13965,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
             ${promptField ? '' : `<div class="form-row" data-row="__images">
               <div class="label-row"><label>Attachments</label></div>
               <div class="img-chips attachment-chips" id="tf-chips" style="display:none"></div>
-              <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files into a field above, or choose up to 8 (25 MB each, 50 MB in all).')}</div>
+              <div class="prompt-attach-row"><label class="attach-file-button" tabindex="0">Attach files<input id="tf-files" type="file" multiple hidden></label>${policyTip('Drop files of any size into a field above, or choose them: large ones are kept in the project’s Files.')}</div>
             </div>`}
             ${judgeForm ? '' : `<section class="tf-section tf-triggers">${triggersSection(values, draft?.id)}</section>`}
             ${templateEdit || judgeForm ? '' : avatarSectionTag}
@@ -13797,14 +14138,15 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
   wireAgentFields($('#tf-body'), { projectId, organizationId: projectOrganizationId, projects: authorizationProjects,
     inheritedAuthority: mainAuthority });
   wireFieldResets($('#tf-body'), fields);
-  const confirmerFrozen = !!draft?.id
-    && !!formAttemptGroup?.attempts?.some((a) => !taskUnstarted(a.params));
+  // Each attempt has its own Review route (SPEC §13.1): the form changes it
+  // until this attempt starts; then its page does, while its Review is open.
+  const confirmerFrozen = !!draft?.id && !taskUnstarted(draft.params);
   if (confirmerFrozen) {
     const confirmer = fields.find((f) => f.type === 'confirmer');
     const row = confirmer && $('#tf-body')?.querySelector(`[data-row="${CSS.escape(confirmer.name)}"]`);
     if (row) {
       row.querySelectorAll('input,select,textarea,button').forEach((el) => { el.disabled = true; });
-      row.insertAdjacentHTML('beforeend', '<span style="color:var(--ink-3);font-size:12px">Shared with every attempt — change it on the running attempt\'s page, which re-routes them all.</span>');
+      row.insertAdjacentHTML('beforeend', '<span style="color:var(--ink-3);font-size:12px">Change it on this attempt\'s page.</span>');
     }
   }
   // Prompt attachments are form-local handles; their bytes are already durable.
@@ -15704,6 +16046,8 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
       draft ? Promise.resolve([]) : api(`/api/tasks/${encodeURIComponent(taskId)}/explanations`).catch(() => []),
       api(`/api/connections?${approvalQuery}`).catch(() => []),
     ]);
+    // Which of its pages are open in the reader's browser (Show tab), alongside.
+    if (!draft) void loadBrowserPages({ maxAge: 3000 });
     const view = await fetchTaskView(taskId, null);
     if (S.selected !== taskId || S.taskOpenEpoch !== openEpoch) return;
     // No execution yet: a draft or a task waiting for its trigger is its form.
@@ -15951,8 +16295,10 @@ async function openCitedFile(taskId, target, routeIsCurrent = () => true) {
   try {
     const found = await api(`/api/tasks/${encodeURIComponent(taskId)}/file-location?path=${encodeURIComponent(target.path)}`);
     if (!routeIsCurrent()) return;
-    // On the task's branch until it lands, then the default branch (a `from` view).
-    return go(`${filesRoute(found.projectId, found.path, `from:${found.key ?? found.num ?? found.taskId}`)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
+    // On the task's branch until it lands, then the default branch (a `from` view); a public
+    // reader sees the default branches only, so there it is what the task landed.
+    const view = S.publicView ? '' : `from:${found.key ?? found.num ?? found.taskId}`;
+    return go(`${filesRoute(found.projectId, found.path, view)}${target.line ? `#L${target.line}` : ''}`, { replace: true });
   } catch (error) {
     if (!routeIsCurrent()) return;
     toast(plainError(error.message), true);
@@ -16066,8 +16412,13 @@ function captureConversationScroll(thread) {
 // draft kept (toggleComposerPin). Scrolled down to where it belongs, it is there
 // already: sticky lets go of it in its own place, and the pin ends (wiki
 // features/task-page).
+//
+// The Status tab ends with the same box and Reply here (statusComposerHtml):
+// there `thread` is the tab (#status-tab, which keeps the pin and its state)
+// and what scrolls is the page body around it (endScroller).
 function wireConversationEnd(thread, arrived) {
-  if (!thread.querySelector(':scope > .ck-latest-dock > .ck-latest')) return;
+  if (!thread.querySelector(':scope > .ck-latest-dock')) return;
+  const scroller = endScroller(thread);
   if (!thread.endWired) {
     thread.endWired = true;
     // Away: no part of the end shows above the thread's last 24px.
@@ -16076,22 +16427,24 @@ function wireConversationEnd(thread, arrived) {
       if (!entry) return;
       thread.endAway = !entry.isIntersecting;
       paintConversationEnd(thread);
-    }, { root: thread, rootMargin: '0px 0px -24px 0px' });
+    }, { root: scroller, rootMargin: '0px 0px -24px 0px' });
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
     // to the visual viewport): the caret of the box being written in stays
     // above it — a pinned box is above it already, the thread fit to what shows.
     if (typeof ResizeObserver === 'function') {
       new ResizeObserver(() => {
+        if (!thread.isConnected) return;
         const active = document.activeElement;
         if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
         if (composerPinned(thread)) measurePinnedComposer(thread);
-      }).observe(thread);
+        else if (scroller !== thread) measureEndGutter(thread);
+      }).observe(scroller);
       // The pinned box grows as it is written in: ↓ Latest stays above it.
       thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
     }
     let frame = 0;
-    thread.addEventListener('scroll', () => {
-      if (composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+    scroller.addEventListener('scroll', () => {
+      if (thread.isConnected && composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
     }, { passive: true });
     thread.addEventListener('click', (event) => {
       if (event.target.closest('.ck-reply')) toggleComposerPin(thread);
@@ -16114,31 +16467,51 @@ function wireConversationEnd(thread, arrived) {
   if (composerPinned(thread)) {
     if (!conversationComposer(thread)) unpinComposer(thread, false);
     else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
-  }
+  } else if (scroller !== thread) measureEndGutter(thread);
   paintConversationEnd(thread, arrived);
+}
+// What scrolls a page's end: the conversation's thread itself; the page body
+// around the Status tab.
+function endScroller(thread) {
+  return thread?.id === 'status-tab' ? thread.closest('.tp-body') || thread : thread;
+}
+// The page's end holding this node (the box, its field), and the one on the page now.
+function endHostOf(node) { return node?.closest?.('#ck-thread, #status-tab') || null; }
+function pageEndHost() { return document.getElementById('ck-thread') || document.getElementById('status-tab'); }
+// The Status tab is narrower than the body it scrolls in: how much room the body
+// leaves beside it, so its buttons sit beside its column as the thread's sit beside the reading column.
+function measureEndGutter(thread) {
+  const scroller = endScroller(thread);
+  if (scroller === thread) return;
+  const room = Math.max(0, Math.round(scroller.getBoundingClientRect().left + scroller.clientWidth - thread.getBoundingClientRect().right));
+  if (thread.style.getPropertyValue('--end-gutter') !== `${room}px`) thread.style.setProperty('--end-gutter', `${room}px`);
 }
 function conversationEndAway(thread) {
   if (thread.endObserver && thread.endTarget) return thread.endAway ?? false;
   const end = thread.querySelector(':scope > .ck-end');
-  return end?.offsetHeight ? end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24
-    : thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80;
+  const scroller = endScroller(thread);
+  return end?.offsetHeight ? end.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom - 24
+    : scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 80;
 }
 function conversationComposer(thread) {
   return thread?.querySelector(':scope > .ck-end .followup-input:not([disabled])');
 }
 function paintConversationEnd(thread, arrived = false) {
+  // The Status tab has no ↓ Latest: only Reply here.
   const latest = thread.querySelector(':scope > .ck-latest-dock > .ck-latest');
-  if (!latest) return;
   const reply = thread.querySelector(':scope > .ck-latest-dock > .ck-reply');
+  if (!latest && !reply) return;
   const pinned = composerPinned(thread);
   // Pinned, the box shows but its place, the end, does not.
   const away = pinned || conversationEndAway(thread);
   if (!away) thread.unseenOutput = false;
   else if (arrived) thread.unseenOutput = true;
-  if (latest.hidden !== !away) latest.hidden = !away;
-  latest.classList.toggle('unread', !!thread.unseenOutput);
-  const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
-  if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  if (latest) {
+    if (latest.hidden !== !away) latest.hidden = !away;
+    latest.classList.toggle('unread', !!thread.unseenOutput);
+    const label = thread.unseenOutput ? 'New messages · Jump to latest' : 'Jump to latest';
+    if (latest.title !== label) { latest.title = label; latest.setAttribute('aria-label', label); }
+  }
   if (reply) {
     // Pinned, Reply here is ✕ in its place: the same button closes the box again.
     const offered = pinned || (away && !!conversationComposer(thread));
@@ -16181,6 +16554,8 @@ function pinComposer(thread) {
   input.quietFocus = false;
   if (input.value && input.selectionStart === 0 && input.selectionEnd === 0) input.setSelectionRange(input.value.length, input.value.length);
   keepCaretInBox(input);
+  // Its place showed after all (the observer had not said so yet): it is home, the pin ends unseen.
+  mergePinnedComposer(thread);
   paintConversationEnd(thread);
   return true;
 }
@@ -16191,14 +16566,17 @@ function unpinComposer(thread, refocus = true) {
   if (!composerPinned(thread)) return;
   thread.classList.remove('pinned', 'pin-beside');
   const end = thread.querySelector(':scope > .ck-end');
-  // Back in its place, the end is away or not now, not when the observer next reports.
-  if (end) thread.endAway = end.getBoundingClientRect().top > thread.getBoundingClientRect().bottom - 24;
+  const scroller = endScroller(thread);
+  // Back in its place, the end is away or not now, not when the observer next reports —
+  // and the observer reports afresh: a scroll home within the same frame would otherwise go unreported.
+  if (end) thread.endAway = end.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom - 24;
+  if (end && thread.endObserver && thread.endTarget === end) { thread.endObserver.unobserve(end); thread.endObserver.observe(end); }
   paintConversationEnd(thread);
   // Out of sight now: the box, or ✕ if its place happened to be in view (the button then goes).
   const active = document.activeElement;
   if (refocus && (end?.contains(active) || (active?.classList.contains('ck-reply') && active.hidden))) {
     active.blur();
-    thread.focus({ preventScroll: true });
+    scroller.focus({ preventScroll: true });
   }
 }
 // Reply here, and ✕ while the box is pinned; f too (focusFollowup).
@@ -16209,7 +16587,7 @@ function toggleComposerPin(thread) {
 // Esc: an empty pinned box goes away. One being written stays (Esc only leaves
 // it) until ✕ or f closes it, it is sent, or scrolled home.
 function unpinEmptyComposer() {
-  const thread = document.getElementById('ck-thread');
+  const thread = pageEndHost();
   if (!composerPinned(thread) || !pinnedComposerEmpty(thread)) return false;
   unpinComposer(thread);
   return true;
@@ -16223,7 +16601,9 @@ function pinnedComposerEmpty(thread) {
 // thread above it ends), so it is in its place, and the pin ends unseen.
 function mergePinnedComposer(thread) {
   const end = thread.querySelector(':scope > .ck-end');
-  const above = end?.previousElementSibling;
+  // What ends above it on the page (the Status tab's foot may be hidden).
+  let above = end?.previousElementSibling;
+  while (above && !above.getClientRects().length) above = above.previousElementSibling;
   if (!above) return;
   const place = above.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(end).marginTop) || 0);
   if (end.getBoundingClientRect().top >= place - 1) unpinComposer(thread, false);
@@ -16245,10 +16625,12 @@ function measurePinnedComposer(thread) {
     thread.classList.toggle('pin-beside', left >= compose.getBoundingClientRect().right + 4);
   }
   const set = (name, px) => { const value = `${Math.round(px)}px`; if (thread.style.getPropertyValue(name) !== value) thread.style.setProperty(name, value); };
+  const scroller = endScroller(thread);
+  measureEndGutter(thread);
   set('--pin-below', end.getBoundingClientRect().bottom - compose.getBoundingClientRect().bottom);
-  set('--pin-pad', parseFloat(getComputedStyle(thread).paddingBottom) || 0);
+  set('--pin-pad', parseFloat(getComputedStyle(scroller).paddingBottom) || 0);
   set('--pin-box', compose.offsetHeight);
-  set('--pin-room', thread.clientHeight);
+  set('--pin-room', scroller.clientHeight);
 }
 // The pinned box scrolls inside once it is as tall as it may be: its caret stays in it.
 function keepCaretInBox(ta) {
@@ -16463,6 +16845,8 @@ function retainedComposer(main, fragment) {
   if (!fresh) return null;
   const sel = (value) => (window.CSS && CSS.escape ? CSS.escape(value) : value);
   const oldBox = main.querySelector(`.followup-box[data-task-id="${sel(freshBox.dataset.taskId)}"][data-role="${sel(freshBox.dataset.role)}"]`);
+  // The Status tab's box is the tab's own (paintStatusComposer): never moved into the conversation.
+  if (oldBox?.closest('#status-tab')) return null;
   const field = oldBox?.querySelector('.followup-input');
   if (!field) return null;
   const live = field.parentNode.classList.contains('wiki-ref-editor') ? field.parentNode : field;
@@ -16597,8 +16981,9 @@ function renderTaskPage() {
   // snapshot the active one by its agent role to re-focus the matching box after
   // the swap and carry over any half-typed follow-up.
   const fuState = captureFollowupFocus(main);
-  // An open Status reply box is kept itself if its item is redrawn.
+  // An open Status reply box is kept itself if its item is redrawn; a focus in the card stays on its item.
   const carryReply = takeStatusReplyBox(main);
+  const statusFocus = statusFocusTake(document.getElementById('task-status'));
   const rec = taskRecord(v.taskId);
   const base = taskUrl(v.taskId);
   const body = taskTabBody(v, tab);
@@ -16684,6 +17069,7 @@ function renderTaskPage() {
   if (thread) restoreConversationScroll(thread, retainedThread ? threadScroll : null);
   const kept = thread?.scrollTop;
   if (thread) settleConversation(thread, !retainedThread, retainedThread ? threadScroll : null);
+  if (thread && S.reloadScroll) keepScrollAcrossReload(thread);
   // Something new below a reader the page left where they were: ↓ says so.
   if (thread) wireConversationEnd(thread, retainedThread && thread.scrollTop === kept && lastConversationKey(thread) !== lastKey);
   if (thread) {
@@ -16697,6 +17083,7 @@ function renderTaskPage() {
   }
   restoreFocus(main, focusState);
   restoreFollowupFocus(main, fuState);
+  statusFocusGive(document.getElementById('task-status'), statusFocus);
   paintApprovalHistory(v);
   // The scrollable body is the page's own scroll container (the app shell is
   // overflow:hidden), so PgUp/PgDn/Home/End/space/arrows only scroll it while it
@@ -16901,13 +17288,16 @@ function conversationApprovalRequests(v = S.view) {
   const pending = (requests) => (requests || []).filter((request) => request.status === 'pending' && !request.dismissed);
   const connections = (S.connections || []).filter((connection) => !connection.dismissed
     && (['requested', 'connecting', 'expired'].includes(connection.status) || connection.disconnectPending));
-  const answered = new Set((v?.todos?.items || []).filter((item) => item.kind === 'elicitation' && item.actions?.length).map((item) => item.requestId));
-  const rows = elicitationRows((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed && !answered.has(card.id)))
+  // A request whose Status item carries its own buttons (an ask card) is decided there: one place for each.
+  // (One filled in stays here too: its card also offers the vault's own items.)
+  const onItem = new Set((v?.todos?.items || []).filter((item) => item.actions?.length && !item.fill).map((item) => `${item.kind}:${item.requestId}`));
+  const elsewhere = (kind) => (list) => list.filter((request) => !onItem.has(`${kind}:${request.id}`));
+  const rows = elicitationRows(elsewhere('elicitation')((S.elicitations || []).filter((card) => card.status === 'open' && !card.dismissed)))
     + connectionRows(connections, true)
-    + permissionRequestRows(pending(S.permissionRequests), { inTask: true })
-    + authorizationRequestRows(pending(S.authorizationRequests))
-    + repositoryAccessRequestRows(pending(S.repositoryAccessRequests))
-    + credentialRequestRows(pending(S.approvalRequests), S.approvalItems, { showEmpty: false, inTask: true });
+    + permissionRequestRows(elsewhere('permission')(pending(S.permissionRequests)), { inTask: true })
+    + authorizationRequestRows(elsewhere('authorization')(pending(S.authorizationRequests)))
+    + repositoryAccessRequestRows(elsewhere('repository-access')(pending(S.repositoryAccessRequests)))
+    + credentialRequestRows(elsewhere('credential')(pending(S.approvalRequests)), S.approvalItems, { showEmpty: false, inTask: true });
   const decided = authorizerDecidedRows(v);
   return rows || decided ? `<div class="msg agent" id="task-approval-requests"><div class="role">Requests</div><div class="approval-list">${decided}${rows}</div></div>` : '';
 }
@@ -16951,7 +17341,7 @@ function shouldFocusTaskBody(root, active, overlayOpen) {
   if (overlayOpen) return false;
   if (!active || active === document.body) return true; // fresh open: nothing focused
   if (!root.contains(active)) return false; // focus lives outside the page (e.g. an overlay)
-  if (active.closest?.('#status-tab')) return false; // a Status row or control keeps it (the tab is kept across repaints)
+  if (active.closest?.('#status-tab, #task-status')) return false; // a Status row or control keeps it (the tab is kept across repaints; the card's focus is given back)
   if (active.classList?.contains('recipient-chip')) return false; // so does the message box's recipient chip (kept with its field)
   if (active.matches?.('input, textarea, select') || active.isContentEditable || active.classList?.contains('term-screen')) return false;
   return true; // focus is the page body itself (or a non-field) — keep/take it
@@ -18488,7 +18878,9 @@ function pullRequestRows(v) {
     const view = rec?.lastView;
     // This page's approval holds until the record has moved on from Review.
     if (view && view.stage !== 'review') delete S.prApprovals?.[lane.childTaskId];
-    const [label, tone, approvable] = branchPullRequestState(view, lane, !!S.prApprovals?.[lane.childTaskId]);
+    const [label, tone, reviewing] = branchPullRequestState(view, lane, !!S.prApprovals?.[lane.childTaskId]);
+    // Approved here only by whom its route allows (the server's `humanSignals` of its record, #1704).
+    const approvable = reviewing && summaries.get(lane.childTaskId)?.humanSignals?.confirm?.allow !== false;
     const detail = view?.waitingFor?.summary || view?.waitingFor?.detail || '';
     return { lane, rec, label, tone, approvable, detail, pr: summaries.get(lane.childTaskId)?.pullRequest?.pr };
   });
@@ -18705,6 +19097,7 @@ function wireTaskRail(v) {
     toggle?.setAttribute('aria-expanded', String(open));
   };
   toggle?.addEventListener('click', () => setRail(page.classList.contains('rail-closed')));
+  $('#task-tools-more')?.addEventListener('click', (event) => openTaskToolsMenu(event.currentTarget));
   // Floating over the conversation, the rail goes away when it is touched.
   page.querySelector('.tp-col')?.addEventListener('pointerdown', () => {
     if (!page.classList.contains('rail-closed') && taskRailNarrow()) setRail(false);
@@ -18716,8 +19109,7 @@ function wireTaskRail(v) {
     if (v.heldComputer?.saveFailed && !confirm('Free this computer? What changed since its last save is lost.')) return;
     btn.disabled = true;
     try {
-      await api(`/api/tasks/${v.taskId}/release-computer`, { method: 'POST', body: JSON.stringify({}) });
-      toast('Computer freed');
+      toast(freedToast(await api(`/api/tasks/${v.taskId}/release-computer`, { method: 'POST', body: JSON.stringify({}) })));
       setTimeout(refreshTask, 250);
     } catch (e) {
       toast(e.message, true);
@@ -19013,7 +19405,7 @@ globalThis.document?.addEventListener('click', (event) => {
     autoTipEvent(kind, 'muted', { taskId });
     S.preferences = { ...S.preferences, dismissed: [...(S.preferences?.dismissed || []), autoTipMutedKey(kind)] };
     closeAutoTip(box);
-    toast('Tip turned off. Profile → Tips brings it back.');
+    toast('Tip turned off. Profile → Preferences brings it back.');
   }
 });
 // A link a tip opened lands on its field: the Parameters row, or the Task
@@ -19825,6 +20217,32 @@ function pendingMessagesHtml(v, t, entries, canUnsend) {
   }).join('');
 }
 
+// The followUp action when it lets a person message this conversation now, else null.
+function followUpFor(v, t) {
+  const followUp = (v.actions || []).find((a) => a.name === 'followUp');
+  return followUp && (!followUp.roles?.length || followUp.roles.includes(t.role)) ? followUp : null;
+}
+// A conversation's message box: the end of its thread, and of the Status tab for
+// the main conversation (statusComposerHtml). One markup, one draft per
+// (task, conversation): the two are the same box shown in two places.
+function followupComposerHtml(v, t) {
+  const followUp = followUpFor(v, t);
+  if (!followUp) return '';
+  // After Confirm the approved PR lands as it is: a message to the agent
+  // carries the work on in a new task (wiki features/continue-after-confirm):
+  // the main agent's while it lands, any agent's once it is done.
+  const continues = followUp.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
+  const draft = messageDraft(`${v.taskId}/${t.role}`);
+  return `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
+        field: `<textarea class="followup-input" data-fit-key="followup:${esc(v.taskId)}/${esc(t.role)}"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
+        inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
+        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files of any size here: large ones are kept in the project’s Files.`,
+        mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
+        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
+              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a fork (a new task that remembers this one).` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
+      })}</div></div>`;
+}
+
 function conversationPane(v, t) {
   if (!t) return '<div class="empty"><div class="big">No conversations yet</div>Agents appear here once the workflow starts one.</div>';
   const entries = conversationEntries({ ...t, gaps: conversationGaps(v, t.role), messages: withRolePrompt(t, t.messages || []) });
@@ -19839,12 +20257,8 @@ function conversationPane(v, t) {
   // The follow-up affordance (SPEC §5.6) lives inside each agent's conversation,
   // so a human can address any agent — Do, Merge, or Confirm — not just Do. It
   // appears only when the workflow currently allows follow-ups.
-  const followUp = (v.actions || []).find((a) => a.name === 'followUp');
-  // After Confirm the approved PR lands as it is: a message to the agent
-  // carries the work on in a new task (wiki features/continue-after-confirm):
-  // the main agent's while it lands, any agent's once it is done.
-  const continues = followUp?.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
-  const canFollowUp = followUp && (!followUp.roles?.length || followUp.roles.includes(t.role));
+  const followUp = followUpFor(v, t);
+  const canFollowUp = !!followUp;
   // What the task waits on from people is said once: in the agent's message (with its form) and on the
   // Status card's Needs-you item (wiki features/task-status § One place). No card repeats it here.
   // Every form nobody has answered yet stays live while the person may reply.
@@ -19868,18 +20282,8 @@ function conversationPane(v, t) {
     ? conversationFoldHtml(item, item.key, opened, row)
     : row(item.entry, item === land ? ' data-land' : item === question ? ' data-land-question' : '')).join('')
     || (historyStatus || inherited ? '' : '<div class="msg system">No messages yet</div>'));
-  const draft = messageDraft(`${v.taskId}/${t.role}`);
   const pending = pendingMessagesHtml(v, t, entries, canFollowUp);
-  const fu = canFollowUp
-    ? `<div class="ck-compose"><div class="followup-box" data-task-id="${esc(v.taskId)}" data-role="${esc(t.role)}">${composerHtml({
-        field: `<textarea class="followup-input" data-fit-key="followup:${esc(v.taskId)}/${esc(t.role)}"${narrowViewport() ? ' rows="1"' : ''} placeholder="${esc(followupPlaceholder(v, t))}" title="${esc(followupHint(t))}" ${followUp.enabled ? '' : 'disabled'}>${esc(draft.text)}</textarea>`,
-        inner: t.shared ? newAgentFormsHtml(v, `${v.taskId}/${t.role}`) : '',
-        tip: `${followupHint(t).replace(' · ', '. ')}. Drop or paste files here (25 MB each, 50 MB per message).`,
-        mic: followUp.enabled ? `followup:${v.taskId}/${t.role}` : '',
-        buttons: `${t.shared ? composerStopHtml(v, draft.text, `${v.taskId}/${t.role}`) : ''}
-              <button class="btn primary followup-send" data-keys="${SEND_KEYS}" ${followUp.enabled ? '' : 'disabled'} title="${continues ? `Continue (${esc(fmtKeys(SEND_KEYS))}): the approved PR lands as it is; the agent carries on in a fork (a new task that remembers this one).` : `Send (${esc(fmtKeys(SEND_KEYS))})`}">${continues ? 'Continue' : 'Send'}</button>`,
-      })}</div></div>`
-    : '';
+  const fu = followupComposerHtml(v, t);
   // The message box and the task's actions end the thread, as an answer form
   // ends a forum thread: they scroll with it, so reading back gives the thread
   // the whole height. Read back, Reply here opens the box where you are, and
@@ -19975,7 +20379,8 @@ function taskBar(v, tab) {
       ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}${x.key === 'status' && unseen ? `, ${unseen} new` : ''}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span>${x.key === 'status' && unseen ? `<span class="status-new tab-count" aria-hidden="true">${unseen}</span>` : ''}</a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
-    <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
+    <button type="button" class="btn tool icon tp-rail-toggle in-more" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
+    <button type="button" class="btn tool icon tp-more" id="task-tools-more" title="More" aria-label="More" aria-haspopup="menu" aria-expanded="false">${ICON.more}</button>
   </div>`;
 }
 
@@ -20004,8 +20409,8 @@ function taskPlacesLinks(v) {
   const pid = record?.projectId || S.projectId;
   if (!pid) return '';
   const view = `task:${record?.num ?? v.taskId}`;
-  return `<a class="btn tool" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
-      <a class="btn tool" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Memory" title="This task’s Memory" aria-label="Memory">${ICON.wiki}<span class="tool-label">Memory</span></a>`;
+  return `<a class="btn tool in-more" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
+      <a class="btn tool in-more" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Memory" title="This task’s Memory" aria-label="Memory">${ICON.wiki}<span class="tool-label">Memory</span></a>`;
 }
 
 // ── bookmarks (wiki features/bookmarks) ──
@@ -20229,9 +20634,9 @@ function conversationBar(v, t) {
   const forkCmd = sess?.id && sess?.home && localWorldPath(v) ? forkCommandFor(sess, v.worldPath) : '';
   const remoteFork = sess?.id && sess?.home && v.worldAvailable && !v.worldPath && !v.agentTurn && hostLocal();
   const copy = forkCmd
-    ? `<button class="btn tool copy-cmd" data-tool="Fork in CLI" data-cmd="${esc(forkCmd)}" title="Copy a CLI command to fork this agent into your terminal — a branched copy, safe to open even while it's running" aria-label="Fork in CLI">${ICON.terminal}<span class="tool-label">Fork in CLI</span></button>`
+    ? `<button class="btn tool copy-cmd in-more" data-tool="Fork in CLI" data-cmd="${esc(forkCmd)}" title="Copy a CLI command to fork this agent into your terminal — a branched copy, safe to open even while it's running" aria-label="Fork in CLI">${ICON.terminal}<span class="tool-label">Fork in CLI</span></button>`
     : remoteFork
-      ? `<button class="btn tool fork-local" data-tool="Fork locally" data-provider="${esc(sess.provider)}" data-session="${esc(sess.id)}" data-home="${esc(sess.home)}" title="Materialize the cloud branch locally, then copy a native session-fork command" aria-label="Fork locally">${ICON.laptop}<span class="tool-label">Fork locally</span></button>`
+      ? `<button class="btn tool fork-local in-more" data-tool="Fork locally" data-provider="${esc(sess.provider)}" data-session="${esc(sess.id)}" data-home="${esc(sess.home)}" title="Materialize the cloud branch locally, then copy a native session-fork command" aria-label="Fork locally">${ICON.laptop}<span class="tool-label">Fork locally</span></button>`
       : '';
   // The page header already states a lone agent's state; with several, say whose.
   const presence = conversationPresence(v, t);
@@ -20243,15 +20648,26 @@ function conversationBar(v, t) {
     <div class="ck-tools">
       ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
-      ${S.publicView ? '' : `<button class="btn tool" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
-      <button class="btn tool" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="${esc(conceptText('fork'))}" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
+      ${S.publicView ? '' : `<button class="btn tool in-more" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
+      <button class="btn tool in-more" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="${esc(conceptText('fork'))}" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
       ${taskPlacesLinks(v)}`}
       ${S.meta?.hosted && !S.publicView ? `<button type="button" class="btn tool" id="local-checkout" data-tool="Work locally" title="Check out this task on your computer" aria-label="Work locally">${ICON.laptop}<span class="tool-label">Work locally</span></button>` : ''}
       ${S.publicView ? '' : `${copy}
-      <button class="btn tool" id="save-task-template" data-tool="Save as template" title="Save this task’s form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tool-label">Save as template</span></button>`}
+      <button class="btn tool in-more" id="save-task-template" data-tool="Save as template" title="Save this task’s form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tool-label">Save as template</span></button>`}
       <span class="tool-sep" aria-hidden="true"></span>
       ${conversationFullscreenButton()}
     </div>`;
+}
+
+// A phone's toolbar keeps the views, Find and ⋯: the tools marked .in-more
+// (Share, Fork, Save as template… and Details, the side panel) are hidden there
+// (styles.css) and ⋯ lists them, each item pressing its tool.
+function openTaskToolsMenu(button) {
+  if (Date.now() - (button.menuClosedAt || 0) < 500) return;
+  const tools = [...(button.closest('.tp-bar')?.querySelectorAll('.in-more') || [])];
+  button.setAttribute('aria-expanded', 'true');
+  openFilesMenu(button, tools.map((tool) => ({ label: tool.getAttribute('aria-label'), title: tool.title, run: () => tool.click() })),
+    { onClose: () => button.setAttribute('aria-expanded', 'false'), className: 'tp-more-menu' });
 }
 
 // The provider stream is an ordered item timeline (Codex ThreadItems / Claude
@@ -20264,8 +20680,9 @@ function liveOnlyEvent(type) { return type === 'agent.output' || type === 'stagi
 
 // How far the save in flight has got: its latest progress event, unless that
 // is old enough that the figures may no longer be true.
-// How far saving data (or bringing it into the world: phase 'restore') has
-// got: bytes, else files, of the total. Figures a minute old are not shown.
+// How far saving data (or bringing it into the world: phase 'restore'; merging
+// newer data into it: 'merge') has got: bytes, else files, of the total.
+// Figures a minute old are not shown.
 function stagingProgress() {
   const event = (S.taskEvents || []).findLast((e) => e.type === 'staging.progress');
   const p = event?.payload;
@@ -20273,7 +20690,8 @@ function stagingProgress() {
   const amount = Number(p.totalBytes) > 0 ? `${formatBytes(p.bytes)} of ${formatBytes(p.totalBytes)}`
     : Number(p.totalFiles) > 0 ? `${Number(p.files).toLocaleString('en')} of ${Number(p.totalFiles).toLocaleString('en')} files` : '';
   if (!amount) return undefined;
-  return { text: `${p.phase === 'restore' ? 'Bringing in' : 'Saving'} ${p.path} · ${amount}`,
+  const verb = p.phase === 'restore' ? 'Bringing in' : p.phase === 'merge' ? 'Merging' : 'Saving';
+  return { text: `${verb} ${p.path} · ${amount}`,
     title: p.count > 1 ? `Resource ${p.index + 1} of ${p.count}` : '' };
 }
 
@@ -20566,7 +20984,7 @@ function messageOrigin(m) {
   if (m.role === 'system') return 'platform';
   if (m.author) return 'person';
   if (/^u[0-9a-f]{8}-/.test(m.id || '') && /^\[[^\]\n]+ (credential|permission) decision\]/.test(m.text || '')) return 'platform';
-  return /^n[0-9a-f]{8}-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
+  return /^n[0-9a-f]{8}-|^collab-|^(wait|jobs|silent|sa|sh|kg|prn|repos|st|review-ci|cv|prd|pr|pru|mode|r-in|m-in|c-in|command-fix|integration|integration-wait|ir|restore-refused|pr-refused|pr-conflict|landing-retry|merge-revise|resource-merge|resource-integrate|branch-warning)-?\d+$/.test(m.id || '')
     ? 'platform' : 'person';
 }
 
@@ -21535,7 +21953,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -21549,7 +21967,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // Its turn ended before it did (pramana#231): kept as it was shown, never an answer.
     const cut = a.interrupted ? tipChip('Interrupted', 'The agent stopped before finishing this message. It is kept as it was shown.', 'interrupted-mark') : '';
-    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${a.interrupted ? ' interrupted' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${cut}${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${explainMessageAffordance(entry, v)}</div>`;
+    return `<div class="msg agent${entry.speaker && entry.speaker !== 'do' ? ' other-agent' : ''}${a.interrupted ? ' interrupted' : ''}${mark.cls}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(speaker)}</span>${cut}${conversationTimeHtml(entry.ts)}<span class="msg-meta-gap"></span>${entry.inherited ? '' : statusBackLink(v, entry.messageId)}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(a.title)}</div><div class="msg-text${md}">${renderAgentMessageBody(a.title, v, math, formContext(entry))}</div>${entry.inherited ? '' : messageShowTabHtml(v, entry.messageId, a.title)}${explainMessageAffordance(entry, v)}</div>`;
   }
   const icons = { reasoning: '◇', command: '›_', file: '±', tool: '⚙', search: '⌕', subagent: '⑂', status: '·', turn: '●', error: '!' };
   // One line (a session not backed up): the rest in its tooltip, and the step
@@ -22358,6 +22776,8 @@ function waitingText(w) {
   }
   // A paused agent's ask carries the time it carries on without an answer.
   if (w?.kind === 'human') return Number.isFinite(w.until) ? `Needs you: an answer until ${waitDeadline(w.until)}` : 'Needs you: an answer';
+  // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Confirm steps in for.
+  if (w?.kind === 'confirm' && w.reviewerTask && typeof w.detail === 'string' && w.detail.trim()) return w.detail.trim().slice(0, 72);
   // A CI failure the target shares: who is fixing it.
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
   // A permanent co-ordinator's rest says when it checks in; a task with
@@ -22437,6 +22857,11 @@ function conversationWaitNotice(v) {
     const link = name && w.repairTask.url
       ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
     return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
+  }
+  // Another task's agent holds the Review: who, beside the Confirm that steps in for it (#1629).
+  if (w?.kind === 'confirm' && w.reviewerTask && w.detail) {
+    const canConfirm = (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
+    return `<div class="msg system wait-notice" role="status"${canConfirm ? ' title="Or confirm it yourself."' : ''}>${esc(waitingText(w))}</div>`;
   }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
@@ -23303,6 +23728,7 @@ function todoByline(item) {
     item.withdrawn && `Withdrawn${item.withdrawn.reason ? `: ${item.withdrawn.reason}` : ''}`,
     item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
     todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
+    todoIsDerived(item) && item.asMaintainer && `Waits on ${item.waitingOn || 'someone else'} · you can confirm as maintainer`,
     item.seenAt && !item.unseen && (item.putAway ? `Put away ${fmtWhen(item.seenAt)}` : `Seen ${fmtWhen(item.seenAt)}`),
   ].filter(Boolean).join(' · ');
 }
@@ -23336,7 +23762,7 @@ function statusTagsHtml(item, where) {
   if (item.avatarDecision) tags.push(avatarDecisionHtml(item.avatarDecision, { compact: true }));
   if (where === 'card' && item.note && ['blocked', 'dropped'].includes(item.status)) tags.push(`<span class="status-note" title="${esc(item.note)}">${esc(item.note)}</span>`);
   if ((item.unseen || item.updated) && statusSeeable(item))
-    tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="Mark as seen" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
+    tags.push(`<button type="button" class="status-seen-btn" data-status-seen="${esc(item.id)}" title="${esc(commandHint('Mark as seen', 'status.check'))}" aria-label="${esc(`Mark as seen: ${item.title}`)}">✓</button>`);
   return tags.join('');
 }
 
@@ -23388,7 +23814,7 @@ function statusAttachClip(item, v = null) {
   const list = statusItemAttachments(v, item);
   const n = list.length;
   if (!n) return '';
-  const tip = n === 1 ? (list[0].label || '1 attachment') : `${n} attachments`;
+  const tip = commandHint(n === 1 ? (list[0].label || '1 attachment') : `${n} attachments`, 'status.attachments');
   return `<button type="button" class="status-att-clip" data-status-att-open="${esc(item.id)}" title="${esc(tip)}" aria-label="${esc(`Attachments: ${item.title}`)}">${ICON.attach}${n > 1 ? `<span>${n}</span>` : ''}</button>`;
 }
 // Open an item's attachments from its paperclip: its files in the viewer (← → through them);
@@ -23415,8 +23841,8 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
   const evidence = !!v && askShowsEvidence(v, item);
   return `<li class="todo-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${itemSection(item)}"${by ? ` title="${esc(by)}"` : ''}>
     ${todoMarkHtml(item, 'card')}
-    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}">${esc(item.title)}</button>
-    ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
+    <button type="button" class="todo-text" data-todo-open="${esc(item.id)}" aria-label="${esc(statusItemLabel(item))}">${esc(item.title)}${askLineHtml(item)}</button>
+    ${evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'card')}${statusReplyButton(item, reply, 'card')}${evidence ? statusAttachmentsHtml(v, item, 'ask-evidence') : ''}${statusCardActionsHtml(item)}${v && !S.publicView ? statusShowTabHtml(v, item) : ''}${v ? statusReplyHtml(v, item, 'card') + statusFailedHtml(v, item) : ''}
   </li>`;
 }
 // A request decided in one click (Allow/Deny, Approve/Deny) carries its
@@ -23424,8 +23850,8 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // for it, where the conversation's card was (#1592). One with a form, a
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
-  if (S.publicView || !askDecidable(item) || item.form || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
-  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${item.actions.map((action, index) =>
+  if (S.publicView || !askDecidable(item) || item.form || item.fill || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
+  return `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${statusAskWhy(item)}${item.actions.map((action, index) =>
     askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}${statusAskAlways(item)}</span>`;
 }
 // A browser ask decide() raised is the one ask card wherever it is answered: its
@@ -23435,6 +23861,12 @@ function statusAskCardAttrs(item) {
   if (!item.shortcuts?.length && !item.noAuthorizer) return '';
   const body = item.shortcuts?.[0]?.route?.body || {};
   return ` data-ask-card="${esc(body.card || item.requestId || '')}" data-ask-task="${esc(body.task || S.view?.taskId || '')}"`;
+}
+// An ask card says why, in the agent's own words (its item's body), as askCard does.
+function statusAskWhy(item) {
+  if ((!item.shortcuts?.length && !item.noAuthorizer) || !item.body || item.done) return '';
+  const why = String(item.body).replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+  return why ? `<div class="ask-why" title="The agent’s own words">“${esc(why)}”</div>` : '';
 }
 function statusAskAlways(item) {
   return askAlwaysHtml(item.shortcuts) + (item.noAuthorizer ? `<span class="ask-note">${askNoAuthorizerHtml()}</span>` : '');
@@ -23458,7 +23890,8 @@ function toggleStatusFold(v, key) {
 // actions are (reviewActionSource).
 const isArtifact = (item) => itemSection(item) === 'artifacts';
 function statusArtifacts(items, held = null) {
-  const mine = items.filter(isArtifact);
+  // In the Review's order (the card's list sorts by time, and a changed one is newer).
+  const mine = items.filter(isArtifact).sort((a, b) => (a.action?.index ?? 0) - (b.action?.index ?? 0));
   // Seen two weeks ago is still seen here: artifacts have no Archive.
   const seen = (item) => item.id !== held && (statusSeen(item) || item.archived);
   return { live: mine.filter((item) => !seen(item)), seen: mine.filter(seen) };
@@ -23518,7 +23951,7 @@ function statusSection(v) {
     const open = statusFoldOpen(v, fold);
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
     return `<div class="status-sec" data-section="${key}">
-      <div class="status-sh"><span title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${seeAll
+      <div class="status-sh"><span role="heading" aria-level="3" title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${seeAll
         ? `<button type="button" class="status-seen-all" data-status-seen-all="${key}" title="Mark all as seen" aria-label="Mark all ${esc(label)} as seen">✓ all</button>` : ''}</div>
       ${live.length ? `<ul class="todo-list">${live.map(row).join('')}</ul>` : ''}
       ${seen.length ? `<button type="button" class="todo-done-toggle" data-status-fold="${fold}" aria-expanded="${open}">${seen.length} ${key === 'you' ? 'done' : 'seen'}</button>
@@ -23532,8 +23965,8 @@ function statusSection(v) {
     item.mayDecide, item.waitingOn, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.archived, item.attachments, statusFailure(v.taskId, item.id)?.message,
     (item.actions || []).map((action) => [action.label, !!action.disabled, action.href])]),
     targets, now, [...(S.statusFolds?.[v.taskId] || [])], S.todoPrsOpen === v.taskId, statusReplyKey(v),
-    items.filter(isArtifact).map((item) => item.action), reviewInfoCaption(v.reviewInfo)]);
-  return `<section class="rail-sec todo-card status-card" id="task-status" data-live-key="${esc(key)}">
+    items.filter(isArtifact).map((item) => item.action), reviewInfoCaption(v.reviewInfo), S.browserPages?.[v.taskId] || null]);
+  return `<section class="rail-sec todo-card status-card" id="task-status" aria-label="Status" data-live-key="${esc(key)}">
     <div class="rail-h"><span class="status-h">Status${conceptTip('todo')}${unseen ? `<span class="status-new" title="New since you last looked" aria-label="${unseen} new">${unseen}</span>` : ''}</span><span class="todo-h-tools"><button type="button" class="todo-plus" id="todo-expand" title="Open the Status tab" aria-label="Open the Status tab">${ICON.expand}</button>${S.publicView ? '' : '<button type="button" class="todo-plus" id="todo-plus" title="Add to Status" aria-label="Add to the Status card">+</button>'}</span></div>
     ${statusNowHtml(v, 'card')}
     ${statusArtifactsCardHtml(v, items, held)}${sections}${archive}
@@ -23546,7 +23979,7 @@ function statusSection(v) {
 function statusPeekHtml(v) {
   const { items, allDone } = todoView(v);
   if (!items.length && !allDone) return '';
-  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false).length;
+  const needs = items.filter((item) => itemSection(item) === 'you' && !todoClosed(item) && !statusHeldItem(item) && item.mayDecide !== false && !item.asMaintainer).length;
   const unseen = items.filter((item) => item.unseen).length;
   const now = statusNow(v);
   return `<button type="button" class="status-peek" id="status-peek" data-tone="${now.tone}" aria-label="Open the Status tab">
@@ -23577,8 +24010,11 @@ function statusBackLink(v, messageId) {
 // The agent reads the text as sent (src/agent/history.ts); the conversation
 // draws the quote as a link to the item (statusQuoteHtml). One box is open at
 // a time (S.statusReply); its text is a message draft (messageDraft), kept if
-// it is closed; once sent the item says "Sent · Show" for a moment
-// (S.statusReplySent), and keeps its place meanwhile, even once the reply
+// it is closed. Pictures and files go with it as with the message box: pasted,
+// dropped or picked with its paperclip, through the composer's own wiring
+// (wireComposer: chips, progress, ✕, limits), kept in the same draft, so they
+// too survive closing the box and a reload (wireStatusReplyBoxes); once sent
+// the item says "Sent · Show" for a moment (S.statusReplySent), and keeps its place meanwhile, even once the reply
 // marked it seen or answered it (statusReplyHeld). Replies live in the conversation only, never under the
 // item. (wiki features/task-status § Reply)
 const STATUS_QUOTE_EXCERPT_MAX = 160;
@@ -23612,7 +24048,8 @@ function statusQuoteText(quote) {
 }
 /** A message's text with its quote at the head, as the agent reads it. */
 function withStatusQuote(text, quote) {
-  return quote ? `${statusQuoteText(quote)}\n\n${text}` : text;
+  if (!quote) return text;
+  return text ? `${statusQuoteText(quote)}\n\n${text}` : statusQuoteText(quote);
 }
 /** A message that replies to a Status item: `{ quote, rest }`, else null. */
 function parseStatusQuote(text) {
@@ -23647,7 +24084,7 @@ function statusReplyButton(item, reply, where) {
   if (reply === 'hidden' || String(item.id).startsWith('pending-')) return '';
   const open = S.statusReply?.itemId === item.id && S.statusReply.where === where;
   const full = where === 'tab';
-  return `<button type="button" class="${full ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${full ? 'Reply (R)' : 'Reply'}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${full ? 'Reply' : ICON.reply}</button>`;
+  return `<button type="button" class="${full ? 'btn sm status-reply-btn' : 'status-reply'}${open ? ' on' : ''}" data-status-reply="${esc(item.id)}" title="${esc(commandHint('Reply', 'status.reply'))}" aria-label="${esc(`Reply: ${item.title}`)}" aria-expanded="${open}"${reply === 'disabled' ? ' disabled' : ''}>${full ? 'Reply' : ICON.reply}</button>`;
 }
 const statusReplyScope = (where) => document.getElementById(where === 'tab' ? 'status-tab' : 'task-status');
 // Where the keyboard goes when a box closes or sends: the item's Reply, else
@@ -23655,9 +24092,10 @@ const statusReplyScope = (where) => document.getElementById(where === 'tab' ? 's
 function focusStatusReplyOrigin(where, itemId) {
   const scope = statusReplyScope(where);
   (scope?.querySelector(`[data-status-reply="${CSS.escape(itemId)}"]:not([disabled])`)
-    || (where === 'tab' ? scope?.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(itemId)}"]`) : null))?.focus({ preventScroll: true });
+    || statusStopByKey(where === 'tab' ? scope?.querySelector('#todo-ov-list') : scope, itemId))?.focus({ preventScroll: true });
 }
 const statusReplyDraftKey = (taskId, itemId) => `${taskId}/status:${itemId}`;
+const STATUS_REPLY_ATTACH_TIP = 'Attach files of any size, or drop or paste them here';
 // The item's reply box when it is open here, else its "Sent" moment.
 function statusReplyHtml(v, item, where) {
   const open = S.statusReply;
@@ -23665,8 +24103,10 @@ function statusReplyHtml(v, item, where) {
     const text = messageDraft(statusReplyDraftKey(v.taskId, item.id)).text;
     return `<div class="status-reply-box" data-reply-to="${esc(item.id)}" data-where="${where}">
       <textarea class="status-reply-input" data-fit-key="status-reply:${esc(statusReplyDraftKey(v.taskId, item.id))}" rows="1" placeholder="Reply" aria-label="${esc(`Reply to: ${item.title}`)}">${esc(text)}</textarea>
+      <label class="status-reply-attach" role="button" tabindex="0" title="${esc(STATUS_REPLY_ATTACH_TIP)}" aria-label="Attach files">${ICON.attach}<input class="composer-files" type="file" multiple hidden></label>
       <button type="button" class="status-reply-send" data-status-reply-send="${esc(item.id)}" title="Send (${esc(fmtKeys(SEND_KEYS))})" aria-label="Send reply">${ICON.send}</button>
       <button type="button" class="status-reply-close" data-status-reply-close="${esc(item.id)}" title="Close (Esc)" aria-label="Close reply">${ICON.close}</button>
+      <div class="img-chips attachment-chips composer-chips" style="display:none"></div>
     </div>`;
   }
   const sent = S.statusReplySent;
@@ -23715,13 +24155,23 @@ function closeStatusReply() {
 }
 async function sendStatusReply(v, item, box) {
   const field = box?.querySelector('textarea');
-  const text = field?.value.trim();
-  if (!v || !item || !text || box.getAttribute('aria-busy') === 'true') return;
-  box.setAttribute('aria-busy', 'true');
-  box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = true; });
+  if (!v || !item || !field || box.getAttribute('aria-busy') === 'true') return;
+  const text = field.value.trim();
   const key = statusReplyDraftKey(v.taskId, item.id);
+  const { images, files } = messageDraft(key);
+  // Attachments alone are a reply too, as in the message box; ones still uploading go with it.
+  const uploading = pendingAttachments(images).length > 0;
+  if (!text && !images.length && !files.length && !uploading) return;
+  box.setAttribute('aria-busy', 'true');
+  box.querySelectorAll('textarea, button, input').forEach((el) => { el.disabled = true; });
+  const waiting = uploading ? beginActionFeedback(box.querySelector('.status-reply-send')) : null;
+  let sent = false;
   try {
-    const result = await postReply(v, 'do', { text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    const message = await composedMessage(text, images, files);
+    // Every upload failed (each said why) and nothing was written: nothing to send.
+    if (!text && !message.images && !message.files) throw Object.assign(new Error(''), { quiet: true });
+    const result = await postReply(v, 'do', { ...message, text: withStatusQuote(text, statusQuoteOf(item)), to: [defaultRecipientFor(v)] });
+    sent = true;
     clearMessageDraft(key);
     KarmaxMarkdown.forgetTextBoxes(`status-reply:${key}`);
     S.statusReply = null;
@@ -23740,12 +24190,14 @@ async function sendStatusReply(v, item, box) {
     setTimeout(refreshTasks, 400);
     setTimeout(() => { if (S.statusReplySent?.at === at) { S.statusReplySent = null; repaintStatusReply(); } }, STATUS_REPLY_SENT_MS);
   } catch (e) {
-    toast(e.message, true);
+    if (!e.quiet) toast(e.message, true);
     if (box.isConnected) {
       box.removeAttribute('aria-busy');
-      box.querySelectorAll('textarea, button').forEach((el) => { el.disabled = false; });
+      box.querySelectorAll('textarea, button, input').forEach((el) => { el.disabled = false; });
       field.focus();
     }
+  } finally {
+    if (waiting) finishActionFeedback(waiting, sent);
   }
 }
 // One handler for the card and the Status tab: Reply, the box's Send and ✕, Show.
@@ -23767,7 +24219,8 @@ function wireStatusReplyField(scope) {
   scope.statusReplyWired = true;
   scope.addEventListener('input', (event) => {
     const box = event.target.closest?.('.status-reply-box');
-    if (!box || !S.view) return;
+    // Its text only: the paperclip's file input says `input` too.
+    if (!box || !S.view || !event.target.matches('textarea')) return;
     setMessageDraft(statusReplyDraftKey(S.view.taskId, box.dataset.replyTo), event.target.value);
   });
   scope.addEventListener('keydown', (event) => {
@@ -23792,6 +24245,29 @@ function takeStatusReplyBox(root) {
     slot.replaceWith(box);
     if (focused) { field.focus({ preventScroll: true }); field.setSelectionRange(start, end); }
   };
+}
+
+// An open reply box takes pictures and files as the message box does: the
+// composer's wiring on the draft's own lists, so chips, uploads and their
+// limits are the same, and an upload that lands after the box closed is in the
+// draft when it opens again (here or in the other view of the card).
+function wireStatusReplyBoxes(scope) {
+  const v = S.view;
+  if (!scope || !v) return;
+  for (const box of scope.querySelectorAll('.status-reply-box')) {
+    if (box.statusAttachWired) continue;
+    box.statusAttachWired = true;
+    const { taskId } = v;
+    const itemId = box.dataset.replyTo;
+    const key = statusReplyDraftKey(taskId, itemId);
+    const draft = messageDraft(key);
+    const projectId = taskRecord(taskId)?.projectId || S.projectId;
+    wireComposer(box, { images: draft.images, files: draft.files, project: () => projectId, wiki: false,
+      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+      // The box on the page now, which closing and opening again replaces.
+      chips: () => (box.isConnected ? box : S.view?.taskId === taskId
+        ? document.querySelector(`.status-reply-box[data-reply-to="${CSS.escape(itemId)}"]`) : null)?.querySelector('.composer-chips') });
+  }
 }
 
 // The moment an item came from: its message's time.
@@ -23831,6 +24307,16 @@ function statusByTaskHtml(item) {
   return `<span class="status-waits" title="${tip}">By ${item.taskLink?.path ? `<a data-spa href="${esc(item.taskLink.path)}">${esc(label)}</a>` : esc(label)}</span>`;
 }
 
+// A Review (or a held proposal) that waits on someone else, which this reader
+// may decide as a maintainer of its project (#1704): one short line by its
+// button, the why in its tooltip. Refused, the button gives way to whom it waits on.
+const MAINTAINER_CONFIRM_TIP = 'You are not asked, but a maintainer of this project can decide this. Those it waits on see who did.';
+const WAITING_CONFIRM_TIP = 'Only they, or a maintainer of this project, can decide this.';
+function maintainerConfirmNote(signal, name = 'confirm') {
+  if (!signal?.asMaintainer) return '';
+  return `<span class="task-sub confirm-as-maintainer" title="${esc(MAINTAINER_CONFIRM_TIP)}">Waits on ${esc(signal.waitingOn || 'someone else')} · you can ${name === 'openPr' ? 'open it' : 'confirm'} as maintainer</span>`;
+}
+
 // What the card's Confirm would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
 // it waits on this person; `blocked`: it cannot be confirmed now, and why.
@@ -23844,9 +24330,12 @@ function todoConfirmTargets(v) {
     const prs = (v.checkouts || []).filter((c) => !ownBranch.has(c.name) && c.pr && c.pr.state === 'open' && !c.pr.merged)
       .map((c) => ({ ...c.pr, checkout: c.name }));
     const pending = v.acceptedAction?.name === 'confirm';
+    // Whether this reader confirms it: the rule its route asks (a maintainer may for others), else whether it waits on them.
+    const signal = v.humanSignals?.confirm;
+    const own = !!confirm && (signal ? signal.allow : mine.has(v.taskId));
     targets.push({ kind: 'own', id: v.taskId, prs, label: prs.map((pr) => pr.checkout).join(', ') || 'This task',
-      mine: !!confirm && mine.has(v.taskId), pending, other: !pending && (!confirm || !mine.has(v.taskId)),
-      action: confirm, waiting: v.waitingFor?.summary || v.waitingFor?.detail || '' });
+      mine: own, pending, other: !pending && !own, asMaintainer: own && !!signal?.asMaintainer ? signal : undefined,
+      action: confirm, waiting: signal?.waitingOn ? `Waiting on ${signal.waitingOn}` : v.waitingFor?.summary || v.waitingFor?.detail || '' });
   }
   for (const row of rows) {
     if (['Approved', 'Landing', 'Landed', 'Closed'].includes(row.label) || row.lane.state !== 'open') continue;
@@ -23889,8 +24378,9 @@ function todoAllDoneHtml(v, targets) {
       ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}">Confirm</button>`
         : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else confirms this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
     </li>`).join('');
+  const asMaintainer = mine.find((target) => target.asMaintainer)?.asMaintainer;
   return `<div class="todo-alldone" id="todo-alldone">
-      <span class="todo-alldone-text">All done</span>
+      <span class="todo-alldone-text">All done</span>${maintainerConfirmNote(asMaintainer)}
       <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't confirm yet:\n${reasons}`)}"` : ''}>
         <button type="button" class="btn sm primary" id="todo-confirm" data-label="Confirm PR" ${blocked.length ? 'disabled' : ''}>${esc(label)}</button>
       </span>
@@ -23953,15 +24443,15 @@ async function dismissTodo(v, item) {
 function answeredText(action) {
   const label = String(action?.label || '');
   return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
-    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^Not charged\b/.test(label) ? 'Released'
-    : /^Charged\b/.test(label) ? 'Kept' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
+    : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
+    : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
 // A request answered on its item (its `actions`): the request's own route.
 async function answerTodo(v, item, index, button) {
   const action = item?.actions?.[index];
   if (!action?.route?.path) return;
   // An answer that needs a reason asks for it first (a payment's Not charged: what happened).
-  const reason = action.reason ? await promptText(action.reason) : undefined;
+  const reason = action.reason ? await promptText(action.reason, action.reasonInitial || '') : undefined;
   if (action.reason && !reason?.trim()) return;
   if (button) button.disabled = true;
   try {
@@ -24177,6 +24667,8 @@ function wireTodos() {
   }
   wireStatusReplyField(card);
   if (card && S.view) wireStatusAttachments(S.view, card);
+  wireStatusReplyBoxes(card);
+  wireStatusKeys(card);
   // Always ▾ on a browser ask: its own listeners (the menu's buttons are wired once each).
   wireAskShortcuts(card, () => refreshTask('todos'));
   if (!card || card.todoWired) return;
@@ -24225,8 +24717,8 @@ function wireTodos() {
   });
 }
 
-// Kept for the page's render loop: the card no longer has a field of its own.
-function restoreTodoFocus() {}
+// After the page is drawn: the card's one Tab stop (roving), as the person left it.
+function restoreTodoFocus() { roveStatusAll(document.getElementById('task-status')); }
 
 // ── Status tab ──
 // The whole card as a view of the task beside Chat and Parameters (/status in
@@ -24286,9 +24778,48 @@ function statusTabHtml(v) {
   return `<section class="status-tab" id="status-tab" data-task-id="${esc(v.taskId)}" data-live-key="${esc(v.taskId)}" aria-label="Status">
     <div class="status-tab-head"><div class="status-tab-now" id="status-tab-now-slot"></div>
       ${S.publicView ? '' : `<button type="button" class="btn sm ghost status-tab-add" id="todo-ov-add" title="Add work for the agent, a note, or a step of your own" aria-label="Add to Status">${ICON.plus}<span>Add</span></button>`}</div>
-    <ul class="todo-ov-list" id="todo-ov-list" role="tree" aria-label="Status"></ul>
+    <ul class="todo-ov-list" id="todo-ov-list" role="none"></ul>
     <div class="status-foot" id="status-foot" hidden></div>
+    <div class="ck-end"></div><div class="ck-latest-dock"><button type="button" class="ck-fab ck-reply" hidden title="Reply here" aria-label="Reply here">${ICON.compose}</button></div>
   </section>`;
+}
+
+// The main conversation's message box ends the Status tab, as it ends the
+// conversation, and Reply here opens it where you read (wireConversationEnd).
+// It is that very box — its markup, draft, recipient, attachments, dictation
+// and Send (followupComposerHtml, wireFollowupBox) — so what is written here
+// is in Chat's box and back, and Send sends what Chat's would.
+function statusComposerHtml(v) {
+  if (S.publicView) return '';
+  const t = taskTranscripts(v).find((transcript) => transcript.role === 'do');
+  return t ? followupComposerHtml(v, t) : '';
+}
+// Drawn again only when what it shows changes (who it addresses, whether it
+// can send), never for its text, which is the field's own while it is written
+// in: the field itself is kept, with its text, caret and wiring.
+function paintStatusComposer(v, host) {
+  const end = host.querySelector(':scope > .ck-end');
+  const html = statusComposerHtml(v);
+  const key = contentKey(html.replace(/(<textarea class="followup-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2'));
+  if (end.dataset.key === key) return;
+  end.dataset.key = key;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const field = end.querySelector('.followup-input');
+  const live = field && (field.parentNode.classList.contains('wiki-ref-editor') ? field.parentNode : field);
+  const fresh = template.content.querySelector('.prompt-field > textarea.followup-input');
+  const focused = !!field && document.activeElement === field;
+  const caret = focused ? [field.selectionStart, field.selectionEnd] : null;
+  if (live && fresh) { adoptComposerState(live, fresh); fresh.replaceWith(live); }
+  end.replaceChildren(template.content);
+  const box = end.querySelector('.followup-box');
+  if (box) wireFollowupBox(v, box);
+  if (focused && field.isConnected) {
+    field.quietFocus = true;
+    field.focus({ preventScroll: true });
+    field.quietFocus = false;
+    field.setSelectionRange(...caret);
+  }
 }
 
 // A markdown body, through the console's renderer and its sanitising.
@@ -24365,15 +24896,17 @@ function statusTabItemHtml(v, item, state) {
   const reply = statusReplyState(v);
   const dismissTip = derived ? (item.dismiss && todoDismissTip(item.dismiss))
     : section === 'you' ? 'Not now: put this step aside. The agent hears.' : 'Put away: moves it to your Archive. It stays there when the agent edits it.';
-  const mayDismiss = !readOnly && (derived ? item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false
-    : section === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item));
+  const mayDismiss = !readOnly && statusMayDismiss(item);
   const dismiss = mayDismiss
-    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(dismissTip)}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
+    ? `<button type="button" class="todo-delete" data-todo-dismiss="${esc(item.id)}" title="${esc(String(dismissTip || '').replace(/^([^:]+):/, (_, word) => `${commandHint(word, 'status.putAway')}:`))}" aria-label="${esc(derived && item.dismiss === 'ignore' ? 'Ignore' : section === 'you' ? 'Not now' : 'Put away')}">✕</button>` : '';
   let detail = '';
-  if (expanded && editing) detail = todoEditorHtml('edit', state.edit);
+  if (expanded && editing) detail = `<div class="todo-detail-edit" id="${esc(statusDetailId(item.id))}" role="group" aria-label="${esc(item.title)}">${todoEditorHtml('edit', state.edit)}</div>`;
   else if (expanded) {
     const form = derived && item.form && !todoClosed(item) && item.mayDecide !== false
       ? withMessageForms(renderMarkdown(`\`\`\`form\n${item.form}\n\`\`\``), { key: `todo:${item.id}`, live: true, askId: item.id }, v) : '';
+    // A credential the vault lacks: filled in here, saved and granted in one step.
+    const fill = derived && item.fill && item.fillRoute && askDecidable(item) && !readOnly && !todoClosed(item)
+      ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
     // A question's answer is its Reply (below), like any item's.
     const act = askDecidable(item) && !form && item.kind !== 'question' && item.kind !== 'attention'
       // Decided right here, through the request's own routes.
@@ -24383,7 +24916,8 @@ function statusTabItemHtml(v, item, state) {
         : askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')
         : item.path ? `<a class="btn sm" data-spa href="${esc(item.path)}" data-todo-go>Open</a>` : '') : '';
     const askAct = act && item.actions?.length && statusAskCardAttrs(item) ? `<span class="todo-ask-actions"${statusAskCardAttrs(item)}>${act}${statusAskAlways(item)}</span>` : act;
-    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}` : '';
+    const waiting = muted && item.waitingOn ? `<span class="setting-muted">Waiting on ${esc(item.waitingOn)}</span>${linkedDeciderHtml(item.linkedDecider)}`
+      : derived && item.asMaintainer ? maintainerConfirmNote(item) : '';
     // The question (or failure) the task waits on now can be passed to someone who can answer it (it was the Input requested card's).
     const escalate = statusEscalatable(v, item) && !readOnly
       ? `<button type="button" class="btn sm ghost" data-status-escalate title="${esc(`Pass this to someone who can answer. ${conceptText('escalation')}`)}">Escalate…</button>` : '';
@@ -24398,25 +24932,25 @@ function statusTabItemHtml(v, item, state) {
     const replyAndSeenHtml = replyAndSeen.length > 1 ? `<span class="status-foot-pair">${replyAndSeen.join('')}</span>` : replyAndSeen.join('');
     const note = item.note && ['blocked', 'dropped'].includes(item.status) ? `<div class="status-detail-note" data-status="${esc(item.status)}">${esc(item.note)}</div>` : '';
     const meta = [by && `<span class="todo-meta">${esc(by)}</span>`, statusFromHtml(item)].filter(Boolean).join('');
-    detail = `<div class="todo-detail">
+    detail = `<div class="todo-detail" id="${esc(statusDetailId(item.id))}" role="group" aria-label="${esc(item.title)}">
       ${note}${item.status === 'blocked' ? statusWaitsOnHtml(v, item) : ''}${statusByTaskHtml(item)}
       ${item.body ? statusItemBodyHtml(v, item) : ''}${statusAttachmentsHtml(v, item)}
-      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}
+      ${form ? `<div class="todo-form" data-form-author="${esc(item.formAuthor || '')}">${form}</div>` : ''}${fill ? `<div class="todo-form">${fill}</div>` : ''}
       <div class="todo-detail-foot">${picker}${askAct}${escalate}${replyAndSeenHtml}${waiting}${avatarDecisionHtml(item.avatarDecision)}${meta}<span class="q-spacer"></span>${own}</div>
     </div>`;
   }
-  const key = JSON.stringify([item.id, item.title, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
-    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
+  const key = JSON.stringify([item.id, item.title, item.line, item.body, statusItemAttachments(v, item), item.done, item.wait, statusEscalatable(v, item), item.status, item.note, item.waitsOn, item.waitsOnLink?.label, item.task, item.taskLink?.path, item.taskLink?.label, item.dismissed?.at, item.replaced?.at, item.withdrawn?.at,
+    item.mayDecide, item.waitingOn, item.linkedDecider?.userId, item.form, item.fill, item.fillRoute?.path, item.mine, item.doneByLabel, item.avatarDecision, item.unseen, item.updated, item.seenAt, item.putAway, item.from?.messageId,
     expanded, editing && `editing:${!!state.edit.preview}`, item.position, state.statusDraft?.id === item.id && JSON.stringify(state.statusDraft), reply,
     S.statusReply?.itemId === item.id && S.statusReply.where === 'tab', S.statusReplySent?.itemId === item.id && S.statusReplySent.at,
-    statusFailure(v.taskId, item.id)?.message]);
+    statusFailure(v.taskId, item.id)?.message, statusShowTabHtml(v, item) ? S.browserPages?.[v.taskId] : null]);
   return `<li class="todo-ov-item${struck ? ' done' : ''}${muted ? ' muted' : ''}${expanded ? ' open' : ''}${item.unseen ? ' unseen' : ''}" data-todo-id="${esc(item.id)}" data-section="${section}"
-      data-key="${esc(key)}" tabindex="-1" role="treeitem" aria-expanded="${expanded}"${draggable ? ' data-draggable' : ''}>
+      data-key="${esc(key)}"${draggable ? ' data-draggable' : ''}>
     <div class="todo-ov-row">
       ${draggable ? '<span class="todo-grip" title="Drag to reorder (Alt+↑/↓)" aria-hidden="true">⋮⋮</span>' : '<span class="todo-grip-gap"></span>'}
       ${todoMarkHtml(item, 'tab')}
-      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}</button>
-      ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${dismiss}
+      <button type="button" class="todo-ov-title" data-todo-toggle="${esc(item.id)}" tabindex="-1" aria-expanded="${expanded}"${expanded ? ` aria-controls="${esc(statusDetailId(item.id))}"` : ''} aria-label="${esc(statusItemLabel(item))}"${muted && item.waitingOn ? ` title="${esc(`Waiting on ${item.waitingOn}`)}"` : ''}>${esc(item.title)}${askLineHtml(item)}</button>
+      ${expanded || evidence ? '' : statusAttachClip(item, v)}${reviewArtifactsRef(v, item)}${statusTagsHtml(item, 'tab')}${readOnly ? '' : statusShowTabHtml(v, item)}${dismiss}
       <span class="todo-chevron" aria-hidden="true">${expanded ? '▾' : '▸'}</span>
     </div>
     ${evidence && !expanded ? `<div class="todo-ov-evidence">${statusAttachmentsHtml(v, item, 'ask-evidence')}</div>` : ''}${statusFailedHtml(v, item)}${detail}${statusReplyHtml(v, item, 'tab')}
@@ -24434,8 +24968,8 @@ function statusTabRows(v, state) {
     const { live, seen } = statusParts(items, key, held);
     if (!live.length && !seen.length) continue;
     const seeAll = key !== 'you' && live.some((item) => item.unseen && statusSeeable(item));
-    const count = key === 'you' ? live.filter((item) => item.mayDecide !== false).length : live.filter((item) => item.unseen).length;
-    rows.push(`<li class="todo-ov-gh" data-key="${esc(`gh:${key}:${count}:${seeAll}`)}" data-section="${key}" role="presentation"><span title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${count
+    const count = key === 'you' ? live.filter((item) => item.mayDecide !== false && !item.asMaintainer).length : live.filter((item) => item.unseen).length;
+    rows.push(`<li class="todo-ov-gh" data-key="${esc(`gh:${key}:${count}:${seeAll}`)}" data-section="${key}" role="presentation"><span role="heading" aria-level="2" title="${esc(STATUS_SECTION_TIPS[key])}">${label}</span>${count
       ? `<span class="status-gh-count" title="${key === 'you' ? 'Open' : 'New to you'}">${count}</span>` : ''}<span class="q-spacer"></span>${seeAll
       ? `<button type="button" class="btn sm ghost" data-status-seen-all="${key}">Mark all as seen</button>` : ''}</li>`);
     // Info's own sub-sections, under their names, after the items without one.
@@ -24444,7 +24978,7 @@ function statusTabRows(v, state) {
     for (const item of ordered) {
       if (key === 'info' && item.group && item.group !== group) {
         group = item.group;
-        rows.push(`<li class="todo-ov-sub" data-key="${esc(`sub:${group}`)}" role="presentation">${esc(group)}</li>`);
+        rows.push(`<li class="todo-ov-sub" data-key="${esc(`sub:${group}`)}" role="heading" aria-level="3">${esc(group)}</li>`);
       }
       rows.push(statusTabItemHtml(v, item, state));
     }
@@ -24487,7 +25021,10 @@ function statusArtifactsTabHtml(v, items, held, state) {
     };
     return `<div class="review-actions status-review-actions status-art-tiles">${list.map(one).join('')}</div>`;
   };
-  const key = JSON.stringify(['artifacts', live.map((item) => [item.id, item.action, item.unseen, item.updated]), seen.map((item) => [item.id, item.action]), caption, open, !!info.html]);
+  // Keyed without each file's saved copy (its tile's HTML does not show it): a file attached
+  // again keeps the row, and loadReviewThumbnails reloads that tile's thumbnail alone.
+  const shown = (item) => [item.id, { ...item.action, artifact: undefined }];
+  const key = JSON.stringify(['artifacts', live.map((item) => [...shown(item), item.unseen, item.updated]), seen.map(shown), caption, open, !!info.html]);
   return `<li class="todo-ov-artifacts" data-key="${esc(key)}" data-section="artifacts" role="presentation">
     <div class="todo-ov-gh"><span title="What the agent made for you to look at: files, pages, and commands to run">Artifacts</span>${unseen
       ? `<span class="status-gh-count" title="New to you">${unseen}</span>` : ''}<span class="q-spacer"></span>${unseen
@@ -24546,12 +25083,14 @@ function paintStatusTab() {
   const template = document.createElement('template');
   template.innerHTML = statusTabRows(v, state);
   const carryReply = takeStatusReplyBox(list);
+  const taken = statusFocusTake(list);
   const old = new Map([...list.children].map((row) => [row.dataset.key, row]));
   const next = [...template.content.children].map((row) => old.get(row.dataset.key) || row);
   const active = document.activeElement;
   next.forEach((row, index) => { if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null); });
   while (list.children.length > next.length) list.lastElementChild.remove();
   carryReply();
+  wireStatusReplyBoxes(list);
   wireAskShortcuts(list, () => refreshTask('todos'));
   // The foot is drawn again only when what it shows changed (its resource rows load on their own).
   const foot = host.querySelector('#status-foot');
@@ -24569,11 +25108,12 @@ function paintStatusTab() {
   // A tile loads again on every paint once its file was attached again (same HTML, new copy).
   const tiles = foot.querySelector('.status-review-actions');
   if (tiles) loadReviewThumbnails(v, tiles);
-  // One row is reached by Tab (roving): the focused one, else the first.
-  const rowEls = [...list.querySelectorAll('.todo-ov-item')];
-  const current = rowEls.find((row) => row.dataset.todoId === state.focus) || rowEls[0];
-  rowEls.forEach((row) => { row.tabIndex = row === current ? 0 : -1; });
+  paintStatusComposer(v, host);
+  wireConversationEnd(host, false);
+  // One stop is reached by Tab (roving): the remembered one, else the first; the focus stays where it was.
+  roveStatusAll(list);
   if (active && active.isConnected && host.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
+  statusFocusGive(list, taken);
   wireMessageForms(list, v);
   wireStatusAttachments(v, list);
   const artifacts = list.querySelector('.todo-ov-artifacts .status-art-tiles');
@@ -24585,7 +25125,7 @@ function paintStatusTab() {
   if (state.scrollTo) {
     const row = state.scrollTo === 'add' ? list.querySelector('.todo-ov-add') : list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state.scrollTo)}"]`);
     state.scrollTo = null;
-    if (row) { row.scrollIntoView({ block: 'nearest' }); if (row.matches('.todo-ov-item')) row.focus({ preventScroll: true }); }
+    if (row) { row.scrollIntoView({ block: 'nearest' }); if (row.matches('.todo-ov-item')) focusStatusStop(row.querySelector('.todo-ov-title')); }
   }
   if (state.focusField) {
     const field = list.querySelector(`[data-todo-editor="${state.focusField}"] [data-todo-field="${state.focusFieldName || 'title'}"]`);
@@ -24603,9 +25143,7 @@ function wireStatusTab(host) {
   wireStatusReplyField(list);
   const state = () => statusTabState(S.view);
   const v = () => S.view;
-  const rows = () => [...list.querySelectorAll('.todo-ov-item')];
   const repaint = () => paintStatusTab();
-  const focusRow = (row) => { if (!row) return; state().focus = row.dataset.todoId; row.focus(); row.scrollIntoView({ block: 'nearest' }); };
   const toggle = (id) => {
     const expanded = state().expanded;
     if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
@@ -24623,17 +25161,6 @@ function wireStatusTab(host) {
     state().statusDraft = null;
     await patchStatusItem(v(), id, { status, done: status === 'done', ...(note !== undefined ? { note } : {}) },
       { status, ...(note !== undefined ? { note } : {}) }, (now) => now.status === status);
-  };
-  const listOrder = () => sortedTodos((v().todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id);
-  // Move one item next to another of its section (by drag or Alt+↑/↓).
-  const moveItem = (id, beforeId, after) => {
-    const moving = statusTabItem(id);
-    const target = statusTabItem(beforeId);
-    if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
-    const order = listOrder().filter((candidate) => candidate !== id);
-    order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
-    state().focus = id;
-    reorderTodos(v(), order);
   };
   const saveEditor = async (which) => {
     const st = state();
@@ -24661,8 +25188,7 @@ function wireStatusTab(host) {
   const cancelEditor = (which) => {
     if (which === 'add') state().add = null; else state().edit = null;
     repaint();
-    const row = state().focus && list.querySelector(`.todo-ov-item[data-todo-id="${CSS.escape(state().focus)}"]`);
-    (row || host.querySelector('#todo-ov-add')).focus();
+    (statusStopByKey(list, state().focus) || host.querySelector('#todo-ov-add')).focus();
   };
 
   host.addEventListener('click', async (event) => {
@@ -24672,8 +25198,10 @@ function wireStatusTab(host) {
       if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
-    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments.
+    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments,
+    // the message box and Reply here.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
+    if (button.closest('#status-tab > :is(.ck-end, .ck-latest-dock)')) return;
     if (button.closest('.status-att')) return;
     // An artifact opens or runs as wired where it is drawn; only its ✓ is the tab's.
     if (button.closest('.status-art-tiles') && !button.dataset.statusSeen) return;
@@ -24779,76 +25307,418 @@ function wireStatusTab(host) {
     if (!dragging || !row) return;
     event.preventDefault();
     const after = row.classList.contains('drop-after');
-    moveItem(dragging, row.dataset.todoId, after);
+    moveStatusItem(v(), dragging, row.dataset.todoId, after);
   });
   list.addEventListener('dragend', () => {
     list.querySelectorAll('.dragging, .drop-before, .drop-after').forEach((el) => el.classList.remove('dragging', 'drop-before', 'drop-after'));
     list.querySelectorAll('[draggable="true"]').forEach((el) => { el.draggable = false; });
     dragging = null;
   });
-  // The rows' own keys; the page's shortcuts ([ ], j/k, Esc, …) get every other.
+  // The editors' own keys; the rows' are registry commands (statusMoveCommands, HOST_COMMANDS status.*) and Esc is statusEscape.
   host.addEventListener('keydown', async (event) => {
     if (event.defaultPrevented || event.isComposing) return;
-    const typing = event.target.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]');
+    // The message box's keys are its own (wireFollowupBox, the page's Esc).
+    if (event.target.closest?.('#status-tab > .ck-end')) return;
     const editor = event.target.closest?.('[data-todo-editor]');
     if (event.key === 'Escape') {
-      // Esc puts down what is half done here (an edit, a status's reason); else it is the page's.
+      // Esc puts down what is half done here (an edit, a status's reason); else it is the list's, then the page's.
       if (!editor && !state().statusDraft) return;
       event.preventDefault();
       event.stopPropagation();
+      const draft = state().statusDraft;
       if (editor) cancelEditor(editor.dataset.todoEditor);
-      else { state().statusDraft = null; repaint(); }
+      else { state().statusDraft = null; repaint(); statusStopByKey(list, draft.id)?.focus(); }
       return;
     }
-    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey || (event.target.dataset.todoField === 'title' && !event.isComposing))) {
+    if (editor && event.key === 'Enter' && (event.metaKey || event.ctrlKey) || (editor && event.key === 'Enter' && event.target.dataset.todoField === 'title')) {
       event.preventDefault();
       await saveEditor(editor.dataset.todoEditor);
       return;
     }
-    if (event.target.dataset?.statusNote && event.key === 'Enter' && !event.isComposing) {
+    if (event.target.dataset?.statusNote && event.key === 'Enter') {
       event.preventDefault();
       host.querySelector(`[data-status-note-save="${CSS.escape(event.target.dataset.statusNote)}"]`)?.click();
-      return;
     }
-    if (typing || event.target.closest?.('form')) return;
-    const row = event.target.closest?.('.todo-ov-item');
-    // Away from the rows (the Add button, the foot) the keys scroll the page as anywhere else.
-    if (!row || event.metaKey || event.ctrlKey) return;
-    const all = rows();
-    const at = all.indexOf(row);
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      const down = event.key === 'ArrowDown';
-      if (event.altKey && row?.hasAttribute('data-draggable')) {
-        const group = all.filter((candidate) => candidate.dataset.section === row.dataset.section && candidate.hasAttribute('data-draggable'));
-        const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
-        if (neighbour) moveItem(row.dataset.todoId, neighbour.dataset.todoId, down);
-        return;
-      }
-      focusRow(all[at < 0 ? 0 : Math.max(0, Math.min(all.length - 1, at + (down ? 1 : -1)))]);
-    } else if (event.key === 'Home' || event.key === 'End') {
-      event.preventDefault();
-      focusRow(event.key === 'Home' ? all[0] : all.at(-1));
-    } else if (event.target === row && (event.key === 'r' || event.key === 'R') && !event.altKey) {
-      event.preventDefault();
-      openStatusReply(v(), statusTabItem(row.dataset.todoId), 'tab');
-    } else if (event.target === row && event.key === 'Enter') {
-      event.preventDefault();
-      toggle(row.dataset.todoId);
-    } else if (event.target === row && event.key === ' ') {
-      event.preventDefault();
-      const item = statusTabItem(row.dataset.todoId);
-      if (item && !todoIsDerived(item) && itemSection(item) === 'you') tick(item.id);
-      else if (item?.unseen && statusSeeable(item)) await markStatusSeen(v(), [item.id]);
-      else toggle(row.dataset.todoId);
-    }
+  });
+  wireStatusKeys(list);
+}
+
+// ── Status: the keyboard (wiki features/task-status § Keyboard) ──
+// One keymap for the Status tab (#todo-ov-list) and the rail's card
+// (#task-status). Each list is one Tab stop: its stops are the items' titles
+// and the "N seen" / Archive folds, and only the current one is tabbable
+// (roving tabindex), with the small controls on its own line (tick, ✓, ✕,
+// paperclip, Reply, Allow/Deny), so Tab from an item reaches what it offers
+// and then leaves the list. An item opened in the tab keeps its body, forms
+// and buttons in the Tab order. The keys are registry commands (HOST_COMMANDS
+// `status.*` and statusMoveCommands), so ? and the tooltips name them; Esc is
+// the list's own (statusEscape). A redraw — a live update, a tick, a fold —
+// never drops the focus: statusFocusTake/statusFocusGive put it back on the
+// same control, else the same item, else the stop that took its place.
+const STATUS_STOPS = '.todo-text, .todo-ov-title, .todo-done-toggle[data-status-fold]';
+const STATUS_HEADS = '.todo-ov-gh, .status-sh';
+// A row's own controls, beside its title (not its opened body, nor an open reply box).
+const STATUS_ROW_CONTROLS = 'button, input, select, a[href], summary';
+const statusDetailId = (id) => `status-detail-${id}`;
+
+// What a screen reader hears for an item: its title, then what its mark and tags show.
+function statusItemLabel(item) {
+  const section = itemSection(item);
+  const states = [];
+  if (todoIsDerived(item)) states.push((TODO_KINDS[item.kind] || ['', 'Request'])[1]);
+  else if (section === 'work') states.push((ITEM_STATUS[item.status || 'todo'] || ITEM_STATUS.todo)[1]);
+  else if (section === 'you' && item.done) states.push('Done');
+  if (todoIsDerived(item) && todoClosed(item)) states.push(statusClosedTag(item) || 'Done');
+  else if (section === 'you' && statusClosedTag(item)) states.push(statusClosedTag(item));
+  if (item.updated) states.push('Updated');
+  else if (item.unseen) states.push('New');
+  const files = item.attachments?.length || 0;
+  if (files) states.push(files === 1 ? '1 attachment' : `${files} attachments`);
+  if (todoIsDerived(item) && item.mayDecide === false && item.waitingOn) states.push(`Waiting on ${item.waitingOn}`);
+  if (todoIsDerived(item) && item.asMaintainer) states.push(`Waits on ${item.waitingOn || 'someone else'}, you can confirm as maintainer`);
+  return [item.title, item.line, ...states].filter(Boolean).join(', ');
+}
+
+// What x does to an item: tick a step of yours, else mark it seen (or new again).
+function statusCheckAction(item) {
+  if (S.publicView || !item || String(item.id).startsWith('pending-')) return null;
+  if (!todoIsDerived(item) && itemSection(item) === 'you') return item.status === 'dropped' ? null : 'tick';
+  if (statusSeeable(item)) return item.unseen || item.updated ? 'seen' : 'new';
+  return null;
+}
+// Whether e (its ✕) can put it away: Ignore or Not now for a request, Not now for a step, else Put away.
+function statusMayDismiss(item) {
+  if (S.publicView || !item) return false;
+  if (todoIsDerived(item)) return !!(item.dismiss && item.dismissRoute && !todoClosed(item) && item.mayDecide !== false);
+  return itemSection(item) === 'you' ? !todoClosed(item) : !item.putAway && statusSeeable(item);
+}
+
+function statusListOf(el) { return el?.closest?.('#todo-ov-list, #task-status') || null; }
+const statusWhere = (list) => (list?.id === 'todo-ov-list' ? 'tab' : 'card');
+// The key a stop is remembered by: its item's id, or its fold's.
+function statusStopKey(stop) {
+  if (!stop) return null;
+  return stop.dataset.statusFold ? `#fold:${stop.dataset.statusFold}` : stop.closest('[data-todo-id]')?.dataset.todoId ?? null;
+}
+function statusStopByKey(list, key) {
+  if (!list || !key) return null;
+  if (key.startsWith('#fold:')) return list.querySelector(`.todo-done-toggle[data-status-fold="${CSS.escape(key.slice(6))}"]`);
+  return list.querySelector(`[data-todo-id="${CSS.escape(key)}"]`)?.querySelector('.todo-text, .todo-ov-title') || null;
+}
+// The stop an element belongs to: itself, or its row's title.
+function statusStopOf(el) {
+  if (!el?.closest) return null;
+  if (el.matches(STATUS_STOPS)) return el;
+  return el.closest('[data-todo-id]')?.querySelector('.todo-text, .todo-ov-title') || null;
+}
+// The controls on a stop's own line: a card row's, or the tab row's top line.
+function statusRowControls(stop) {
+  const row = stop?.closest('[data-todo-id]');
+  if (!row) return [];
+  const line = row.querySelector(':scope > .todo-ov-row') || row;
+  return [...line.querySelectorAll(STATUS_ROW_CONTROLS)].filter((el) => el !== stop
+    && !el.closest('.status-reply-box, .status-reply-sent, .todo-detail, .todo-detail-edit'));
+}
+// The remembered stop of a list (S.statusTab.focus, S.statusCardFocus).
+function statusRememberedKey(list) {
+  const v = S.view;
+  if (!v) return null;
+  if (statusWhere(list) === 'tab') return S.statusTab?.taskId === v.taskId ? S.statusTab.focus || null : null;
+  return S.statusCardFocus?.taskId === v.taskId ? S.statusCardFocus.key : null;
+}
+function rememberStatusStop(list, stop) {
+  const v = S.view;
+  const key = statusStopKey(stop);
+  if (!v || !key) return;
+  if (statusWhere(list) === 'tab') statusTabState(v).focus = key;
+  else S.statusCardFocus = { taskId: v.taskId, key };
+}
+// Make `stop` the list's one Tab stop, with its line's controls; every other stop and control leaves the Tab order.
+function roveStatus(list, stop) {
+  if (!list) return;
+  const previous = list.statusCurrent;
+  if (previous && previous !== stop) {
+    previous.tabIndex = -1;
+    for (const el of statusRowControls(previous)) el.tabIndex = -1;
+  }
+  list.statusCurrent = stop || null;
+  if (!stop) return;
+  stop.tabIndex = 0;
+  for (const el of statusRowControls(stop)) el.tabIndex = 0;
+}
+// After a draw: every stop and row control out of the Tab order but the remembered one's (else the first's).
+function roveStatusAll(list) {
+  if (!list) return;
+  // One pass, writing only what changes: a redraw of 130 items stays cheap.
+  const current = statusStopByKey(list, statusRememberedKey(list)) || list.querySelector(STATUS_STOPS);
+  const own = new Set(current ? statusRowControls(current) : []);
+  for (const el of list.querySelectorAll(`${STATUS_STOPS}, [data-todo-id] :is(${STATUS_ROW_CONTROLS})`)) {
+    if (el === current || own.has(el)) continue;
+    if (!el.matches(STATUS_STOPS) && el.closest('.status-reply-box, .status-reply-sent, .todo-detail, .todo-detail-edit')) continue;
+    if (el.tabIndex !== -1) el.tabIndex = -1;
+  }
+  list.statusCurrent = null;
+  roveStatus(list, current);
+}
+
+// Before a list is drawn again: what in it has the focus — or had it a moment ago,
+// when the focus fell out of it by itself (a button it pressed went disabled).
+function statusFocusTake(list, el = document.activeElement) {
+  if (list && STATUS_LOST.taken && STATUS_LOST.list === list && Date.now() - STATUS_LOST.at < 10_000
+    && (!el || el === document.body || el.id === 'tp-body')) {
+    const { taken } = STATUS_LOST;
+    STATUS_LOST.taken = null;
+    return taken;
+  }
+  if (!list || !el || el === document.body || !list.contains(el)) return null;
+  const stop = statusStopOf(el);
+  const stops = [...list.querySelectorAll(STATUS_STOPS)];
+  const attrs = el === stop ? '' : [...el.attributes]
+    .filter((a) => (a.name.startsWith('data-') && !['data-key', 'data-wired'].includes(a.name)) || a.name === 'name' || (a.name === 'value' && el.matches('input[type=radio], input[type=checkbox]')))
+    .map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
+  return { key: statusStopKey(stop), index: Math.max(0, stops.indexOf(stop)), control: attrs ? `${el.tagName.toLowerCase()}${attrs}` : '',
+    rowId: el.closest('[data-todo-id]')?.dataset.todoId || null, where: statusWhere(list) };
+}
+// After it: the focus back where it was (a redraw replaced its node), else on
+// the same item, else on the stop now at its place (the item went: ticked, seen,
+// put away). Never when the focus already went somewhere on purpose.
+function statusFocusGive(list, taken) {
+  if (!taken) return;
+  list = list?.isConnected ? list : document.getElementById(taken.where === 'tab' ? 'todo-ov-list' : 'task-status');
+  if (!list) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected && active.id !== 'tp-body') return;
+  const row = taken.rowId ? list.querySelector(`[data-todo-id="${CSS.escape(taken.rowId)}"]`) : null;
+  let target = taken.control && row ? row.querySelector(taken.control) : null;
+  if (target && (target.disabled || !target.getClientRects().length)) target = null;
+  const stops = [...list.querySelectorAll(STATUS_STOPS)];
+  const stop = statusStopByKey(list, taken.key) || stops[Math.min(taken.index, stops.length - 1)] || null;
+  target ||= stop;
+  if (!target) return;
+  rememberStatusStop(list, statusStopOf(target));
+  roveStatus(list, statusStopOf(target));
+  target.focus({ preventScroll: true });
+  target.scrollIntoView?.({ block: 'nearest' });
+}
+
+// The focused stop, when the keys are the list's: focus on an item's title or a fold.
+function statusKeyStop() {
+  const el = document.activeElement;
+  if (!S.view || !el?.matches?.(STATUS_STOPS)) return null;
+  return statusListOf(el) ? el : null;
+}
+function statusItemOf(stop) {
+  const id = stop?.dataset.statusFold ? null : stop?.closest('[data-todo-id]')?.dataset.todoId;
+  return id ? (S.view?.todos?.items || []).find((item) => item.id === id) || null : null;
+}
+function focusStatusStop(stop) {
+  const list = statusListOf(stop);
+  if (!stop || !list) return;
+  rememberStatusStop(list, stop);
+  roveStatus(list, stop);
+  stop.focus({ preventScroll: true });
+  stop.scrollIntoView({ block: 'nearest' });
+}
+// The list's stops with their section: a heading, or the Archive, starts the next.
+function statusStopGroups(list) {
+  const out = [];
+  let group = 0;
+  for (const el of list.querySelectorAll(`${STATUS_HEADS}, ${STATUS_STOPS}`)) {
+    if (el.matches(STATUS_HEADS) || el.matches('.status-archive')) group++;
+    if (el.matches(STATUS_STOPS)) out.push({ stop: el, group });
+  }
+  return out;
+}
+// ↑ ↓ j k Home End, { }: to another stop.
+function moveStatusFocus(how) {
+  const stop = statusKeyStop();
+  const list = statusListOf(stop);
+  if (!list) return;
+  const all = statusStopGroups(list);
+  const at = all.findIndex((entry) => entry.stop === stop);
+  const here = all[at];
+  let to = null;
+  if (how === 'next') to = all[at + 1];
+  else if (how === 'prev') to = all[at - 1];
+  else if (how === 'first') to = all[0];
+  else if (how === 'last') to = all.at(-1);
+  else if (how === 'nextSection') to = all.find((entry, i) => i > at && entry.group > here.group);
+  else if (how === 'prevSection') {
+    const first = all.find((entry) => entry.group === here.group);
+    to = first !== here ? first : all.find((entry) => entry.group === all.slice(0, at).at(-1)?.group);
+  }
+  if (to) focusStatusStop(to.stop);
+}
+// The fold an item sits under (its section's "N seen", or the Archive), when that is open.
+function statusParentFold(stop) {
+  const list = statusListOf(stop);
+  const all = statusStopGroups(list);
+  const at = all.findIndex((entry) => entry.stop === stop);
+  for (let i = at - 1; i >= 0 && all[i].group === all[at].group; i--) if (all[i].stop.dataset.statusFold) return all[i].stop;
+  return null;
+}
+// → opens an item (the tab) or a fold; on one already open it goes in: an
+// item's first control, a fold's first item. ← closes, or goes up to the fold.
+function statusOpenKey(stop, open) {
+  if (!stop) return false;
+  const fold = !!stop.dataset.statusFold;
+  const isOpen = fold ? stop.getAttribute('aria-expanded') === 'true' : stop.getAttribute('aria-expanded') === 'true';
+  if (open) {
+    if (fold) return isOpen ? !!statusStopGroups(statusListOf(stop)).find((entry, i, all) => all[i - 1]?.stop === stop) : true;
+    if (!stop.matches('.todo-ov-title')) return false;
+    return isOpen ? !!statusFirstControl(stop) : true;
+  }
+  if (isOpen) return fold || stop.matches('.todo-ov-title');
+  return !!statusParentFold(stop);
+}
+function statusFirstControl(stop) {
+  const detail = stop.closest('[data-todo-id]')?.querySelector('.todo-detail, .todo-detail-edit');
+  if (!detail) return null;
+  const focusable = (el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length > 0;
+  const fields = [...detail.querySelectorAll('.todo-form :is(input, select, textarea, button), input, select, textarea, button, a[href], summary, [tabindex]')];
+  return fields.find(focusable) || null;
+}
+function runStatusOpenKey(open) {
+  const stop = statusKeyStop();
+  if (!stop) return;
+  const fold = !!stop.dataset.statusFold;
+  const isOpen = stop.getAttribute('aria-expanded') === 'true';
+  if (open && !isOpen) stop.click();
+  else if (open && fold) moveStatusFocus('next');
+  else if (open) statusFirstControl(stop)?.focus();
+  else if (isOpen) stop.click();
+  else { const parent = statusParentFold(stop); if (parent) focusStatusStop(parent); }
+}
+
+// The item actions, on the focused item: r x e o.
+function statusKeyItem() {
+  const stop = statusKeyStop();
+  const item = statusItemOf(stop);
+  return item ? { stop, item, where: statusWhere(statusListOf(stop)) } : null;
+}
+function statusKeyReplyable() {
+  const at = statusKeyItem();
+  return !!at && statusReplyState(S.view) === 'enabled' && !String(at.item.id).startsWith('pending-');
+}
+function runStatusReplyKey() {
+  const at = statusKeyItem();
+  if (at) openStatusReply(S.view, at.item, at.where);
+}
+async function runStatusCheckKey() {
+  const at = statusKeyItem();
+  const action = statusCheckAction(at?.item);
+  if (!action) return;
+  if (action === 'tick') await tickStatusStep(S.view, at.item.id, !at.item.done);
+  else await markStatusSeen(S.view, [at.item.id], action === 'seen');
+}
+async function runStatusPutAwayKey() {
+  const at = statusKeyItem();
+  if (at && statusMayDismiss(at.item)) await dismissTodo(S.view, at.item);
+}
+async function runStatusAttachmentsKey() {
+  const at = statusKeyItem();
+  if (at?.item.attachments?.length) await openStatusAttachments(S.view, at.item.id);
+}
+// Alt+↑/↓ in the tab: the focused item one place up or down its section (as a drag would).
+function runStatusMoveItemKey(down) {
+  const stop = statusKeyStop();
+  const row = stop?.closest('.todo-ov-item[data-draggable]');
+  if (!row) return;
+  const list = statusListOf(stop);
+  const group = [...list.querySelectorAll('.todo-ov-item[data-draggable]')].filter((candidate) => candidate.dataset.section === row.dataset.section);
+  const neighbour = group[group.indexOf(row) + (down ? 1 : -1)];
+  if (neighbour) moveStatusItem(S.view, row.dataset.todoId, neighbour.dataset.todoId, down);
+}
+// Move one item next to another of its section (by drag or Alt+↑/↓).
+function moveStatusItem(v, id, beforeId, after) {
+  const find = (key) => (v.todos?.items || []).find((item) => item.id === key);
+  const moving = find(id);
+  const target = find(beforeId);
+  if (!moving || !target || moving === target || todoIsDerived(target) || itemSection(target) !== itemSection(moving)) return;
+  const order = sortedTodos((v.todos?.items || []).filter((item) => !todoIsDerived(item))).map((item) => item.id).filter((candidate) => candidate !== id);
+  order.splice(order.indexOf(beforeId) + (after ? 1 : 0), 0, id);
+  statusTabState(v).focus = id;
+  reorderTodos(v, order);
+}
+// On the Status tab with nothing focused, ↓ or ↑ goes into the list (as in Files).
+function statusEnterAvailable() {
+  if (!S.selected || S.taskTab !== 'status') return false;
+  const el = document.activeElement;
+  return (!el || el === document.body || el.id === 'tp-body') && !!document.querySelector('#todo-ov-list :is(.todo-ov-title, .todo-done-toggle)');
+}
+function enterStatusList() {
+  const list = document.getElementById('todo-ov-list');
+  const stop = statusStopByKey(list, statusRememberedKey(list)) || list?.querySelector(STATUS_STOPS);
+  if (stop) focusStatusStop(stop);
+}
+
+// The moves, in allCommands' grammar (not in ? one by one: its Status section sums them up).
+function statusMoveCommands() {
+  const stop = statusKeyStop();
+  const here = !!stop;
+  const out = [];
+  const add = (id, key, title, available, run) => out.push({ id: `status.${id}`, title, keybinding: key, group: 'Status', palette: false, help: false, echo: false, available, run });
+  add('down', 'ArrowDown', 'Next item', here, () => moveStatusFocus('next'));
+  add('up', 'ArrowUp', 'Previous item', here, () => moveStatusFocus('prev'));
+  add('next', 'j', 'Next item', here, () => moveStatusFocus('next'));
+  add('prev', 'k', 'Previous item', here, () => moveStatusFocus('prev'));
+  add('first', 'Home', 'First item', here, () => moveStatusFocus('first'));
+  add('last', 'End', 'Last item', here, () => moveStatusFocus('last'));
+  add('open', 'ArrowRight', 'Open', here && statusOpenKey(stop, true), () => runStatusOpenKey(true));
+  add('close', 'ArrowLeft', 'Close', here && statusOpenKey(stop, false), () => runStatusOpenKey(false));
+  const draggable = here && !!stop.closest('.todo-ov-item[data-draggable]');
+  add('moveDown', 'alt+ArrowDown', 'Move down', draggable, () => runStatusMoveItemKey(true));
+  add('moveUp', 'alt+ArrowUp', 'Move up', draggable, () => runStatusMoveItemKey(false));
+  const enter = !here && statusEnterAvailable();
+  add('enter.down', 'ArrowDown', 'Into the list', enter, enterStatusList);
+  add('enter.up', 'ArrowUp', 'Into the list', enter, enterStatusList);
+  return out;
+}
+
+// Esc in a list: from inside an item (its body, a form, a control on its line)
+// back to the item; on the item, out of the list (as Files' list), so the next
+// Esc is the page's. An open reply box, an editor and a status's reason take
+// their own Esc first (they stop it).
+function statusEscape(event) {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+  const el = event.target;
+  const list = statusListOf(el);
+  if (!list || el.closest('.status-reply-box, [data-todo-editor], .ask-always[open]') || topSurface()) return;
+  // A work item's half-set status (Blocked: on what?) is put down by the tab's own Esc.
+  if (statusWhere(list) === 'tab' && S.statusTab?.statusDraft) return;
+  const stop = statusStopOf(el);
+  event.preventDefault();
+  event.stopPropagation();
+  if (stop && el !== stop) { focusStatusStop(stop); return; }
+  list.statusLeaving = true;
+  el.blur();
+  list.statusLeaving = false;
+}
+// Where the focus was when it fell out of a list to nowhere (no new focus, no click): a
+// button it pressed was disabled while its answer was on its way. The next draw puts
+// it back; anything the person does meanwhile (a click, a focus elsewhere) forgets it.
+const STATUS_LOST = { list: null, taken: null, at: 0 };
+// Wired once per list element: the roving stop follows the focus (a click, Tab, a key), and Esc.
+function wireStatusKeys(list) {
+  if (!list || list.statusKeysWired) return;
+  list.statusKeysWired = true;
+  if (!document.statusLostWired) {
+    document.statusLostWired = true;
+    const forget = () => { STATUS_LOST.taken = null; };
+    document.addEventListener('focusin', forget);
+    document.addEventListener('pointerdown', forget, true);
+  }
+  list.addEventListener('focusout', (event) => {
+    if (event.relatedTarget || list.statusLeaving || !event.target.isConnected) return;
+    Object.assign(STATUS_LOST, { list, taken: statusFocusTake(list, event.target), at: Date.now() });
   });
   list.addEventListener('focusin', (event) => {
-    const row = event.target.closest?.('.todo-ov-item');
-    if (!row || !state()) return;
-    state().focus = row.dataset.todoId;
-    list.querySelectorAll('.todo-ov-item').forEach((el) => { el.tabIndex = el === row ? 0 : -1; });
+    const stop = statusStopOf(event.target);
+    if (!stop || !list.contains(stop)) return;
+    rememberStatusStop(list, stop);
+    roveStatus(list, stop);
   });
+  list.addEventListener('keydown', statusEscape);
 }
 
 // A waiting card's ✕: the derived Needs-you item the card shows, when it can be put off.
@@ -25236,9 +26106,9 @@ function paramCurrentValue(f, v, rec) {
       return shared;
     }
   }
-  // The Review route belongs to the logical task: the intent's shared snapshot is
-  // the route actually in play, even when this attempt stored no override of its own.
-  if (f.type === 'confirmer' && S.attemptGroup?.confirmer !== undefined) return S.attemptGroup.confirmer;
+  // Each attempt plays its own Review route (SPEC §13.1); one that stored none
+  // plays the route its task was created with.
+  if (f.type === 'confirmer' && own[f.name] === undefined && S.attemptGroup?.confirmer !== undefined) return S.attemptGroup.confirmer;
   return own[f.name];
 }
 // A frozen parameter's value as words: names, not ids or enum keys; audiences
@@ -25406,8 +26276,10 @@ function wireParams(v) {
       Object.assign(draft.saved, patch);
       const currentRecord = taskRecord(v.taskId);
       if (currentRecord) currentRecord.params = { ...currentRecord.params, ...patch };
+      // The edit is this attempt's own route; the task's snapshot follows only an only attempt.
       const confirmer = fields.find((field) => field.type === 'confirmer' && names.includes(field.name));
-      if (confirmer && S.selected === v.taskId && S.attemptGroup) S.attemptGroup.confirmer = patch[confirmer.name];
+      if (confirmer && S.selected === v.taskId && S.attemptGroup && (S.attemptGroup.attempts?.length ?? 1) <= 1)
+        S.attemptGroup.confirmer = patch[confirmer.name];
       // The reply's view leaves out the conversation: keep the one shown.
       if (updated?.view && S.selected === v.taskId && S.view?.taskId === v.taskId) {
         const { messageCount: _count, lastMessage: _last, transcriptRoles: _roles, reviewInfo: _info, ...fresh } = updated.view;
@@ -25542,7 +26414,15 @@ function taskActions(v) {
     ? '<button class="btn primary" data-change-model="1">Change model</button>' : '';
   let html = `<div class="actions"${refreshing || accepted ? ' role="status" aria-live="polite"' : ''}>${accepted}${refreshing}${biggerDiskButton(v)}${changeModel}`;
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
+  let waitingShown = false;
   for (const a of simple) {
+    // Confirm and Open PR while it waits on people: only for whom their route allows (the server's `humanSignals`).
+    const signal = v.humanSignals?.[a.name];
+    if (signal && !signal.allow) {
+      if (!waitingShown && signal.waitingOn) html += `<span class="task-sub" title="${esc(WAITING_CONFIRM_TIP)}">Waiting on ${esc(signal.waitingOn)}</span>`;
+      waitingShown = true;
+      continue;
+    }
     const cls = a.name === 'confirm' || a.name === 'openPr' ? 'primary' : a.danger ? 'danger' : '';
     const checking = a.name === 'retry' && offersAccountRecheck(v) && !!accountRechecks.get(v.taskId)?.checking;
     const label = checking ? 'Checking…' : taskActionLabel(v, a);
@@ -25553,6 +26433,7 @@ function taskActions(v) {
     // of "Confirmed" on the most-used control in the app.
     const tip = taskActionTip(v, a);
     html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''}>${esc(label)}${kbd}</button>`;
+    if (signal?.asMaintainer) html += maintainerConfirmNote(signal, a.name);
   }
   // Target-branch editing lives in the Parameters tab (paramsSection), which
   // renders it editable/frozen per the workflow's window — no separate input here.
@@ -25732,10 +26613,11 @@ function wireFollowupSizing(ta) {
 // as it takes; at the end of the draft, down to the end of the thread (Send, the
 // actions), so a person writing there follows what arrives as one at the end does.
 function revealCaret(ta) {
-  const thread = ta.closest('#ck-thread');
-  if (!thread) return;
+  const host = endHostOf(ta);
+  if (!host) return;
   // A pinned box is on screen wherever the thread is: the reader's place stays.
-  if (composerPinned(thread)) { keepCaretInBox(ta); return; }
+  if (composerPinned(host)) { keepCaretInBox(ta); return; }
+  const thread = endScroller(host);
   const view = thread.getBoundingClientRect();
   // iOS Safari keeps the page under its keyboard; the console fits the rest (fitToVisualViewport).
   const bottom = Math.min(view.bottom, window.visualViewport?.height ?? Infinity, window.innerHeight);
@@ -25809,6 +26691,8 @@ function messageSpeaker(m, v) {
 }
 function recipientLabel(selector, v) {
   if (selector.startsWith('agent:')) return participantLabelOf(selector.slice(6), v);
+  // A question put to another task's agent (its parent, the agent above that created it).
+  if (selector.startsWith('task:')) return `Task ${numLabel(selector.slice(5))}`;
   if (selector.startsWith('user:')) return principalLabel({ kind: 'user', userId: selector.slice(5) });
   const agentRoute = /^(?:avatar|authorizer|authorized-agent):/i.exec(selector);
   if (agentRoute) return principalLabel({ kind: 'avatar', avatarId: selector.slice(agentRoute[0].length) });
@@ -26398,125 +27282,131 @@ function showSentReply(v, role, result, repaint = true, stay = false) {
 
 function wireFollowups(v) {
   $('#main').querySelectorAll('.unsend-pending').forEach((btn) => btn.addEventListener('click', () => unsendPending(v, btn)));
-  $('#main').querySelectorAll('.followup-box').forEach((box) => {
-    const role = box.dataset.role;
-    const ta = box.querySelector('.followup-input');
-    const btn = box.querySelector('.followup-send');
-    if (!ta || !btn) return;
-    // The draft — half-typed text and attachments — is kept per (task, role), so
-    // it survives the page's frequent re-renders, switching conversations and a reload.
-    const key = `${v.taskId}/${role}`;
-    const draft = messageDraft(key);
-    const { images, files } = draft;
-    // The field outlives repaints (retainedComposer): what is wired on it is wired once.
-    if (!ta.followupWired) ta.addEventListener('input', () => {
-      setMessageDraft(key, ta.value);
-      syncComposerStop(ta, key);
-      // An agent's name typed at the start takes the chip's place (and gives it back when deleted).
-      if (S.view?.taskId && key === `${S.view.taskId}/do` && sharedConversation(S.view)) syncRecipientChip(ta, S.view, key);
-    });
-    ta.followupWired = true;
-    const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
-    // An upload outlives this render: paint whichever box is on the page when it lands.
-    const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
-    const chips = box.querySelector('.composer-chips');
-    const { paint } = wireComposer(box, { images, files, project: () => projectId,
-      chips: () => (chips.isConnected ? chips : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .composer-chips`)),
-      changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
-      // Through the Send on the page now, which a repaint may have replaced.
-      send: () => ta.closest('.followup-box')?.querySelector('.followup-send')?.click() });
+  $('#main').querySelectorAll('.followup-box').forEach((box) => wireFollowupBox(v, box));
+}
+// One message box: the conversation's, or the same box at the end of the Status tab.
+function wireFollowupBox(view, box) {
+  const v = view;
+  const role = box.dataset.role;
+  const ta = box.querySelector('.followup-input');
+  const btn = box.querySelector('.followup-send');
+  if (!ta || !btn) return;
+  // The draft — half-typed text and attachments — is kept per (task, role), so
+  // it survives the page's frequent re-renders, switching conversations and a reload.
+  const key = `${v.taskId}/${role}`;
+  const draft = messageDraft(key);
+  const { images, files } = draft;
+  // The field outlives repaints (retainedComposer): what is wired on it is wired once.
+  if (!ta.followupWired) ta.addEventListener('input', () => {
+    setMessageDraft(key, ta.value);
+    syncComposerStop(ta, key);
+    // An agent's name typed at the start takes the chip's place (and gives it back when deleted).
+    if (S.view?.taskId && key === `${S.view.taskId}/do` && sharedConversation(S.view)) syncRecipientChip(ta, S.view, key);
+  });
+  ta.followupWired = true;
+  const projectId = taskRecord(v.taskId)?.projectId || S.projectId;
+  // An upload outlives this render: paint whichever box is on the page when it lands.
+  const roleSelector = window.CSS && CSS.escape ? CSS.escape(role) : role;
+  const chips = box.querySelector('.composer-chips');
+  const { paint } = wireComposer(box, { images, files, project: () => projectId,
+    chips: () => (chips.isConnected ? chips : $('#main').querySelector(`.followup-box[data-role="${roleSelector}"] .composer-chips`)),
+    changed: () => { draft.projectId = projectId; saveMessageDraft(key); },
+    // Through the Send on the page now, which a repaint may have replaced.
+    send: () => ta.closest('.followup-box')?.querySelector('.followup-send')?.click() });
+  const shared = sharedConversation(v) && role === 'do';
+  if (shared) {
+    wireAgentMention(ta, box, v, key);
+    wireNewAgentForms(box, v, key);
+  }
+  syncRecipientChip(ta, shared ? v : null, key);
+  wireFollowupSizing(ta);
+  const send = async () => {
+    // The box may outlive many repaints (the Status tab keeps it): it sends as the task is now.
+    const v = S.view?.taskId === view.taskId ? S.view : view;
     const shared = sharedConversation(v) && role === 'do';
-    if (shared) {
-      wireAgentMention(ta, box, v, key);
-      wireNewAgentForms(box, v, key);
-    }
-    syncRecipientChip(ta, shared ? v : null, key);
-    wireFollowupSizing(ta);
-    const send = async () => {
-      // What is sent is what the box shows: the mic stops here, not into an emptied box.
-      if (S.dictation?.key === `followup:${key}`) stopDictation();
-      const text = ta.value.trim();
-      const uploading = pendingAttachments(images).length > 0;
-      if (!text && !images.length && !files.length && !uploading) return;
-      if (btn.disabled) return;
-      btn.disabled = true;
-      box.setAttribute('aria-busy', 'true');
-      // Sent from the box pinned where the reader is: they stay where they are.
-      const pinnedThread = () => { const thread = box.closest('#ck-thread') || document.getElementById('ck-thread'); return composerPinned(thread) ? thread : null; };
-      const stay = !!pinnedThread();
-      // Attachments still uploading go with this message: Send shows it is waiting for them.
-      const waiting = uploading ? beginActionFeedback(btn) : null;
-      let sent = false;
-      try {
-        // The recipient chip is the message's first mention, sent as if typed —
-        // but after Confirm the message starts a new task (Continue), whose
-        // prompt names no agent of this one: there it only picks who carries on.
-        const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
-        const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
-        const message = await composedMessage(sealed ? text : said.text, images, files);
-        if (!text && !images.length && !files.length) return;
-        // A shared conversation addresses whoever was mentioned, in order;
-        // new agents travel with the message that calls them.
-        const mentions = shared ? boxMentions(v, said, key) : [];
-        const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
-          .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
-        const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
-        const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
-          ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
-        sent = true;
-        if (shared) {
-          countMentions(to);
-          delete S.followupMentions[key];
-          delete S.followupNewAgents[key];
-          // Sent: the chip names the new default again.
-          delete S.recipientChips?.[key];
-        }
-        if (result?.continuedIn) {
-          clearMessageDraft(key);
-          KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
-          followContinuation(v, result);
-          return;
-        }
-        const queued = !!result?.message?.queued;
-        if (queued) {
-          const { queued: _queued, ...message } = result.message;
-          S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id),
-            { message, role, mine: true }];
-        } else showSentReply(v, role, result, false);
-        // Clear the persisted draft (text and attachments) FIRST, so neither the
-        // re-render below nor a background refresh can repopulate the box from it.
-        // The box content is sourced from messageDraft() on every render, so this —
-        // not touching the DOM — is what actually empties it.
+    // What is sent is what the box shows: the mic stops here, not into an emptied box.
+    if (S.dictation?.key === `followup:${key}`) stopDictation();
+    const text = ta.value.trim();
+    const uploading = pendingAttachments(images).length > 0;
+    if (!text && !images.length && !files.length && !uploading) return;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    box.setAttribute('aria-busy', 'true');
+    // Sent from the box pinned where the reader is: they stay where they are.
+    const pinnedThread = () => { const host = endHostOf(box) || pageEndHost(); return composerPinned(host) ? host : null; };
+    const stay = !!pinnedThread();
+    // Attachments still uploading go with this message: Send shows it is waiting for them.
+    const waiting = uploading ? beginActionFeedback(btn) : null;
+    let sent = false;
+    try {
+      // The recipient chip is the message's first mention, sent as if typed —
+      // but after Confirm the message starts a new task (Continue), whose
+      // prompt names no agent of this one: there it only picks who carries on.
+      const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
+      const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
+      const message = await composedMessage(sealed ? text : said.text, images, files);
+      if (!text && !images.length && !files.length) return;
+      // A shared conversation addresses whoever was mentioned, in order;
+      // new agents travel with the message that calls them.
+      const mentions = shared ? boxMentions(v, said, key) : [];
+      const newAgents = shared ? Object.fromEntries(Object.entries(followupNewAgents(key))
+        .filter(([agentKey]) => mentions.some((m) => m.selector === `agent:${agentKey}`))) : {};
+      const to = shared ? composeRecipients(said.text, mentions, defaultRecipientFor(v)) : undefined;
+      const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
+        ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
+      sent = true;
+      if (shared) {
+        countMentions(to);
+        delete S.followupMentions[key];
+        delete S.followupNewAgents[key];
+        // Sent: the chip names the new default again.
+        delete S.recipientChips?.[key];
+      }
+      if (result?.continuedIn) {
         clearMessageDraft(key);
         KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
-        // The captured `ta`/`chips` may be detached if a background WS refresh
-        // swapped the page during the await above, in which case clearing `ta`
-        // would leave the *live* box untouched. Clear the current DOM textarea by
-        // a fresh lookup so the box is cleared even in that race.
-        const sel = window.CSS && CSS.escape ? CSS.escape(role) : role;
-        const liveTa = $('#main').querySelector(`.followup-box[data-role="${sel}"] .followup-input`) || ta;
-        liveTa.value = '';
-        // The box is kept across repaints (retainedComposer): it shrinks back as if the text were deleted.
-        liveTa.dispatchEvent(new Event('input', { bubbles: true }));
-        paint();
-        // Sent: hand the keyboard back to the page (u, j/k, …), as Gmail does
-        // after a reply; f composes again. The repaint then focuses the thread.
-        const active = document.activeElement;
-        if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
-        toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
-          ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
-        const pinned = pinnedThread();
-        if (pinned) unpinComposer(pinned);
-        showSentReply(v, role, null, true, stay);
-      } catch (e) { toast(e.message, true); }
-      finally {
-        if (waiting) finishActionFeedback(waiting, sent);
-        if (btn.isConnected) btn.disabled = false;
-        if (box.isConnected) box.removeAttribute('aria-busy');
+        followContinuation(v, result);
+        return;
       }
-    };
-    btn.addEventListener('click', send);
-  });
+      const queued = !!result?.message?.queued;
+      if (queued) {
+        const { queued: _queued, ...message } = result.message;
+        S.view.pendingMessages = [...(S.view.pendingMessages || []).filter((p) => p.message.id !== message.id),
+          { message, role, mine: true }];
+      } else showSentReply(v, role, result, false);
+      // Clear the persisted draft (text and attachments) FIRST, so neither the
+      // re-render below nor a background refresh can repopulate the box from it.
+      // The box content is sourced from messageDraft() on every render, so this —
+      // not touching the DOM — is what actually empties it.
+      clearMessageDraft(key);
+      KarmaxMarkdown.forgetTextBoxes(`followup:${key}`);
+      // The captured `ta`/`chips` may be detached if a background WS refresh
+      // swapped the page during the await above, in which case clearing `ta`
+      // would leave the *live* box untouched. Clear the current DOM textarea by
+      // a fresh lookup so the box is cleared even in that race.
+      const sel = window.CSS && CSS.escape ? CSS.escape(role) : role;
+      const liveTa = $('#main').querySelector(`.followup-box[data-role="${sel}"] .followup-input`) || ta;
+      liveTa.value = '';
+      // The box is kept across repaints (retainedComposer): it shrinks back as if the text were deleted.
+      liveTa.dispatchEvent(new Event('input', { bubbles: true }));
+      paint();
+      // Sent: hand the keyboard back to the page (u, j/k, …), as Gmail does
+      // after a reply; f composes again. The repaint then focuses the thread.
+      const active = document.activeElement;
+      if (active?.closest?.('.followup-box')?.dataset.role === role) active.blur();
+      toast(queued ? 'Queued' : shared && to && (to.length > 1 || to[0] !== 'agent:do')
+        ? `Sent to ${to.map((selector) => recipientLabel(selector, v)).join(', ')}` : 'Follow-up sent');
+      const pinned = pinnedThread();
+      if (pinned) unpinComposer(pinned);
+      showSentReply(v, role, null, true, stay);
+    } catch (e) { toast(e.message, true); }
+    finally {
+      if (waiting) finishActionFeedback(waiting, sent);
+      if (btn.isConnected) btn.disabled = false;
+      if (box.isConnected) box.removeAttribute('aria-busy');
+    }
+  };
+  btn.addEventListener('click', send);
 }
 
 // Take a queued message back into its box: its text and attachments, ahead of
@@ -28486,12 +29376,12 @@ function attentionHtml(att) {
   // The model judge failing is said, never left to look like a calm "not yet" (#1627).
   const stalled = judged.none && att.judge?.failedAt && (!att.judge.okAt || att.judge.failedAt > att.judge.okAt) ? att.judge : null;
   const notYet = !judged.none ? '' : stalled?.noKey
-    ? ` · <span class="att-nokey" title="Add an OpenRouter API key in Settings → Agents to judge them">not judged: no Explain key</span>`
+    ? ` · <span class="att-nokey" title="${esc(stalled.error || 'Nothing to pay the model with')}">not judged ${attPct(judged.none, all)}%</span>`
     : stalled
       ? ` · <span class="att-stalled" title="${esc(`The model could not judge them: ${stalled.error || 'it failed'} (${new Date(stalled.failedAt).toLocaleString()})`)}">not judged ${attPct(judged.none, all)}% ⚠</span>`
       : ` · not yet ${attPct(judged.none, all)}%`;
   const foot = `<div class="att-foot"><span>Judged by rules ${attPct(judged.rule, all)}%${judged.model ? ` · by a model ${attPct(judged.model, all)}%` : ''}${notYet}</span>${
-    policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model, on your Explain settings and key, judges the rest; its word never counts as sure.')}</div>`;
+    policyTip('Rules read what tavya recorded: a crash, a question asked twice, a request approved before, a reviewer that did not decide. A small model judges the rest, on your OpenRouter key or else your credit (a fraction of a cent); its word never counts as sure.')}</div>`;
   return `<section class="card att" aria-label="Your attention">${head}
     <div class="att-hero">
       <div class="att-lead">
@@ -29354,6 +30244,70 @@ function filesShownPath(pid, path) {
   return wiki && (path === wiki || path.startsWith(`${wiki}/`)) ? `Memory${path.slice(wiki.length)}` : path;
 }
 // Put "Memory" on the crumb of the wiki's folder (known once a listing or the file said where it is).
+// A path wider than its box starts on a whole name, after "…" (the folders
+// above it, a tap away): never a sliver of a name scrolled under the search
+// button. A last name too long on its own ends in "…" instead.
+function fitFilesCrumbs(bar) {
+  const nav = bar?.querySelector(':scope > .files-crumbs');
+  if (!nav || bar.classList.contains('editing') || bar.classList.contains('searching')) return;
+  nav.querySelectorAll(':scope > [data-fold]').forEach((el) => el.remove());
+  nav.querySelectorAll(':scope > .files-folded').forEach((el) => el.classList.remove('files-folded'));
+  nav.classList.remove('clipped');
+  const crumbs = [...nav.children].filter((el) => el.classList.contains('files-crumb'));
+  const over = () => nav.scrollWidth > nav.clientWidth + 1;
+  if (!over()) return;
+  if (crumbs.length < 2) return void nav.classList.add('clipped');
+  nav.insertAdjacentHTML('afterbegin', '<button type="button" class="files-crumbs-more" data-fold aria-haspopup="menu">…</button><span class="files-sep" data-fold aria-hidden="true">/</span>');
+  const folded = [];
+  for (const crumb of crumbs.slice(0, -1)) {
+    folded.push(crumb);
+    crumb.classList.add('files-folded');
+    if (crumb.nextElementSibling?.classList.contains('files-sep')) crumb.nextElementSibling.classList.add('files-folded');
+    if (!over()) break;
+  }
+  if (over()) nav.classList.add('clipped');
+  const above = folded.map((crumb) => crumb.textContent.trim()).join(' / ');
+  const more = nav.firstElementChild;
+  more.title = above;
+  more.setAttribute('aria-label', `Folders above: ${above}`);
+}
+// Fits the path again whenever the bar's size or its crumbs change (tools
+// loading beside it, a rotated phone, the path field or search giving way).
+function watchFilesCrumbs(bar) {
+  if (!bar || bar.crumbsWatched) return;
+  bar.crumbsWatched = true;
+  const fit = () => {
+    if (!bar.isConnected) { sizes.disconnect(); changes.disconnect(); return; }
+    fitFilesCrumbs(bar);
+    changes.takeRecords();
+  };
+  const sizes = new ResizeObserver(fit), changes = new MutationObserver(fit);
+  sizes.observe(bar);
+  changes.observe(bar, { childList: true, subtree: true, characterData: true });
+  // "…" lists the folded folders, the top first; each goes where its crumb does.
+  bar.addEventListener('click', (event) => {
+    const more = event.target.closest('.files-crumbs-more');
+    if (more) openFilesMenu(more, [...more.parentElement.querySelectorAll(':scope > .files-crumb.files-folded')]
+      .map((crumb) => ({ label: crumb.textContent.trim(), run: () => crumb.click() })));
+  });
+  fit();
+}
+// Where a file's video starts on the page, for its height on a phone
+// (styles: .files-media video): what sits above it changes with the bar.
+function watchFilesMedia(page) {
+  if (!page || page.mediaWatched) return;
+  page.mediaWatched = true;
+  const measure = () => {
+    if (!page.isConnected) return sizes.disconnect();
+    const media = page.querySelector('.files-media');
+    if (!media) return;
+    let top = media.getBoundingClientRect().top;
+    for (let el = media.parentElement; el; el = el.parentElement) top += el.scrollTop;
+    media.style.setProperty('--files-media-top', `${Math.round(top)}px`);
+  };
+  const sizes = new ResizeObserver(measure);
+  sizes.observe(page);
+}
 function labelFilesCrumbs(pid) {
   const wiki = filesWikiAt(pid);
   if (wiki) document.querySelectorAll(`#files-address .files-crumb[data-path="${CSS.escape(wiki)}"]`).forEach((crumb) => { crumb.textContent = 'Memory'; });
@@ -29445,12 +30399,12 @@ function filesView(proj) {
   const view = S.filesView || '';
   const scope = S.tab === 'orgfiles' ? 'org' : 'project';
   return `<div class="files-page" id="files-page" data-scope="${scope}" data-project="${esc(proj.id)}" data-path="${esc(filePath)}" data-view="${esc(view)}">
-    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
+    ${scope === 'org' ? ORG_FILES_TITLE : ''}${filesBarHtml({ pid: proj.sharedEntry ? null : proj.id, view, search: !view && !S.publicView, crumbs: filesCrumbsHtml(proj, parts), tools: `<span class="files-actions" id="files-actions"></span><span class="files-source" id="files-source"></span>
       <button type="button" class="btn sm icon files-share" id="files-share" data-tool="Share" title="Share with people or by link" aria-label="Share"${sharing?.canShare && !view && !proj.sharedEntry ? '' : ' hidden'}>${FV.ICONS.share}</button>
       ${filesFilterButtonHtml()}${filesLayoutHtml(filesLayoutFor(proj.id, filePath))}${view || proj.sharedEntry ? '' : connectDriveButtonHtml()}${proj.sharedEntry ? '' : storageMeterSlotHtml(proj.organizationId)}` })}
     <div class="files-body" id="files-body"><div class="files-status" role="status" aria-busy="true">Loading…</div></div>
     ${filesTermPanelHtml()}
-    ${!parts.length && !view && !proj.sharedEntry ? filesRecentShellHtml() + artifactGalleryShellHtml() : ''}
+    ${!parts.length && !view && !proj.sharedEntry ? (S.publicView ? '' : filesRecentShellHtml()) + artifactGalleryShellHtml() : ''}
   </div>`;
 }
 
@@ -29504,6 +30458,7 @@ function filesFilterButtonHtml(hidden = true) {
 }
 function wireOrgFilesView() {
   const bar = $('#files-address');
+  watchFilesCrumbs(bar);
   bar?.addEventListener('click', filesAddressClick);
   $('#files-filter-open')?.addEventListener('click', () => openFilesFilter());
   $('#files-drive')?.addEventListener('click', () => openConnectDrive(currentOrg()));
@@ -29636,20 +30591,13 @@ function installFilesKeys() {
 
 async function wireFilesView(proj) {
   if (!proj) return;
+  watchFilesCrumbs($('#files-address'));
+  watchFilesMedia($('#files-page'));
   if (S.filesView === 'offline') return wireOfflineView();
   if (S.filesView === 'trash') return wireTrashView(proj);
   const pid = proj.id;
   const filePath = S.filesPath || '';
   const bar = $('#files-address');
-  // A long path keeps its last names in view, also when the tools beside it load and narrow the bar.
-  if (bar) {
-    bar.scrollLeft = bar.scrollWidth;
-    const keepEnd = new ResizeObserver(() => {
-      if (!bar.isConnected) return keepEnd.disconnect();
-      if (!bar.classList.contains('editing') && !bar.classList.contains('searching')) bar.scrollLeft = bar.scrollWidth;
-    });
-    keepEnd.observe(bar);
-  }
   bar?.addEventListener('click', filesAddressClick);
   $('#files-share')?.addEventListener('click', () => openFilesShare(pid, filePath));
   $('#files-drive')?.addEventListener('click', () => openConnectDrive(organizationById(projectById(pid)?.organizationId) || currentOrg(), projectById(pid)));
@@ -31081,7 +32029,7 @@ function wireFileManager(pid, node) {
     openFilesMenu(more, filesItemMenu(pid));
   });
   body.addEventListener('contextmenu', (event) => {
-    if (event.target.closest('input, textarea')) return;
+    if (S.publicView || event.target.closest('input, textarea')) return;
     event.preventDefault();
     const row = event.target.closest('.files-row');
     if (row) {
@@ -31109,8 +32057,9 @@ function wireFileManager(pid, node) {
   });
 }
 
-// Each row's (or tile's) ⋯.
+// Each row's (or tile's) ⋯. A public reader has none: a row opens with a click, and the rest of its menu writes or needs an account.
 function wireFilesRows(rows = document.querySelectorAll('#files-body .files-row')) {
+  if (S.publicView) return;
   rows.forEach((row) => {
     if (row.querySelector('.files-more')) return;
     row.insertAdjacentHTML('beforeend', `<button type="button" class="files-more" title="More" aria-label="More for ${esc(row.dataset.name)}" aria-haspopup="menu" tabindex="-1">${FM_ICON.more}</button>`);
@@ -33022,6 +33971,7 @@ function offlineViewHtml({ shell = false, pid = null } = {}) {
   </div>`;
 }
 async function wireOfflineView({ shell = false } = {}) {
+  watchFilesCrumbs($('#files-address'));
   const engine = offlineFiles();
   if (!engine) { $('#files-body').innerHTML = '<div class="files-status muted">Files are kept on your device in the tavya apps.</div>'; return; }
   const pid = $('#files-page')?.dataset.project;
@@ -33853,6 +34803,8 @@ const DRIVE_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" 
 const DRIVE_STEPS = 'Mac: Finder → Go → Connect to Server…, paste the address. Windows: rclone (recommended), or This PC → Map network drive. '
   + 'Linux: rclone mount, or Files → Other Locations (davs://…). Any user name; the password is the app password.';
 function connectDriveButtonHtml() {
+  // A public reader has no account to connect a drive with (wiki features/public-projects).
+  if (S.publicView) return '';
   return `<button type="button" class="btn sm icon files-drive" id="files-drive" title="Connect a drive" aria-label="Connect a drive">${DRIVE_ICON}</button>`;
 }
 // A project: its own folder. The organization's page: the whole drive (every organization, and Shared with me, which sits once at the top).
@@ -34870,10 +35822,13 @@ function wireWikiMention(ta, projectId) {
     else if (ev.key === 'Enter' || ev.key === 'Tab') { ev.preventDefault(); ev.stopImmediatePropagation(); choose(items[active]); }
   }, { signal });
   ta.addEventListener('blur', () => setTimeout(close, 150), { signal });
-  window.addEventListener('resize', () => {
+  // A phone's keyboard resizing the window, and the page scrolling the box back into view, move the list: never close it.
+  const follow = (event) => {
     if (!ta.isConnected) return sweepWikiMentionWirings();
-    close();
-  }, { signal });
+    if (menu && token && !(event.target instanceof Node && menu.contains(event.target))) placeCaretMenu(menu, ta, token.start);
+  };
+  window.addEventListener('resize', follow, { signal });
+  document.addEventListener('scroll', follow, { capture: true, signal });
 }
 
 // ── the path-as-title control ────────────────────────────────────────────────
@@ -35162,12 +36117,13 @@ function settingsView(proj) {
     <div class="settings-section-title" id="project-defaults" data-search="model effort"><div>Task defaults</div></div>
     ${settingsForms('project', proj.id)}
     <div class="settings-section-title" id="project-payments" data-search="passwords credentials logins keys"><div>Vault &amp; payments</div></div>
-    <div class="card" id="project-connections"><div class="section-h">Connected apps ${policyTip('Apps this project’s tasks can use. Accounts you connect here belong to the project: its maintainers manage them, and only its tasks use them.')}</div>
+    <div class="card apps-card" id="project-connections"><div class="section-h">Connected apps ${policyTip('Apps this project’s tasks can use. Accounts you connect here belong to the project: its maintainers manage them, and only its tasks use them.')}</div>
       <div id="project-native-connections">Loading connections…</div></div>
     ${passwordsCard({ projectId: proj.id })}
     ${paymentsCard('project')}
     <div class="settings-section-title" id="project-people"><div>People &amp; authorization</div></div>
     <div class="card"><div id="project-access">Loading…</div></div>
+    <div class="card" id="project-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
     <div class="card"><div id="project-conversation-sharing">Loading…</div></div>
     ${proj.coordinator ? '' : '<div class="card"><div id="project-public-access">Loading…</div></div>'}
     <div class="settings-section-title" id="project-workflows"><div>Workflows ${policyTip(`The recipes this project's tasks run on, and their versions. New tasks start on the version chosen here; running tasks keep the version they started on. Latest follows platform releases.`)}</div></div>
@@ -35570,24 +36526,103 @@ async function hydrateOrganizationRelays(organizationId) {
   } catch (error) { paneError(box, error, () => hydrateOrganizationRelays(organizationId)); }
 }
 
-// Whether members may "Approve all I hold" here (wiki features/task-authorizer). Off stops it at once.
-async function hydrateOrganizationAutoApprove(organizationId) {
-  const box = $('#organization-auto-approve');
+// ── An organization's or project's Autonomy (wiki features/autonomy § Organizations and projects) ──
+// What agents may do with the organization's things (its cards, vault items, access, a project's apps) without a
+// check: the same rows and presets as Profile → Autonomy, its Approver for Authorizer, people with the authority
+// for Ask. A project's is never looser than its organization's ("Same as organization" adds nothing).
+const SCOPE_AUTONOMY_ROWS = [
+  ['read', 'Read and browse', 'Reading through the organization’s and its projects’ app accounts.'],
+  ['act', 'Act', 'Sending, posting and changing things through those accounts.'],
+  ['sensitive', 'Sensitive places', 'Those accounts in email, banking, payment, password, government and health apps.'],
+  ['security', 'Security', 'Seeing the secret of an organization’s or project’s vault item; account and sharing settings.'],
+  ['money', 'Money', 'Paying with the organization’s or a project’s cards. Never beyond a task’s budget; never the Approver’s to decide.'],
+  ['lending', 'Lending access', 'Giving tasks permissions and repository access no member lends them. Members whose Lending is Do still lend what they hold, unless this says Ask.'],
+];
+const SCOPE_AUTONOMY_CELLS = [['do', 'Do', 'Agents go ahead without a check.'],
+  ['authorizer', 'Approver', 'The project’s Approver decides (else the organization’s); without one, people do.'],
+  ['ask', 'Ask', 'People with the authority decide; the Approver doesn’t.']];
+const SCOPE_AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read with the organization’s things and ask before anything else.'],
+  ['balanced', 'Balanced', 'Agents read and act through its apps; sensitive places, security, money and lending ask.'],
+  ['delegated', 'Delegated', 'Like Balanced, but the Approver decides sensitive places, security and lending. Money still asks.'],
+  ['full', 'Full', 'Agents do everything, money within each task’s budget; the Approver decides security and lending.']];
+const SCOPE_STRICTNESS = { do: 0, authorizer: 1, ask: 2, block: 3 };
+const NEW_MEMBER_TIP = 'The Autonomy new members start with: Balanced or stricter. It is theirs to change, and never changes anyone already here.';
+async function hydrateScopeAutonomy(kind, id) {
+  const box = $(kind === 'organization' ? '#organization-autonomy' : '#project-autonomy');
   if (!box) return;
-  const url = `/api/organizations/${encodeURIComponent(organizationId)}/auto-approve`;
+  const base = `/api/${kind === 'organization' ? 'organizations' : 'projects'}/${encodeURIComponent(id)}/autonomy`;
+  let view, history;
   try {
-    const settings = await api(url);
-    if (!box.isConnected) return;
-    box.innerHTML = `<div class="setting-row"><label class="setting-label" for="organization-auto-approve-toggle">Automatic approvals</label>
-      <span class="setting-value"><input type="checkbox" class="toggle" id="organization-auto-approve-toggle" aria-label="Allow “Approve all I hold”" ${settings.allowed ? 'checked' : ''} ${settings.canManage ? '' : 'disabled'}><span class="dangerous-mark">Dangerous</span>${policyTip('Members may turn on “Approve all I hold”: requests from their own tasks are approved automatically, within what they hold, including GitHub access to repositories they’re an admin of. Off stops it at once.')}</span></div>`;
-    const input = box.querySelector('input');
-    input.onchange = async () => {
-      input.disabled = true;
-      try { const saved = await api(url, { method: 'PUT', body: JSON.stringify({ allowed: input.checked }) }); S.autoApprove = undefined; toast(saved.allowed ? 'Automatic approvals allowed' : 'Automatic approvals off'); }
-      catch (error) { input.checked = !input.checked; toast(error.message, true); }
-      finally { input.disabled = false; }
-    };
-  } catch (error) { paneError(box, error, () => hydrateOrganizationAutoApprove(organizationId)); }
+    [view, { changes: history = [] } = {}] = await Promise.all([
+      api(base).then((r) => kind === 'project' ? r.table : r), api(`${base}/history?limit=10`).catch(() => ({}))]);
+  } catch (error) { paneError(box, error, () => hydrateScopeAutonomy(kind, id)); return; }
+  if (!box.isConnected || !view?.table) return;
+  // A redraw keeps what was open (Customize, History).
+  const opened = { customize: box.querySelector('.autonomy-customize')?.open, history: box.querySelector('.autonomy-history')?.open };
+  const refresh = () => hydrateScopeAutonomy(kind, id);
+  const undo = async (version) => {
+    try { await api(`${base}/undo`, { method: 'POST', body: JSON.stringify({ version }) }); toast('Undone'); }
+    catch (error) { toast(plainError(error), true); }
+    await refresh();
+  };
+  const save = async (body, done = 'Saved', method = 'PATCH') => {
+    try {
+      const before = view.version || 0;
+      const after = await api(base, { method, body: JSON.stringify(method === 'PATCH' ? { ...body, version: before } : body) });
+      const version = (after.table && kind === 'project' && method === 'POST' ? after.table : after).version || 0;
+      toast(done, false, version > before ? { label: 'Undo', fn: () => undo(version) } : undefined);
+    } catch (error) { toast(plainError(error), true); }
+    await refresh();
+  };
+  const project = kind === 'project';
+  const org = view.organization?.table;
+  const shown = project ? view.effective : view.table;
+  const off = view.canEdit ? '' : ' disabled';
+  // Do on Security or Lending is an owner's alone; a project's cell never looser than its organization's.
+  const cellSelect = (row, label) => `<select class="personal-select" data-scope-cell="${row}" aria-label="${esc(label)}"${off}>${
+    SCOPE_AUTONOMY_CELLS.filter(([cell]) => !(row === 'money' && cell === 'authorizer')).map(([cell, word, tip]) => {
+      const ownerOnly = cell === 'do' && (row === 'security' || row === 'lending') && !view.owner && shown[row] !== 'do';
+      const looser = project && org && SCOPE_STRICTNESS[cell] < SCOPE_STRICTNESS[org[row]];
+      const why = looser ? `The organization’s table says ${SCOPE_AUTONOMY_CELLS.find(([c]) => c === org[row])?.[1] || org[row]}` : ownerOnly ? 'Only an owner can set this' : tip;
+      return `<option value="${cell}" title="${esc(why)}"${cell === shown[row] ? ' selected' : ''}${looser || ownerOnly ? ' disabled' : ''}>${word}</option>`;
+    }).join('')}</select>`;
+  const inherit = project && view.inherit;
+  const presetButtons = [...(project ? [['inherit', 'Same as organization', `Follows the organization’s table (${SCOPE_AUTONOMY_PRESETS.find(([p]) => p === view.organization?.preset)?.[1] || 'Full'}) and adds nothing.`]] : []), ...SCOPE_AUTONOMY_PRESETS];
+  const pressed = (value) => value === 'inherit' ? !!inherit : !inherit && view.preset === value;
+  const presets = `<span class="segmented" role="group" aria-label="${esc(project ? 'Project autonomy preset' : 'Organization autonomy preset')}">${presetButtons.map(([value, label, tip]) =>
+    `<button type="button" data-scope-preset="${value}" aria-pressed="${pressed(value)}" title="${esc(value === 'full' && project ? `${tip} The project runs itself: a CEO plans the work and its Approver decides requests.` : tip)}"${off}>${label}</button>`).join('')}</span>${
+    view.customized ? '<span class="autonomy-customized">· customized</span>' : ''}`;
+  const table = `<div class="autonomy-table">${SCOPE_AUTONOMY_ROWS.map(([row, label, tip]) => `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, label)}`).join('')}</div>`;
+  const warning = view.warning ? `<div class="scope-autonomy-warning" role="note">${esc(view.warning)}${view.backer ? ` <span class="setting-muted">· ${esc(view.backer)}</span>` : ''}</div>` : '';
+  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:/.test(by) ? 'An agent' : by.startsWith('user:') ? 'A member' : by.startsWith('organization:') ? 'New member' : by;
+  const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
+      <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' && view.canEdit ? `<button type="button" class="btn sm" data-scope-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
+  const newMembers = project ? '' : `<div class="setting-row"><label class="setting-label" for="scope-new-members">Preset for new members ${policyTip(NEW_MEMBER_TIP)}</label>
+      <span class="setting-value"><select class="personal-select" id="scope-new-members" data-scope-new-members${off}>${AUTONOMY_PRESETS.filter(([value]) => value === 'careful' || value === 'balanced').map(([value, label]) =>
+        `<option value="${value}"${value === view.newMembers ? ' selected' : ''}>${label}</option>`).join('')}</select></span><span class="setting-actions"></span></div>`;
+  box.innerHTML = `<div class="setting-rows autonomy-pane scope-autonomy" data-scope-autonomy="${kind}">
+    <div class="setting-row"><span class="setting-label">Autonomy ${policyTip(project
+      ? 'What agents do with this project’s things and the organization’s without a check. Never looser than the organization’s; a task can be stricter.'
+      : 'What agents do with the organization’s things (its cards, vault items, access and apps) without a check, in every task. Members’ own Autonomy never loosens it; a task can be stricter.')}</span>
+      <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
+    ${warning}${newMembers}
+    <div class="autonomy-more">
+      <details class="autonomy-customize"${opened.customize ?? (view.customized || view.warning) ? ' open' : ''}><summary>Customize table</summary>${table}</details>
+      ${changes ? `<details class="browser-log autonomy-history"${opened.history ? ' open' : ''}><summary>History</summary>${changes}</details>` : ''}
+    </div></div>`;
+  box.querySelectorAll('[data-scope-preset]').forEach((button) => button.addEventListener('click', () => {
+    const preset = button.dataset.scopePreset;
+    if (button.getAttribute('aria-pressed') === 'true' && !view.customized) return;
+    const label = button.textContent;
+    if (!project) return void save({ preset }, `Autonomy: ${label}`);
+    if (preset === 'full' && !confirm('Make this project run itself? A CEO plans its work and its Approver decides requests. Spending starts at a $50 budget.')) return;
+    void save({ preset }, `Autonomy: ${label}`, 'POST');
+  }));
+  box.querySelectorAll('[data-scope-cell]').forEach((select) => select.addEventListener('change', () =>
+    save({ cells: { ...Object.fromEntries(SCOPE_AUTONOMY_ROWS.map(([row]) => [row, (inherit ? org : view.table)?.[row] ?? shown[row]])), [select.dataset.scopeCell]: select.value } },
+      `${SCOPE_AUTONOMY_ROWS.find(([row]) => row === select.dataset.scopeCell)?.[1]}: ${SCOPE_AUTONOMY_CELLS.find(([cell]) => cell === select.value)?.[1]}`)));
+  box.querySelector('[data-scope-new-members]')?.addEventListener('change', (event) => save({ newMembers: event.target.value }, 'New members’ preset saved'));
+  box.querySelectorAll('[data-scope-undo]').forEach((button) => button.addEventListener('click', () => undo(Number(button.dataset.scopeUndo))));
 }
 
 // Where Ask goes (wiki features/computerless-tasks § Ask): a quick task per
@@ -35618,6 +36653,31 @@ async function hydrateAskTarget(organizationId) {
       } finally { select.disabled = false; }
     };
   } catch (error) { paneError(box, error, () => hydrateAskTarget(organizationId)); }
+}
+
+// Zero data retention (wiki features/included-model § Routing): the
+// organization's model calls go only to providers that keep nothing. Off by default.
+const ZDR_TIP = 'Only use AI providers that keep no prompts or outputs. Some models (e.g. Lyria music, some image and video models) then aren’t available.';
+async function hydrateZeroDataRetention(organizationId) {
+  const row = $('#organization-zdr');
+  if (!row) return;
+  const url = `/api/organizations/${encodeURIComponent(organizationId)}/zero-data-retention`;
+  try {
+    const setting = await api(url);
+    if (!row.isConnected) return;
+    row.innerHTML = `<span class="setting-label">Zero data retention ${policyTip(ZDR_TIP)}</span>
+      <span class="setting-value"><input type="checkbox" class="toggle" id="zero-data-retention" aria-label="Zero data retention"${setting.enabled ? ' checked' : ''}${setting.canManage ? '' : ' disabled'}></span><span class="setting-actions"></span>`;
+    row.hidden = false;
+    $('#zero-data-retention').addEventListener('change', async (event) => {
+      const toggle = event.currentTarget;
+      toggle.disabled = true;
+      try {
+        await api(url, { method: 'PUT', body: JSON.stringify({ enabled: toggle.checked }) });
+        toast(toggle.checked ? 'Only providers that keep no data' : 'Zero data retention is off');
+      } catch (error) { toggle.checked = !toggle.checked; toast(plainError(error.message), true); }
+      finally { toggle.disabled = false; }
+    });
+  } catch (error) { row.hidden = false; paneError(row, error, () => hydrateZeroDataRetention(organizationId)); }
 }
 
 async function hydrateAvatarAvailability(scope, id) {
@@ -36734,6 +37794,7 @@ function wireSettingsView(proj) {
   wireVaultCards(proj.organizationId, { projectId: proj.id });
   hydrateProjectConnections(proj);
   hydrateConversationSharing('project', proj.id);
+  hydrateScopeAutonomy('project', proj.id);
   hydratePublicAccess('project', proj.id);
   hydrateAvatarAvailability('project', proj.id);
   hydrateProjectSecrets(proj);
@@ -37075,14 +38136,14 @@ function globalSettingsView(embedded = false) {
     ${embedded ? `<div class="settings-section-title" id="settings-defaults" data-search="model effort"><div>Task defaults</div></div>` : '<div class="page-title">Organization settings</div><p style="color:var(--ink-2);margin-top:-8px">How new tasks behave unless a project or task deliberately changes something.</p>'}
     ${settingsForms('global')}
     <div class="settings-section-title" id="settings-payments" data-search="passwords credentials logins keys"><div>Vault &amp; payments</div></div>
-    <div class="card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
+    <div class="card apps-card" id="settings-connections"><div class="section-h">Connected apps ${conceptTip('app', 'Choose which ones new tasks get in Task defaults.')}</div>
       <div id="native-connections">Loading connections…</div></div>
     ${passwordsCard()}
     ${vaultRequestsCard()}
     ${agentMailCard()}
     ${paymentsCard('global')}
-    <div class="settings-section-title" id="settings-agents"><div>Agents ${conceptTip('agent-account')}</div></div>
-    ${embedded ? '<div class="card"><div class="setting-rows" id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div></div>' : ''}
+    <div class="settings-section-title" id="settings-agents" data-search="privacy zero data retention zdr"><div>Agents ${conceptTip('agent-account')}</div></div>
+    ${embedded ? '<div class="card"><div class="setting-rows"><div id="organization-ask"><div class="setting-row setting-muted">Loading…</div></div><div class="setting-row" id="organization-zdr" hidden></div></div></div>' : ''}
     ${agentAccountsCard()}
     <div class="settings-section-title" id="settings-installation"><div>Workflows ${policyTip(`The recipes tasks run on. Built-ins ship with ${siteName()} and change only with platform releases; each task keeps the version it started on.${S.meta?.hosted ? ` Installing your own isn’t available on hosted ${siteName()}.` : ''}`)}</div></div>
     <div class="card" id="workflows-card">
@@ -37388,15 +38449,15 @@ function cardActionsHtml(card) {
     + (card.mayRevoke === true ? `<button class="btn sm danger" data-revoke="${esc(card.id)}">Revoke</button>` : '');
 }
 // A card's own rules (wiki features/payments § Card notes): its owner's note to agents and approvers
-// (advice) and "Only these merchants" (enforced), in one compact line under the card. Editable where
+// (advice) and "Only these merchants" (enforced), a line each inside the card's row. Editable where
 // the reader may edit the card; a change saves at once. Only a person may loosen either.
 const CARD_RULES_TIP = 'Only the limit and the merchants are enforced. The note is advice: agents follow it, and approvers refuse a payment that goes against it.';
 function cardRulesHtml(card, attr, editable) {
   const lock = (card.merchantLock || []).join(', ');
   if (!editable) return card.note || lock
     ? `<div class="card-rules task-sub">${card.note ? `<span class="card-note-text" title="Note to agents and approvers">“${esc(card.note)}”</span>` : ''}${lock ? `<span title="Only these merchants">${esc(lock)} only</span>` : ''}</div>` : '';
-  return `<div class="card-rules"><input class="card-note-input" ${attr} maxlength="500" value="${esc(card.note || '')}" placeholder="Note to agents, e.g. Compute only" aria-label="${esc(`Note on ${card.label}`)}" title="Note to agents and approvers">`
-    + `<input class="card-lock-input" ${attr} value="${esc(lock)}" placeholder="Any merchant" aria-label="${esc(`Only these merchants for ${card.label}`)}" title="Only these merchants, e.g. hetzner.com, aws.amazon.com">${policyTip(CARD_RULES_TIP)}</div>`;
+  return settingLine(`Note ${policyTip(CARD_RULES_TIP)}`, `<input class="card-note-input setting-input" ${attr} maxlength="500" value="${esc(card.note || '')}" placeholder="e.g. Compute only" aria-label="${esc(`Note on ${card.label}`)}" title="Note to agents and approvers">`)
+    + settingLine('Merchants', `<input class="card-lock-input setting-input" ${attr} value="${esc(lock)}" placeholder="Any" aria-label="${esc(`Only these merchants for ${card.label}`)}" title="Only these merchants, e.g. hetzner.com, aws.amazon.com">`);
 }
 // Save a card's note or merchants as its inputs change; `patch(id, body)` writes it.
 function wireCardRules(box, attrName, patch) {
@@ -37405,26 +38466,30 @@ function wireCardRules(box, attrName, patch) {
   box.querySelectorAll(`.card-lock-input[${attrName}]`).forEach((input) => input.addEventListener('change', () =>
     patch(input.getAttribute(attrName), { merchantLock: input.value }, input)));
 }
+// A saved card's line: its name and last digits, its note, and what is left of its limit.
+const cardNameHtml = (card) => `${esc(card.label)}${card.last4 ? ` <span class="mono setting-muted">•••• ${esc(card.last4)}</span>` : ''}`;
+function cardLeftHtml(card) {
+  const currency = card.currency || 'usd';
+  return `<span>${esc(money(card.remaining ?? card.available, currency))}<span class="card-cap"> of ${esc(money(card.cap, currency))}</span> left</span>`;
+}
 function paymentStatusLabel(status) {
   const raw = String(status || '');
   if (PAYMENT_STATUS_LABELS[raw]) return PAYMENT_STATUS_LABELS[raw];
   const words = raw.replace(/[_-]+/g, ' ').trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
-// Profile → Personal → Cards (wiki features/personal-items § Cards): a
-// person's own cards, each a row like their logins (personalItemRow): its
-// limit (their budget for it), who sees it, whose tasks pay without asking,
-// who decides; and a one-line form to register one they hold.
+// Profile → Vault & payments → Saved cards (wiki features/personal-items § Cards): a
+// person's own cards, each a row like their logins (personalItemRow): inside, its
+// limit (their budget for it), who sees it, whose tasks pay without asking and
+// its rules; and a one-line form to register one they hold.
 function personalCardRow(card) {
   const attr = `data-pc="${esc(card.id)}"`;
   const currency = card.currency || 'usd';
-  const left = `${money(card.remaining, currency)} of ${money(card.cap, currency)} left`;
-  return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">💳<span class="personal-what"><span class="personal-name" title="${esc(card.label)}">${esc(card.label)}</span><span class="personal-sites setting-muted" title="${esc(left)}">${card.last4 ? `•••• ${esc(card.last4)} · ` : ''}${esc(`${money(card.remaining, currency)} left`)}</span></span></span>
-    <span class="setting-value"><input class="personal-select personal-limit" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
-      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="${esc(`Limit (${currency.toUpperCase()}): ${left}`)}" style="width:7em">${personalSharingSelects(card.sharing, attr)}${personalPeopleHtml(card.sharing, attr, card.peopleNames)}${cardRulesHtml(card, attr, true)}</span>
-    <span class="setting-actions"><button type="button" class="btn sm icon-btn danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}" title="Remove">×</button></span>
-  </div>`;
+  return foldRow({ key: `card:${card.id}`, cls: 'personal-row', attrs: ` ${attr}`, name: `<span class="personal-name" title="${esc(card.label)}">${cardNameHtml(card)}</span>`, value: cardLeftHtml(card),
+    body: settingLine(`Limit <span class="setting-muted">${esc(currency.toUpperCase())}</span>`, `<input class="personal-limit setting-input" type="number" min="0.01" step="${currencyDigits(currency) ? (1 / 10 ** currencyDigits(currency)).toFixed(currencyDigits(currency)) : '1'}" ${attr}
+      value="${esc(fromMinorUnits(card.cap, currency))}" aria-label="${esc(`Limit of ${card.label} (${currency.toUpperCase()})`)}" title="Your budget for it: no task spends past it.">`)
+      + personalSharingLine(card.sharing, attr, card.peopleNames) + cardRulesHtml(card, attr, true)
+      + `<div class="fold-actions"><button type="button" class="btn sm danger" ${attr} data-pc-delete aria-label="Remove ${esc(card.label)}">Remove</button></div>` });
 }
 
 async function hydratePersonalCards(card) {
@@ -37433,7 +38498,7 @@ async function hydratePersonalCards(card) {
   let cards;
   try { cards = await api('/api/user/cards'); if (!Array.isArray(cards)) cards = []; }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
-  box.innerHTML = cards.length ? cards.map(personalCardRow).join('') : '<div class="queue-empty">None yet.</div>';
+  paintFolds(box, cards.length ? cards.map(personalCardRow).join('') : '<div class="queue-empty">None yet.</div>');
   const refresh = () => hydratePersonalCards(card);
   const save = async (id, body, control) => {
     if (control) control.disabled = true;
@@ -37463,7 +38528,7 @@ async function hydratePersonalCards(card) {
   }));
   // Its own Add form, once, after the rows.
   if (card.querySelector('.personal-card-add')) return;
-  box.insertAdjacentHTML('afterend', `<details class="vault-custom personal-add personal-card-add"><summary>Add</summary>
+  box.insertAdjacentHTML('beforebegin', `<details class="vault-custom card-add personal-add personal-card-add"><summary>Add card</summary>
     <div class="form-row"><div class="personal-add-row">
       <input class="pc-label" placeholder="Name, e.g. Visa" aria-label="Card name" />
       <input class="pc-cap" type="number" min="0.01" step="0.01" placeholder="Limit (USD)" aria-label="Limit (USD)" title="Your budget for it: no task spends past it." />
@@ -37496,7 +38561,7 @@ async function hydratePersonalCards(card) {
   });
 }
 
-// Profile → Personal → My computer (wiki features/browsing-relay): whether a
+// Profile → Browser & computer → My computer (wiki features/browsing-relay): whether a
 // computer of yours routes agents' browsing now, whose tasks it serves (the
 // sharing every personal item has), asks from others' tasks, and the log of
 // which task reached which host.
@@ -37541,7 +38606,7 @@ async function hydratePersonalRelay(card) {
   // Several computers (an installed one on an always-on machine, a laptop): each task stays on the one it began with.
   const computers = r.computers?.length ? r.computers : [{ label: r.label || 'A computer', version: r.version, service: false }];
   const computersTip = computers.map((c) => `${c.label}${c.service ? ' — always on (installed)' : ''}${c.version ? ` · ${c.version}` : ''}`).join('\n');
-  const turnOn = desktopShell() ? 'Turn it on in This app' : 'Turn it on in the tavya app, or run tavya relay';
+  const turnOn = desktopShell() ? 'Turn it on in Preferences → This app' : 'Turn it on in the tavya app, or run tavya relay';
   const stopped = !r.online && r.stopped
     ? `Stopped ${new Date(r.stopped.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}. ${r.stopped.why}` : '';
   const status = r.online
@@ -37549,7 +38614,7 @@ async function hydratePersonalRelay(card) {
     : `<span class="relay-dot" aria-hidden="true"></span><span class="personal-what"><span class="personal-name">Off</span><span class="personal-sites setting-muted" title="Laptops sleep with the lid shut. To keep agents’ browsing going, run tavya relay --install on a computer that stays on.">${esc(turnOn)}</span></span>`;
   // A relay that cannot reconnect by itself (tavya CLI before 1.4.15) stops at tavya's next restart: say so, with the command that fixes it.
   const updates = [...new Set((r.online ? computers.map((c) => c.update) : [r.stopped?.update]).filter(Boolean))];
-  box.innerHTML = `<div class="setting-row personal-row">
+  paintFolds(box, `<div class="setting-row personal-row">
       <span class="setting-label">${status}</span>
       <span class="setting-value">${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
       <span class="setting-actions"></span></div>
@@ -37559,10 +38624,10 @@ async function hydratePersonalRelay(card) {
       <span class="setting-label"><span class="personal-what"><span class="personal-name">${esc(`${q.requester ? `${q.requester}’s` : 'A'} task ${q.taskNum != null ? `#${q.taskNum}` : ''} asks to browse through it`)}</span>${q.why ? `<span class="personal-sites setting-muted" title="${esc(q.why)}">${esc(q.why)}</span>` : ''}</span></span>
       <span class="setting-value"></span>
       <span class="setting-actions"><button class="btn sm primary" type="button" data-relay-allow>Allow</button><button class="btn sm" type="button" data-relay-allow="always" title="${esc(`${q.requester || 'Their'} tasks use it from now on, without asking`)}">Always</button><button class="btn sm ghost" type="button" data-relay-deny>Decline</button></span></div>`).join('')}
-    ${view.log?.length ? `<details class="relay-log"><summary>Log · ${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}</summary>
-      <table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table></details>` : ''}
-    ${view.history?.length ? `<details class="relay-history"><summary>History</summary>
-      <table class="relay-history-table"><thead><tr><th>When</th><th>Computer</th><th>What</th></tr></thead><tbody>${relayHistoryRows(view.history)}</tbody></table></details>` : ''}`;
+    ${view.log?.length ? foldRow({ key: 'log', cls: 'relay-log', name: 'Log', value: `${view.log.length} ${view.log.length === 1 ? 'site' : 'sites'}`,
+      body: `<table class="relay-log-table"><thead><tr><th>Site</th><th>Task</th><th>Data</th><th>Last</th></tr></thead><tbody>${relayLogRows(view.log)}</tbody></table>` }) : ''}
+    ${view.history?.length ? foldRow({ key: 'history', cls: 'relay-history', name: 'Connection',
+      body: `<table class="relay-history-table"><thead><tr><th>When</th><th>Computer</th><th>What</th></tr></thead><tbody>${relayHistoryRows(view.history)}</tbody></table>` }) : ''}`);
   const refresh = () => hydratePersonalRelay(card);
   const save = async (sharing, control) => {
     if (control) control.disabled = true;
@@ -37590,10 +38655,9 @@ async function hydratePersonalRelay(card) {
 }
 
 function paymentsCard(scope) {
-  return `<div class="card" data-payments="${scope}">
+  return `<div class="card has-add" data-payments="${scope}">
     <div class="section-h">Saved cards ${conceptTip('card')}</div>
-    <div class="cards-list" style="margin-bottom:10px"></div>
-    <details class="payment-add-card"><summary>Add card</summary>
+    <details class="payment-add-card card-add"><summary>Add card</summary>
     <div class="payment-card-form">
       <div class="payment-field-pair"><label class="form-row">Card name<input class="card-label" placeholder="e.g. Work expenses" /></label>
       <label class="form-row">Limit (USD)<input class="card-cap" type="number" min="0.01" step="0.01" placeholder="250.00" /></label></div>
@@ -37610,9 +38674,10 @@ function paymentsCard(scope) {
     </div>
     <button class="btn primary" data-addcard="${scope}">Add card</button>
     </details>
-    ${scope === 'global' ? `<details class="pay-stripe">
-      <summary>Stripe Issuing ${policyTip(`For registered businesses: ${siteName()} issues a separate capped card per agent or task, instead of you registering one you already hold. Needs a Stripe Connect application, a public webhook URL and a Stripe cardholder record.`)}</summary>
-      <div class="pay-providers-list setting-rows"></div>
+    <div class="cards-list setting-rows ruled">Loading…</div>
+    ${scope === 'global' ? `<div class="setting-rows pay-more"><details class="fold-row pay-stripe">
+      <summary class="setting-row"><span class="fold-name">Stripe Issuing ${policyTip(`For registered businesses: ${siteName()} issues a separate capped card per agent or task, instead of you registering one you already hold. Needs a Stripe Connect application, a public webhook URL and a Stripe cardholder record.`)}</span></summary>
+      <div class="fold-inside"><div class="pay-providers-list setting-rows"></div>
       <div class="pay-balance" style="margin:8px 0"></div>
       <details class="pay-cardholder hidden"><summary>Cardholder ${policyTip('Stripe’s compliance record for the person or company legally allowed to use the card. Stripe may ask to verify it.')}</summary>
         <div class="settings-grid">
@@ -37631,10 +38696,9 @@ function paymentsCard(scope) {
         </div>
         <button class="btn sm" data-addholder>Create cardholder</button>
       </details>
-      ${stripeIssueHtml(scope)}
-    </details>` : stripeIssueHtml(scope)}
-    ${scope === 'global' ? `<div class="section-h" style="margin-top:16px">Spend requests</div><div class="pay-requests"></div>
-      <div class="pay-transactions" style="margin-top:12px"></div>` : ''}
+      ${stripeIssueHtml(scope)}</div>
+    </details><div class="pay-transactions setting-rows"></div></div>
+    <div class="pay-asks" hidden><div class="section-h">Spend requests</div><div class="pay-requests"></div></div>` : stripeIssueHtml(scope)}
   </div>`;
 }
 
@@ -38104,12 +39168,17 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
     if (scope === 'global') cards = cards.filter((c) => c.scope === 'organization' || c.scope === 'global');
     document.querySelector(`[data-resource-defaults="${scope}"] .task-payments`)?._setCards?.(cards);
     const list = box.querySelector('.cards-list');
-    list.innerHTML = cards.length
-      ? cards.map((c) => `<div class="queue-item"><div style="flex:1"><b>${esc(c.label)}</b> ${c.last4 ? `<span class="mono">•••• ${esc(c.last4)}</span>` : ''}${c.status && c.status !== 'active' ? ` <span class="chip">${esc(paymentStatusLabel(c.status))}</span>` : ''}
-          <div class="task-sub">${esc(money(c.remaining ?? c.available, c.currency))} of ${esc(money(c.cap, c.currency))} left</div>
-          ${c.status === 'canceled' ? '' : cardRulesHtml(c, `data-card-rules="${esc(c.id)}"`, c.mayEdit === true)}</div>
-        ${cardActionsHtml(c)}</div>`).join('')
-      : '<div class="setting-muted">No cards</div>';
+    const cardRow = (c) => {
+      const canceled = c.status === 'canceled', lock = (c.merchantLock || []).join(', '), actions = cardActionsHtml(c);
+      const rules = canceled ? '' : cardRulesHtml(c, `data-card-rules="${esc(c.id)}"`, c.mayEdit === true);
+      return foldRow({ key: `card:${c.id}`, cls: 'card-row', name: cardNameHtml(c),
+        value: `${c.note && !canceled ? `<span class="fold-note" title="Note to agents and approvers">${esc(c.note)}</span>` : ''}${lock && !canceled ? `<span class="fold-note" title="Only these merchants">${esc(lock)}</span>` : ''}${
+          c.status && !['active', 'canceled'].includes(c.status) ? `<span class="chip">${esc(paymentStatusLabel(c.status))}</span>` : ''}${cardLeftHtml(c)}`,
+        body: c.mayEdit === true || actions ? `${rules}${actions ? `<div class="fold-actions">${actions}</div>` : ''}` : '' });
+    };
+    const kept = cards.filter((c) => c.status !== 'canceled'), gone = cards.filter((c) => c.status === 'canceled');
+    paintFolds(list, (kept.map(cardRow).join('') || '<div class="queue-empty">No cards</div>')
+      + (gone.length ? foldRow({ key: 'gone', cls: 'cards-gone', name: 'Canceled', value: String(gone.length), body: gone.map(cardRow).join('') }) : ''));
     wireCardRules(list, 'data-card-rules', async (id, body, control) => {
       control.disabled = true;
       try { await api(`/api/cards/${encodeURIComponent(id)}${orgQ ? `?${orgQ}` : ''}`, { method: 'PATCH', body: JSON.stringify(body) }); toast('Saved'); }
@@ -38186,17 +39255,17 @@ async function wirePaymentsCard(scope, projectId, organizationId) {
         api(`${paymentsBase}/requests`), api(`${paymentsBase}/transactions`),
       ]); } catch {}
       const pending = requests.filter((r) => ['pending_approval', 'needs_funding', 'authorized', 'consumed'].includes(r.status));
-      box.querySelector('.pay-requests').innerHTML = pending.length ? pending.map(spendRequestRow).join('')
-        : '<div class="setting-muted">No pending requests</div>';
-      box.querySelector('.pay-transactions').innerHTML = transactions.length ? `<details class="settings-disclosure compact"><summary><b>Payment activity</b><span>${transactions.length}</span></summary>${transactions.slice(0, 50).map((t) =>
-        `<div class="queue-item"><div style="flex:1"><b>${esc(money(t.amount, t.currency))}</b> ${t.merchant ? `at ${esc(t.merchant)}` : ''} <span class="chip">${esc(paymentStatusLabel(t.status))}</span><div class="task-sub">${esc(PAYMENT_PROVIDER_LABELS[t.provider] || t.provider)} · ${new Date(t.createdAt).toLocaleString()}</div></div>${t.mayRelease ? `<button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="The merchant never took it (declined, 3-D Secure failed): stop counting it as spent">Not charged</button>` : ''}</div>`).join('')}</details>`
-        : '<div class="setting-muted">No payments yet</div>';
+      box.querySelector('.pay-asks').hidden = !pending.length;
+      box.querySelector('.pay-requests').innerHTML = pending.map(spendRequestRow).join('');
+      paintFolds(box.querySelector('.pay-transactions'), transactions.length ? foldRow({ key: 'activity', cls: 'pay-activity', name: 'Payment activity', value: String(transactions.length), body: transactions.slice(0, 50).map((t) =>
+        `<div class="setting-row pay-line"><span class="setting-value"><b>${esc(money(t.amount, t.currency))}</b>${t.merchant ? `<span>${esc(t.merchant)}</span>` : ''}<span class="chip">${esc(paymentStatusLabel(t.status))}</span></span>
+          <span class="setting-muted" title="${esc(`${PAYMENT_PROVIDER_LABELS[t.provider] || t.provider} · ${new Date(t.createdAt).toLocaleString()}`)}">${esc(new Date(t.createdAt).toLocaleDateString([], { month: 'short', day: 'numeric' }))}</span>${t.mayRelease ? `<span class="setting-actions"><button class="btn sm" type="button" data-payrelease="${esc(t.spendRequestId)}" title="Returns ${esc(money(t.amount, t.currency))} to the task’s budget">No charge</button></span>` : ''}</div>`).join('') }) : '');
       box.querySelectorAll('[data-payrelease]').forEach((b) => b.addEventListener('click', async () => {
-        const reason = await promptText('Why was it not charged?', '3-D Secure failed');
+        const reason = await promptText('What did the statement show?', 'No charge on the statement');
         if (!reason?.trim()) return;
         try {
           await api(`/api/payments/requests/${encodeURIComponent(b.dataset.payrelease)}/release?organizationId=${encodeURIComponent(organizationId)}`, { method: 'POST', body: JSON.stringify({ reason }) });
-          toast('Released');
+          toast('Returned to the budget');
           renderLedger();
         } catch (e) { toast(e.message, true); }
       }));
@@ -38243,9 +39312,9 @@ const VAULT_SECRET_LABELS = {
   note: [['note', 'Note']],
 };
 const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key': 'SSH key', env: 'Env file', note: 'Note' };
-const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: the agent types it into sign-in forms without seeing it, but an agent gone bad (misalignment, prompt injection or a mistake) can still leak it, e.g. by entering it on a malicious site.';
+const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
-const POL_USE_TIP = 'Use through a browser or environment without returning secret text to the model. Agents also get current 2FA codes, never the 2FA secret itself. The agent can still inspect its browser and environment, so a misbehaving agent can still leak it, e.g. by entering it on a malicious site. “ask” requires approval before each use.';
+const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -38258,6 +39327,20 @@ const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent
 // function` on every tap — silently breaking the affordance for exactly the
 // touch users it was added for.
 function policyTip(text, icon = 'ⓘ') { return `<button type="button" class="info-dot" title="${esc(text)}" aria-label="${esc(text)}">${esc(icon)}</button>`; }
+// Rows that fold (Settings, the account page): one line per thing — its name, what matters about it now, › — with
+// its details and what one does to it inside. `name`, `value` and `body` are HTML; without a body it is a plain row.
+// `key` names it among its siblings, so a repaint (paintFolds) leaves open what the person opened.
+function foldRow({ key, name, value = '', body = '', cls = '', attrs = '' }) {
+  const line = `<span class="fold-name">${name}</span>${value ? `<span class="fold-value setting-muted">${value}</span>` : ''}`;
+  if (!body) return `<div class="setting-row fold-plain${cls ? ` ${cls}` : ''}"${attrs}>${line}</div>`;
+  return `<details class="fold-row${cls ? ` ${cls}` : ''}" data-fold="${esc(key)}"${attrs}><summary class="setting-row">${line}</summary><div class="fold-inside">${body}</div></details>`;
+}
+function paintFolds(box, html) {
+  const open = new Set([...box.querySelectorAll('details[data-fold][open]')].map((row) => row.dataset.fold));
+  box.innerHTML = html;
+  box.querySelectorAll('details[data-fold]').forEach((row) => { if (open.has(row.dataset.fold)) row.open = true; });
+}
+const settingLine = (label, value, actions = '') => `<div class="setting-row"><span class="setting-label">${label}</span><span class="setting-value">${value}</span>${actions ? `<span class="setting-actions">${actions}</span>` : ''}</div>`;
 // One idea, one explanation (wiki glossary): the ⓘ beside an idea's name says the
 // words of web/site.js's glossary, which /docs/glossary and `tavya glossary` say too.
 // `more` adds what only this place needs; keep it to a short sentence.
@@ -38396,6 +39479,103 @@ function decisionHtml(request) {
 // lives outside the row so a re-render of the approvals list keeps the choice.
 const credentialRequestBindings = new Map();
 
+// ── Filling in a credential request ──
+// A request for an item the vault lacks is filled in wherever it shows (its
+// conversation card, its Status item, its For you row): the fields the agent
+// asked for (src/domain/credential-fill.ts), with its name and site filled in.
+// Save puts it into the vault and grants it to the task in one step (its
+// resolve route with `item`); the secret goes nowhere else and is never kept
+// in a draft.
+const CREDENTIAL_FILL_TYPES = [['login', 'Login'], ['api-key', 'API key'], ['env', '.env'], ['ssh-key', 'SSH key']];
+function credentialFillFieldsHtml(fill, type) {
+  const secret = (name, placeholder, label = placeholder) =>
+    `<input class="ask-input ask-secret" type="password" name="${esc(name)}" placeholder="${esc(placeholder)}" aria-label="${esc(label)}" autocomplete="new-password" spellcheck="false" required>`;
+  const lines = (placeholder, label) =>
+    `<textarea class="ask-input ask-secret vreq-fill-lines" name="secret" rows="3" placeholder="${esc(placeholder)}" aria-label="${esc(label)}" autocomplete="off" spellcheck="false" required></textarea>`;
+  const named = (name, input) => `<label class="vreq-fill-named"><span class="mono">${esc(name)}</span>${input}</label>`;
+  switch (type) {
+    case 'login': return `<input class="ask-input" type="text" name="username" placeholder="Username" aria-label="Username" autocomplete="off" spellcheck="false">${secret('secret', 'Password')}`;
+    case 'api-key': return fill.envVar ? named(fill.envVar, secret('secret', 'Key', fill.envVar)) : secret('secret', 'Key');
+    case 'ssh-key': return lines('-----BEGIN OPENSSH PRIVATE KEY-----', 'Private key');
+    case 'env': return fill.envNames?.length ? fill.envNames.map((name) => named(name, secret(`env.${name}`, 'Value', name))).join('') : lines('NAME=value', '.env lines');
+    default: return '';
+  }
+}
+/** The fill-in card for `fill` (a request's, or its Status item's); `path` is its resolve route. */
+function credentialFillHtml(fill, requestId, path) {
+  const type = fill.type || 'login';
+  const kind = fill.type
+    ? `<span class="vreq-fill-kind">${esc(CREDENTIAL_FILL_TYPES.find(([value]) => value === fill.type)?.[1] || fill.type)}</span>`
+    : `<select class="vreq-fill-type" name="type" aria-label="What it is">${CREDENTIAL_FILL_TYPES.map(([value, label]) => `<option value="${value}"${value === type ? ' selected' : ''}>${label}</option>`).join('')}</select>`;
+  return `<form class="vreq-fill" data-vreq-fill="${esc(requestId)}" data-fill-path="${esc(path)}" data-fill="${esc(JSON.stringify(fill))}" autocomplete="off" novalidate>
+    <div class="vreq-fill-head">${ICON.lock}${kind}
+      <input class="vreq-fill-label" type="text" name="label" value="${esc(fill.label)}" aria-label="Name" title="Its name in the vault" required>
+      <input class="vreq-fill-domain mono" type="text" name="domains" value="${esc((fill.domains || []).join(', '))}" placeholder="site" aria-label="Site" title="The site it is for">
+    </div>
+    <div class="vreq-fill-fields">${credentialFillFieldsHtml(fill, type)}</div>
+    <div class="vreq-fill-foot"><span class="ask-error" role="alert"></span>
+      <button type="submit" class="btn sm primary" title="Adds it to the vault and lets this task use it until it ends">Save</button>${policyTip('Goes straight into the vault, never into the conversation; the agent uses it without seeing it.')}</div>
+  </form>`;
+}
+/** A request's resolve route, in its task's organization. */
+function credentialFillPath(request) {
+  const organizationId = projectById(request.task?.projectId || taskRecord(request.taskId)?.projectId)?.organizationId || S.organizationId || '';
+  return `/api/vault/requests/${encodeURIComponent(request.id)}/resolve?organizationId=${encodeURIComponent(organizationId)}`;
+}
+/** A fill-in card's answer, as its resolve route reads `item`. */
+function credentialFillAnswer(form, fill) {
+  const data = new FormData(form);
+  const value = (name) => String(data.get(name) ?? '');
+  const env = {};
+  for (const [name, entry] of data.entries()) if (name.startsWith('env.')) env[name.slice(4)] = String(entry);
+  return { ...(fill.type ? {} : { type: value('type') }), label: value('label').trim(), domains: value('domains'),
+    ...(data.has('username') ? { username: value('username').trim() } : {}),
+    ...(data.has('secret') ? { secret: value('secret') } : {}), ...(Object.keys(env).length ? { env } : {}) };
+}
+function installCredentialFill() {
+document.addEventListener('change', (event) => {
+  const select = event.target.closest?.('form.vreq-fill .vreq-fill-type');
+  if (!select) return;
+  const form = select.closest('form.vreq-fill');
+  form.querySelector('.vreq-fill-fields').innerHTML = credentialFillFieldsHtml(JSON.parse(form.dataset.fill || '{}'), select.value);
+  form.querySelector('.ask-error').textContent = '';
+});
+document.addEventListener('submit', async (event) => {
+  const form = event.target.closest?.('form.vreq-fill');
+  if (!form) return;
+  event.preventDefault();
+  if (form.getAttribute('aria-busy') === 'true') return;
+  const error = form.querySelector('.ask-error');
+  const missing = [...form.querySelectorAll('[required]')].find((field) => !field.value.trim());
+  if (missing) { error.textContent = `Enter ${missing.getAttribute('aria-label') || 'it'}`; missing.focus(); return; }
+  const fill = JSON.parse(form.dataset.fill || '{}');
+  const button = form.querySelector('button[type="submit"]');
+  form.setAttribute('aria-busy', 'true');
+  button.disabled = true;
+  error.textContent = '';
+  const feedback = beginActionFeedback(button);
+  let ok = false;
+  try {
+    const result = await api(form.dataset.fillPath, { method: 'POST', body: JSON.stringify({ action: 'task', item: credentialFillAnswer(form, fill) }) });
+    ok = true;
+    // Its secrets leave the page with the form.
+    form.reset();
+    const requestId = form.dataset.vreqFill;
+    credentialRequestBindings.delete(requestId);
+    rowAnswered.add(requestId);
+    toast(result.resume?.resumed ? 'Saved — task resumed' : `Saved${result.resume?.reason ? ` — ${result.resume.reason}` : ''}`, !result.resume?.resumed && !!result.resume?.reason);
+    await Promise.allSettled([S.view?.taskId ? refreshTask() : null, refreshTasks(), loadInbox()]);
+    if (isCrossProjectList()) scheduleHomeRefresh();
+  } catch (failure) {
+    error.textContent = plainError(failure);
+  } finally {
+    finishActionFeedback(feedback, ok);
+    if (!ok) { form.removeAttribute('aria-busy'); button.disabled = false; }
+  }
+});
+}
+if (typeof document !== 'undefined') installCredentialFill();
+
 // Whether an item reaches an agent in its environment, written as a turn starts
 // (an .env bag, an API key under its variable, an SSH key's file): vault-items.ts deliveredAtTurnStart.
 function turnDelivered(item) {
@@ -38404,6 +39584,22 @@ function turnDelivered(item) {
   if (item?.type === 'api-key') return !!item.envVar && fields.includes('secret');
   if (item?.type === 'ssh-key') return !!item.envVar && fields.includes('privateKey');
   return false;
+}
+
+// What blind use of an item protects, said as it is true of how the item is used
+// (task #1764; wiki features/browser-secret-redaction § Limits). A login is typed
+// only on its own sites, but into a page the agent drives, so it could be copied
+// from there; a key or .env reaches the agent's computer, where its commands read it.
+function blindUseNote(request, item) {
+  if (item?.type === 'passkey') return '';
+  if (turnDelivered(item)) return 'Set in the agent’s computer: its commands can read it and send it anywhere.';
+  const sites = item ? item.domains || [] : [request.domain].filter(Boolean);
+  const where = sites.length > 2 ? `${sites.slice(0, 2).join(', ')}…` : sites.join(', ');
+  const fields = item?.fields || [];
+  if (item?.type === 'session') return `Signs the agent’s browser in to ${where || 'its site'}: the agent acts as you there and could copy the sign-in.`;
+  if (item?.type === 'login' && fields.includes('totp') && !fields.includes('password')) return 'The agent gets current 2FA codes, never the 2FA secret.';
+  if (where) return `Typed only on ${where}, never shown to the agent. An agent gone wrong could still copy it from the page.`;
+  return 'Not shown to the agent, but an agent gone wrong could still copy it where it is used.';
 }
 
 // A credential request's answers, each named by what it allows: [action, label,
@@ -38439,7 +39635,10 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const unbound = !request.itemId && !bound;
       const item = items.find((candidate) => candidate.id === request.itemId);
       const choices = credentialChoices(request, item);
-      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
+      // Not in the vault: filled in right here (its fields), unless the person picked one of the vault's.
+      const fill = request.fill && mayApproveRequest(request) ? request.fill : null;
+      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : request.fill?.type ? `“${esc(request.fill.label)}”`
+        : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
       // A person's own item says whose it is (wiki features/personal-items).
       const title = request.kind === 'reset' ? `${name} didn’t work`
@@ -38457,14 +39656,16 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
           ${request.authorizerRoute?.fallback && !request.decider ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
             : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
-            : item?.type === 'passkey' ? '' : `<div class="approval-request-warn caution">The agent never sees it, but a misbehaving agent could still misuse it, e.g. on a malicious site.</div>`}
+            : blindUseNote(request, item) ? `<div class="approval-request-warn caution">${esc(blindUseNote(request, item))}</div>` : ''}
           ${deciderLineHtml(request)}
+          ${fill && !bound ? credentialFillHtml(fill, request.id, credentialFillPath(request)) : ''}
         </div>
         <div class="approval-request-actions">
-          ${request.itemId || !mayApproveRequest(request) ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Vault &amp; payments">Add to vault</a>
-          <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog"><span>Vault</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
+          ${request.itemId || !mayApproveRequest(request) ? '' : `${fill ? '' : `<a class="vreq-add" data-spa href="${globalRoute('organization')}#settings-payments" data-domain="${esc(request.domain || '')}" data-name="${esc(request.name || '')}" title="Add it in Settings → Vault &amp; payments">Add to vault</a>`}
+          <button type="button" class="btn sm vreq-pick" aria-haspopup="dialog" title="Use one already in the vault"><span>Vault</span><span class="tf-vault-count">${bound ? esc(bound.label) : 'Choose…'}</span></button>`}
           ${choices.filter(([act]) => act === 'deny' ? mayDenyRequest(request) : mayApproveRequest(request))
-            .map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? 'disabled' : ''}>${label}</button>`).join('')}
+            // Filled in instead: its allow buttons wait until a vault item is chosen.
+            .map(([act, label, tip, cls]) => `<button class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}" title="${esc(tip)}" ${unbound && act !== 'deny' ? (fill ? 'hidden disabled' : 'disabled') : ''}>${label}</button>`).join('')}
           ${mayApproveRequest(request) ? '' : waitingUnlessDecider(request)}
           ${request.dismissed || !mayDenyRequest(request) ? '' : ignoreRequestButton('data-vreq-act')}
           ${mayApproveRequest(request) ? policyTip(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n')) : ''}
@@ -38585,7 +39786,7 @@ function authorizerRouteHtml(request) {
   const name = (principal) => principal.startsWith('user:') ? principalLabel({ kind: 'user', userId: principal.slice(5) }) : authorizerLabel(principal);
   if (route.auto) {
     const revoked = request.status === 'revoked' || !!route.auto.revoked;
-    return `<span class="az-route" title="${esc(`Approved at once under ${name(`user:${route.auto.userId}`)}’s “Approve all I hold”`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
+    return `<span class="az-route" title="${esc(`Approved at once: ${name(`user:${route.auto.userId}`)}’s Autonomy says Lending: Do`)}">⚡ ${revoked ? 'Revoked' : `Approved automatically for ${esc(name(`user:${route.auto.userId}`))}`}</span>${revoked ? '' : ` <button type="button" class="btn sm" data-aa-revoke="${esc(request.id)}" data-aa-task="${esc(request.taskId || request.target?.taskId || '')}">Revoke</button>`}`;
   }
   if (route.fallback) {
     const unable = (route.unable || []).map(name).join(', ');
@@ -38823,7 +40024,8 @@ function wireCredentialRequestActions(root, organizationId, onResolved, onFailed
       credentialRequestBindings.set(row.dataset.vreq, { id: item.id, label: item.label });
       row.dataset.vreqItem = item.id;
       button.querySelector('.tf-vault-count').textContent = item.label;
-      row.querySelectorAll('[data-vreq-act]').forEach((action) => { action.disabled = false; });
+      row.querySelectorAll('[data-vreq-act]').forEach((action) => { action.disabled = false; action.hidden = false; });
+      row.querySelector('form.vreq-fill')?.remove();
     }, { single: true });
   }));
   root.querySelectorAll('[data-vreq]').forEach((row) => row.querySelectorAll('[data-vreq-act]').forEach((button) => button.addEventListener('click', async () => {
@@ -38958,6 +40160,7 @@ function elicitationRows(cards, { history = false } = {}) {
   S.elicitDrafts ||= {};
   const row = (card) => {
     if (card.source?.kind === 'browser') return browserAskRow(card);
+    if (card.source?.kind === 'autonomy') return brakeAskRow(card);
     const may = card.mayDecide === true && !requestHeld(card);
     const app = card.source?.label || 'this app';
     // "Always allow from <app>": until someone chooses who answers its account's questions (Settings → Connected apps).
@@ -38984,6 +40187,137 @@ function elicitationRows(cards, { history = false } = {}) {
   return open.map(row).join('') + historyHtml;
 }
 
+// ── Show tab (wiki features/browser-extension § Show tab) ──────────────────
+// A task that waits on you while it has pages open in your own browser (the
+// tavya extension, or tavya's browser on your computer) offers Show tab on its
+// ask: in the conversation, on its Status card and on its For you row. One
+// click brings that very tab to the front on your computer (its window
+// focused, its group expanded); several pages make it a small menu. A link an
+// agent writes to one of its pages (`<task address>#tab-<page>`, person_browser
+// gives it) is the same button. When the tab cannot be shown, the click says
+// why in one line: the computer is offline, the tab was closed, you are on a
+// phone (and which computer it is on), or the extension needs updating.
+// Pages matter only once a task waits on you, so they are read when one newly
+// does (wantBrowserPages, from where Show tab is drawn), when a task opens or a
+// list is read (once a minute at most), never on every event of a busy stream;
+// the click itself asks the computer, so a page read a while ago still answers
+// truthfully ("That tab was closed.").
+/** Read again which tasks have pages open in your browsers. */
+function loadBrowserPages({ maxAge = 60_000 } = {}) {
+  if (S.publicView || !S.user) return Promise.resolve();
+  const state = browserPagesState();
+  if (state.flight) return state.flight;
+  if (Date.now() - state.at < maxAge) return Promise.resolve();
+  state.at = Date.now();
+  state.flight = api('/api/user/browser/pages').then((answer) => {
+    const next = answer?.tasks && typeof answer.tasks === 'object' ? answer.tasks : {};
+    const changed = JSON.stringify(next) !== JSON.stringify(S.browserPages || {});
+    S.browserPages = next;
+    if (changed) repaintShowTabs();
+  }, () => {}).finally(() => { state.flight = null; });
+  return state.flight;
+}
+function browserPagesState() { return loadBrowserPages.state ||= { at: 0, flight: null, waiting: new Set(), timer: 0 }; }
+/** A task waits on you: read its pages unless a read since it began waiting has (at most every 3 s). */
+function wantBrowserPages(taskId) {
+  const state = browserPagesState();
+  if (!taskId || S.publicView || state.waiting.has(taskId)) return;
+  state.waiting.add(taskId);
+  if (state.flight || state.timer) return;
+  state.timer = setTimeout(() => { state.timer = 0; void loadBrowserPages({ maxAge: 0 }); }, Math.max(0, state.at + 3000 - Date.now()));
+}
+/** What shows Show tab is drawn again: the open task's page, else the list. */
+function repaintShowTabs() {
+  if (S.selected && S.view) renderTaskPage();
+  else if (typeof renderMain === 'function') renderMain();
+}
+/** The reader is on a phone (or the phone app): a tab on their computer cannot come to the front here. */
+function onPhone() {
+  return nativeApp() || /Android|iPhone|iPad|iPod|Mobile/i.test(globalThis.navigator?.userAgent || '');
+}
+function showTabPageName(page) { return page.title || page.site || `Page ${page.page}`; }
+function showTabTip(page) {
+  const what = [page.title, page.site].filter(Boolean).join(' · ') || 'This task’s page';
+  return `${what} — in ${page.browser}${page.online ? '' : ' (offline)'}`;
+}
+/** Show tab for a task's pages in the reader's browser ('' without any). */
+function showTabHtml(taskId) {
+  wantBrowserPages(taskId);
+  const pages = S.browserPages?.[taskId];
+  if (!taskId || !pages?.length) return '';
+  if (pages.length === 1) return `<button type="button" class="btn sm show-tab" data-show-tab="${esc(taskId)}" data-show-page="${pages[0].page}" title="${esc(showTabTip(pages[0]))}">${ICON.tab}Show tab</button>`;
+  return `<details class="ask-always show-tab-menu"><summary class="btn sm show-tab" title="This task has ${pages.length} tabs open in your browser">${ICON.tab}Show tab ▾</summary><div class="ask-always-menu" role="menu">${
+    pages.map((page) => `<button type="button" role="menuitem" class="ask-always-item" data-show-tab="${esc(taskId)}" data-show-page="${page.page}" title="${esc(showTabTip(page))}">${esc(showTabPageName(page))}${
+      page.site && page.title ? `<span class="ask-always-preview">${esc(page.site)}</span>` : ''}</button>`).join('')}</div></details>`;
+}
+/** On an agent's message that is an open ask: Show tab, under what it says (unless it links a page itself: that link is the button). */
+function messageShowTabHtml(v, messageId, text) {
+  if (!v?.taskId || !messageId || /\]\([^)\s]*#tab-\d+\)/.test(String(text || ''))) return '';
+  const open = (v.todos?.items || []).some((item) => item.kind && item.messageId === messageId && !todoClosed(item));
+  const chip = open ? showTabHtml(v.taskId) : '';
+  return chip ? `<div class="msg-show-tab">${chip}</div>` : '';
+}
+/** On a Status item that asks the reader (a question, a needed look, a Review): Show tab. */
+function statusShowTabHtml(v, item) {
+  if (!v?.taskId || !['question', 'attention', 'review', 'review-named'].includes(item.kind) || todoClosed(item) || item.mayDecide === false) return '';
+  return showTabHtml(v.taskId);
+}
+/** A link an agent wrote to one of this task's pages: its task (the open one) and page, else null (another task's link opens it). */
+function showTabLinkTarget(link) {
+  let url;
+  try { url = new URL(link.getAttribute('href') || '', location.href); } catch { return null; }
+  const page = /^#tab-(\d+)$/.exec(url.hash)?.[1];
+  if (!page || url.origin !== location.origin || !S.selected) return null;
+  const base = (path) => path.replace(/\/(?:status|parameters|timing)\/?$/, '').replace(/\/+$/, '');
+  return base(url.pathname) === base(location.pathname) ? { taskId: S.selected, page: Number(page) } : null;
+}
+/** Bring a task's page to the front in the reader's browser, or say in one line why it cannot be. */
+async function showTab(taskId, page) {
+  const pages = S.browserPages?.[taskId] || [];
+  const known = pages.find((candidate) => candidate.page === page) || (page ? undefined : pages[0]);
+  if (onPhone()) { toast(known ? `It’s open on your computer (${known.browser}).` : 'It’s open in your browser on your computer.'); return; }
+  try {
+    const answer = await api('/api/user/browser/pages/show', { method: 'POST', body: JSON.stringify({ task: taskId, ...(page ? { page } : {}) }) });
+    if (answer?.shown) { toast(`Shown in ${answer.browser}`); return; }
+    toast(answer?.reason || 'That tab can’t be shown now.', true);
+    // A closed tab is not offered again.
+    if (['closed', 'not_found'].includes(answer?.code) && S.browserPages?.[taskId]) {
+      const left = answer.code === 'closed' && answer.page !== undefined ? S.browserPages[taskId].filter((candidate) => candidate.page !== answer.page) : [];
+      if (left.length) S.browserPages[taskId] = left; else delete S.browserPages[taskId];
+      repaintShowTabs();
+    }
+  } catch (error) { toast(plainError(error), true); }
+}
+// One handler for every Show tab and every link to a task's page, wherever it is drawn (before a row opens its task).
+globalThis.document?.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  const button = target?.closest('[data-show-tab]');
+  if (button) {
+    event.preventDefault();
+    event.stopPropagation();
+    const menu = button.closest('details.show-tab-menu');
+    if (menu) menu.open = false;
+    void showTab(button.dataset.showTab, Number(button.dataset.showPage) || undefined);
+    return;
+  }
+  // Opening the menu is not opening the row it sits in.
+  if (target?.closest('details.show-tab-menu > summary')) { event.stopPropagation(); return; }
+  const link = target?.closest('a[href*="#tab-"]');
+  const linked = link && !event.metaKey && !event.ctrlKey && !event.shiftKey ? showTabLinkTarget(link) : null;
+  if (linked) { event.preventDefault(); event.stopPropagation(); void showTab(linked.taskId, linked.page); }
+}, true);
+// Its menu sits over the list it is in (fixed, as Always ▾'s).
+globalThis.document?.addEventListener('toggle', (event) => {
+  if (event.target instanceof Element && event.target.matches('details.show-tab-menu')) placeAskMenu(event.target);
+}, true);
+// A link to a page names it on hover (its title and site), as the button does.
+globalThis.document?.addEventListener('mouseover', (event) => {
+  const link = event.target instanceof Element ? event.target.closest('a[href*="#tab-"]') : null;
+  const linked = link && !link.title ? showTabLinkTarget(link) : null;
+  const page = linked && S.browserPages?.[linked.taskId]?.find((candidate) => candidate.page === linked.page);
+  if (link && linked) link.title = page ? showTabTip(page) : 'Show this tab on your computer';
+});
+
 // ── Ask card (wiki features/autonomy § Cards) ──────────────────────────────
 // One component for every browser ask, on the task page and in a For you row
 // (`compact`): what · where · how much, the agent's reason as theirs, and
@@ -39001,7 +40335,7 @@ function askAlwaysHtml(shortcuts) {
   // A preset switch is confirmed in place (its first click shows what changes); Delegated without an Authorizer leads to choosing one.
   const item = (s) => s.needsAuthorizer
     ? `<a role="menuitem" class="ask-always-item" href="${esc(profileRoute())}#autonomy" data-spa title="${esc(conceptText('avatar'))}">${esc(s.label)}</a>`
-    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
+    : `<button type="button" role="menuitem" class="ask-always-item" data-ask-shortcut="${esc(s.kind)}"${s.route?.body?.request ? ` data-ask-body="${esc(JSON.stringify(s.route.body))}"${s.route.path ? ` data-ask-path="${esc(s.route.path)}"` : ''}` : ''}${s.kind === 'preset' ? ` data-ask-confirm="${esc(s.preview || '')}"` : ''} title="${esc(ASK_SHORTCUT_TIP[s.kind] || '')}">${esc(s.label)}${
       s.preview && s.kind !== 'preset' ? `<span class="ask-always-preview">${esc(s.preview)}</span>` : ''}</button>`;
   return shortcuts?.length ? `<details class="ask-always"><summary class="btn sm" title="Allow this from now on">Always ▾</summary><div class="ask-always-menu" role="menu">${
     shortcuts.map(item).join('')}</div></details>` : '';
@@ -39041,20 +40375,43 @@ function browserAskRow(card) {
     shortcuts: may ? card.autonomy?.shortcuts : [], waitingOn: card.waitingOn, held: requestHeld(card) ? card : undefined,
   });
 }
+/** The burst brake's card: one per spike, the person's alone (wiki features/autonomy § Burst brake). */
+function brakeAskRow(card) {
+  const may = card.mayDecide === true && card.status === 'open';
+  return askCard({
+    attrs: `data-elicitation="${esc(card.id)}" data-ask-card="${esc(card.id)}" data-ask-task="${esc(card.taskId || '')}"`,
+    head: `${ICON_STOP} Burst brake ${policyTip('This task did an unusual amount as you in a short time, so it is paused until you look. Switch the brake off in Profile → Autonomy.')}`,
+    chips: card.status !== 'open' ? ` <span class="chip">${card.status === 'accepted' ? 'Let go on' : 'Kept paused'}</span>` : '',
+    title: KarmaxMarkdown.renderMarkdown(card.message),
+    buttons: may ? [{ label: 'Let it go on', primary: true, tip: 'It may act as you again; the brake watches for the next spike.', attr: 'data-elicit-act="accept"' },
+      { label: 'Keep paused', tip: 'Its outward actions stay refused until you let it go on (Profile → Autonomy).', attr: 'data-elicit-act="decline"' }] : [],
+    waitingOn: card.waitingOn,
+  });
+}
 /** Always ▾'s menu, under its button and inside the window (fixed: the lists it sits in clip what overflows them). */
 function placeAskMenu(details) {
   const menu = details.querySelector('.ask-always-menu');
   if (!menu || !details.open) return;
   const at = details.querySelector('summary').getBoundingClientRect();
   const width = menu.offsetWidth;
-  menu.style.left = `${Math.max(8, Math.min(at.right - width, innerWidth - width - 8))}px`;
+  // Under its button's right edge (Always ▾ ends a row), or its left one (Show tab starts one).
+  const left = details.classList.contains('show-tab-menu') ? at.left : at.right - width;
+  menu.style.left = `${Math.max(8, Math.min(left, innerWidth - width - 8))}px`;
   const below = at.bottom + 4;
   menu.style.top = `${below + menu.offsetHeight > innerHeight - 8 ? Math.max(8, at.top - 4 - menu.offsetHeight) : below}px`;
 }
-// One open menu at a time; it closes when the page scrolls under it, or on a click elsewhere.
-globalThis.document?.addEventListener('scroll', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }), true);
-// A resize (a phone turned, a window narrowed) too: the menu was placed for the old size.
-globalThis.addEventListener?.('resize', () => document.querySelectorAll('details.ask-always[open]').forEach((d) => { d.open = false; }));
+/** An open menu follows its button as the page scrolls or resizes (a phone's address bar, a window narrowed),
+ * and closes once the button is off the screen: closing on every scroll shut menus a person had just opened. */
+function followAskMenus() {
+  document.querySelectorAll('details.ask-always[open]').forEach((d) => {
+    const at = d.querySelector('summary')?.getBoundingClientRect();
+    if (!at || !at.width || at.bottom < 0 || at.top > innerHeight) d.open = false;
+    else placeAskMenu(d);
+  });
+}
+// One open menu at a time; it closes on a click elsewhere.
+globalThis.document?.addEventListener('scroll', followAskMenus, true);
+globalThis.addEventListener?.('resize', followAskMenus);
 globalThis.document?.addEventListener('click', (event) => document.querySelectorAll('details.ask-always[open]').forEach((d) => { if (!d.contains(event.target)) d.open = false; }));
 /** How long after arming “Switch to <preset>” its confirming click is ignored. */
 const ASK_CONFIRM_MS = 400;
@@ -39085,9 +40442,17 @@ function wireAskShortcuts(root, onDone) {
       }
       card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
       try {
-        const done = await api('/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify({ card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut }) });
+        // A request's card ({request, id, …}) changes the table; its own Allow once then answers it, through its surface's route.
+        const body = button.dataset.askBody ? JSON.parse(button.dataset.askBody) : { card: card.dataset.askCard, task: card.dataset.askTask, kind: button.dataset.askShortcut };
+        const done = await api(button.dataset.askPath || '/api/autonomy/shortcut', { method: 'POST', body: JSON.stringify(body) });
+        if (done.allowOnce) {
+          card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+          (card.querySelector('[data-ask-once]') || card.querySelector('.btn.primary:not([data-ask-shortcut])'))?.click();
+        }
         toast('Done', false, { label: 'Undo', fn: async () => {
-          try { await api('/api/user/autonomy/undo', { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
+          // An organization's or project's card changed that table: Undo there.
+          const table = done.scope ? `/api/${done.scope.kind === 'organization' ? 'organizations' : 'projects'}/${encodeURIComponent(done.scope.id)}/autonomy` : '/api/user/autonomy';
+          try { await api(`${table}/undo`, { method: 'POST', body: JSON.stringify({ version: done.undo }) }); toast('Undone'); }
           catch (error) { toast(plainError(error), true); }
         } });
         await onDone?.(card);
@@ -39133,7 +40498,7 @@ function wireElicitationActions(root, taskId, onDone) {
           { method: 'POST', body: JSON.stringify(body) });
         delete S.elicitDrafts?.[id];
         KarmaxMarkdown.forgetTextBoxes(`form:elicit-${id}`);
-        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
+        toast({ accept: card?.source?.kind === 'browser' ? 'Allowed' : card?.source?.kind === 'autonomy' ? 'Going on' : card?.mode === 'url' ? 'Opened' : 'Sent', always: `Allowed — ${card?.source?.label || 'this app'} won't ask again`, decline: card?.source?.kind === 'browser' ? 'Denied' : card?.source?.kind === 'autonomy' ? 'Kept paused' : 'Declined', cancel: 'Cancelled', dismiss: 'Request ignored' }[action]);
         await onDone?.();
       } catch (error) {
         row.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = false; });
@@ -39187,10 +40552,62 @@ function connectionAccountNames(accounts) {
   return named.map((name, i) => named.indexOf(name) === named.lastIndexOf(name) ? name : `${accounts[i].label} · ${when(accounts[i], true)}`);
 }
 
-// Beside an app account in Connected apps: who answers its app's confirmations. Its owner (a project's: its maintainers) chooses; others see it.
-function elicitationPolicyControl(connector, ownId) {
-  if (!connector?.elicitationPolicy) return '';
-  const may = connector.ownerProjectId ? connector.canManage === true : connector.ownerId === ownId;
+// ── Connected apps (Settings → Vault & payments, Profile → Vault & payments) ──
+// GET /api/connections lists every record a person may see: accounts, what tasks were allowed of them (grants), requests
+// and sign-ins again. A page lists accounts; a grant is a use of its account, and a request is answered on its task.
+function connectedAccounts(connectors) {
+  const own = new Set(connectors.filter((c) => !c.grantedConnectionId).map((c) => c.id));
+  const accounts = [], gone = [], uses = new Map();
+  for (const c of connectors) {
+    if (c.grantedConnectionId) {
+      if (!['active', 'expired'].includes(c.status)) continue;
+      // Someone else's account a task was allowed: there is no account here to list it under.
+      if (!own.has(c.grantedConnectionId)) accounts.push(c);
+      else uses.set(c.grantedConnectionId, [...(uses.get(c.grantedConnectionId) || []), c]);
+    } else if (c.instant || c.reconnects || ['denied', 'withdrawn'].includes(c.status) || (c.taskId && ['requested', 'connecting'].includes(c.status))) continue;
+    else (c.status === 'disconnected' ? gone : accounts).push(c);
+  }
+  return { accounts, gone, uses };
+}
+// The name a person gave an account (their address, say), not one the app or its server came with.
+function givenAccountName(c) {
+  const label = String(c.label || ''), said = label.toLowerCase();
+  let host = '';
+  try { host = c.mcp?.url ? new URL(c.mcp.url).hostname : ''; } catch {}
+  return ![c.toolkit, String(c.toolkit || '').replace(/^mcp:/, ''), c.appName, host].some((word) => String(word || '').toLowerCase() === said) ? label : '';
+}
+// An account's own name: what its person called it, else when it was added (its label is its app's slug or address).
+function connectedAccountName(c) {
+  return givenAccountName(c) || (c.createdAt ? `Added ${new Date(c.createdAt).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}` : c.label || '');
+}
+// One row per app, its accounts inside; the ones to sign in to again first. `entry`: { c: the account, app, connected }.
+function appRowsHtml(entries, accountHtml) {
+  const apps = new Map();
+  for (const entry of entries) { const key = entry.app.toLowerCase(); apps.set(key, [...(apps.get(key) || []), entry]); }
+  return [...apps.values()].map((list) => ({ list, name: list[0].app, out: list.some((entry) => !entry.connected) }))
+    .sort((a, b) => b.out - a.out || a.name.localeCompare(b.name))
+    .map(({ list, name, out }) => ({ list, name, out, said: list.length > 1 ? `${list.length} accounts` : givenAccountName(list[0].c.connector || list[0].c) }))
+    .map(({ list, name, out, said }) => foldRow({ key: `app:${name}`, cls: 'app-row', name: esc(name),
+      value: `${said ? `<span>${esc(said)}</span>` : ''}${out ? '<span class="chip waiting">Sign in again</span>' : ''}`, body: list.map(accountHtml).join('') })).join('');
+}
+function appAccountHtml({ id, name, note = '', tip = '', value = '', actions = '', more = '', attrs = '' }) {
+  return `<div class="app-account" data-connection="${esc(id)}"${attrs}><div class="setting-row"><span class="setting-label"${tip ? ` title="${esc(tip)}"` : ''}><span class="personal-name">${esc(name)}</span>${note ? `<span class="setting-muted app-account-note">${esc(note)}</span>` : ''}</span>
+      <span class="setting-value">${value}</span><span class="setting-actions">${actions}</span></div><span data-connection-result role="status"></span>${more}</div>`;
+}
+// The tasks an account was allowed to, newest first, each with Revoke (the account itself stays).
+function appUsesHtml(id, uses = []) {
+  if (!uses.length) return '';
+  return foldRow({ key: `uses:${id}`, cls: 'app-uses', name: `Used by ${uses.length} task${uses.length === 1 ? '' : 's'}`,
+    body: [...uses].sort((a, b) => b.createdAt - a.createdAt).map((use) => `<div class="setting-row" data-connection="${esc(use.id)}">
+      <span class="setting-value app-use">${use.task ? `<a data-spa href="${esc(taskUrl(use.task.id, use.task))}">#${esc(use.task.num ?? '?')}</a><span class="app-use-title">${esc(use.task.title || '')}</span>` : '<span class="setting-muted">A task you can’t open</span>'}</span>
+      <span class="setting-actions"><button type="button" class="btn sm ghost" data-connection-action="disconnect" title="This task can no longer use it">Revoke</button></span></div>`).join('') });
+}
+
+// Beside a project's or organization's app account in Connected apps: who answers its app's confirmations. A project's maintainers choose; others see it.
+function elicitationPolicyControl(connector) {
+  // A person's own account: its questions follow their Autonomy table (each tool's row; only they answer what only they can).
+  if (!connector?.elicitationPolicy || (connector.ownerId && !connector.ownerProjectId)) return '';
+  const may = !!connector.ownerProjectId && connector.canManage === true;
   const label = ELICITATION_POLICY_CHOICES.find(([value]) => value === connector.elicitationPolicy)?.[1] || connector.elicitationPolicy;
   const tip = policyTip(elicitationPolicyTip(connector.label));
   if (!may) return `<span class="chip" title="${esc(elicitationPolicyTip(connector.label))}">${esc(label)}</span>`;
@@ -39214,10 +40631,12 @@ function wireElicitationPolicyControls(root, query) {
 function wireConnectionActions(root, organizationId, refresh, query) {
   if (!root) return;
   // A project's page acts within the project, where its maintainers manage its accounts.
-  const oq = query || `?organizationId=${encodeURIComponent(organizationId || '')}`;
+  const scope = query || `?organizationId=${encodeURIComponent(organizationId || '')}`;
   root.querySelectorAll('[data-connection-action]').forEach(button => button.addEventListener('click', async () => {
     const row = button.closest('[data-connection]'); const id = row.dataset.connection;
     const action = button.dataset.connectionAction;
+    // Profile lists accounts of several organizations: each row says its own.
+    const oq = row.dataset.connectionScope || scope;
     const popup = ['connect', 'restart'].includes(action) ? window.open('about:blank', '_blank') : null;
     if (popup) popup.opener = null;
     button.disabled = true;
@@ -39335,35 +40754,35 @@ async function wireInstallationOAuthAppsCard() {
 async function hydrateNativeConnections(organizationId) {
   const root = document.getElementById('native-connections'); if (!root) return;
   const query = mcpScope(null, organizationId);
-  root.innerHTML = `${mcpPickerHtml([], [])}<div class="connected-app-list"></div>`;
+  root.innerHTML = `${mcpPickerHtml([], [])}<div class="connected-app-list setting-rows ruled">Loading…</div>`;
   const picker = root.querySelector('.mcp-picker');
   picker.dataset.manager = 'true';
   await wireMcpPicker(picker, query);
 }
 
-// Profile → Personal → Apps: a person's own app accounts in every organization
+// Profile → Vault & payments → Connected apps: a person's own app accounts in every organization
 // they belong to (wiki features/personal-items § App connections). Each stays
 // connected within its organization; a new one is connected there.
 async function hydratePersonalApps(card) {
   const box = card.querySelector('.personal-apps');
   if (!box) return;
   let apps;
-  try { apps = await api('/api/user/connections'); }
+  try { apps = await api('/api/user/connections'); if (!Array.isArray(apps)) apps = []; }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
-  const connectHref = (organizationId) => `${globalRoute('organization', organizationById(organizationId) || currentOrg())}#settings-connections`;
-  box.innerHTML = (apps.length ? apps.map((app) => {
-    const attr = `data-pa="${esc(app.id)}"`;
-    return `<div class="setting-row personal-row" ${attr}>
-      <span class="setting-label"><span class="personal-what"><span class="personal-name" title="${esc(app.label)}">${esc(app.label)}</span><span class="personal-sites setting-muted"><a class="setting-muted" href="${esc(connectHref(app.organizationId))}" data-spa title="${esc(`Connected in ${app.organizationName}`)}">${esc(app.organizationName)}</a>${app.status === 'active' ? '' : ` · ${esc(app.status === 'expired' ? 'needs reconnecting' : app.status)}`}</span></span></span>
-      <span class="setting-value">${personalSharingSelects(app.sharing, attr)}${personalPeopleHtml(app.sharing, attr, app.peopleNames)}</span>
-    </div>`;
-  }).join('') : '<div class="queue-empty">None yet.</div>')
-    + `<div class="setting-row"><span class="setting-value"></span><span class="setting-actions"><a class="btn sm" href="${esc(connectHref(S.organizationId))}" data-spa>Connect an app</a></span></div>`;
+  const refresh = () => hydratePersonalApps(card);
+  const several = (S.organizations || []).length > 1;
+  paintFolds(box, apps.length ? appRowsHtml(apps.map((c) => ({ c, app: c.appName || c.label, connected: c.status === 'active' })), ({ c }) => {
+    const attr = `data-pa="${esc(c.id)}"`;
+    return appAccountHtml({ id: c.id, name: connectedAccountName(c), note: several ? c.organizationName : '', tip: several ? `Connected in ${c.organizationName}` : '',
+      attrs: ` ${attr} data-connection-scope="${esc(mcpScope(null, c.organizationId))}"`,
+      value: `${personalSharingSelects(c.sharing, attr)}${personalPeopleHtml(c.sharing, attr, c.peopleNames)}`,
+      actions: `<button type="button" class="btn sm" data-pa-manage="${esc(c.id)}">${c.status === 'active' ? 'Manage' : 'Sign in again'}</button><button type="button" class="btn sm ghost" data-connection-action="disconnect">Disconnect</button>` });
+  }) : '<div class="queue-empty">None yet.</div>');
   const save = async (id, sharing, control) => {
     if (control) control.disabled = true;
     try { await api(`/api/user/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ sharing }) }); toast('Saved'); }
     catch (error) { toast(plainError(error.message), true); }
-    finally { if (control) control.disabled = false; await hydratePersonalApps(card); }
+    finally { if (control) control.disabled = false; await refresh(); }
   };
   box.querySelectorAll('select[data-sharing]').forEach((select) => select.addEventListener('change', () =>
     save(select.dataset.pa, { [select.dataset.sharing]: select.value }, select)));
@@ -39372,9 +40791,14 @@ async function hydratePersonalApps(card) {
     delete people[button.dataset.unshare];
     void save(button.dataset.pa, { people }, button);
   }));
+  box.querySelectorAll('[data-pa-manage]').forEach((button) => button.addEventListener('click', () => {
+    const c = apps.find((app) => app.id === button.dataset.paManage);
+    void openConnectorEditor(mcpScope(null, c.organizationId), refresh, undefined, { ...c, ownerId: S.user?.id, canManage: true });
+  }));
+  wireConnectionActions(box, S.organizationId, refresh);
 }
 
-// ── Profile → Personal → Browser (wiki features/browser-extension): the
+// ── Profile → Browser & computer (wiki features/browser-extension): the
 // browsers signed in with the tavya extension, who may use them, one Stop for
 // every agent in them, the sites agents may use and what they did there.
 const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', close_page: 'closed a page', take_snapshot: 'read', click: 'clicked', fill: 'filled',
@@ -39389,6 +40813,8 @@ function browserHistoryWhat(e) {
   if (e.closer === 'network' || e.reason === 'heartbeat') return 'Dropped (network, VPN or sleep)';
   if (e.closer === 'tavya') return { replaced: 'Reconnected', restarting: 'tavya restarted', 'signed out': 'Signed out' }[e.reason] || 'Closed by tavya';
   if (e.reason === 'no heartbeat' || e.reason === 'network changed') return 'Reconnected (network changed)';
+  if (e.reason === 'closed by the person') return 'Window closed';
+  if (e.reason === 'stopped') return 'Relay stopped';
   return e.reason === 'going away' ? 'Browser closed' : 'Closed';
 }
 function browserHistoryRows(history) {
@@ -39396,7 +40822,7 @@ function browserHistoryRows(history) {
   return history.map((e) => {
     const detail = [e.count > 1 && e.first ? `${e.count} times since ${when(e.first)}` : '', e.version, e.code ? `code ${e.code}` : '',
       e.up != null ? `up ${insDuration(e.up * 1000)}` : '', e.heard && e.at - e.heard > 5000 ? `last heard ${when(e.heard)}` : ''].filter(Boolean).join(' · ');
-    return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
+    return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.kind === 'computer' ? 'tavya’s browser' : e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
   }).join('');
 }
 async function hydratePersonalBrowser(card) {
@@ -39412,10 +40838,12 @@ async function hydratePersonalBrowser(card) {
   };
   // Which sites agents use and what asks is Autonomy's (Profile → Autonomy); this is the browser itself.
   view = { browsers: [], log: [], sharing: {}, ...view };
-  const browsers = view.browsers.map((b) => `<div class="setting-row personal-row">
-      <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.browser)}</span><span class="personal-sites setting-muted">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
+  // tavya's browser on a computer (`tavya relay`) is named so, its Chrome beside; its window stops it, so it has no sign-out here.
+  const browsers = view.browsers.map((b) => `<div class="setting-row personal-row browser-row">
+      <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.kind === 'computer' ? 'tavya’s browser' : b.browser)}</span><span class="personal-sites setting-muted" title="${esc([b.online ? 'Connected' : `Last seen ${fmtAgo(b.lastSeenAt)}`, b.kind === 'computer' ? b.browser : '', b.version].filter(Boolean).join(' · '))}">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.kind === 'computer' ? ` · ${esc(b.browser)}` : ''}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
       <span class="setting-value"></span>
-      <span class="setting-actions"><button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button></span>
+      <span class="setting-actions">${b.kind === 'computer' ? policyTip('A Chrome window of its own that tavya relay opens on your computer for your agents. Close it to stop it.')
+        : `<button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button>`}</span>
     </div>`).join('');
   const attr = 'data-pb';
   const log = (view.log || []).slice(0, 30).map((entry) => {
@@ -39441,22 +40869,23 @@ async function hydratePersonalBrowser(card) {
       <span class="setting-actions"><button type="button" class="icon-btn" data-sign-in-back="${esc(g.itemId)}" aria-label="${esc(`Take back the ${g.site} sign-in`)}" title="Take back: delete it and sign the task out of this site">${trashIcon()}</button></span>
     </div>`;
   }).join('');
-  box.innerHTML = (browsers || `<div class="setting-row"><span class="setting-label setting-muted">No browser yet</span><span class="setting-value"></span>
+  paintFolds(box, (browsers || `<div class="setting-row"><span class="setting-label setting-muted">No browser yet</span><span class="setting-value"></span>
       <span class="setting-actions"><a class="btn sm" href="/download#in-your-browser" data-spa>Get the extension</a></span></div>`)
-    + `<div class="setting-row personal-row">
-        <span class="setting-label">${view.stopped ? '<span class="chip failed">Agents stopped</span>' : 'Who may use it'}</span>
-        <span class="setting-value">${personalSharingSelects(view.sharing, attr, { decides: false })}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}</span>
-        <span class="setting-actions">${view.stopped ? '<button type="button" class="btn sm" data-browser-stop="resume">Let agents back in</button>'
-          : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="Stop every agent in all your browsers now">Stop agents</button>`}</span></div>
-      ${signIns ? `<div class="setting-row"><span class="setting-label">Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}</span><span class="setting-value"></span><span class="setting-actions"></span></div>${signIns}` : ''}
-      <details class="browser-log"><summary>Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}</summary>${log || '<div class="queue-empty">Nothing yet.</div>'}</details>
-      ${view.history?.length ? `<details class="relay-history browser-history"><summary>Connection</summary>
-        <table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table></details>` : ''}`;
+    + settingLine('Who may use it', `${personalSharingSelects(view.sharing, attr)}${personalPeopleHtml(view.sharing, attr, view.peopleNames)}`)
+    + (signIns ? foldRow({ key: 'sign-ins', cls: 'browser-sign-ins', name: `Sign-ins given ${policyTip('Sites you signed your tasks into from the extension (Give this sign-in). Taking one back deletes it and signs the task out of that site; to end it everywhere, sign out on the site itself.')}`,
+      value: String(view.signIns.length), body: signIns }) : '')
+    + foldRow({ key: 'activity', cls: 'browser-log', name: `Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}`, body: log || '<div class="queue-empty">Nothing yet.</div>' })
+    + (view.history?.length ? foldRow({ key: 'history', cls: 'relay-history browser-history', name: 'Connection', body: `<table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table>` }) : ''));
+  // Stop all is the heading's: it stops every agent acting as them, here and everywhere (as Autonomy's does).
+  const stopSlot = card.querySelector('.browser-stop-slot');
+  if (stopSlot) stopSlot.innerHTML = view.stopped ? `<span class="chip failed">All agents stopped</span> <a class="btn sm" data-spa href="${profileRoute()}#autonomy" title="Stop all is on: only you can let agents act again">Resume…</a>`
+    : `<button type="button" class="btn sm danger" data-browser-stop="stop" title="${esc('Stop all: stops every agent acting as you, in your browsers and everywhere else. Only you can resume.')}">Stop all</button>`;
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
-  box.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {
+  card.querySelector('[data-browser-stop]')?.addEventListener('click', (event) => {
     const stop = event.currentTarget.dataset.browserStop === 'stop';
-    void send('/api/user/browser/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) }, stop ? 'Agents stopped' : 'Agents may work again');
+    void send('/api/user/browser/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) }, stop ? 'All agents stopped' : 'Agents may act again')
+      .then(() => api('/api/user/autonomy').then((v) => setAutonomyStopped(v.stopped)).catch(() => {}));
   });
   box.querySelectorAll(`select[${attr}][data-sharing]`).forEach((select) => select.addEventListener('change', () =>
     send('/api/user/browser', { method: 'PATCH', body: JSON.stringify({ sharing: { [select.dataset.sharing]: select.value } }) }, 'Saved')));
@@ -39473,7 +40902,7 @@ async function hydratePersonalBrowser(card) {
 // An account connected here is the project's (its maintainers manage it).
 async function hydrateProjectConnections(proj) {
   const root = document.getElementById('project-native-connections'); if (!root) return;
-  root.innerHTML = `${mcpPickerHtml([], [])}<div class="connected-app-list"></div>`;
+  root.innerHTML = `${mcpPickerHtml([], [])}<div class="connected-app-list setting-rows ruled">Loading…</div>`;
   const picker = root.querySelector('.mcp-picker');
   picker.dataset.manager = 'true';
   picker.dataset.ownerProject = proj.id;
@@ -39573,16 +41002,16 @@ const MANAGER_TIPS = {
   '1password': 'In 1Password, create a service account (Developer → Service accounts) that can read only the vaults tavya should see, and paste its token. tavya reads an item only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.',
   bitwarden: 'In Bitwarden Secrets Manager, create a machine account that can read only the projects tavya should see, then an access token for it. The organization ID is in the Secrets Manager address (…/sm/<ID>). tavya reads a secret only when a task uses it, and keeps it only until that task ends, encrypted, to hide it from what the task shows.',
 };
-function managerRowsHtml(links) {
+function managerRowsHtml(links, tip) {
   const rows = links.map((link) => `<div class="setting-row manager-row" data-pm="${esc(link.id)}">
     <span class="setting-label"><span class="personal-name">${esc(link.label)}</span></span>
     <span class="setting-value">${link.label !== MANAGER_NAMES[link.kind] ? `<span class="setting-muted">${esc(MANAGER_NAMES[link.kind] || link.kind)}</span>` : ''}</span>
     <span class="setting-actions">${link.canManage !== true ? '' : `<button type="button" class="btn sm" data-pm-add>Add from ${esc(MANAGER_NAMES[link.kind] || link.kind)}…</button>
       <button type="button" class="btn sm icon-btn danger" data-pm-unlink aria-label="Unlink ${esc(link.label)}" title="Unlink">×</button>`}</span>
   </div>`).join('');
-  return `${rows}<div class="setting-row manager-link-row"><span class="setting-label">${links.length ? '' : '<span class="setting-muted">None linked</span>'}</span><span class="setting-value"></span>
+  return `${rows}<div class="setting-row manager-link-row"><span class="setting-label">Password manager ${policyTip(tip)}</span><span class="setting-value"></span>
     <span class="setting-actions">${Object.entries(MANAGER_NAMES).map(([kind, name]) =>
-      `<button type="button" class="btn sm" data-pm-link="${kind}">Link ${name}</button>${policyTip(MANAGER_TIPS[kind])}`).join(' ')}</span></div>
+      `<button type="button" class="btn sm" data-pm-link="${kind}" title="${esc(`Link ${name}: agents use its items live`)}">Link ${name}</button>`).join('')}</span></div>
     <div class="manager-link-form" hidden></div>`;
 }
 async function wirePasswordManagers(box, scope, { onAdded } = {}) {
@@ -39592,7 +41021,7 @@ async function wirePasswordManagers(box, scope, { onAdded } = {}) {
   try { links = await api(list); }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
   const repaint = () => wirePasswordManagers(box, scope, { onAdded });
-  box.innerHTML = managerRowsHtml(links);
+  box.innerHTML = managerRowsHtml(links, scope.tip || conceptText('password-manager'));
   const form = box.querySelector('.manager-link-form');
   box.querySelectorAll('[data-pm-link]').forEach((button) => button.addEventListener('click', () => {
     const kind = button.dataset.pmLink;
@@ -39602,6 +41031,7 @@ async function wirePasswordManagers(box, scope, { onAdded } = {}) {
       ${kind === 'bitwarden' ? `<input class="pm-org" placeholder="Organization ID" aria-label="Bitwarden organization ID" spellcheck="false" />
         <select class="pm-region" aria-label="Region"><option value="us">US</option><option value="eu">EU</option></select>` : ''}
       <input class="pm-label" placeholder="${esc(MANAGER_NAMES[kind])}" aria-label="Name" />
+      ${policyTip(MANAGER_TIPS[kind])}
       <button type="button" class="btn primary pm-save">Link</button>
       <button type="button" class="btn pm-cancel">Cancel</button></div>`;
     form.querySelector('.pm-token').focus();
@@ -39678,7 +41108,7 @@ function pickFromManager(link, scope, onAdded) {
   query.focus();
   void search();
 }
-// Profile → Personal → Password managers.
+// Profile → Vault & payments → Vault → Password manager.
 async function hydratePersonalManagers(card) {
   await wirePasswordManagers(card.querySelector('.personal-managers'), { base: '/api/user', query: '', items: '/api/user/vault/items' }, { onAdded: hydratePersonalItems });
 }
@@ -39686,32 +41116,13 @@ async function hydratePersonalManagers(card) {
 // The vault card: the organization's (with imports), or a project's — its own
 // credentials, which its maintainers manage, and the organization's it may use.
 function passwordsCard({ projectId } = {}) {
-  return `<div class="card" id="vault-card"${projectId ? ` data-project="${esc(projectId)}"` : ''}>
+  return `<div class="card has-add" id="vault-card"${projectId ? ` data-project="${esc(projectId)}"` : ''}>
     <div class="section-h">Vault${projectId ? '' : ` ${conceptTip('vault')}`}${projectId ? ` ${policyTip('This project’s items and the organization’s its tasks may use. Its maintainers manage, view and approve requests for the project’s own; only its tasks use them, and they are deleted with it.')}` : ''}</div>
     <div class="vault-risk" role="note">
       <span class="vault-risk-mark" aria-hidden="true">!</span>
       <span>At your own risk: an agent can leak any password it may see or use. Prefer <a href="${projectId ? '#project-connections' : '#settings-connections'}">connected apps</a>. ${policyTip(VAULT_RISK_TIP)}</span>
     </div>
-    <button type="button" class="btn vault-manage-button" id="vault-manage-open" disabled>
-      ${VAULT_TYPE_ICON['api-key']}<span>Items</span>
-      <span class="vault-manage-count">Loading…</span><span class="vm-chevron" aria-hidden="true">›</span>
-    </button>
-
-    <div class="section-sub vault-import-h">Live from a password manager
-      ${policyTip(`${conceptText('password-manager')} It is kept to hide it from what the task shows.${projectId ? ' A link made here is this project’s own.' : ''}`)}</div>
-    <div class="setting-rows ruled vault-managers">Loading…</div>
-
-    ${projectId ? '' : `<div class="section-sub vault-import-h">Import from a password manager
-      ${policyTip(`${siteName()} copies the credentials you pick into its own encrypted vault: a snapshot, not a live link, so agents keep working when the password manager is offline and touch only what you chose.`)}</div>
-    <div class="setting-rows ruled vault-import-rows">
-      <div class="setting-row bitwarden-file-import"><span class="setting-label">Bitwarden export ${policyTip('A one-way import of a Bitwarden JSON export. Nothing is written back to Bitwarden.')}</span>
-        <span class="setting-value"></span>
-        <span class="setting-actions"><input class="bitwarden-file" type="file" accept=".json,application/json" hidden />
-        <button class="btn sm" type="button" data-bitwarden-file>Import JSON…</button></span></div>
-      <div class="connectors-list setting-rows">Loading…</div>
-    </div>`}
-
-    <details class="vault-custom"><summary>Add one by hand</summary>
+    <details class="vault-custom card-add"><summary>Add</summary>
       <div style="margin-top:8px">
       <div class="form-row"><div style="display:flex;gap:8px;flex-wrap:wrap">
         <select class="vi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
@@ -39728,10 +41139,23 @@ function passwordsCard({ projectId } = {}) {
       </div></div>
       </div>
     </details>
+    <div class="setting-rows ruled">
+      <button type="button" class="setting-row vault-manage-button" id="vault-manage-open" disabled>
+        <span class="fold-name">Items</span><span class="vault-manage-count">Loading…</span></button>
+      <div class="setting-rows vault-managers">Loading…</div>
+      ${projectId ? '' : foldRow({ key: 'import', cls: 'vault-import', name: `Import ${policyTip(`${siteName()} copies the credentials you pick into its own encrypted vault: a snapshot, not a live link, so agents keep working when the password manager is offline and touch only what you chose.`)}`,
+        value: '<span class="vault-import-state"></span>', body: `<div class="setting-rows vault-import-rows">
+        <div class="setting-row bitwarden-file-import"><span class="setting-label">Bitwarden export ${policyTip('A one-way import of a Bitwarden JSON export. Nothing is written back to Bitwarden.')}</span>
+          <span class="setting-value"></span>
+          <span class="setting-actions"><input class="bitwarden-file" type="file" accept=".json,application/json" hidden />
+          <button class="btn sm" type="button" data-bitwarden-file>Import JSON…</button></span></div>
+        <div class="connectors-list setting-rows">Loading…</div>
+      </div>` })}
+    </div>
   </div>`;
 }
 function vaultRequestsCard() {
-  return `<div class="card" id="vault-requests-card">
+  return `<div class="card" id="vault-requests-card" hidden>
     <div class="section-h">Vault requests ${policyTip("Agents ask here when a task needs an item it wasn't granted, its setting says to ask, or it isn't in the vault yet; add a missing one before approving. Once allows a single use, This task extends the task's grant, and Always also sets the item to Automatic. Every decision resumes the task.")}</div>
     <div class="vault-requests-list">Loading…</div>
   </div>`;
@@ -39885,7 +41309,7 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
           <span class="vm-icon" title="${esc(i.type)}" aria-hidden="true">${VAULT_TYPE_ICON[i.type] || VAULT_TYPE_ICON.login}</span>
           <span class="vm-main">
             <span class="vm-label">${esc(i.label)}${ownerBadge(i)}${sourceBadge(i.provenance?.source)}</span>
-            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
+            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${vaultPlaceChips(i)}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
           </span>
           <span class="vm-cols">
             <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
@@ -40261,7 +41685,10 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
         : c.available || c.name === 'pass' ? '' : '<button class="btn sm" data-conn-connect>Connect</button>'}
       ${c.available ? '<button class="btn sm" data-conn-import>Import…</button>' : ''}</span>
       ${(c.pendingWrites || []).some(write => !write.id) ? `<div class="conn-pending">${(c.pendingWrites || []).filter(write => !write.id).map(write => `<span>${esc(write.label)}: pending write-back ${c.config?.writeBack ? `<button class="btn sm" data-write-retry="${esc(write.itemId)}">Retry</button>` : ''}<button class="btn sm" data-write-remote="${esc(write.itemId)}">Use remote value</button></span>`).join('')}</div>` : ''}</div>`).join('')
-      || '<div class="setting-muted">No password managers</div>';
+      || '';
+    // What is connected, and what needs a look, shows without opening Import.
+    const linked = conns.filter((c) => c.available).map((c) => c.label), trouble = conns.find((c) => c.config?.lastAutoSync?.error || c.pendingWrites?.length);
+    box.querySelector('.vault-import-state').innerHTML = `${esc(linked.join(', '))}${trouble ? ` <span class="chip waiting" title="${esc(trouble.config?.lastAutoSync?.error || 'Some changes are not saved back yet')}">${esc(trouble.label)}: check</span>` : ''}`;
     list.querySelectorAll('[data-conn]').forEach((row) => {
       const name = row.dataset.conn;
       row.querySelector('[data-conn-discard]')?.addEventListener('click', async () => {
@@ -40448,13 +41875,15 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
     let requests = [];
     let items = [];
     try { [requests, items] = await Promise.all([api(`/api/vault/requests${oq}`), api(`/api/vault/items${oq}`)]); } catch {}
-    rbox.innerHTML = credentialRequestRows(requests, items, { showEmpty: false }) || '<div class="setting-muted">No requests</div>';
+    rbox.innerHTML = credentialRequestRows(requests, items, { showEmpty: false }) || '';
+    $('#vault-requests-card').hidden = !rbox.innerHTML;
     wireCredentialRequestActions(rbox, organizationId, renderRequests);
   };
   refreshVaultRequests = renderRequests; // live: a new/resolved approval repaints this list (connectWs)
   await renderItems();
   // A reference is made where its manager belongs: the organization's, or this project's.
   void wirePasswordManagers(box.querySelector('.vault-managers'), { base: '/api/vault', query: oq, items: `/api/vault/items${oq}`,
+    tip: `${conceptText('password-manager')} It is kept to hide it from what the task shows.${projectId ? ' A link made here is this project’s own.' : ''}`,
     ownerFor: (link) => link.owner?.kind === 'project' ? link.owner.projectId : null }, { onAdded: renderItems });
   await renderConnectors();
   await renderRequests();
@@ -40468,7 +41897,7 @@ function agentMailCard() {
     <div class="section-h">Agent email</div>
     <div class="setting-rows" id="agentmail-hosted" hidden><div class="setting-row"><span class="setting-label">Address ${policyTip('Agents receive sign-up and confirmation emails here.')}</span>
       <span class="setting-value mono" id="agentmail-hosted-address"></span></div></div>
-    <details class="settings-disclosure compact" id="agentmail-own"><summary><b>Use your own AgentMail inbox ${policyTip('Optional: agents then read mail from an AgentMail inbox you own instead.')}</b></summary>
+    <div class="setting-rows"><details class="fold-row" id="agentmail-own"><summary class="setting-row"><span class="fold-name">Use your own AgentMail inbox ${policyTip('Optional: agents then read mail from an AgentMail inbox you own instead.')}</span></summary><div class="fold-inside">
     <div class="inline-form">
       <input id="agentmail-address" type="email" placeholder="AgentMail address" aria-label="AgentMail address" />
       <input id="agentmail-key" type="password" placeholder="AgentMail API key" aria-label="AgentMail API key" />
@@ -40476,7 +41905,7 @@ function agentMailCard() {
       <a class="btn sm ghost" href="https://www.agentmail.to/" target="_blank" rel="noopener">Get an account ↗</a>
     </div>
     <div id="agentmail-result" class="task-sub"></div>
-    </details>
+    </div></details></div>
   </div>`;
 }
 async function wireAgentMailCard(organizationId) {
@@ -40861,13 +42290,16 @@ function urgencyRank(urgency) {
 function inboxRowLabel(item) {
   // An approval says what it grants (Store.inboxAsks).
   if (item.ask) return item.ask;
+  if (item.subject?.kind === 'service-limit' && item.subject.check && item.subject.level === 'failed')
+    return item.subject.failure === 'refused' ? `${item.subject.serviceName} is broken` : `Can’t check ${item.subject.serviceName}`;
   if (item.subject?.kind === 'service-limit') return item.subject.level === 'failed' ? `Can’t read ${item.subject.serviceName} usage`
     : `${item.subject.serviceName} at ${Math.floor((item.subject.used / item.subject.limit) * 100)}% of its limit${item.subject.level === 95 ? ' — upgrade now' : ''}`;
   if (item.subject?.kind === 'compute') {
     const n = Number(item.subject.computers || 0), computers = `${n} parked computer${n === 1 ? '' : 's'}`;
     if (item.subject.stage === 'hibernated') return `Out of credits — ${computers} hibernated`;
     if (item.subject.hibernateAt) return `Out of credits — ${computers} hibernate ${new Date(item.subject.hibernateAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
-    return item.subject.trial ? 'Free trial over — choose a plan' : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
+    return item.subject.trial ? 'Free trial over — choose a plan' : item.subject.prepaidOnly ? 'Out of credits — add credits'
+      : `Out of credits — renew ${new Date(item.subject.renewsAt).toLocaleDateString()}`;
   }
   // A person's one step for their browser or computer (wiki features/person-devices § The ask): how many tasks wait on it.
   if (item.subject?.kind === 'device') {
@@ -40927,15 +42359,17 @@ function inboxNoticeRows() {
 }
 // What a device step asks, in its row: the exact command to copy (when there is one), then I did it · Not now.
 // Its how is the title's tooltip; the tasks waiting on it are the row's second line.
+const DEVICE_CHECK_TIP = { browser: 'Checks that your browser is connected now', computer: 'Checks that your computer is online now',
+  'computer-browser': 'Checks that tavya’s browser is open on your computer now' };
 function deviceStepHtml(item) {
   const step = item.subject || {};
-  const kind = step.device === 'browser' ? 'browser' : 'computer';
+  const kind = ['browser', 'computer-browser'].includes(step.device) ? step.device : 'computer';
   const install = kind === 'browser' && step.cause === 'never'
     ? '<a class="btn sm primary" href="/download#in-your-browser" target="_blank" rel="noopener" data-device-install>Install ↗</a>' : '';
   return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
     <div class="row-decision">
       ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
-      <span class="row-ask-actions">${install}<button type="button" class="btn sm" data-device-check title="${esc(kind === 'browser' ? 'Checks that your browser is connected now' : 'Checks that your computer is online now')}">I did it</button><button type="button" class="btn sm" data-device-dismiss title="Put it aside: the waiting tasks carry on without it">Not now</button></span>
+      <span class="row-ask-actions">${install}<button type="button" class="btn sm" data-device-check title="${esc(DEVICE_CHECK_TIP[kind])}">I did it</button><button type="button" class="btn sm" data-device-dismiss title="Put it aside: the waiting tasks carry on without it">Not now</button></span>
     </div></div>`;
 }
 function deviceStepTasks(item) {
@@ -41660,8 +43094,8 @@ if (typeof document !== 'undefined') document.addEventListener('keydown', (event
 }, true);
 
 // ── Web Push on this device (wiki features/push-and-voice) ───────────────────
-// The server pushes inbox items at the levels of the Push column to every
-// device a person turned push on for. Turning it on asks for the browser's
+// The server pushes inbox items at the person's Notify levels to every
+// device they turned Notify this device on for. Turning it on asks for the browser's
 // permission then, never before.
 function pushSupported() {
   // In the desktop app: over its own live connection, shown with the Notification API (Electron makes it native).
@@ -41702,7 +43136,7 @@ async function thisPushDevice(devices) {
 async function enablePush() {
   if (desktopShell()) return enableDesktopPush();
   if (nativeApp()) return enableNativePush();
-  if (await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications for this site to turn push on.');
+  if (await Notification.requestPermission() !== 'granted') throw new Error('Allow notifications for this site to turn them on.');
   const { publicKey } = await api('/api/push/key');
   const registration = await pushRegistration();
   const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
@@ -41980,7 +43414,7 @@ async function enableNativePush() {
   const plugin = nativePlugin('PushNotifications');
   let permission = await plugin.checkPermissions();
   if (permission.receive !== 'granted' && permission.receive !== 'denied') permission = await plugin.requestPermissions();
-  if (permission.receive !== 'granted') throw new Error(`Allow notifications for ${siteName()} in your phone’s settings to turn push on.`);
+  if (permission.receive !== 'granted') throw new Error(`Allow notifications for ${siteName()} in your phone’s settings to turn them on.`);
   nativePushEnabling = true;
   try { return await saveNativePushToken(await nativePushToken(plugin)); }
   finally { nativePushEnabling = false; }
@@ -42014,7 +43448,7 @@ function desktopPushState() {
 function saveDesktopPushState(state) { try { localStorage.setItem(DESKTOP_PUSH, JSON.stringify(state)); } catch {} }
 async function enableDesktopPush() {
   if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted')
-    throw new Error(`Allow notifications for ${siteName()} in your computer’s settings to turn push on.`);
+    throw new Error(`Allow notifications for ${siteName()} in your computer’s settings to turn them on.`);
   const state = desktopPushState();
   const key = /^[A-Za-z0-9_-]{16,64}$/.test(state.key || '') ? state.key : base64url(crypto.getRandomValues(new Uint8Array(24)));
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'desktop', key, label: deviceLabel() }) });
@@ -42035,7 +43469,7 @@ function announceDesktopPush() {
   S.ws.send(JSON.stringify({ type: 'push-device', deviceId: desktopPushState().deviceId || null }));
 }
 // A push for this app: the system's notification, one per task (its tag; the
-// console's own popup has the same one), replaced by the next and alerting
+// only notification tavya shows here, #1673), replaced by the next and alerting
 // again only when the server says (`renotify`). {close: tag} takes it away once
 // it was answered anywhere. Not shown for the page already in front of the person.
 const desktopNotifications = new Map();
@@ -42310,7 +43744,7 @@ function offerNativePush() {
   dialog.addEventListener('cancel', (event) => { event.preventDefault(); done(); });
   dialog.querySelector('[data-allow]').addEventListener('click', async () => {
     done();
-    try { await enableNativePush(); toast('Push is on for this phone.'); }
+    try { await enableNativePush(); toast('This phone will notify you.'); }
     catch (error) { toast(error.message, true); }
   });
   dialog.showModal();
@@ -42416,36 +43850,42 @@ function pushLastSendHtml(device) {
     : send.detail || pushOutcomeText(send);
   return `<span class="push-last-send${send.outcome === 'accepted' ? '' : ' warn'}" title="${esc(tip)}">${send.test ? 'Test alert' : 'Last alert'} ${esc(fmtAgo(send.at))} · ${esc(pushOutcomeText(send))}</span>`;
 }
-function pushDevicesHtml(devices, current, blocked = false) {
+// "Notify this device" and the person's other devices: one grid, so every row's value starts at the same x.
+// `state`: 'on' | 'off' | 'blocked' (notifications refused here) | 'unsupported' (this browser cannot be notified).
+function pushDevicesHtml(devices, current, state) {
   const others = devices.filter((device) => device.id !== current?.id);
+  const why = state === 'blocked' ? (desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.`
+    : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')
+    : state === 'unsupported' ? (nativeApp() ? 'This app can’t be notified yet.' : `This browser can’t be notified while ${siteName()} is closed.`) : '';
+  const value = why ? `<span title="${esc(why)}">${state === 'blocked' ? 'Blocked' : 'Not available here'}</span> ${policyTip(why)}`
+    : current?.lastSend ? pushLastSendHtml(current) : '';
   return `<div class="setting-row" id="push-device-row">
-      <span class="setting-label nowrap"><label for="push-this-device">Push to this device</label> ${policyTip('Notifications reach this device even when the app is closed. The Push column chooses which.')}</span>
-      <span class="setting-value setting-muted">${current?.lastSend ? pushLastSendHtml(current) : ''}</span>
-      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${blocked ? `disabled title="${esc(desktopShell() ? `Notifications are off for ${siteName()} in your computer’s settings.` : nativeApp() ? `Notifications are off for ${siteName()} in this phone’s settings.` : 'Notifications are blocked in this browser’s site settings.')}"` : ''}/></span>
+      <span class="setting-label nowrap"><label for="push-this-device">Notify this device</label> ${policyTip('Off: this device stays quiet; your other devices still notify.')}</span>
+      <span class="setting-value setting-muted">${value}</span>
+      <span class="setting-actions"><input class="toggle" type="checkbox" id="push-this-device" ${current ? 'checked' : ''} ${why ? `disabled title="${esc(why)}"` : ''}/></span>
     </div>${others.map((device) => `<div class="setting-row push-device">
       <span class="setting-label">${esc(device.label || 'Device')}</span>
       <span class="setting-value setting-muted">${pushLastSendHtml(device)}</span>
-      <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop push to ${esc(device.label || 'this device')}" title="Stop push to ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
+      <span class="setting-actions"><button type="button" class="icon-btn" data-push-forget="${esc(device.id)}" aria-label="Stop notifying ${esc(device.label || 'this device')}" title="Stop notifying ${esc(device.label || 'this device')}">${trashIcon()}</button></span>
     </div>`).join('')}`;
 }
 async function wirePushDevices() {
   const slot = $('#push-devices');
-  if (!slot || !pushSupported()) return;
+  if (!slot) return;
   let devices = [];
   const paint = async () => {
     await pushRegistering;
     devices = await api('/api/user/push-subscriptions');
-    const current = await thisPushDevice(devices).catch(() => null);
-    const blocked = storeApp() ? await nativePushBlocked() : Notification.permission === 'denied';
+    const supported = pushSupported();
+    const current = supported ? await thisPushDevice(devices).catch(() => null) : null;
+    const state = !supported ? 'unsupported' : (storeApp() ? await nativePushBlocked() : Notification.permission === 'denied') ? 'blocked' : current ? 'on' : 'off';
     if (!slot.isConnected) return;
-    slot.innerHTML = pushDevicesHtml(devices, current, blocked);
+    slot.innerHTML = pushDevicesHtml(devices, current, state);
     slot.querySelector('#push-this-device')?.addEventListener('change', async (event) => {
       const box = event.target;
       box.disabled = true;
       try { if (box.checked) await enablePush(); else await disablePush(devices); }
       catch (error) { toast(error.message, true); }
-      // Granting push granted system notifications too.
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') $('#notify-permission')?.remove();
       await paint().catch((error) => toast(error.message, true));
     });
     slot.querySelectorAll('[data-push-forget]').forEach((button) => button.addEventListener('click', async () => {
@@ -42515,27 +43955,35 @@ function wireAccountLinks(slot) {
 
 // ── notification behaviour, per urgency ─────────────────────────────────────
 // Browser alerts are local to this device; email preferences are stored on the server.
+// Notify and Email are the person's, on every device (kept on the server per organization: Notify is
+// `pushUrgencies`); Sound and In app are this device's own.
 const NOTIFY_BEHAVIOURS = [
-  { key: 'notify', label: 'System' },
+  { key: 'notify', label: 'Notify', field: 'pushUrgencies' },
+  { key: 'email', label: 'Email', field: 'emailUrgencies' },
   { key: 'sound', label: 'Sound' },
   { key: 'visual', label: 'In app' },
-  { key: 'email', label: 'Email' },
-  { key: 'push', label: 'Push' },
 ];
-// Email and Push are the person's, kept on the server per organization; the rest are this browser's.
-const SERVER_BEHAVIOURS = ['email', 'push'];
+const SERVER_BEHAVIOURS = ['notify', 'email'];
 // Sensible defaults: silence is the floor, and each level up interrupts a little
 // more. Nothing below high interrupts at all — an inbox that pings for routine
 // news is one people turn off entirely.
+// Notify (the OS notification) is not here: it is the person's, on the server.
 const NOTIFY_DEFAULTS = {
-  critical: { notify: true, sound: true, visual: true },
-  high: { notify: true, sound: false, visual: false },
-  normal: { notify: false, sound: false, visual: false },
-  low: { notify: false, sound: false, visual: false },
+  critical: { sound: true, visual: true },
+  high: { sound: false, visual: false },
+  normal: { sound: false, visual: false },
+  low: { sound: false, visual: false },
 };
+// This browser's Sound and In app. Its old "System" choice (`notify`) is dropped on first read (#1673):
+// pages post no notifications any more, and Notify is the person's (pushUrgencies), so it is never
+// merged into Notify, which could only notify more than they chose.
 function notifyPrefs() {
   let stored = {};
   try { stored = JSON.parse(localStorage.getItem('karmax-notify') || '{}') || {}; } catch {}
+  if (Object.values(stored).some((pref) => pref && typeof pref === 'object' && 'notify' in pref)) {
+    for (const pref of Object.values(stored)) if (pref && typeof pref === 'object') delete pref.notify;
+    try { localStorage.setItem('karmax-notify', JSON.stringify(stored)); } catch {}
+  }
   return Object.fromEntries(URGENCY_LEVELS.map((level) =>
     [level, { ...NOTIFY_DEFAULTS[level], ...(stored[level] || {}) }]));
 }
@@ -42576,21 +44024,24 @@ function inboxArrivals(previous, items) {
 function inboxListedAt(item) { return Math.max(Number(item.createdAt || 0), Number(item.listedAt || 0)); }
 // Which inbox a row was read with: each organization's is read on its own, a linked account's apart.
 function arrivalGroup(item) { return item.kind === 'linked' ? 'linked' : item.organizationId || 'inbox'; }
-// `here`: asks about the task on screen (read as they arrived): no system popup
-// over the page they are on (the in-app alert shows in its place), and their
-// in-app alert stays until dismissed or answered.
+// What this page does when asks arrive: Sound and In app, as this device chose. It
+// posts no OS notification (#1673): the server's ring is the only one (push, the
+// phone and desktop apps), so grace, the "you're on tavya" hold, quiet hours and
+// the day's cap govern every notification, and one ask is one notification per
+// device however many tabs are open. While the page is in sight the server holds
+// non-critical rings, so an ask at a Notify level (`item.notify`, the server's
+// call) shows its in-app banner here in their place.
+// `here`: asks about the task on screen (read as they arrived): their banner stays until dismissed or answered.
 function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
   const receipts = [];
   const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
-    // A reply that asks nothing is news: the bell and For me list it, nothing pops up or sounds.
+    // A reply that asks nothing is news: the bell and For me list it, nothing shows or sounds.
     if (item.kind === 'mentioned' && !item.actionable) continue;
     const behaviour = prefs[item.urgency] || prefs.normal;
-    if (behaviour.notify && !here.has(item.id)) showSystemNotification(item).then((shown) => { if (!shown) alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'failed', ...state }]); });
-    // On the page itself the in-app alert stands in for the system popup (high's default is the popup alone).
-    if (behaviour.visual || (behaviour.notify && here.has(item.id))) {
+    if (behaviour.visual || (notifyLevel(item) && (state.visible || here.has(item.id)))) {
       if (here.has(item.id)) alertsHere.add(item.id);
       showVisualNotification(item);
       receipts.push({ inboxId: item.id, surface: 'in-app', outcome: 'shown', ...state });
@@ -42604,6 +44055,11 @@ function announceInbox(items, here = new Set()) {
     }
   }
   alertReceipts(receipts);
+}
+// An ask at one of the person's Notify levels: the server says so on each row (GET /api/inbox);
+// a linked account's asks are its high and critical ones, which ring here by design (#1596).
+function notifyLevel(item) {
+  return item.kind === 'linked' ? urgencyRank(item.urgency) >= urgencyRank('high') : item.notify === true;
 }
 // Whether the person could see this page when an alert came (receipts, #1596).
 function pageAlertState() {
@@ -42619,17 +44075,14 @@ function alertReceipts(receipts) {
 }
 // Alerts mirror the inbox: each leaves when its ask is read or resolved, however
 // that happens. Every inbox change ends in updateBell, which calls this.
-const systemNotifications = new Map();
 // In-app alerts of urgent asks that arrived about the task on screen: read at once, shown all the same.
 const alertsHere = new Set();
 function syncNotificationAlerts() {
   const live = new Set([...S.inbox.filter((item) => item.unread || alertsHere.has(item.id)), ...(S.linkedAsks || [])].map((item) => item.id));
-  closeWorkerPopups(live);
   for (const id of alertsHere) if (!S.inbox.some((item) => item.id === id)) alertsHere.delete(id);
   document.querySelectorAll('#notification-alerts > .notification-alert').forEach((alert) => {
     if (!live.has(alert.dataset.id)) alert.remove();
   });
-  for (const [id, notification] of systemNotifications) if (!live.has(id)) { systemNotifications.delete(id); notification.close(); }
   resyncPushNotifications();
 }
 // This device's pushed notifications leave once their task has nothing unread
@@ -42682,57 +44135,6 @@ function notificationSoundPrefs() {
     duration: [0.35, 1, 3, 5].includes(stored?.duration) ? stored.duration : 0.35 };
 }
 
-// The page's own popup for an ask. Shown through the service worker's registration
-// (#1596): a page's `new Notification` is a separate notification from a push
-// whatever its tag (Chrome keeps the two apart), so every ask put up two identical
-// popups, and on Linux the desktop closed one at once. Through the worker the
-// popup and the push share the tag `tavya:<task>` and replace each other: one per
-// task. The worker reports how each ends (web/service-worker.js). The desktop and
-// phone apps, and a browser without the worker, keep the page's own Notification.
-// Resolves whether a popup was put up.
-async function showSystemNotification(item) {
-  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
-  // The same words and tag as its push (item.alert, src/domain/alert-text.ts): one per task, saying what is wanted.
-  const number = item.task?.num != null ? `#${item.task.num} · ` : '';
-  const title = item.alert?.title || inboxTitle(item, '') || siteName();
-  const options = {
-    body: item.alert ? item.alert.body : `${number}${inboxRowLabel(item)}`,
-    silent: true, // Sound is controlled separately by this browser’s per-level preference.
-    tag: item.alert?.tag || item.id,                 // a task's next ask replaces its popup
-    requireInteraction: item.urgency === 'critical', // critical waits to be dismissed
-  };
-  const registration = !desktopShell() && !nativeApp() && typeof navigator !== 'undefined'
-    ? await navigator.serviceWorker?.getRegistration?.().catch(() => null) : null;
-  if (registration?.showNotification) {
-    try {
-      const route = inboxItemRoute(item);
-      await registration.showNotification(title, { ...options, icon: '/brand/icon-192.png',
-        data: { url: route ? new URL(route, location.origin).href : `${location.origin}/inbox`, ask: item.id, surface: 'popup', shownAt: Date.now() } });
-      workerPopups.add(item.id);
-      alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'shown', ...pageAlertState() }]);
-      return true;
-    } catch { /* no worker popups here (a permission race): the page's own below */ }
-  }
-  try {
-    const notification = new Notification(title, options);
-    notification.onclick = () => { window.focus(); notification.close(); openInboxItem(liveInboxItem(item)); };
-    notification.onclose = () => { if (systemNotifications.get(item.id) === notification) systemNotifications.delete(item.id); };
-    systemNotifications.set(item.id, notification);
-    alertReceipts([{ inboxId: item.id, surface: 'popup', outcome: 'shown', ...pageAlertState() }]);
-    return true;
-  } catch { return false; }
-}
-// The popups this page put up through the worker: each goes when its ask is read or answered.
-const workerPopups = new Set();
-function closeWorkerPopups(live) {
-  const gone = [...workerPopups].filter((id) => !live.has(id));
-  if (!gone.length) return;
-  for (const id of gone) workerPopups.delete(id);
-  navigator.serviceWorker?.getRegistration?.().then(async (registration) => {
-    for (const notification of await registration?.getNotifications?.() || [])
-      if (gone.includes(notification.data?.ask)) notification.close();
-  }).catch(() => {});
-}
 // Unlock audio during a real gesture, before a background arrival needs it.
 function unlockNotificationAudio() {
   if (!Object.values(notifyPrefs()).some((pref) => pref.sound)) return;
@@ -42830,7 +44232,7 @@ const githubMark = () => `<svg class="github-mark" viewBox="0 0 16 16" aria-hidd
 const trashIcon = () => `<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M6.5 1h3l.5 1H14v1.5H2V2h4l.5-1ZM3 5h10l-.6 9H3.6L3 5Zm2 1.5.4 6h1.4l-.2-6H5Zm4.4 0-.2 6h1.4l.4-6H9.4Z"/></svg>`;
 
 function profileGithubFields() {
-  return `<div class="profile-github" id="profile-github"><div class="task-sub">Loading…</div></div>`;
+  return `<div class="profile-github" id="profile-github"><div class="setting-rows ruled">Loading…</div></div>`;
 }
 
 function submitGithubManifest(result) {
@@ -42930,13 +44332,12 @@ async function hydrateProfileGithub() {
     <div class="task-sub" style="margin-top:4px">${esc(failure.summary)} <span class="chip">${esc(failure.code)}</span></div>
     <div class="task-sub" style="margin-top:3px">Recorded ${esc(new Date(failure.occurredAt).toLocaleString())}. The diagnostic is secret-free and is also preserved in the audit log.</div>
   </div>` : '';
-  box.innerHTML = `${failureDetail}${accounts.length ? '' : '<span class="setting-muted">Not connected</span>'}<div class="github-account-list">${accounts.map((account) => `<div class="github-account-row" data-account="${esc(account.id)}">
-    <span class="github-account-label">${githubMark()}<b>${esc(account.login)}</b>${account.active ? '<span class="chip">Active</span>' : ''}</span>
-    <span class="github-account-actions">${account.active ? '' : '<button class="btn sm github-use" type="button">Use</button>'}<button class="btn sm github-reconnect" type="button">Reconnect</button><button class="btn sm github-custom" type="button">Custom identity</button><button class="btn sm github-token" type="button" title="Lets tavya open pull requests on repositories you forked">${account.profile?.githubToken ? 'Token ✓' : 'Token'}</button><button class="icon-btn github-remove" type="button" aria-label="Remove GitHub account">${trashIcon()}</button></span>
-  </div>`).join('')}</div>
-  <button class="btn sm ${accounts.length ? 'ghost' : 'primary'} github-add" type="button">${githubMark()}${accounts.length ? 'Add new GitHub account' : 'Connect GitHub'}</button>`;
+  paintFolds(box, `<button class="btn sm github-add card-add-link${accounts.length ? '' : ' primary'}" type="button">${accounts.length ? 'Add account' : 'Connect GitHub'}</button>${failureDetail}
+  <div class="setting-rows ruled">${accounts.map((account) => foldRow({ key: account.id, cls: 'profile-github-account', attrs: ` data-account="${esc(account.id)}"`,
+    name: `${githubMark()}${esc(account.login)}`, value: account.active ? '<span class="chip" title="Your tasks’ pull requests are opened as this account">Active</span>' : '',
+    body: `<div class="fold-actions">${account.active ? '' : '<button class="btn sm github-use" type="button">Use</button>'}<button class="btn sm github-reconnect" type="button">Reconnect</button><button class="btn sm github-custom" type="button">Custom identity</button><button class="btn sm github-token" type="button" title="Lets tavya open pull requests on repositories you forked">${account.profile?.githubToken ? 'Token ✓' : 'Token'}</button><button class="btn sm danger github-remove" type="button">Disconnect</button></div>` })).join('') || '<div class="queue-empty">Not connected</div>'}</div>`);
   box.querySelector('.github-add')?.addEventListener('click', () => startUserGithubConnection(data.githubApp, 'add').catch((error) => toast(error.message, true)));
-  box.querySelectorAll('.github-account-row').forEach((row) => {
+  box.querySelectorAll('.profile-github-account').forEach((row) => {
     const account = accounts.find((candidate) => candidate.id === row.dataset.account);
     row.querySelector('.github-reconnect')?.addEventListener('click', () => startUserGithubConnection(data.githubApp, 'reconnect', account.id).catch((error) => toast(error.message, true)));
     row.querySelector('.github-use')?.addEventListener('click', async () => { try { await api(`/api/user/github-accounts/${account.id}/active`, { method: 'POST', body: '{}' }); await hydrateProfileGithub(); } catch (error) { toast(error.message, true); } });
@@ -42966,7 +44367,7 @@ function profileWalkthroughRow(userId) {
     <span class="setting-actions"><button class="btn sm" type="button" id="profile-reset-onboarding" data-user-id="${esc(userId)}" aria-label="Restart walkthrough">Restart</button></span></div>`;
 }
 
-// Profile → Tips: the automation tips turned off ("Don't show again", or ✕
+// Profile → Preferences → Tips: the automation tips turned off ("Don't show again", or ✕
 // three times in a row), each brought back here — and only here.
 const AUTO_TIP_NAMES = { approve: 'Approving requests', review: 'Reviewing', answer: 'Answering questions' };
 function profileTipsRow() {
@@ -42987,39 +44388,27 @@ function wireProfileTips() {
   }));
 }
 
-// ── Profile → Personal: a person's own logins, keys, cards, app accounts
-// and password managers (wiki features/personal-items). Each section is one
-// `.personal-section` the card hydrates; a section's rows save on change.
+// ── A person's own logins, keys, cards, app accounts and password managers
+// (wiki features/personal-items): Profile → Vault & payments, and their browser
+// and computer: Profile → Browser & computer. Each is one card its hydrate
+// function fills (`.personal-<id>`); a row's controls save on change.
 const PERSONAL_VISIBILITY = [['organization', 'Visible to my organizations', 'Other members’ tasks see its name, sites and that it is yours (never the secret), and may ask you for it.'],
   ['private', 'Only my tasks', 'Nobody else’s task sees it at all.']];
-const PERSONAL_OWN_TASKS = [['allow', 'My tasks: allow', 'Your own tasks use it without asking.'], ['ask', 'My tasks: ask', 'Your own tasks ask first, too.']];
-const PERSONAL_DECIDES = [['me', 'I decide', 'Requests come to you.'], ['avatar', 'My Authorizer decides', 'Requests go to the Authorizer you chose below for that organization (you can still answer). Without one, they come to you.']];
-// The card's other sections: [id, heading, tip, hydrate(card)], each shown
-// once its kind defines its hydrate function (a function declaration, so it
-// may live beside its kind's other console code): it fills `.personal-<id>`.
-function personalSections() {
-  // (`typeof` of a name nothing declares is 'undefined', never an error.)
-  return [
-    ['cards', 'Cards', 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
-      typeof hydratePersonalCards === 'function' ? hydratePersonalCards : undefined],
-    ['apps', 'Apps', 'Your own app accounts, in each organization where you connected them.',
-      typeof hydratePersonalApps === 'function' ? hydratePersonalApps : undefined],
-    ['managers', 'Password managers', conceptText('password-manager'),
-      typeof hydratePersonalManagers === 'function' ? hydratePersonalManagers : undefined],
-    ['browser', 'Browser', 'Agents can work in your own browser, with your sign-ins, through the tavya extension: in tab groups of their own, only on sites you allow, asking before they send, buy, delete, post or change an account.',
-      // Where an organization of theirs has it (Early access: person-browser).
-      (S.organizations || []).some((o) => (o.features || []).includes('person-browser')) && typeof hydratePersonalBrowser === 'function' ? hydratePersonalBrowser : undefined],
-    ['relay', 'My computer', 'Agents’ browsing can go through your computer when you turn it on in the tavya app (or run tavya relay): sites that block cloud servers then see your home IP. It never reaches your home network. The log shows which task reached which site.',
-      typeof hydratePersonalRelay === 'function' ? hydratePersonalRelay : undefined],
-  ].filter(([, , , hydrate]) => hydrate);
-}
+const PERSONAL_TIPS = {
+  apps: 'Your own app accounts, in each organization where you connected them.',
+  logins: 'Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.',
+  cards: 'Payment cards of your own. Your tasks spend within each task’s budget as you choose; anyone else’s task asks you (or your Authorizer) for every payment, within the card’s limit.',
+  browser: 'Agents can work in your own browser, with your sign-ins, through the tavya extension, or in tavya’s browser, which tavya relay opens on your computer: in tabs of their own, only on sites you allow, asking before they send, buy, delete, post or change an account.',
+  relay: 'Agents’ browsing can go through your computer when you turn it on in the tavya app (or run tavya relay): sites that block cloud servers then see your home IP. It never reaches your home network. The log shows which task reached which site.',
+};
+// Where an organization of theirs has it (Early access: person-browser).
+const personBrowserOn = () => (S.organizations || []).some((o) => (o.features || []).includes('person-browser'));
 
-function personalSharingSelects(sharing, attr, { decides = true } = {}) {
-  const select = (key, choices, value) => `<select class="personal-select" ${attr} data-sharing="${key}" aria-label="${esc(key)}" title="${esc(choices.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
-    choices.map(([v, label]) => `<option value="${v}"${v === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
-  return select('visibility', PERSONAL_VISIBILITY, sharing?.visibility || 'organization')
-    + select('ownTasks', PERSONAL_OWN_TASKS, sharing?.ownTasks || 'allow')
-    + (decides ? select('decides', PERSONAL_DECIDES, sharing?.decides || 'me') : '');
+// Who sees it (Sharing keeps only that and "Always for …"); whether your own tasks ask, and who decides, is your
+// Autonomy table's — "Always allow" on a card adds it there, and Profile → Autonomy lists it (wiki features/autonomy).
+function personalSharingSelects(sharing, attr) {
+  return `<select class="personal-select" ${attr} data-sharing="visibility" aria-label="Who sees it" title="${esc(PERSONAL_VISIBILITY.map(([, label, tip]) => `${label}: ${tip}`).join('\n'))}">${
+    PERSONAL_VISIBILITY.map(([v, label]) => `<option value="${v}"${v === (sharing?.visibility || 'organization') ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
 }
 // Whose tasks use it without asking ("Always for …"), each removable.
 function personalPeopleHtml(sharing, attr, names = {}) {
@@ -43033,30 +44422,33 @@ function personalPeopleHtml(sharing, attr, names = {}) {
 // ── Profile → Autonomy (wiki features/autonomy § UI) ───────────────────────
 // How much agents do as you without asking: a preset, your Authorizer, the
 // burst brake, the table (Customize) and its Exceptions, what your Authorizer
-// decided, and the history with Undo. One self-contained pair: the pane's HTML
-// (anchor /profile#autonomy, section #profile-autonomy) and its hydration.
+// decided, and the history with Undo. One self-contained pair: the pane's cards
+// (anchor /profile#autonomy) and their hydration.
 const AUTONOMY_ROWS = [
   ['read', 'Read and browse', 'Opening sites and reading pages, apps and files.'],
   ['act', 'Act', 'Sending, posting, deleting and uploading on ordinary sites and apps.'],
   ['sensitive', 'Sensitive places', 'Email, banking, payment, password, government and health sites: anything there.'],
   ['security', 'Security', 'Changing passwords, account or sharing settings.'],
   ['money', 'Money', 'Buying and paying. Never beyond a task’s budget; never an Authorizer’s to decide.'],
-  ['lending', 'Lending access', 'Letting someone else’s task use your browser and other things of yours.'],
+  ['lending', 'Lending access', 'Giving tasks access you hold (permissions, repositories), and letting someone else’s task use your things. Someone else’s task always asks.'],
 ];
 const AUTONOMY_PRESETS = [['careful', 'Careful', 'Agents read freely and ask before anything else.'],
   ['balanced', 'Balanced', 'Agents read and act on ordinary sites; sensitive places, security, money and lending ask you.'],
   ['delegated', 'Delegated', 'Like Balanced, but your Authorizer decides sensitive places, security and lending. Money still asks you.'],
   ['full', 'Full', 'Agents do everything without asking, money within each task’s budget.']];
 const AUTONOMY_CELLS = [['do', 'Do'], ['authorizer', 'Authorizer'], ['ask', 'Ask me']];
-const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend' };
+const AUTONOMY_KIND_WORDS = { open: 'open', download: 'downloads', upload: 'uploads', send: 'send', post: 'post', delete: 'delete', purchase: 'pay', account: 'account changes', share: 'lend',
+  use: 'use', reveal: 'see', answer: 'its questions', lend: 'lend', connect: 'connect' };
+// "What agents did as you": the surfaces and their words (filters and rows).
+const AUTONOMY_SURFACES = [['browser', 'Browser'], ['app', 'Apps'], ['vault', 'Vault'], ['spend', 'Payments'], ['permission', 'Permissions'],
+  ['authorization', 'Authorizations'], ['repository', 'Repositories'], ['connection', 'Connections'], ['relay', 'My computer'], ['elicitation', 'App questions'], ['settings', 'Your settings']];
+const AUTONOMY_SINCE = [['', 'Last 90 days'], ['1', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days']];
+const AUTONOMY_NO_UNDO = 'Can’t be undone here: the site or app offers no way back. Open the task, or the site, to set it right.';
 function profileAutonomyPane() {
-  return `<div class="personal-section autonomy-pane" id="profile-autonomy" data-personal="autonomy">
-      <div class="section-sub">Autonomy ${conceptTip('autonomy')}</div>
-      <div class="setting-rows autonomy-body">Loading…</div>
-      <div class="setting-rows personal-avatars" data-personal="avatars" aria-label="Authorizer">Loading…</div>
-      <div class="section-sub">As a task’s Authorizer ${conceptTip('task-authorizer')}</div>
-      <div class="setting-rows personal-auto-approve" data-personal="auto-approve">Loading…</div>
-    </div>`;
+  return `<div class="card autonomy-pane" id="profile-autonomy" data-personal="autonomy"><div class="setting-rows autonomy-body">Loading…</div></div>
+    <div class="card" data-personal="authorizers"><div class="section-h">Authorizer</div><div class="personal-authorizers">Loading…</div></div>
+    <div class="card autonomy-log" data-personal="agent-actions"><div class="section-h">What agents did as you ${policyTip('What agents did for you without asking: sends, posts, payments, access lent, and changes to your settings. Reading is not listed. Kept 90 days.')}</div>
+      <div class="autonomy-log-body">Loading…</div></div>`;
 }
 async function hydrateProfileAutonomy() {
   const pane = $('#profile-autonomy');
@@ -43071,8 +44463,7 @@ async function hydrateProfileAutonomy() {
       api('/api/user/browser').catch(() => ({}))]);
   } catch (error) { view = { error }; }
   // Who decides for them (an Authorizer) and what they approve as one: shown whatever the table's read said.
-  void hydratePersonalAvatars();
-  void hydrateAutoApprove();
+  void hydrateAuthorizers();
   if (!view?.table) { box.innerHTML = view?.error ? `<div class="setting-muted">${esc(plainError(view.error.message))}</div>` : ''; return; }
   const save = async (body, done = 'Saved') => {
     try {
@@ -43094,7 +44485,7 @@ async function hydrateProfileAutonomy() {
     `<span>${esc(label)} ${policyTip(tip)}</span>${cellSelect(row, view.table[row], `data-autonomy-cell="${row}"`)}`).join('')}</div>`;
   const rowsText = (e) => e.rows === '*' ? 'Everything' : e.rows.map((row) => AUTONOMY_ROWS.find(([r]) => r === row)?.[1] || row).join(', ');
   const exceptions = (view.exceptions || []).map((e) => `<div class="setting-row personal-row" data-autonomy-exception="${esc(e.id)}">
-      <span class="setting-label"><span class="personal-what"><span class="personal-name mono" title="${esc(e.place.key)}">${esc(e.place.key)}</span>
+      <span class="setting-label"><span class="personal-what"><span class="personal-name${e.place.kind === 'site' ? ' mono' : ''}" title="${esc(e.place.key)}">${esc(e.place.kind === 'site' ? e.place.key : e.label || e.place.key)}</span>
         <span class="personal-sites setting-muted">${esc(rowsText(e))}${e.kinds?.length ? ` · ${esc(e.kinds.map((k) => AUTONOMY_KIND_WORDS[k] || k).join(', '))}` : ''}</span></span></span>
       <span class="setting-value"><select class="personal-select" data-exception-cell="${esc(e.id)}" aria-label="${esc(`${e.place.key}: who decides`)}">${
         [...AUTONOMY_CELLS, ['block', 'Blocked']].filter(([cell]) => !(cell === 'authorizer' && (e.rows === '*' || e.rows.includes('money'))))
@@ -43112,19 +44503,35 @@ async function hydrateProfileAutonomy() {
     return `<div class="browser-log-row" data-authorizer-decision="${esc(d.cardId)}"><time class="setting-muted" title="${esc(new Date(d.ts).toLocaleString())}">${esc(fmtAgo(d.ts))}</time>${task}
       <span>${esc(d.question)}</span><span class="chip ${d.answer === 'allowed' ? 'done' : 'failed'}" title="${esc(by)}">${d.answer === 'allowed' ? 'Allowed' : 'Declined'}</span></div>`;
   }).join('');
-  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task-agent:([^:]+)/.test(by) ? 'An agent for you' : by.startsWith('user:') ? 'Someone' : by;
+  const who = (by) => by === `user:${S.user?.id}` ? 'You' : by === 'migration' ? 'tavya' : /^task(?:-agent)?:([^:]+)/.test(by) ? 'An agent for you'
+    : by.startsWith('user:') ? 'Someone' : by.startsWith('organization:') ? ((S.organizations || []).find((o) => o.id === by.slice(13))?.name || 'An organization') : by;
   const changes = history.map((c, index) => `<div class="browser-log-row"><time class="setting-muted" title="${esc(new Date(c.at).toLocaleString())}">${esc(fmtAgo(c.at))}</time>
       <span class="setting-muted">${esc(who(c.by))}</span><span>${esc(c.what)}</span>${index === 0 && c.via !== 'undo' ? `<button type="button" class="btn sm" data-autonomy-undo="${c.version}">Undo</button>` : '<span></span>'}</div>`).join('');
-  // No Burst brake switch yet: phase 3 makes the brake act, and shows it then (its stored field, burstBrake, stays).
-  box.innerHTML = `<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
+  // Stop all: one button at the top; stopped, one line saying so with Resume (yours alone).
+  const stopSlot = $('.profile-page .autonomy-stop-slot');
+  if (stopSlot) stopSlot.innerHTML = view.stopped ? '' : `<button type="button" class="btn sm danger autonomy-stop" data-autonomy-stop="stop" title="${esc('Stops every agent acting as you, everywhere: your browser, apps, logins, payments and access. Tasks are told. Only you can resume.')}">${ICON_STOP}Stop all</button>`;
+  const stoppedBy = view.stopped ? who(view.stopped.by) : '';
+  const stoppedLine = view.stopped ? `<div class="autonomy-stopped" role="status">${ICON_STOP}<span><b>All agents stopped</b> <span class="setting-muted">· ${esc(fmtAgo(view.stopped.at))}${stoppedBy !== 'You' ? ` · by ${esc(stoppedBy.toLowerCase())}` : ''}</span></span>
+      <button type="button" class="btn sm primary" data-autonomy-stop="resume" title="Agents acting as you may act again, as your table says.">Resume</button></div>` : '';
+  const paused = (view.paused || []).map((p) => {
+    const project = p.projectId ? projectById(p.projectId) : undefined;
+    const task = p.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: p.taskId, num: p.taskNum }))}" data-spa>#${esc(p.taskNum)}</a>` : `#${esc(p.taskNum ?? '?')}`;
+    return `<div class="setting-row personal-row autonomy-paused" data-autonomy-paused="${esc(p.taskId)}"><span class="setting-label"><span class="personal-what"><span class="personal-name">${task} ${esc(p.taskTitle || '')}</span>
+        <span class="personal-sites setting-muted">${esc(p.summary)}</span></span></span>
+      <span class="setting-value"><span class="chip ${p.state === 'held' ? 'failed' : 'waiting'}" title="${esc(p.state === 'held' ? 'You kept it paused: what it does outward for you is refused.' : 'Its outward actions wait for your answer on its card.')}">${p.state === 'held' ? 'Kept paused' : 'Paused'}</span></span>
+      <span class="setting-actions"><button type="button" class="btn sm" data-autonomy-release="${esc(p.taskId)}">Let it go on</button></span></div>`;
+  }).join('');
+  const brake = `<div class="setting-row"><span class="setting-label">Burst brake ${policyTip('Pauses a task and asks you once when it suddenly does a lot as you: more than 20 things in 10 minutes, or messages to more than 10 new people. Only you can turn it off.')}</span>
+      <span class="setting-value"><label class="switch"><input type="checkbox" data-autonomy-brake aria-label="Burst brake"${view.burstBrake ? ' checked' : ''}></label></span><span class="setting-actions"></span></div>${paused}`;
+  paintFolds(box, `${stoppedLine}<div class="setting-row"><span class="setting-label">Preset ${policyTip('How much agents do as you without asking, in every task. A task can be set stricter, never looser.')}</span>
       <span class="setting-value">${presets}</span><span class="setting-actions"></span></div>
-    ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused for acting without asking ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
-    <div class="autonomy-more">
-      <details class="autonomy-customize"${view.customized ? ' open' : ''}><summary>Customize table</summary>${table}</details>
-      <details class="autonomy-exceptions"${(view.exceptions || []).length ? '' : ''}><summary>Exceptions (${(view.exceptions || []).length}) ${policyTip('Places where your table says something else: a site always allowed, asked about or blocked.')}</summary>${exceptions}${addException}</details>
-      ${decisions ? `<details class="browser-log browser-authorizer-decisions"><summary>Decided by your Authorizer</summary>${decisions}</details>` : ''}
-      ${changes ? `<details class="browser-log autonomy-history"><summary>History</summary>${changes}</details>` : ''}
-    </div>`;
+    ${brake}
+    ${view.breaches ? `<div class="setting-row"><span class="setting-label">Paused in your browser ${policyTip('An older tavya extension did something your settings ask about without asking. That task was paused in your browser until you let it go on. Update the extension.')}</span><span class="setting-value"><span class="chip failed">${esc(view.breaches)}</span></span><span class="setting-actions"></span></div>` : ''}
+    ${foldRow({ key: 'customize', cls: 'autonomy-customize', name: 'Customize table', body: table })}
+    ${foldRow({ key: 'exceptions', cls: 'autonomy-exceptions', name: `Exceptions ${policyTip('Where your table says something else: a site, an app or one of your things (a login, a card, an account) always allowed, asked about or blocked.')}`,
+      value: String((view.exceptions || []).length || ''), body: `${exceptions}${addException}` })}
+    ${decisions ? foldRow({ key: 'decisions', cls: 'browser-authorizer-decisions', name: 'Decided by your Authorizer', value: String(browser.authorizerDecisions.length), body: decisions }) : ''}
+    ${changes ? foldRow({ key: 'history', cls: 'autonomy-history', name: 'History', body: changes }) : ''}`);
   box.querySelectorAll('[data-autonomy-preset]').forEach((button) => button.addEventListener('click', () => {
     if (button.getAttribute('aria-pressed') === 'true' && !view.customized) return;
     void save({ preset: button.dataset.autonomyPreset }, `Autonomy: ${button.textContent}`);
@@ -43145,52 +44552,131 @@ async function hydrateProfileAutonomy() {
     catch (error) { toast(plainError(error), true); }
     await hydrateProfileAutonomy();
   }));
-  if (location.hash === '#autonomy') pane.scrollIntoView({ block: 'start' });
+  document.querySelectorAll('.profile-page [data-autonomy-stop]').forEach((button) => button.addEventListener('click', async () => {
+    const stop = button.dataset.autonomyStop === 'stop';
+    button.disabled = true;
+    try {
+      const after = await api('/api/user/autonomy/stop', { method: 'POST', body: JSON.stringify({ stopped: stop }) });
+      setAutonomyStopped(after.stopped);
+      toast(stop ? 'All agents stopped' : 'Agents may act again');
+    } catch (error) { toast(plainError(error), true); }
+    await hydrateProfileAutonomy();
+  }));
+  box.querySelector('[data-autonomy-brake]')?.addEventListener('change', (event) =>
+    save({ burstBrake: event.currentTarget.checked }, event.currentTarget.checked ? 'Burst brake on' : 'Burst brake off'));
+  box.querySelectorAll('[data-autonomy-release]').forEach((button) => button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await api('/api/user/autonomy/release', { method: 'POST', body: JSON.stringify({ task: button.dataset.autonomyRelease }) }); toast('It goes on'); }
+    catch (error) { toast(plainError(error), true); }
+    await hydrateProfileAutonomy();
+  }));
+  void hydrateAutonomyLog($('.profile-page .autonomy-log-body'), who);
 }
 
-function personalCard() {
-  return `<div class="card" id="profile-personal">
-    <div class="section-h">Personal ${conceptTip('personal', 'Not even an organization’s admins decide for them.')}</div>
-    ${profileAutonomyPane()}
-    <div class="personal-section" data-personal="logins">
-      <div class="section-sub">Vault ${policyTip('Passwords, API keys, SSH keys and .env files of your own. Stored encrypted under your own key; agents use them without seeing them unless you allow it.')}</div>
-      <div class="setting-rows ruled personal-items">Loading…</div>
-      <details class="vault-custom personal-add"><summary>Add</summary>
-        <div class="form-row"><div class="personal-add-row">
+// "What agents did as you" (GET /api/user/autonomy/actions): filters, rows newest first, More, and Undo where it can be.
+async function hydrateAutonomyLog(body, who, filter = {}, append) {
+  if (!body) return;
+  const query = new URLSearchParams(Object.entries({ ...filter, limit: '30' }).filter(([, v]) => v));
+  if (filter.days) { query.delete('days'); query.set('since', String(Date.now() - Number(filter.days) * 86_400_000)); }
+  let page;
+  try { page = await api(`/api/user/autonomy/actions?${query}`); }
+  catch (error) { body.innerHTML = `<div class="setting-muted">${esc(plainError(error))}</div>`; return; }
+  const tasks = new Map((body._tasks || []).map((t) => [t.id, t]));
+  for (const a of page.actions) if (a.taskId && !tasks.has(a.taskId)) tasks.set(a.taskId, { id: a.taskId, num: a.taskNum, title: a.taskTitle });
+  body._tasks = [...tasks.values()];
+  const option = (value, label, current) => `<option value="${esc(value)}"${value === (current || '') ? ' selected' : ''}>${esc(label)}</option>`;
+  const filters = `<div class="autonomy-log-filters">
+      <select class="personal-select" data-log-filter="task" aria-label="Task">${option('', 'All tasks', filter.task)}${body._tasks.map((t) => option(t.id, t.num != null ? `#${t.num} ${t.title || ''}`.trim() : (t.title || t.id), filter.task)).join('')}</select>
+      <select class="personal-select" data-log-filter="surface" aria-label="Where">${option('', 'Everywhere', filter.surface)}${AUTONOMY_SURFACES.map(([v, l]) => option(v, l, filter.surface)).join('')}</select>
+      <select class="personal-select" data-log-filter="row" aria-label="Kind">${option('', 'Every kind', filter.row)}${AUTONOMY_ROWS.filter(([r]) => r !== 'read').map(([v, l]) => option(v, l, filter.row)).join('')}</select>
+      <select class="personal-select" data-log-filter="days" aria-label="Since">${AUTONOMY_SINCE.map(([v, l]) => option(v, l, filter.days)).join('')}</select></div>`;
+  const surfaceWord = (s) => AUTONOMY_SURFACES.find(([v]) => v === s)?.[1] || s;
+  const rows = page.actions.map((a) => {
+    const project = a.projectId ? projectById(a.projectId) : undefined;
+    const task = a.taskNum != null && project ? `<a href="${esc(taskAddress(projectBase(project.id), { id: a.taskId, num: a.taskNum }))}" data-spa title="${esc(a.taskTitle || '')}">#${esc(a.taskNum)}</a>`
+      : a.taskId ? `<span class="setting-muted" title="${esc(a.taskTitle || a.taskId)}">#${esc(a.taskNum ?? '?')}</span>` : `<span class="setting-muted">${esc(who(a.by || ''))}</span>`;
+    const amount = a.amount ? ` · ${esc((a.amount.minor / 100).toFixed(2))} ${esc(String(a.amount.currency).toUpperCase())}` : '';
+    const to = a.recipients?.length ? ` · to ${esc(a.recipients.slice(0, 2).join(', '))}${a.recipients.length > 2 ? ` +${a.recipients.length - 2}` : ''}` : '';
+    const where = a.place ? ` <span class="setting-muted">on <span class="mono">${esc(a.place)}</span></span>` : '';
+    const undo = a.undone ? `<span class="chip" title="${esc(`Undone ${fmtAgo(a.undone.at)}`)}">Undone</span>`
+      : a.undoable ? `<button type="button" class="btn sm" data-action-undo="${esc(a.id)}"${a.undo?.label ? ` title="${esc(a.undo.label)}"` : ''}>Undo</button>`
+      : `<span class="autonomy-no-undo" tabindex="0" title="${esc(AUTONOMY_NO_UNDO)}" aria-label="${esc(AUTONOMY_NO_UNDO)}">–</span>`;
+    return `<div class="autonomy-log-row" data-agent-action="${esc(a.id)}"><time class="setting-muted" title="${esc(new Date(a.at).toLocaleString())}">${esc(fmtAgo(a.at))}</time>${task}
+      <span class="autonomy-log-what"><span class="autonomy-log-surface" title="${esc(surfaceWord(a.surface))}">${esc(surfaceWord(a.surface))}</span> ${esc(a.what)}${where}<span class="setting-muted">${amount}${to}</span></span>${undo}</div>`;
+  }).join('');
+  const more = page.next ? `<button type="button" class="btn sm ghost autonomy-log-more" data-log-more="${esc(page.next)}">More</button>` : '';
+  if (append) { body.querySelector('.autonomy-log-more')?.remove(); body.querySelector('.autonomy-log-rows').insertAdjacentHTML('beforeend', rows); body.insertAdjacentHTML('beforeend', more); }
+  else body.innerHTML = `${filters}<div class="autonomy-log-rows">${rows || '<div class="queue-empty">Nothing yet.</div>'}</div>${more}`;
+  body.querySelectorAll('[data-log-filter]').forEach((select) => select.onchange = () =>
+    hydrateAutonomyLog(body, who, { ...filter, [select.dataset.logFilter]: select.value, cursor: '' }));
+  body.querySelector('[data-log-more]')?.addEventListener('click', (event) => hydrateAutonomyLog(body, who, { ...filter, cursor: event.currentTarget.dataset.logMore }, true));
+  body.querySelectorAll('[data-action-undo]').forEach((button) => button.onclick = async () => {
+    button.disabled = true;
+    try { await api(`/api/user/autonomy/actions/${encodeURIComponent(button.dataset.actionUndo)}/undo`, { method: 'POST', body: '{}' }); toast('Undone'); }
+    catch (error) { toast(plainError(error), true); button.disabled = false; return; }
+    await hydrateProfileAutonomy();
+  });
+}
+
+// Stop all, everywhere in the console: one banner while agents acting as you are stopped (its Resume is in Profile → Autonomy).
+const ICON_STOP = '<svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.5" fill="currentColor"/></svg>';
+function stoppedBanner() {
+  if (!S.autonomyStopped) return '';
+  return `<div class="verify-banner stopped-banner" id="stopped-banner" role="status">${ICON_STOP}<span><b>All agents acting as you are stopped.</b></span>
+    <a class="btn sm" data-spa href="${profileRoute()}#autonomy" title="Only you can let them act again">Resume…</a></div>`;
+}
+function setAutonomyStopped(stopped) {
+  S.autonomyStopped = stopped || null;
+  $('#stopped-banner')?.remove();
+  const body = $('#app .body');
+  if (body && S.autonomyStopped) body.insertAdjacentHTML('beforebegin', stoppedBanner());
+}
+
+function personalVaultCards() {
+  return `<div class="card has-add" data-personal="apps"><div class="section-h">Connected apps ${policyTip(PERSONAL_TIPS.apps)}</div>
+      <a class="btn sm card-add-link" href="${esc(`${globalRoute('organization', currentOrg())}#settings-connections`)}" data-spa>Connect an app</a>
+      <div class="setting-rows ruled personal-apps">Loading…</div></div>
+    <div class="card has-add" data-personal="logins"><div class="section-h">Vault ${policyTip(PERSONAL_TIPS.logins)}</div>
+      <details class="vault-custom card-add personal-add"><summary>Add</summary>
+        <div class="personal-add-row">
           <select class="pi-type" aria-label="Type">${Object.keys(VAULT_SECRET_LABELS).map((t) => `<option value="${t}">${VAULT_ITEM_TYPE_LABELS[t] || t}</option>`).join('')}</select>
           <input class="pi-label" placeholder="Name, e.g. GitHub" aria-label="Name" />
           <input class="pi-domains" placeholder="Sites, e.g. github.com" aria-label="Sites" />
           <input class="pi-username" placeholder="Username" aria-label="Username" />
           <input class="pi-secret" type="password" autocomplete="new-password" placeholder="Secret" aria-label="Secret" />
           <button class="btn primary pi-add" type="button">Add</button>
-        </div></div>
+        </div>
       </details>
-    </div>
-    ${personalSections().map(([id, heading, tip]) => `<div class="personal-section" data-personal="${esc(id)}">
-      <div class="section-sub">${esc(heading)} ${policyTip(tip)}</div><div class="setting-rows ruled personal-${esc(id)}">Loading…</div></div>`).join('')}
-  </div>`;
+      <div class="setting-rows ruled"><div class="setting-rows personal-items">Loading…</div><div class="setting-rows personal-managers">Loading…</div></div></div>
+    <div class="card has-add" data-personal="cards"><div class="section-h">Saved cards ${policyTip(PERSONAL_TIPS.cards)}</div><div class="setting-rows ruled personal-cards">Loading…</div></div>`;
+}
+function personalBrowserCards() {
+  return `${personBrowserOn() ? `<div class="card" data-personal="browser"><div class="section-h section-h-action"><span>Browser ${policyTip(PERSONAL_TIPS.browser)}</span><span class="browser-stop-slot"></span></div>
+      <div class="setting-rows ruled personal-browser">Loading…</div></div>` : ''}
+    <div class="card" data-personal="relay"><div class="section-h">My computer ${policyTip(PERSONAL_TIPS.relay)}</div><div class="setting-rows ruled personal-relay">Loading…</div></div>`;
 }
 
+// Who sees a thing of theirs, and whose tasks never ask for it: one line in its row.
+const personalSharingLine = (sharing, attr, names) => settingLine('Who sees it', `${personalSharingSelects(sharing, attr)}${personalPeopleHtml(sharing, attr, names)}`);
+const personalSharingWord = (sharing) => PERSONAL_VISIBILITY.find(([value]) => value === (sharing?.visibility || 'organization'))?.[1] || '';
 function personalItemRow(item) {
   const sites = [...(item.domains || []), item.username].filter(Boolean).join(' · ');
   const attr = `data-pi="${esc(item.id)}"`;
-  return `<div class="setting-row personal-row" ${attr}>
-    <span class="setting-label">${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span>${sites ? `<span class="personal-sites setting-muted" title="${esc(sites)}">${esc(sites)}</span>` : ''}</span></span>
-    <span class="setting-value">${personalSharingSelects(item.sharing, attr)}${personalPeopleHtml(item.sharing, attr, item.peopleNames)}</span>
-    <span class="setting-actions">
-      ${item.fields?.length ? `<button type="button" class="btn sm icon-btn" ${attr} data-pi-reveal aria-label="Show ${esc(item.label)}" title="Show the secret">👁</button>` : ''}
-      <button type="button" class="btn sm icon-btn danger" ${attr} data-pi-delete aria-label="Delete ${esc(item.label)}" title="Delete">×</button>
-    </span>
-  </div>`;
+  return foldRow({ key: `item:${item.id}`, cls: 'personal-row', attrs: ` ${attr}`,
+    name: `${VAULT_TYPE_ICON[item.type] || ''}<span class="personal-what"><span class="personal-name" title="${esc(item.label)}">${esc(item.label)}</span><span class="personal-sites setting-muted">${sites ? `<span title="${esc(sites)}">${esc(sites)}</span>` : ''}${vaultPlaceChips(item, { dot: false })}</span></span>`,
+    value: esc(personalSharingWord(item.sharing)),
+    body: `${personalSharingLine(item.sharing, attr, item.peopleNames)}<div class="fold-actions">
+      ${item.fields?.length ? `<button type="button" class="btn sm" ${attr} data-pi-reveal aria-label="Copy the secret of ${esc(item.label)}">Copy secret</button>` : ''}
+      <button type="button" class="btn sm danger" ${attr} data-pi-delete aria-label="Delete ${esc(item.label)}">Delete</button></div>` });
 }
 
 async function hydratePersonalItems() {
-  const box = $('#profile-personal .personal-items');
+  const box = $('.profile-page .personal-items');
   if (!box) return;
   let items;
   try { items = await api('/api/user/vault/items'); if (!Array.isArray(items)) items = []; }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
-  box.innerHTML = items.length ? items.map(personalItemRow).join('') : '<div class="queue-empty">None yet.</div>';
+  paintFolds(box, items.length ? items.map(personalItemRow).join('') : '<div class="queue-empty">None yet.</div>');
   const save = async (id, body, control) => {
     if (control) control.disabled = true;
     try { await api('/api/user/vault/items', { method: 'POST', body: JSON.stringify({ id, ...body }) }); toast('Saved'); }
@@ -43221,73 +44707,52 @@ async function hydratePersonalItems() {
   }));
 }
 
-async function hydratePersonalAvatars() {
-  const box = $('#profile-autonomy .personal-avatars');
+// Per organization, one line: the Authorizer that decides for you there (Delegated's “Authorizer” cells go to it), and
+// what you approve when you are a task's own Authorizer (wiki features/task-authorizer): your budget, and whether
+// automatic approvals (your Lending row's Do) are allowed there. What was approved automatically is listed below, each with Revoke.
+async function hydrateAuthorizers() {
+  const box = $('.profile-page .personal-authorizers');
   if (!box) return;
-  let organizations;
-  try { ({ organizations = [] } = await api('/api/user/personal-avatars') ?? {}); }
+  let deciding, approving;
+  try { [{ organizations: deciding = [] }, { organizations: approving = [] }] = (await Promise.all([api('/api/user/personal-avatars'), api('/api/user/auto-approve')])).map((answer) => answer ?? {}); }
   catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
-  // Profile → Autonomy's Authorizer row: per organization (Delegated's “Authorizer” cells go to it there).
-  box.innerHTML = organizations.length ? organizations.map((org) => `<div class="setting-row">
-    <span class="setting-label">Authorizer${organizations.length > 1 ? ` <span class="setting-muted">· ${esc(org.name)}</span>` : ''} ${policyTip('An agent that decides for you where your Autonomy says “Authorizer”. Without one, those come to you. Only your own Authorizers that can review can be chosen.')}</span>
-    <span class="setting-value">${org.candidates.length ? `<select class="personal-select" data-avatar-org="${esc(org.organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${org.name}`)}">
-      <option value="">None: ask me</option>${org.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === org.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
-    </select>${org.avatarId ? approvalPillSlot(`avatar:${org.avatarId}`, { organizationId: org.organizationId }) : ''}` : `<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">No Authorizer of yours yet</span>`}</span>
-  </div>`).join('') : '<div class="queue-empty">No organizations yet.</div>';
+  const lists = await Promise.all(approving.map((org) => api(`/api/user/auto-approvals?organizationId=${encodeURIComponent(org.organizationId)}`).catch(() => [])));
+  const orgs = [...new Map([...deciding, ...approving].map((org) => [org.organizationId, org.name]))];
+  const rows = orgs.map(([organizationId, name]) => {
+    const own = deciding.find((org) => org.organizationId === organizationId), mine = approving.find((org) => org.organizationId === organizationId);
+    return `<div class="authorizer-row"><b>${esc(name)}</b>
+      <span data-column="Decides for you">${own?.candidates?.length ? `<select class="personal-select" data-avatar-org="${esc(organizationId)}" aria-label="${esc(`Authorizer deciding for you in ${name}`)}">
+        <option value="">None: ask me</option>${own.candidates.map((candidate) => `<option value="${esc(candidate.id)}"${candidate.id === own.avatarId ? ' selected' : ''}>${esc(candidate.name)}${candidate.num != null ? ` #${candidate.num}` : ''}</option>`).join('')}
+      </select>${own.avatarId ? approvalPillSlot(`avatar:${own.avatarId}`, { organizationId }) : ''}` : '<span class="setting-muted" title="Save a task as an Authorizer that can be forked as a Reviewer, then choose it here.">None yet</span>'}</span>
+      <span data-column="You approve">${approvalPillSlot(`user:${S.user?.id}`, { organizationId, add: true, words: true })}${mine?.allowed === false ? `<span class="chip" title="${esc(`${name}’s admins turned automatic approvals off: Lending asks you here`)}">Automatic approvals off</span>` : ''}</span></div>`;
+  }).join('');
+  const approvals = approving.flatMap((org, index) => (Array.isArray(lists[index]) ? lists[index] : []).map((a) => ({ ...a, org: org.name }))).sort((a, b) => b.at - a.at);
+  paintFolds(box, orgs.length ? `<div class="authorizer-row authorizer-head"><span>Organization</span>
+      <span>Decides for you ${policyTip('An agent that decides for you where your Autonomy says “Authorizer”. Without one, those come to you. Only your own Authorizers that can review can be chosen.')}</span>
+      <span>You approve ${conceptTip('task-authorizer')}</span></div>${rows}${approvals.length ? foldRow({ key: 'approved', cls: 'auto-approvals', name: 'Approved automatically', value: String(approvals.length),
+    body: approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
+        <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
+        <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(orgs.length > 1 ? `${a.org} · ` : '')}${esc(new Date(a.at).toLocaleDateString())}</span>
+        ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm ghost" data-aa-revoke="${esc(a.requestId)}" data-aa-task="${esc(a.taskId)}">Revoke</button>`}
+      </div>`).join('') }) : ''}` : '<div class="queue-empty">No organizations yet.</div>');
   box.querySelectorAll('select[data-avatar-org]').forEach((select) => select.addEventListener('change', async () => {
     select.disabled = true;
     try {
       await api('/api/user/personal-avatars', { method: 'PUT', body: JSON.stringify({ organizationId: select.dataset.avatarOrg, avatarId: select.value || null }) });
       toast('Saved');
-    } catch (error) { toast(plainError(error.message), true); await hydratePersonalAvatars(); }
+    } catch (error) { toast(plainError(error.message), true); await hydrateAuthorizers(); }
     finally { select.disabled = false; }
-  }));
-}
-
-// "Approve all I hold" (wiki features/task-authorizer): per organization, only you
-// set it, from your own session; it asks once before it turns on. Off in an
-// organization that disallows it. What it approved is listed, each with Revoke.
-const AUTO_APPROVE_TIP = 'When you’re the Authorizer of a task acting for you, whatever it asks that you could grant is approved at once, without asking you — including GitHub access to repositories you’re an admin of on GitHub. Anything that can message such a task could get everything you hold. Never spending, your personal items or app sign-ins.';
-async function hydrateAutoApprove() {
-  const box = $('#profile-autonomy .personal-auto-approve');
-  if (!box) return;
-  let organizations;
-  try { ({ organizations = [] } = await api('/api/user/auto-approve') ?? {}); }
-  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error.message))}</div>`; return; }
-  const lists = await Promise.all(organizations.map((org) => api(`/api/user/auto-approvals?organizationId=${encodeURIComponent(org.organizationId)}`).catch(() => [])));
-  box.innerHTML = organizations.length ? organizations.map((org, index) => {
-    const approvals = Array.isArray(lists[index]) ? lists[index] : [];
-    const off = !org.allowed;
-    return `<div class="setting-row">
-      <span class="setting-label">${esc(org.name)}</span>
-      <span class="setting-value"><label class="switch-inline" title="${esc(off ? 'Turned off for this organization by its admins' : '')}"><input type="checkbox" class="toggle" data-auto-org="${esc(org.organizationId)}" ${org.enabled && !off ? 'checked' : ''} ${off ? 'disabled' : ''} aria-label="${esc(`Approve all I hold in ${org.name}`)}"> Approve all I hold</label><span class="dangerous-mark">Dangerous</span>${policyTip(off ? 'Turned off for this organization by its admins.' : AUTO_APPROVE_TIP)}${approvalPillSlot(`user:${S.user?.id}`, { organizationId: org.organizationId, add: true })}</span>
-    </div>${approvals.length ? `<details class="auto-approvals"><summary>Approved automatically (${approvals.length})</summary>${approvals.map((a) => `<div class="aa-row${a.revoked ? ' revoked' : ''}">
-        <a class="aa-task" href="${esc(a.task ? taskUrl(a.task.id, a.task) : '#')}">${esc(a.task?.num != null ? `#${a.task.num}` : 'Task')}</a>
-        <span class="aa-what" title="${esc(a.what)}">${esc(a.what)}</span><span class="setting-muted">${esc(new Date(a.at).toLocaleDateString())}</span>
-        ${a.revoked ? '<span class="setting-muted">Revoked</span>' : `<button type="button" class="btn sm" data-aa-revoke="${esc(a.requestId)}" data-aa-task="${esc(a.taskId)}">Revoke</button>`}
-      </div>`).join('')}</details>` : ''}`;
-  }).join('') : '<div class="queue-empty">No organizations yet.</div>';
-  box.querySelectorAll('input[data-auto-org]').forEach((input) => input.addEventListener('change', async () => {
-    const enabled = input.checked;
-    if (enabled && !confirm('Approve automatically everything your own tasks ask for that you could grant, including GitHub access to repositories you’re an admin of? Anything that can message those tasks could then get it.')) { input.checked = false; return; }
-    input.disabled = true;
-    try {
-      await api('/api/user/auto-approve', { method: 'PUT', body: JSON.stringify({ organizationId: input.dataset.autoOrg, enabled }) });
-      S.autoApprove = undefined;
-      toast(enabled ? 'On: your tasks’ requests within what you hold are approved automatically' : 'Off');
-    } catch (error) { toast(plainError(error.message), true); }
-    await hydrateAutoApprove();
   }));
   box.querySelectorAll('[data-aa-revoke]').forEach((button) => button.addEventListener('click', async () => {
     button.disabled = true;
     try { await api(`/api/auto-approvals/${encodeURIComponent(button.dataset.aaRevoke)}/revoke?taskId=${encodeURIComponent(button.dataset.aaTask)}`, { method: 'POST', body: '{}' }); toast('Revoked'); }
     catch (error) { toast(plainError(error.message), true); }
-    await hydrateAutoApprove();
+    await hydrateAuthorizers();
   }));
 }
 
-function wirePersonalCard() {
-  const card = $('#profile-personal');
+function wirePersonalCards() {
+  const card = $('.profile-page');
   if (!card) return;
   const add = card.querySelector('.pi-add');
   add?.addEventListener('click', async () => {
@@ -43309,7 +44774,7 @@ function wirePersonalCard() {
   });
   void hydratePersonalItems();
   void hydrateProfileAutonomy();
-  for (const [, , , hydrate] of personalSections()) void hydrate(card);
+  for (const hydrate of [hydratePersonalApps, hydratePersonalCards, hydratePersonalManagers, hydratePersonalBrowser, hydratePersonalRelay]) void hydrate(card);
 }
 
 function profileView() {
@@ -43332,15 +44797,7 @@ function profileView() {
     : '<p class="task-sub">You are not a member of any organization yet.</p>';
   const theme = document.documentElement.getAttribute('data-theme') || '';
   const incident = S.launch?.contacts?.incident;
-  return `<div class="profile-page">
-    <div class="profile-identity">
-      <div class="profile-avatar">${u?.image ? `<img src="${esc(u.image)}" alt="">` : esc(initial)}</div>
-      <div class="profile-meta"><h1 class="page-title">${esc(name)}</h1></div>
-      ${settingsSearchHtml({ floating: true })}
-    </div>
-    ${u ? `<div class="card profile-card">
-      <div class="section-h">Account</div>
-      <div class="setting-rows">
+  const account = `<div class="card profile-card"><div class="setting-rows">
         <div class="setting-row">
           <span class="setting-label">Email</span>
           <span class="setting-value"><span>${esc(email)}</span>${u.emailVerified ? '<span class="chip success">verified</span>' : ''}</span>
@@ -43394,15 +44851,10 @@ function profileView() {
             </div>
           </form>
         </div>
-        <div class="setting-row profile-github-row">
-          <span class="setting-label">GitHub ${policyTip('Optional. Connected, the pull requests of tasks you create are opened as you on GitHub; otherwise tavya opens them for you.')}</span>
-          ${profileGithubFields()}
-        </div>
-      </div>
-    </div>` : ''}
-    ${u ? personalCard() : ''}
-    <div class="card" id="profile-preferences">
-      <div class="section-h">Preferences</div>
+      </div></div>
+    <div class="card has-add" id="profile-github-card"><div class="section-h">GitHub ${policyTip('Optional. Connected, the pull requests of tasks you create are opened as you on GitHub; otherwise tavya opens them for you.')}</div>
+      ${profileGithubFields()}</div>`;
+  const preferences = `<div class="card" id="profile-preferences">
       <div class="setting-rows">
         <div class="setting-row">
           <span class="setting-label">Default organization ${policyTip('Opens when you sign in.')}</span>
@@ -43431,13 +44883,8 @@ function profileView() {
         ${u ? profileTipsRow() : ''}
         ${profileWalkthroughRow(u?.id)}
       </div>
-    </div>
-    ${desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : ''}
-    ${notificationsCard()}
-    ${S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div class="section-h">Plans &amp; billing</div><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : ''}
-    ${u ? appGrantsCard() : ''}
-    ${u ? chatLinksCard() : ''}
-    <div class="card" id="data-account">
+    </div>`;
+  const dataAccount = `<div class="card" id="data-account">
       <div class="section-h">Data &amp; account</div>
       <div class="setting-rows">
         <div class="setting-row">
@@ -43457,6 +44904,26 @@ function profileView() {
           <span class="setting-actions"><button class="btn sm danger" id="request-account-deletion" type="button">Request deletion</button></span>
         </div>
       </div>
+    </div>`;
+  // [pane, name, its cards (none: no pane), what its heading adds, words people search it by]
+  const panes = [
+    ['account', 'Account', [u ? account : '', dataAccount]],
+    ['preferences', 'Preferences', [preferences, desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : '']],
+    ['notifications', 'Notifications', [notificationsCard()], conceptTip('urgency', 'Approvals arrive as high. Choose what each level does.'), 'alerts push sound'],
+    ['autonomy', 'Autonomy', [u ? profileAutonomyPane() : ''], `${conceptTip('autonomy')}<span class="autonomy-stop-slot"></span>`, 'permissions ask approve'],
+    ['vault', 'Vault & payments', [u ? personalVaultCards() : ''], conceptTip('personal', 'Not even an organization’s admins decide for them.'), 'personal passwords credentials logins keys apps cards'],
+    ['browser', 'Browser & computer', [u ? personalBrowserCards() : ''], '', 'extension relay'],
+    ['plans', 'Plans & billing', [S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : '']],
+    ['access', 'Apps and tokens', [u ? appGrantsCard() : '', u ? chatLinksCard() : ''], '', 'cli devices sessions'],
+  ].map(([id, title, cards, extra = '', words = '']) => ({ id, title, html: cards.filter(Boolean).join(''), extra, words })).filter((pane) => pane.html);
+  return `<div class="organization-settings profile-page">
+    <div class="profile-identity">
+      <div class="profile-avatar">${u?.image ? `<img src="${esc(u.image)}" alt="">` : esc(initial)}</div>
+      <h1 class="page-title">${esc(name)}</h1>
+    </div>
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="Your account">${settingsSearchHtml()}${panes.map((pane) => `<a href="#${pane.id}">${esc(pane.title)}</a>`).join('')}</nav>
+      <div class="settings-content">${panes.map((pane) => `<div class="settings-section-title" id="${pane.id}"${pane.words ? ` data-search="${esc(pane.words)}"` : ''}><div>${esc(pane.title)} ${pane.extra}</div></div>${pane.html}`).join('')}</div>
     </div>
   </div>`;
 }
@@ -43467,32 +44934,24 @@ function notificationsCard() {
   const prefs = notifyPrefs();
   const sound = notificationSoundPrefs();
   const emailReady = S.meta?.deliveryChannels?.includes('email');
-  // Push is a column wherever this installation sends it; the device switch below only where this browser can receive it.
-  // In the phone app, push is offered only once it can reach the phone.
-  const behaviours = NOTIFY_BEHAVIOURS.filter((behaviour) => behaviour.key !== 'push'
-    || (S.meta?.deliveryChannels?.includes('push') && (!storeApp() || S.meta?.nativePush)));
-  const permission = typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
-  const permissionNote = {
-    denied: '<p class="notify-note">System notifications are blocked in this browser’s site settings.</p>',
-    default: '<button class="btn sm" id="notify-permission" type="button">Allow system notifications</button>',
-  }[permission] ?? '';
+  // Notify and Email are yours on every device; whether this device notifies is its own switch below.
+  const behaviours = NOTIFY_BEHAVIOURS;
   const headTip = {
-    notify: 'Shown by your device, even when this tab is in the background. Do Not Disturb still applies.',
-    sound: 'Plays in this browser while the app is open.',
-    visual: 'A banner inside the app.',
+    notify: `On your devices, even with ${siteName()} closed. While you’re using ${siteName()}, it shows there instead.`,
+    sound: 'Plays on this device while tavya is open.',
+    visual: 'A banner in tavya on this device.',
     email: emailReady ? 'Sent to your account email for this organization, even when the app is closed.'
       : S.installationAccess ? 'Email isn’t set up yet: Installation → Email.' : 'Your administrator hasn’t set up email.',
-    push: 'Sent to every device you turned push on for, even when the app is closed.',
   };
   const serverValue = (key, level) => {
     const prefs = S.deliveryPreferences;
-    return key === 'email' ? prefs?.emailUrgencies?.[level] ?? prefs?.email : prefs?.pushUrgencies?.[level];
+    return key === 'email' ? prefs?.emailUrgencies?.[level] ?? prefs?.email : !!prefs?.pushUrgencies?.[level];
   };
   // Loudest first, the same order the inbox itself is in.
   const levels = [...URGENCY_LEVELS].reverse();
-  return `<div class="card" id="notifications">
-    <div class="section-h">Notifications ${conceptTip('urgency', 'Approvals arrive as high. Choose what each level does. Everything except email and push applies to this browser only.')}</div>
+  return `<div class="card" id="notifications-card">
     <div class="notify-grid" style="--notify-columns:${behaviours.length}">
+      <div class="notify-row notify-scope"><span></span><span>All devices</span><span>This device</span><span></span></div>
       <div class="notify-row notify-head"><span>Urgency</span>${behaviours.map((behaviour) =>
     behaviour.key === 'email' && !emailReady ? `<span class="notify-off">${behaviour.label} ${policyTip(headTip.email)}</span>`
       : `<span title="${esc(headTip[behaviour.key])}">${behaviour.label}</span>`).join('')}<span></span></div>
@@ -43500,7 +44959,7 @@ function notificationsCard() {
         <span class="urgency-chip ${level}">${level.charAt(0).toUpperCase() + level.slice(1)}</span>
         ${behaviours.map((behaviour) => { const server = SERVER_BEHAVIOURS.includes(behaviour.key); return `<span><input type="checkbox" data-notify="${level}:${behaviour.key}"
           aria-label="${behaviour.label} for ${level} urgency" ${behaviour.key === 'email' && !emailReady ? `title="${esc(headTip.email)}"` : ''} ${(server ? serverValue(behaviour.key, level) : prefs[level][behaviour.key]) ? 'checked' : ''} ${server && (behaviour.key === 'email' && !emailReady || S.deliveryPreferences?.organizationId !== S.organizationId) ? 'disabled' : ''}/></span>`; }).join('')}
-        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} notification here, and to your devices if Push is on">Test</button></span>
+        <span><button class="btn sm" type="button" data-notify-test="${level}" title="Send a test ${level} ask to yourself">Test</button></span>
       </div>`).join('')}
     </div>
     <div class="setting-rows ruled">
@@ -43510,16 +44969,15 @@ function notificationsCard() {
           <select id="notify-duration" aria-label="Duration">${[0.35, 1, 3, 5].map((duration) => `<option value="${duration}" ${sound.duration === duration ? 'selected' : ''}>${duration === 0.35 ? 'Brief' : `${duration} second${duration === 1 ? '' : 's'}`}</option>`).join('')}</select></span>
         <span class="setting-actions"><button class="btn sm" id="notify-preview" type="button" title="Play the sound">▶ Preview</button></span>
       </div>
-      ${behaviours.some((behaviour) => behaviour.key === 'push') ? `<div class="setting-row">
-        <span class="setting-label nowrap"><label for="notify-quiet-hours">Quiet at night</label> ${policyTip('Push waits from 22:00 to 08:00 your time. Critical still rings.')}</span>
+      ${behaviours.some((behaviour) => behaviour.key === 'notify') ? `<div class="setting-row">
+        <span class="setting-label nowrap"><label for="notify-quiet-hours">Quiet at night</label> ${policyTip('Notifications wait from 22:00 to 08:00 your time. Critical still comes.')}</span>
         <span class="setting-value"></span>
         <span class="setting-actions"><input class="toggle" type="checkbox" id="notify-quiet-hours" aria-label="Quiet at night" ${S.deliveryPreferences?.quietHours === false ? '' : 'checked'} ${S.deliveryPreferences?.organizationId !== S.organizationId ? 'disabled' : ''}/></span>
       </div>` : ''}
-      ${pushSupported() ? '<div id="push-devices" class="setting-rows"></div>'
-        : homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>` : ''}
+      ${homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>`
+        : '<div id="push-devices" class="setting-rows"></div>'}
       <div id="account-links" class="setting-rows"></div>
     </div>
-    ${permissionNote}
   </div>`;
 }
 
@@ -43532,7 +44990,7 @@ function wireNotificationsCard() {
       box.checked = prefs.emailUrgencies?.[box.dataset.notify.split(':')[0]] ?? prefs.email;
       box.disabled = !S.meta?.deliveryChannels?.includes('email');
     });
-    document.querySelectorAll('[data-notify$=":push"]').forEach((box) => {
+    document.querySelectorAll('[data-notify$=":notify"]').forEach((box) => {
       box.checked = !!prefs.pushUrgencies?.[box.dataset.notify.split(':')[0]];
       box.disabled = false;
     });
@@ -43555,11 +45013,6 @@ function wireNotificationsCard() {
   });
   $('#notify-preview')?.addEventListener('click', () => playNotificationSound('critical'));
 
-  // The inbox links here by anchor. A SPA render is not a document load, so the
-  // browser never honours the fragment on its own — arriving at the profile and
-  // being left at the top would make that link a lie.
-  if (location.hash === '#notifications')
-    requestAnimationFrame(() => $('#notifications')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   $('#main').querySelectorAll('[data-notify]').forEach((box) => box.addEventListener('change', async () => {
     const [level, behaviour] = box.dataset.notify.split(':');
     if (SERVER_BEHAVIOURS.includes(behaviour)) {
@@ -43567,7 +45020,7 @@ function wireNotificationsCard() {
       boxes.forEach((input) => input.disabled = true);
       try {
         const prefs = S.deliveryPreferences;
-        const field = `${behaviour}Urgencies`;
+        const field = NOTIFY_BEHAVIOURS.find((entry) => entry.key === behaviour).field;
         const levels = Object.fromEntries(URGENCY_LEVELS.map((key) => [key, behaviour === 'email' ? prefs.emailUrgencies?.[key] ?? prefs.email : !!prefs.pushUrgencies?.[key]]));
         levels[level] = box.checked;
         // Only the field this switch changes: the server keeps the rest.
@@ -43578,9 +45031,6 @@ function wireNotificationsCard() {
       return;
     }
     setNotifyPref(level, behaviour, box.checked);
-    // Turning a level on is the natural moment to ask for the permission it needs.
-    if (box.checked && behaviour === 'notify' && typeof Notification !== 'undefined' && Notification.permission === 'default')
-      Notification.requestPermission?.().then(() => renderMain()).catch(() => {});
   }));
   // Test (#1596): a real ask of the person to themself, at that level. It reaches this page, their
   // other pages and their devices the way any ask does (inbox, outbox, live notice, push), and the
@@ -43590,23 +45040,21 @@ function wireNotificationsCard() {
     button.disabled = true;
     try {
       const { ask } = await api(`/api/user/alert-test?organizationId=${encodeURIComponent(S.organizationId || '')}`, { method: 'POST', body: JSON.stringify({ urgency: level }) });
-      const report = await alertTestReport(ask.id, notifyPrefs()[level], level);
+      const report = await alertTestReport(ask.id, { ...notifyPrefs()[level], notify: !!S.deliveryPreferences?.pushUrgencies?.[level] }, level);
       toast(report.text, report.bad);
       wirePushDevices().catch(() => {});
     } catch (error) { toast(error.message, true); }
     finally { button.disabled = false; }
   }));
-  $('#notify-permission')?.addEventListener('click', async () => {
-    try { await Notification.requestPermission(); } catch {}
-    renderMain();
-  });
 }
 
 // What a test ask did (Profile → Notifications → Test): waits until this page's surfaces and the
 // devices' push services have answered (a few seconds at most), then says so in one line.
+// `behaviour`: this device's Sound and In app, and the person's Notify at that level (the server rings
+// their devices; this page, in sight, shows its banner in the ring's place).
 async function alertTestReport(askId, behaviour, level, waitMs = 6000) {
-  const wanted = ['visual', 'sound', 'notify'].filter((key) => behaviour?.[key]);
-  const surface = { visual: 'in-app', sound: 'sound', notify: 'popup' };
+  const wanted = ['visual', 'sound'].filter((key) => behaviour?.[key] || key === 'visual' && behaviour?.notify);
+  const surface = { visual: 'in-app', sound: 'sound' };
   const started = Date.now();
   let answer = { receipts: [], sends: [] };
   for (;;) {
@@ -43614,18 +45062,19 @@ async function alertTestReport(askId, behaviour, level, waitMs = 6000) {
     const elapsed = Date.now() - started;
     const reported = wanted.every((key) => answer.receipts.some((receipt) => receipt.surface === surface[key]));
     // Push services answer within a second or two of the ask; a person without devices has none to wait for.
-    if (reported && (answer.sends.length || elapsed > 2500) || elapsed > waitMs) break;
+    if (reported && (answer.sends.length || !behaviour?.notify || elapsed > 2500) || elapsed > waitMs) break;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   const did = (key) => answer.receipts.find((receipt) => receipt.surface === surface[key] && ['shown', 'opened', 'closed'].includes(receipt.outcome));
-  const shown = wanted.filter(did).map((key) => ({ visual: 'banner', sound: 'sound', notify: 'popup' })[key]);
-  const missing = wanted.filter((key) => !did(key)).map((key) => ({ visual: 'no banner', sound: 'no sound (click the page first)', notify: typeof Notification !== 'undefined' && Notification.permission !== 'granted' ? 'no popup (notifications aren’t allowed here)' : 'no popup' })[key]);
+  const shown = wanted.filter(did).map((key) => ({ visual: 'banner', sound: 'sound' })[key]);
+  const missing = wanted.filter((key) => !did(key)).map((key) => ({ visual: 'no banner', sound: 'no sound (click the page first)' })[key]);
   const taken = answer.sends.filter((send) => send.outcome === 'accepted');
   const failed = answer.sends.filter((send) => send.outcome !== 'accepted');
+  if (behaviour?.notify && !answer.sends.length) missing.push('no device of yours has notifications on');
   const parts = [];
   if (shown.length) parts.push(`here: ${shown.join(', ')}`);
   if (taken.length) parts.push(`${taken.length} device${taken.length === 1 ? '' : 's'}`);
-  const text = [parts.length ? `Shown ${parts.join('; ')}.` : wanted.length ? 'Nothing showed.' : `${level} notifications are silent here.`,
+  const text = [parts.length ? `Shown ${parts.join('; ')}.` : wanted.length || behaviour?.notify ? 'Nothing showed.' : `${level} notifications are silent here.`,
     missing.length ? `${missing.join(', ')[0].toUpperCase()}${missing.join(', ').slice(1)}.` : '',
     failed.length ? `Not sent to ${failed.map((send) => `${send.label || 'a device'} (${pushOutcomeText(send)})`).join(', ')}.` : ''].filter(Boolean).join(' ');
   return { text, bad: missing.length > 0 || failed.length > 0, answer };
@@ -43759,10 +45208,10 @@ async function wireAppRelay() {
   let shown = '';
   await relay.addListener?.('relayStatus', (state) => {
     paintAppRelay(state);
-    // Profile → Personal says what tavya sees of it; read it again once it settles.
+    // Profile → Browser & computer says what tavya sees of it; read it again once it settles.
     if (state?.status !== shown && ['online', 'stopped', 'offline'].includes(state?.status)) {
       shown = state.status;
-      const card = $('#profile-personal');
+      const card = $('.profile-page');
       if (card) setTimeout(() => { if (card.isConnected) void hydratePersonalRelay(card); }, 600);
     }
   });
@@ -43893,13 +45342,12 @@ function wireProfileView() {
   });
   if (S.profileUserId && S.profileUserId !== S.user?.id) return;
   wireNotificationsCard();
-  const profileSearch = $('#settings-search');
-  if (profileSearch) wireSettingsSearch(profileSearch.closest('.profile-page'));
+  wireSettingsNavigation();
   wireThisApp().catch(() => {});
   wireAppRelay().catch(() => {});
   wirePhoneApp().catch(() => {});
   void hydrateProfilePlans();
-  wirePersonalCard();
+  wirePersonalCards();
   void hydrateAppGrants();
   void hydrateChatLinks();
   hydrateProfileGithub();
@@ -44120,6 +45568,16 @@ async function openSignOutEverywhere({ path, self = false, organization = false,
 // replaceState, so browsing sections doesn't pollute history) — a deep link like
 // /organization#settings-agents lands on its pane, and background renderMain
 // refreshes restore the same pane because the URL, not DOM state, holds it.
+// A phone's rail is one row that scrolls sideways: bring the open pane's link into it.
+function showOpenPane(nav) {
+  const link = nav?.querySelector('a.active:not(.settings-search-result)');
+  if (!link || nav.scrollWidth <= nav.clientWidth) return;
+  const box = nav.querySelector('.settings-search');
+  box.style.transition = 'none'; // measure the pinned magnifier at its resting width, not mid-shrink
+  const left = link.offsetLeft - box.offsetWidth - 8;
+  if (left < nav.scrollLeft || link.offsetLeft + link.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left;
+  box.style.transition = '';
+}
 function wireSettingsNavigation() {
   const layout = document.querySelector('.settings-layout');
   if (!layout) return;
@@ -44161,6 +45619,7 @@ function wireSettingsNavigation() {
       ? requestedPane : visibleLinks[0]?.getAttribute('href').slice(1);
     panes.forEach((pane) => pane.classList.toggle('active', pane.dataset.pane === target));
     links.forEach((link) => link.classList.toggle('active', link.getAttribute('href') === `#${target}`));
+    showOpenPane(layout.querySelector('.settings-nav'));
     // A link to a card inside a pane (#settings-computers) lands on that card.
     if (scroll && nested && nestedPane === target && nestedPane !== id) requestAnimationFrame(() => nested.scrollIntoView?.({ block: 'start' }));
   };
@@ -44181,9 +45640,8 @@ function wireSettingsNavigation() {
 }
 
 // ── Settings search ───────────────────────────────────────────────────────────
-// One field at the top of every settings rail (in the header of a page without
-// one, Profile) finds a pane, a card or a single setting in any pane, not only
-// the open one. The index is read from the page
+// One field at the top of every settings rail finds a pane, a card or a single
+// setting in any pane, not only the open one. The index is read from the page
 // as rendered — the same markup that draws the settings — so a new setting is
 // searchable the moment it renders, and nothing the person may not see is in
 // it: cards their authorization hides carry `hidden`, and panes they cannot
@@ -44191,9 +45649,9 @@ function wireSettingsNavigation() {
 // `data-search="…"` words people would use for it ("env" for Secrets).
 const SETTINGS_SEARCH_HEADINGS = '.settings-section-title, .project-config-section h2, .section-h, .section-sub, summary, legend';
 const SETTINGS_SEARCH_LABELS = '.setting-label, .label-row > label, label.form-row > span:first-child, .switch > label';
-function settingsSearchHtml({ floating = false } = {}) {
+function settingsSearchHtml() {
   const query = settingsSearchState.path === location.pathname ? settingsSearchState.query : '';
-  return `<div class="settings-search${floating ? ' floating' : ''}${query ? ' has-query' : ''}" role="search">
+  return `<div class="settings-search${query ? ' has-query' : ''}" role="search">
     <label class="rail-search-box"><svg class="rail-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
     <input id="settings-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="settings-search-results" data-shortcut="nav.search"
       aria-label="Search settings" placeholder="Search settings" title="${esc(commandHint('Search settings', 'nav.search'))}" value="${esc(query)}" autocomplete="off" spellcheck="false"></label>
@@ -44330,8 +45788,6 @@ function wireSettingsSearch(layout, activate = () => {}) {
   if (!input || !list) return;
   const box = input.closest('.settings-search');
   const nav = layout.querySelector('.settings-nav');
-  // Without a rail the list is a dropdown that closes when the field is left.
-  if (!nav) input.onblur = () => setTimeout(() => { if (!box.contains(document.activeElement)) { list.hidden = true; input.setAttribute('aria-expanded', 'false'); } });
   input.onfocus = () => { if (input.value.trim()) show(); };
   let results = [];
   let selected = 0;
@@ -44347,7 +45803,7 @@ function wireSettingsSearch(layout, activate = () => {}) {
     settingsSearchState = { path: location.pathname, query };
     const searching = !!query.trim();
     box.classList.toggle('has-query', !!query);
-    nav?.classList.toggle('searching', searching);
+    nav.classList.toggle('searching', searching);
     input.setAttribute('aria-expanded', String(searching));
     list.hidden = !searching;
     if (!searching) { list.innerHTML = ''; results = []; return; }
@@ -44362,16 +45818,10 @@ function wireSettingsSearch(layout, activate = () => {}) {
     if (!entry?.target?.isConnected) return;
     history.replaceState(history.state, '', `${location.pathname}${location.search}${entry.anchor ? `#${entry.anchor}` : ''}`);
     if (entry.pane) activate(entry.pane, { scroll: false });
-    for (let at = entry.target.parentElement; at; at = at.parentElement) if (at.tagName === 'DETAILS') at.open = true;
-    // Without a rail the results cover the page, as they do on a phone: done, they close.
-    if (narrow() || !nav) { input.value = ''; show(); input.blur(); }
-    // A phone's rail scrolls sideways: show the pane it opened.
-    const current = nav?.querySelector('a.active');
-    if (current && nav.scrollWidth > nav.clientWidth) {
-      box.style.transition = 'none'; // measure the field at its resting width, not mid-shrink
-      nav.scrollLeft = current.offsetLeft - box.offsetWidth - 8;
-      box.style.transition = '';
-    }
+    for (let at = entry.target; at; at = at.parentElement) if (at.tagName === 'DETAILS') at.open = true;
+    // A phone's results cover the page: done, they close.
+    if (narrow()) { input.value = ''; show(); input.blur(); }
+    showOpenPane(nav);
     const target = entry.target;
     requestAnimationFrame(() => {
       target.scrollIntoView?.({ block: entry.kind === 'pane' ? 'start' : 'center' });
@@ -44616,15 +46066,28 @@ function serviceLimitMeterMarkup(service, meter, first) {
 function serviceLimitNameMarkup(service, withPlan = false) {
   const plan = withPlan && service.plan ? `<span class="limits-plan" title="${esc(service.planSource === 'entered' ? 'Your plan, as you entered it'
     : service.planSource === 'api' ? `Reported by ${service.name}` : 'Assumed until you enter yours')}">${esc(service.plan)}</span>` : '';
-  const failed = service.status === 'failed'
-    ? `<span class="limits-failed">Can’t read ${policyTip(`${service.error || 'No answer'}. The last reading is shown.`)}</span>` : '';
+  const failed = service.status === 'failed' && !service.check
+    ? `<span class="limits-failed">Can’t read ${policyTip(`${service.error || 'No answer'}. ${service.fix ? `${service.fix} ` : ''}The last reading is shown.`)}</span>` : '';
   return `<button type="button" class="info-dot limits-label limits-name" title="${esc(service.tip)}">${esc(service.name)}</button>${plan}${failed}`;
 }
 function serviceLimitActionsMarkup(service) {
   // One look for every provider page (upgrade, billing or limits): the provider's word is in the title.
   const link = service.link ? `<a class="limits-link" href="${esc(service.link.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${service.link.label} · ${service.name}`)}" aria-label="${esc(`${service.link.label} · ${service.name}`)}">↗</a>` : '';
-  const edit = S.serviceLimitsCanManage ? `<button type="button" class="limits-edit" data-limits-edit="${esc(service.id)}" aria-label="Edit ${esc(service.name)} plan and limits" title="Edit plan and limits">✎</button>` : '';
+  const edit = S.serviceLimitsCanManage && !service.check ? `<button type="button" class="limits-edit" data-limits-edit="${esc(service.id)}" aria-label="Edit ${esc(service.name)} plan and limits" title="Edit plan and limits">✎</button>` : '';
   return link + edit;
+}
+// A sign-in app is checked, not measured: one row saying whether its provider still accepts it.
+function serviceLimitCheckMarkup(service) {
+  const broken = service.status === 'failed';
+  const state = broken
+    ? `<span class="limits-failed">${service.failure === 'refused' ? 'Broken' : 'Can’t check'} ${policyTip(`${service.error || 'No answer'}.${service.fix ? ` ${service.fix}` : ''}`)}</span>`
+    : `<span class="limits-ok" title="${esc(service.checkedAt ? `Checked ${fmtAgo(service.checkedAt)}` : '')}">Works</span>`;
+  return `<div class="limits-row" role="row" data-service="${esc(service.id)}" data-check="${broken ? 'failed' : 'ok'}">
+    <span class="limits-service" role="rowheader">${serviceLimitNameMarkup(service)}</span>
+    <span class="limits-measure" role="cell"></span>
+    <span class="limits-usage" role="cell">${state}</span>
+    <span class="limits-actions" role="cell">${serviceLimitActionsMarkup(service)}</span>
+  </div>`;
 }
 function serviceLimitsMarkup(view) {
   if (!view) return '';
@@ -44639,14 +46102,16 @@ function serviceLimitsMarkup(view) {
         <span class="limits-actions" role="cell">${serviceLimitActionsMarkup(service)}</span>
       </div>`;
   };
-  const isOff = (service) => ['not-connected', 'not-needed', 'unchecked'].includes(service.status) || !service.meters.length;
+  const isOff = (service) => ['not-connected', 'not-needed', 'unchecked'].includes(service.status) || !service.meters.length && !service.check;
   const unconnected = view.services.filter((service) => isOff(service) && service.status === 'not-connected');
   const rows = view.services.filter((service) => !unconnected.includes(service)).map((service) => isOff(service) ? offRow(service)
+    : service.check ? serviceLimitCheckMarkup(service)
     : service.meters.map((meter, index) => serviceLimitMeterMarkup(service, meter, index === 0)).join('')).join('')
     + (unconnected.length ? `<details class="limits-off-fold"><summary>Not connected <span class="setting-muted">${unconnected.length}</span></summary>${unconnected.map(offRow).join('')}</details>` : '');
   const alerts = view.services.flatMap((service) => service.meters.filter((meter) => meter.level)).length;
-  return `<div class="limits-head"><span class="task-sub">${view.checkedAt ? `Checked ${esc(fmtAgo(view.checkedAt))}` : 'Not checked yet'}${alerts ? ` · <b>${alerts} near ${alerts === 1 ? 'its limit' : 'their limits'}</b>` : ''}
-      ${policyTip('Checked every 15 minutes. At 80% and again at 95% of a limit, installation operators get a For me alert and an email.')}</span>
+  const broken = view.services.filter((service) => service.check && service.status === 'failed' && service.failure === 'refused').length;
+  return `<div class="limits-head"><span class="task-sub">${view.checkedAt ? `Checked ${esc(fmtAgo(view.checkedAt))}` : 'Not checked yet'}${alerts ? ` · <b>${alerts} near ${alerts === 1 ? 'its limit' : 'their limits'}</b>` : ''}${broken ? ` · <b>${broken} broken</b>` : ''}
+      ${policyTip('Checked every 15 minutes. At 80% and again at 95% of a limit, and when a sign-in app stops working, installation operators get a For me alert and an email.')}</span>
     ${S.serviceLimitsCanManage ? '<button type="button" class="btn sm" id="service-limits-check">Check now</button>' : ''}</div>
   <div class="limits" role="table" aria-label="Service limits">${rows}</div>`;
 }
@@ -45185,7 +46650,8 @@ function planRow(key, label, info, body, className = '', attrs = '') {
   const open = Boolean(S.planInfoOpen?.has(key));
   const name = info ? `<button type="button" class="plan-info-toggle" aria-expanded="${open}" aria-controls="plan-info-${key}">${label}<span class="plan-info-icon" aria-hidden="true">ⓘ</span></button>` : label;
   const details = !info ? '' : typeof info === 'string' ? `<p>${esc(info)}</p>`
-    : `<dl>${info.filter(Boolean).map(([term, html]) => `<dt>${esc(term)}</dt><dd>${html}</dd>`).join('')}</dl>`;
+    // A line with nothing to say (e.g. Free's month, all of it in packs) is left out.
+    : `<dl>${info.filter((line) => line?.[1]).map(([term, html]) => `<dt>${esc(term)}</dt><dd>${html}</dd>`).join('')}</dl>`;
   return `<div class="setting-row${className ? ` ${className}` : ''}"${attrs}><span class="setting-label">${name}</span>${body}</div>${info ? `<div class="plan-info" id="plan-info-${key}" data-info="${key}"${open ? '' : ' hidden'}>${details}</div>` : ''}`;
 }
 // Amounts and what they are, one per line: "$10.00  1 × $10 pack".
@@ -45439,7 +46905,7 @@ function planBillingMarkup(e, state) {
       ['Pays for', `<ul class="plan-list"><li>${esc(`Computers ${siteName()} runs for you${providers ? ` (${providers})` : ''}`)}</li>`
         + `<li>${esc(`AI models agents use through ${siteName()}`)}</li><li>${esc(`What agents buy through ${siteName()}: images, video, speech, apps`)}</li></ul>`],
       credit ? ['This month', planLines([trial ? [planDollars(trial.creditMicros), `free trial · ${trialLive ? 'until' : 'ended'} ${day(trial.endsAt)}`] : null,
-        e.includedComputeCreditMicros || !trial ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
+        e.includedComputeCreditMicros ? [planDollars(e.includedComputeCreditMicros), `with ${e.planName}`] : null,
         monthlyPacks ? [planDollars(monthlyPacks * packMicros), `${packsOf(monthlyPacks, 'monthly $10 pack')}${state?.monthlyComputePacksUntil ? ` · until ${day(state.monthlyComputePacksUntil)}` : ''}`] : null,
         // A monthly gift from before gifts were one-time, for its last month.
         e.giftedComputePacks ? [planDollars(e.giftedComputePacks * packMicros), `gifted${state?.monthlyComputeGift?.endsAt ? ` · until ${day(state.monthlyComputeGift.endsAt - 1)}` : ' this month'}`] : null,
@@ -45452,11 +46918,12 @@ function planBillingMarkup(e, state) {
         use.models ? [planDollars(use.models), 'agents and models'] : null, use.apps ? [planDollars(use.apps), 'apps and media'] : null,
         held ? [planDollars(held), 'held for work running now'] : null])] : null,
       ['Price', esc('Twice what providers charge: a 2 CPU · 2 GB E2B computer is about $0.27 an hour. Your own accounts and logins cost nothing here.')],
-      credit && !(trialLive && !e.computeCreditMicros && !topUp) ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
+      // Free has no month's credit: nothing renews.
+      credit && Number(e.computeCreditMicros) > 0 ? ['Renews', esc(`${day(e.compute.to)}; packs don’t renew`)] : null,
       state?.computePack?.available ? ['Buy', esc(conceptText('credit-pack'))] : null];
     computeRow = planRow('compute', `${siteName()} credits`, computeInfo,
       `<span class="setting-value">${credit ? `${planMeter(Number(e.compute.usedMicros || 0) + held, credit)}<span><b>${esc(planDollars(e.compute.usedMicros))}</b> <span class="setting-muted">of ${esc(planDollars(credit))} ${trialLive && !e.computeCreditMicros && !topUp ? `· free until ${esc(day(trial.endsAt))}` : 'this month'}</span></span>`
-        : '<span class="setting-muted">With a paid plan</span>'}</span>
+        : '<span class="setting-muted">None</span>'}</span>
       ${buyable ? `<span class="setting-actions"><button class="btn sm billing-credit" ${busy ? disabled : ''} title="${esc(`${packName} of credits for ${planMoney(pack.priceCents)} + tax`)}">Buy ${esc(packName)} packs</button></span>` : ''}`,
       'plan-limit', ' data-limit="compute"');
     // Auto top-up: once offered (its billing terms approved), or while on.
@@ -46074,7 +47541,8 @@ function heldComputerRow(held) {
     <span class="chip" title="${esc(since)}">${esc(HELD_STATE_LABELS[held.state] || held.state)}</span>
     ${size ? `<span class="setting-muted">${esc(size)}</span>` : ''}
     <span class="label-row-fill"></span>
-    ${held.releasable ? '<button class="btn sm computer-free" type="button" title="Delete its machine and disk now. Its files are saved and come back if it runs again; installed packages and running programs do not.">Free</button>' : ''}
+    ${held.freeing ? `<button class="btn sm" type="button" disabled title="${esc(FREEING_TIP)}">Freeing…</button>`
+      : held.releasable ? '<button class="btn sm computer-free" type="button" title="Delete its machine and disk now. Its files are saved and come back if it runs again; installed packages and running programs do not.">Free</button>' : ''}
   </div>`;
 }
 // The first row: what provider "Any" (the default) can choose among.
@@ -46092,7 +47560,12 @@ function computerAnyRow(connections) {
     ${size ? `<span class="setting-muted computer-limits" title="The most one computer may have on any of them">≤ ${esc(size)}</span>` : ''}</div>`;
 }
 // The connected accounts, one row each, then one menu to connect another.
-function computersMarkup(connections, held = []) {
+/** Computers held in projects the viewer can't open, counted (`elsewhere`). */
+function heldElsewhereRow(counts) {
+  const text = counts.map((entry) => `${entry.count} ${(HELD_STATE_LABELS[entry.state] || entry.state).toLowerCase()}`).join(', ');
+  return `<div class="computer-held-row setting-muted" title="In projects you can’t open; they count toward this organization’s compute.">${esc(text)} in other projects</div>`;
+}
+function computersMarkup(connections, held = [], elsewhere = []) {
   const connectedIds = Object.keys(COMPUTER_PROVIDERS).filter((id) => connections.some((candidate) => candidate.provider === id));
   const others = Object.entries(COMPUTER_PROVIDERS).filter(([id]) => !connectedIds.includes(id));
   const reach = connections.some((c) => c.enabled && c.credentialConfigured && CLOUD_COMPUTERS.includes(c.provider));
@@ -46104,19 +47577,21 @@ function computersMarkup(connections, held = []) {
     // Its own account switched off: new computers take the managed one offered beside it.
     const included = connection && !connection.enabled && connections.some((candidate) => candidate.provider === id && candidate.managed);
     const mine = held.filter((computer) => computer.provider === id);
+    const away = elsewhere.filter((entry) => entry.provider === id);
+    const inUse = mine.length + away.reduce((total, entry) => total + entry.count, 0);
     return `<div class="computer-provider" data-provider="${id}"><b>${esc(info.name)}</b>
       <span class="chip ${state.tone}"${connection?.managed ? ` title="${esc(`Runs on ${siteName()}’s ${info.name} account, charged to this organization’s monthly compute (Plan & billing). Connect your own account to use it instead.`)}"`
         : included ? ` title="${esc(`New computers run on ${siteName()}’s ${info.name} account, charged to this organization’s monthly compute. Ones already on yours stay there until their tasks end.`)}"`
         : connection?.lastError ? ` title="${esc(connection.lastError)}"` : ''}>${esc(state.label)}</span>
       ${connection?.limits ? computerLimitsSummary(id, connection.limits) : ''}
       ${connection?.features?.internet === 'basic' ? `<span class="chip computer-basic" title="${esc('Reaches package registries, Git hosts, AI and cloud APIs only, and takes no allowlist. Any runs only tasks whose Outbound network says basic internet is enough here.')}">Basic internet</span>` : ''}
-      ${mine.length ? `<button class="chip computer-held-toggle" type="button" aria-expanded="false" title="Tasks holding a machine or disk here">${mine.length} in use</button>` : ''}
+      ${inUse ? `<button class="chip computer-held-toggle" type="button" aria-expanded="false" title="Tasks holding a machine or disk here">${inUse} in use</button>` : ''}
       <span class="label-row-fill"></span>
       ${connection?.managed ? `<button class="btn sm ghost computer-connect" type="button" title="Use your own ${esc(info.name)} account instead">Use own account</button>`
       : connection ? `<button class="icon-btn computer-edit" type="button" title="Edit ${esc(info.name)}" aria-label="Edit ${esc(info.name)}">✎</button>
         <button class="btn sm computer-test" type="button">Test</button>`
       : `<button class="btn sm computer-connect" type="button">Connect</button>`}</div>
-      ${mine.length ? `<div class="computer-held" data-held-provider="${id}" hidden>${mine.map(heldComputerRow).join('')}</div>` : ''}`;
+      ${inUse ? `<div class="computer-held" data-held-provider="${id}" hidden>${mine.map(heldComputerRow).join('')}${away.length ? heldElsewhereRow(away) : ''}</div>` : ''}`;
   }).join('')}${connectedIds.length ? '' : '<div class="setting-muted">No computers connected</div>'}${menu}</div>`;
 }
 async function hydrateComputers(box, organizationId) {
@@ -46128,10 +47603,10 @@ async function hydrateComputers(box, organizationId) {
   if (!current()) return;
   if (organizationId === S.organizationId) S.worldProviderConnections = connections;
   // What tasks hold there; the providers show without it.
-  const held = (await api(`/api/organizations/${encodeURIComponent(organizationId)}/computers`).catch(() => undefined))?.computers || [];
+  const listed = await api(`/api/organizations/${encodeURIComponent(organizationId)}/computers`).catch(() => undefined);
   if (!current()) return;
   const open = new Set([...box.querySelectorAll('.computer-held:not([hidden])')].map((list) => list.dataset.heldProvider));
-  box.innerHTML = computersMarkup(connections, held);
+  box.innerHTML = computersMarkup(connections, listed?.computers || [], listed?.elsewhere || []);
   const reload = () => hydrateComputers(box, organizationId);
   box.querySelectorAll('.computer-held').forEach((list) => {
     const toggle = box.querySelector(`.computer-provider[data-provider="${list.dataset.heldProvider}"] .computer-held-toggle`);
@@ -46142,7 +47617,7 @@ async function hydrateComputers(box, organizationId) {
   box.querySelectorAll('.computer-free').forEach((button) => button.addEventListener('click', async () => {
     const taskId = button.closest('[data-held-task]').dataset.heldTask;
     button.disabled = true;
-    try { await api(`/api/tasks/${encodeURIComponent(taskId)}/release-computer`, { method: 'POST', body: '{}' }); toast('Computer freed'); }
+    try { toast(freedToast(await api(`/api/tasks/${encodeURIComponent(taskId)}/release-computer`, { method: 'POST', body: '{}' }))); }
     catch (error) { toast(error.message, true); }
     await reload();
   }));
@@ -46271,7 +47746,8 @@ function organizationView() {
       </select></span></div>
       <div id="organization-conversation-sharing"><div class="setting-row setting-muted">Loading…</div></div>
       <div id="organization-relays"><div class="setting-row setting-muted">Loading…</div></div>
-      <div id="organization-auto-approve"><div class="setting-row setting-muted">Loading…</div></div></div></div>
+</div></div>
+    <div class="card" id="organization-autonomy"><div class="setting-row setting-muted">Loading…</div></div>
     <div class="card"><div class="setting-rows" id="organization-public-access"><div class="setting-row setting-muted">Loading…</div></div></div>
     <div class="card" id="organization-roles"><div class="setting-muted">Loading roles…</div></div>
     <div class="settings-section-title" id="settings-code" data-search="resources"><div>Infrastructure</div></div>
@@ -46401,8 +47877,9 @@ async function hydrateOrganizationView(panes = ORGANIZATION_PANES) {
     hydratePublicAccess('organization', organizationId);
     hydrateEarlyAccess(organizationId);
     hydrateOrganizationRelays(organizationId);
-    hydrateOrganizationAutoApprove(organizationId);
+    hydrateScopeAutonomy('organization', organizationId);
     hydrateAskTarget(organizationId);
+    void hydrateZeroDataRetention(organizationId);
     hydrateAvatarAvailability('organization', organizationId);
     void hydrateBrowserAvailability(organizationId);
     setEventHandler($('#export-organization'), 'click', () => location.assign(`/api/organizations/${encodeURIComponent(S.organizationId)}/export`));
@@ -47173,6 +48650,13 @@ const HOST_COMMANDS = [
   { id: 'files.rename', title: 'Rename', key: 'F2', group: 'Files', available: () => filesKeysHere() && !!S.filesNode?.writable, run: () => renameFilesTarget(filesProjectId()) },
   { id: 'files.nextFile', title: 'Next file', key: 'j', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(1) },
   { id: 'files.prevFile', title: 'Previous file', key: 'k', group: 'Files', available: () => filesFileShown(), run: () => filesStepFile(-1) },
+  // The Status keyboard (wiki features/task-status § Keyboard): on the focused item of the tab or the rail's card; the moves are in allCommands.
+  { id: 'status.reply', title: 'Reply', key: 'r', group: 'Status', palette: false, available: () => statusKeyReplyable(), run: () => runStatusReplyKey() },
+  { id: 'status.check', title: 'Tick, or mark as seen', key: 'x', group: 'Status', palette: false, available: () => !!statusCheckAction(statusKeyItem()?.item), run: () => runStatusCheckKey() },
+  { id: 'status.putAway', title: 'Put away', key: 'e', group: 'Status', palette: false, available: () => statusMayDismiss(statusKeyItem()?.item), run: () => runStatusPutAwayKey() },
+  { id: 'status.attachments', title: 'Open attachments', key: 'o', group: 'Status', palette: false, available: () => !!statusKeyItem()?.item.attachments?.length, run: () => runStatusAttachmentsKey() },
+  { id: 'status.nextSection', title: 'Next section', key: '}', group: 'Status', palette: false, echo: false, available: () => !!statusKeyStop(), run: () => moveStatusFocus('nextSection') },
+  { id: 'status.prevSection', title: 'Previous section', key: '{', group: 'Status', palette: false, echo: false, available: () => !!statusKeyStop(), run: () => moveStatusFocus('prevSection') },
   { id: 'nav.orgfiles', title: 'Go to Files', key: 'g F', ...navCommand(() => orgFilesRoute()) },
   { id: 'nav.orgwiki', title: 'Go to organization Memory', key: 'g W', ...navCommand(() => globalRoute('orgwiki')) },
   { id: 'nav.global', title: 'Go to organization settings', key: 'g S', ...navCommand(() => tabRoute('global')) },
@@ -47196,7 +48680,7 @@ function allCommands() {
     const d = declared.get(h.id);
     const title = h.id === 'nav.newTabLock' && NEW_TAB.mode === 'locked' ? 'Stop opening in new tabs' : d?.title || h.title;
     add({ id: h.id, title, keybinding: d ? d.keybinding : h.key, group: h.group || 'Navigation', run: h.run, href: h.href,
-      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace,
+      sub: h.sub, keepsNewTab: h.keepsNewTab, inPlace: h.inPlace, ...(h.echo === false ? { echo: false } : {}),
       ...(h.palette === false ? { palette: false } : {}), ...(h.native ? { native: true } : {}), ...(h.available ? { available: h.available() } : {}) });
   }
   // The list's views (`v 1`…`v 9`) and the page's toolbar buttons (`. 1`…`. 9`).
@@ -47204,6 +48688,8 @@ function allCommands() {
   toolbarCommands().forEach(add);
   templateCommands().forEach(add);
   filesMoveCommands().forEach(add);
+  // Before the list's and the task page's: with an item of Status focused, j/k and { } walk Status (as j/k walk the rail).
+  statusMoveCommands().forEach(add);
   // Interaction grammar (host-owned, not server-declared): a list cursor on the
   // tasks/queue views; with a task page open the same keys walk between tasks. When
   // focus sits in the projects rail (g p), the same keys walk the rail instead.
@@ -47351,11 +48837,13 @@ function openActionForm(a) {
 }
 
 // Focus the selected conversation's follow-up box — the box lives per-agent on
-// the Check-in tab, so switch there first if another tab is showing.
-// f: into the message box — read back up the conversation, opened where you are (Reply here).
+// the Check-in tab, so switch there first if another tab is showing; the
+// Status tab has the main conversation's box at its end, so there it is that one.
+// f: into the message box — read back up the page, opened where you are (Reply here).
 function focusFollowup() {
-  if (S.taskTab !== 'checkin') setTaskTab('checkin');
-  const thread = document.getElementById('ck-thread');
+  const statusBox = S.taskTab === 'status' && document.querySelector('#status-tab > .ck-end .followup-input');
+  if (!statusBox && S.taskTab !== 'checkin') setTaskTab('checkin');
+  const thread = pageEndHost();
   const input = conversationComposer(thread);
   // Read back, it toggles as Reply here does: opens the box where you are, or
   // closes the open one (its draft kept).
@@ -47363,7 +48851,7 @@ function focusFollowup() {
     toggleComposerPin(thread);
     return;
   }
-  document.querySelector('.followup-input:not([disabled])')?.focus();
+  (input || document.querySelector('.followup-input:not([disabled])'))?.focus();
 }
 
 // -- list cursor (roving selection on the tasks / merge-queue views) ----------
@@ -47992,6 +49480,15 @@ function openHelp() {
       + row(`${key('files.restore')} · ${key('files.deleteForever')}`, 'In Trash: restore · delete forever')
       + row(key('files.edit'), 'Edit a file') + row(fmtKeys('meta+s'), 'Save an edit') + row(key('files.terminal'), 'Terminal')
       + row(`${key('files.nextFile')} / ${key('files.prevFile')}`, 'Next / previous file')],
+    // Status (the tab and the rail's card): the moves are grammar, the item's actions the registry's.
+    ['Status', `<p class="help-note">Tab goes into the list; ↓ too, on the Status tab.</p>`
+      + row('↑ ↓ · j k', 'Previous, next item') + row('Home End', 'First, last')
+      + row(`${key('status.prevSection')} / ${key('status.nextSection')}`, 'Previous / next section')
+      + row('↵ · Space', 'Open or close', 'In the rail: show in the Status tab') + row('→ / ←', 'Open, then into it / close, then up to its fold')
+      + row(key('status.reply'), 'Reply') + row(key('status.check'), 'Tick a step · mark as seen, or new')
+      + row(key('status.putAway'), 'Put away · Not now · Ignore') + row(key('status.attachments'), 'Open attachments')
+      + row(`${fmtKeys('alt+ArrowUp')} ${fmtKeys('alt+ArrowDown')}`, 'Move it up, down') + row('Tab', 'Its buttons, then out of the list')
+      + row('Esc', 'Back to the item, then out of the list')],
     ['Settings', row('{ / }', 'Previous / next section')],
   ];
   root.innerHTML = `<div class="palette-scrim" id="help-scrim"><div class="palette help-panel" role="dialog" aria-label="Keyboard shortcuts">
@@ -48549,7 +50046,7 @@ function renderLanding() {
         <h2 id="lp-end-title">${esc(landing.close)}</h2>
         <div class="lp-actions">
           <a class="landing-start lp-large" id="landing-final-start" href="/signup">Start free</a>
-          <a class="lp-ghost lp-large" href="/pricing">See pricing</a>
+          <a class="lp-ghost lp-large" id="landing-final-explore" href="${esc(exploreHref)}"${PUBLIC_PATH.test(exploreHref) ? ' data-public' : ''}>${esc(exploreLabel)}</a>
           <a class="lp-ghost lp-large" href="${source}">GitHub ↗</a>
         </div>
       </section>
@@ -48983,7 +50480,8 @@ async function wireMcpPicker(picker, query = mcpScope()) {
   const all = () => [...builtins, ...connections];
   const scope = connectionScope(query);
   const manager = picker.dataset.manager === 'true';
-  if (manager) { input.placeholder = 'Search apps…'; input.setAttribute('aria-label', 'Search apps'); }
+  if (manager) { input.placeholder = 'Connect an app…'; input.setAttribute('aria-label', 'Connect an app'); picker.querySelector('.mcp-label-heading').hidden = true; }
+  let gone = [], uses = new Map();
   async function reload() {
     const results = await Promise.allSettled([api(`/api/mcp${query}`), api(`/api/connections${scope.query}`), mayRequest('POST', `/api/mcp${query}`)]);
     if (!renderIsCurrent()) return;
@@ -48992,7 +50490,11 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     picker.querySelector('.mcp-custom').hidden = !mayAdd;
     const native = results[0].status === 'fulfilled' ? results[0].value : [];
     const connectors = results[1].status === 'fulfilled' ? results[1].value : [];
-    connections = [...native, ...connectors.map(c => ({ id: `composio:${c.id}`, label: c.label, enabled: c.status !== 'denied', connected: c.status === 'active', connector: c }))];
+    const known = connectedAccounts(connectors);
+    ({ gone, uses } = known);
+    // Accounts only (a task's use of one is not another to pick), and whatever this agent already has.
+    const listed = manager ? known.accounts : [...known.accounts, ...connectors.filter(c => selected.has(`composio:${c.id}`) && !known.accounts.includes(c))];
+    connections = [...native, ...listed.map(c => ({ id: `composio:${c.id}`, label: c.label, appName: c.appName, enabled: c.status !== 'denied', connected: c.status === 'active', connector: c }))];
     const errors = results.filter(r => r.status === 'rejected').map(r => r.reason.message);
     picker.querySelector('.mcp-picker-status').textContent = errors.join(' · ');
     loaded = true; paint();
@@ -49040,11 +50542,29 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     picker.querySelectorAll('[data-remove]').forEach(button => { button.onclick = () => { selected.delete(button.dataset.remove); change(); input.focus(); }; });
     let index = 0;
     const saved = available.filter(c => c.label.toLowerCase().includes(filter) || c.registry?.name.toLowerCase().includes(filter));
-    if (manager) {
+    if (manager && loaded) {
       const list = picker.parentElement.querySelector('.connected-app-list');
       const ownId = typeof S.user === 'string' ? S.user : S.user?.id;
-      list.innerHTML = connections.map(c => `<div class="approval-request" data-connection="${esc(c.connector?.id || c.id)}"><span>${esc(c.label)} <span class="chip" title="${esc(appTransport(c))}">${c.connected ? 'connected' : 'needs connection'}</span></span><div class="approval-request-actions">${elicitationPolicyControl(c.connector, ownId)}<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>
-        ${(c.connector ? c.connector.ownerId === ownId || c.connector.canManage : mcpManageable(c)) ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}<span data-connection-result role="status"></span></div></div>`).join('');
+      const projectName = (id) => projectById(id)?.name || '';
+      // Whose an account is, and the projects it is shared with, where that is not plain from the page.
+      const note = (c) => {
+        const account = c.connector || c, owner = account.ownerProjectId || (c.connector ? '' : c.projectId);
+        if (owner) return owner === scope.projectId ? 'This project’s' : `${projectName(owner) || 'A project'}’s`;
+        if (!c.connector) return scope.projectId ? 'The organization’s' : '';
+        if (account.ownerId !== ownId) return 'Shared with this project';
+        const shared = (account.projectIds || []).map(projectName).filter(Boolean);
+        return [scope.projectId ? 'Yours' : '', shared.length ? `${scope.projectId ? 's' : 'S'}hared with ${shared.length > 2 ? `${shared.length} projects` : shared.join(', ')}` : ''].filter(Boolean).join(' · ');
+      };
+      const accountHtml = ({ c }) => {
+        const account = c.connector || c, may = c.connector ? account.ownerId === ownId || account.canManage : mcpManageable(c);
+        return appAccountHtml({ id: account.id, name: connectedAccountName(account), note: note(c), tip: appTransport(c), value: elicitationPolicyControl(c.connector),
+          actions: `<button type="button" class="btn sm" data-manage="${esc(c.id)}">Manage</button>${may ? `${c.connector || c.auth === 'oauth' ? `<button type="button" class="btn sm${c.connected ? '' : ' primary'}" data-reconnect="${esc(c.id)}">Reconnect</button>` : ''}<button type="button" class="btn sm ghost" ${c.connector ? 'data-connection-action="disconnect"' : `data-native-disconnect="${esc(c.id)}"`}>Disconnect</button>` : ''}`,
+          more: appUsesHtml(account.id, uses.get(account.id)) });
+      };
+      paintFolds(list, (appRowsHtml(connections.map(c => ({ c, app: c.appName || c.label, connected: c.connected !== false })), accountHtml) || '<div class="queue-empty">None yet.</div>')
+        + (gone.length ? foldRow({ key: 'gone', cls: 'apps-gone', name: 'Disconnected', value: String(gone.length),
+          body: gone.map(c => settingLine(esc(c.appName || c.label), `<span class="setting-muted">${esc(connectedAccountName(c))}</span>`, `<button type="button" class="btn sm" data-restore="${esc(c.id)}">Reconnect</button>`)).join('') }) : ''));
+      list.querySelectorAll('[data-restore]').forEach(button => button.onclick = () => connector(undefined, gone.find(c => c.id === button.dataset.restore)));
       list.querySelectorAll('[data-manage]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.manage); c.connector ? connector(undefined, c.connector) : install(undefined, c); });
       list.querySelectorAll('[data-reconnect]').forEach(button => button.onclick = () => { const c = connections.find(c => c.id === button.dataset.reconnect); c.connector ? connector(undefined, c.connector) : openMcpEditor(query, reload, undefined, c, true); });
       list.querySelectorAll('[data-native-disconnect]').forEach(button => button.onclick = async () => {
@@ -49070,11 +50590,12 @@ async function wireMcpPicker(picker, query = mcpScope()) {
     ].map((entry) => ({ ...entry, another: connections.some((c) => entry.server ? c.registry?.name === entry.server.name : c.connector?.toolkit === entry.app.slug) }));
     const catalogRow = (entry, i) => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="false" data-catalog="${i}" ${entry.server ? 'data-registry' : 'data-connector-app'} title="${esc(appTransport(entry))}"><span>${esc(entry.name)}</span><span class="mcp-install">${entry.another ? 'Another account' : 'Connect'}</span></button></div>`;
     const firstOther = catalog.findIndex((entry) => entry.other);
-    options.innerHTML = saved.map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"${c.connector || c.id.startsWith('mcp_') ? ` title="${esc(appTransport(c))}"` : ''}><span>${esc(c.label)}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${c.connector || mcpManageable(c) ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')
+    // The page lists the accounts below the field, so its menu is only what to connect.
+    options.innerHTML = (manager ? [] : saved).map(c => `<div class="mcp-option-row"><button type="button" role="option" id="${options.id}-${index++}" aria-selected="${selected.has(c.id)}" aria-disabled="${!c.enabled && !selected.has(c.id)}" data-mcp-id="${esc(c.id)}"${c.connector || c.id.startsWith('mcp_') ? ` title="${esc(appTransport(c))}"` : ''}><span>${esc(c.label)}${!c.enabled ? '<small>Unavailable</small>' : c.connected === false ? '<small>Needs sign-in</small>' : ''}</span><span>${selected.has(c.id) ? '✓' : ''}</span></button>${c.connector || mcpManageable(c) ? `<button type="button" class="mcp-edit" data-edit="${esc(c.id)}" aria-label="Manage ${esc(c.label)}">Manage</button>` : ''}</div>`).join('')
       + catalog.map((entry, i) => (i === firstOther && i > 0 ? '<div class="mcp-group-label">Other servers</div>' : '') + catalogRow(entry, i)).join('')
       + (connectorStatus ? `<p class="mcp-search-status" role="status">${esc(connectorStatus)}</p>` : '')
       + (registryStatus ? `<p class="mcp-search-status" role="status">${esc(registryStatus)}</p>` : '')
-      + (filter && searched && !catalog.length && !saved.length && !registryStatus && !connectorStatus ? '<p class="mcp-search-status" role="status">No matches.</p>' : '')
+      + (filter && searched && !catalog.length && (manager || !saved.length) && !registryStatus && !connectorStatus ? '<p class="mcp-search-status" role="status">No matches.</p>' : '')
       + (!filter ? '<p class="mcp-search-status">Search apps.</p>' : '')
       + (nextCursor ? '<button type="button" class="mcp-more">More results</button>' : '');
     options.querySelectorAll('[data-mcp-id]').forEach(button => { button.onclick = () => {
@@ -49573,50 +51094,79 @@ function wireTiming(v) {
 
 // ─── App sign-ins: /device, OAuth consent, Account → Apps and tokens ────────
 // The gateway side is src/gateway/oauth-routes.ts. A limit only ever narrows
-// the person's own access (level and/or projects); the default is all of it.
+// the person's own access (level, organization and/or projects); the default is all
+// of it, except a new personal token's organization: the one the console is in.
 const GRANT_KIND_LABEL = { cli: 'CLI', mcp: 'App', token: 'Token', app: 'Phone' };
 
+/** The projects and organizations a limit can name. A project's `name` says its organization when there are several;
+ *  `short` never does (shown where one organization is already chosen). */
 async function grantLimitOptions() {
   const [projects, organizations] = await Promise.all([
     api('/api/projects').catch(() => []), api('/api/organizations').catch(() => []),
   ]);
   const orgName = new Map((organizations || []).map((org) => [org.id, org.name]));
   const several = new Set((projects || []).map((project) => project.organizationId)).size > 1;
-  return (projects || []).map((project) => ({ id: project.id,
-    name: several && orgName.get(project.organizationId) ? `${orgName.get(project.organizationId)} · ${project.name}` : project.name }));
+  return { organizations: (organizations || []).map((org) => ({ id: org.id, name: org.name })),
+    projects: (projects || []).map((project) => ({ id: project.id, organizationId: project.organizationId, short: project.name,
+      name: several && orgName.get(project.organizationId) ? `${orgName.get(project.organizationId)} · ${project.name}` : project.name })) };
 }
 
-function grantLimitSummary(levels, projects, limit) {
+/** "Developer · Acme · Site". `organizations` given: the limit's organization is named too. */
+function grantLimitSummary(levels, projects, limit, organizations) {
   const level = levels.find((item) => item.id === limit.level)?.name;
-  const names = (limit.projectIds || []).map((id) => projects.find((project) => project.id === id)?.name || id);
-  if (!level && !names.length) return limit.files ? 'Your Files' : 'Your access';
-  return [limit.files ? 'Files' : '', level, names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
+  const org = organizations && limit.organizationId ? organizations.find((item) => item.id === limit.organizationId)?.name || limit.organizationId : '';
+  const names = (limit.projectIds || []).map((id) => { const project = projects.find((item) => item.id === id); return (org ? project?.short : project?.name) || id; });
+  if (!level && !names.length && !org) return limit.files ? 'Your Files' : 'Your access';
+  return [limit.files ? 'Files' : '', level || (!limit.files && !names.length ? 'Your access' : ''), org,
+    names.length > 2 ? `${names.length} projects` : names.join(', ')].filter(Boolean).join(' · ');
 }
 
-function grantLimitMarkup(levels, projects, requested = {}) {
+/** `organizations`: offer an Organization choice (a new personal token), its projects listed under it. */
+function grantLimitMarkup(levels, projects, requested = {}, organizations) {
   const chosen = new Set(requested.projectIds || []);
+  const org = organizations ? requested.organizationId || '' : '';
+  const shown = org ? projects.filter((project) => project.organizationId === org) : projects;
   return `<details class="grant-limit">
     <summary><span class="grant-limit-label">Access ${policyTip('It never gets more than you have. Limit it to a role, or to some projects.')}</span>
-      <b class="grant-limit-value">${esc(grantLimitSummary(levels, projects, requested))}</b></summary>
+      <b class="grant-limit-value">${esc(grantLimitSummary(levels, projects, requested, organizations))}</b></summary>
     <div class="grant-limit-body">
       <label class="grant-limit-row"><span>Role</span><select data-grant-level>
         <option value="">Your access</option>
         ${levels.map((level) => `<option value="${esc(level.id)}" title="${esc(level.description || '')}"${level.id === requested.level ? ' selected' : ''}>${esc(level.name)}</option>`).join('')}
       </select></label>
-      ${projects.length ? `<fieldset class="grant-limit-projects"><legend>Projects ${policyTip('None selected: every project you can open.')}</legend>
-        ${projects.map((project) => `<label><input type="checkbox" value="${esc(project.id)}"${chosen.has(project.id) ? ' checked' : ''}> ${esc(project.name)}</label>`).join('')}
+      ${organizations ? `<label class="grant-limit-row"><span>Organization</span><select data-grant-org>
+        <option value="">All my organizations</option>
+        ${organizations.map((item) => `<option value="${esc(item.id)}"${item.id === org ? ' selected' : ''}>${esc(item.name)}</option>`).join('')}
+      </select></label>` : ''}
+      ${projects.length ? `<fieldset class="grant-limit-projects"${shown.length ? '' : ' hidden'}><legend>Projects ${policyTip('None selected: every project you can open.')}</legend>
+        ${projects.map((project) => `<label data-org="${esc(project.organizationId || '')}"${shown.includes(project) ? '' : ' hidden'}><input type="checkbox" value="${esc(project.id)}"${chosen.has(project.id) ? ' checked' : ''}> <span>${esc(org ? project.short : project.name)}</span></label>`).join('')}
       </fieldset>` : ''}
     </div></details>`;
 }
 
 function readGrantLimit(root) {
   const level = root.querySelector('[data-grant-level]')?.value || undefined;
-  const projectIds = [...root.querySelectorAll('.grant-limit-projects input:checked')].map((input) => input.value);
-  return { ...(level ? { level } : {}), ...(projectIds.length ? { projectIds } : {}) };
+  const organizationId = root.querySelector('[data-grant-org]')?.value || undefined;
+  const projectIds = [...root.querySelectorAll('.grant-limit-projects label:not([hidden]) input:checked')].map((input) => input.value);
+  return { ...(level ? { level } : {}), ...(organizationId ? { organizationId } : {}), ...(projectIds.length ? { projectIds } : {}) };
 }
 
-function wireGrantLimit(root, levels, projects) {
-  const update = () => { const value = root.querySelector('.grant-limit-value'); if (value) value.textContent = grantLimitSummary(levels, projects, readGrantLimit(root)); };
+function wireGrantLimit(root, levels, projects, organizations) {
+  const orgSelect = root.querySelector('[data-grant-org]');
+  // Projects follow the organization: only its own, by their short names; one left behind is unticked.
+  const follow = () => {
+    const org = orgSelect.value, labels = [...root.querySelectorAll('.grant-limit-projects label')];
+    for (const label of labels) {
+      const project = projects.find((item) => item.id === label.querySelector('input').value);
+      label.hidden = !!org && label.dataset.org !== org;
+      if (label.hidden) label.querySelector('input').checked = false;
+      label.querySelector('span').textContent = org ? project?.short || '' : project?.name || '';
+    }
+    const fieldset = root.querySelector('.grant-limit-projects');
+    if (fieldset) fieldset.hidden = labels.every((label) => label.hidden);
+  };
+  orgSelect?.addEventListener('change', follow);
+  const update = () => { const value = root.querySelector('.grant-limit-value'); if (value) value.textContent = grantLimitSummary(levels, projects, readGrantLimit(root), organizations); };
   root.querySelector('.grant-limit')?.addEventListener('change', update);
 }
 
@@ -49655,7 +51205,7 @@ async function renderDeviceApproval() {
     code = input.value.trim();
     if (!code) { input.focus(); return; }
     try {
-      const [request, options] = await Promise.all([api(`/api/oauth/device?code=${encodeURIComponent(code)}`), grantLimitOptions()]);
+      const [request, { projects: options }] = await Promise.all([api(`/api/oauth/device?code=${encodeURIComponent(code)}`), grantLimitOptions()]);
       levels = request.levels || []; projects = options;
       input.value = request.userCode; input.readOnly = true;
       history.replaceState({ kx: 1 }, '', `/device?code=${encodeURIComponent(request.userCode)}`);
@@ -49715,7 +51265,7 @@ async function renderOAuthConsent() {
   const id = new URLSearchParams(location.search).get('request') || '';
   grantFrame('<p class="task-sub">Loading…</p>');
   let request, projects;
-  try { [request, projects] = await Promise.all([api(`/api/oauth/authorizations/${encodeURIComponent(id)}`), grantLimitOptions()]); }
+  try { [request, { projects }] = await Promise.all([api(`/api/oauth/authorizations/${encodeURIComponent(id)}`), grantLimitOptions()]); }
   catch (error) { return grantDone('Sign-in expired', error.message); }
   const client = request.client || {};
   // The apps are the person's own console: no limit to choose.
@@ -49795,7 +51345,7 @@ async function hydrateChatLinks() {
 
 function appGrantsCard() {
   return `<div class="card" id="app-grants-card">
-    <div class="section-h section-h-action"><span>Apps and tokens ${policyTip('Devices, apps and tokens that act as you. Revoking one signs it out everywhere at once.')}</span><button class="btn sm" type="button" id="app-token-open">New token</button></div>
+    <div class="section-h section-h-action"><span>Signed in as you ${policyTip('Devices, apps and tokens that act as you. Revoking one signs it out everywhere at once.')}</span><button class="btn sm" type="button" id="app-token-open">New token</button></div>
     <div class="app-token-new" id="app-token-new"></div>
     <div id="profile-app-grants" aria-live="polite"><p class="task-sub">Loading…</p></div>
   </div>`;
@@ -49804,18 +51354,18 @@ function appGrantsCard() {
 async function hydrateAppGrants() {
   const box = $('#profile-app-grants');
   if (!box) return;
-  let result, projects;
-  try { [result, projects] = await Promise.all([api('/api/user/app-grants'), grantLimitOptions()]); }
+  let result, projects, organizations;
+  try { [result, { projects, organizations }] = await Promise.all([api('/api/user/app-grants'), grantLimitOptions()]); }
   catch (error) { box.innerHTML = `<p class="task-sub" role="alert">${inlineErrorHtml(error)}</p>`; return; }
   if ($('#profile-app-grants') !== box) return;
   const levels = result.levels || [];
   const day = (epoch) => new Date(epoch).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
   box.innerHTML = result.grants.length ? result.grants.map((grant) => `<div class="member-row app-grant-row" data-grant="${esc(grant.id)}">
       <div><b>${esc(grant.name)}</b> <span class="chip"${grant.ceiling?.files ? ' title="Opens Files only (a connected drive, a desktop app)"' : ''}>${grant.ceiling?.files ? 'App password' : ((grant.kind === 'app' || grant.kind === 'browser') && APP_CLIENTS[grant.clientId]?.label) || GRANT_KIND_LABEL[grant.kind] || esc(grant.kind)}</span>${grant.current ? ' <span class="chip active">This one</span>' : ''}
-        <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
+        <p class="task-sub">${esc(grantLimitSummary(levels, projects, grant.ceiling || {}, organizations))}${grant.limitedByCreator ? ` ${policyTip('Created by an agent: also limited to what that agent could do.')}` : ''}
           · ${grant.lastUsedAt ? `used ${esc(fmtAgo(grant.lastUsedAt))}` : 'never used'}
-          · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}</span></p></div>
-      <button class="btn sm danger" type="button" data-revoke-grant="${esc(grant.id)}">Revoke</button></div>`).join('')
+          · <span title="${esc(`Created ${new Date(grant.createdAt).toLocaleString()}`)}">${grant.expiresAt === null ? 'never expires' : `${grant.kind === 'token' ? 'expires' : 'expires if unused by'} ${esc(day(grant.expiresAt))}`}</span></p></div>
+      <button class="btn sm ghost" type="button" data-revoke-grant="${esc(grant.id)}">Revoke</button></div>`).join('')
     : '<p class="task-sub app-grants-empty">Nothing signed in yet. Sign in a terminal with <code>npx @tavya/cli@latest login</code>.</p>';
   box.querySelectorAll('[data-revoke-grant]').forEach((button) => button.addEventListener('click', async () => {
     const name = button.closest('.app-grant-row')?.querySelector('b')?.textContent || 'this';
@@ -49830,22 +51380,24 @@ async function hydrateAppGrants() {
     open.hidden = true;
     panel.innerHTML = `<form class="app-token-form">
       <label class="form-row"><span>Name</span><input name="name" required maxlength="100" placeholder="CI deploys" autocomplete="off"></label>
-      ${grantLimitMarkup(levels, projects)}
+      ${grantLimitMarkup(levels, projects, { organizationId: organizations.some((org) => org.id === S.organizationId) ? S.organizationId : undefined }, organizations)}
       <label class="grant-limit-row"><span>Expires in</span><select name="days">
-        ${[[7, '7 days'], [30, '30 days'], [90, '90 days'], [365, '1 year']].map(([days, label]) => `<option value="${days}"${days === 30 ? ' selected' : ''}>${label}</option>`).join('')}
+        ${[[7, '7 days'], [30, '30 days'], [90, '90 days'], [365, '1 year'], ['never', 'Never']].map(([days, label]) => `<option value="${days}"${days === 30 ? ' selected' : ''}>${label}</option>`).join('')}
       </select></label>
+      <p class="setting-muted app-token-never" hidden>Works until you revoke it.</p>
       <div class="profile-edit-actions"><button class="btn primary" type="submit">Create token</button><button class="btn" type="button" data-cancel>Cancel</button></div>
     </form>`;
-    wireGrantLimit(panel, levels, projects);
+    wireGrantLimit(panel, levels, projects, organizations);
     const form = panel.querySelector('form');
     form.name.focus();
+    form.days.onchange = () => { form.querySelector('.app-token-never').hidden = form.days.value !== 'never'; };
     form.querySelector('[data-cancel]').onclick = () => { panel.innerHTML = ''; open.hidden = false; };
     form.onsubmit = async (event) => {
       event.preventDefault();
       const submit = form.querySelector('[type=submit]'); submit.disabled = true;
       try {
         const created = await api('/api/user/tokens', { method: 'POST', body: JSON.stringify({ name: form.name.value.trim(),
-          expiresInDays: Number(form.days.value), ...readGrantLimit(panel) }) });
+          expiresInDays: form.days.value === 'never' ? null : Number(form.days.value), ...readGrantLimit(panel) }) });
         panel.innerHTML = `<div class="app-token-once"><label class="form-row"><span>New token ${policyTip('Shown only now. Store it where it is used, e.g. TAVYA_TOKEN in CI.')}</span>
           <span class="app-token-value"><input readonly value="${esc(created.token)}" aria-label="New token"><button class="btn sm" type="button" data-copy>Copy</button></span></label>
           <button class="btn sm" type="button" data-done>Done</button></div>`;

@@ -170,10 +170,12 @@ it('a busy gateway, slow to open the next connection, is retried quietly before 
 
 /**
  * A hidden tab used to drop every event, the ones that ask for its person
- * included: the count in the tab's title, the notification and its sound came
+ * included: the count in the tab's title, the in-app alert and its sound came
  * only once they looked at the tab again — when none of them was needed.
+ * It posts no OS notification of its own (#1673): the server's ring does, once
+ * per device, under the ring policy.
  */
-it('a background tab still counts and announces what asks for its person', async () => {
+it('a background tab still counts and announces what asks for its person, and posts no notification of its own', async () => {
   const sockets: WebSocketRoute[] = [];
   let inbox: unknown[] = [];
   const ui = await consolePage({ webSocket: (route) => { sockets.push(route); route.onMessage(() => {}); },
@@ -196,7 +198,8 @@ it('a background tab still counts and announces what asks for its person', async
     })()`);
     await expect.poll(() => sockets.length).toBe(1);
     const before = ui.calls.length;
-    inbox = [{ id: 'i1', organizationId: 'o', taskId: 't1', kind: 'escalated', urgency: 'high', unread: true, actionable: true,
+    // Critical: this browser's In app and Sound are on for it by default (Notify is the server's ring).
+    inbox = [{ id: 'i1', organizationId: 'o', taskId: 't1', kind: 'escalated', urgency: 'critical', notify: true, unread: true, actionable: true,
       task: { id: 't1', num: 7, title: 'Pick the launch date', projectId: 'p' },
       // What the inbox API adds (src/domain/alert-text.ts): the same words and tag as the push.
       alert: { title: 'Reply to #7', body: 'Pick the launch date', tag: 'tavya:t1' } }];
@@ -204,14 +207,16 @@ it('a background tab still counts and announces what asks for its person', async
     sockets[0]!.send(JSON.stringify({ type: 'agent.activity', taskId: 't1', projectId: 'p', payload: {} }));
     sockets[0]!.send(JSON.stringify({ type: 'task.escalated', taskId: 't1', projectId: 'p', payload: {} }));
     await expect.poll(() => ui.page.title()).toMatch(/^\(1\) /);
-    expect(await ui.run('window.announced')).toEqual(['Reply to #7 — Pick the launch date']);
+    await expect.poll(() => ui.run(`[...document.querySelectorAll('#notification-alerts > .notification-alert')].map((alert) => alert.dataset.id)`)).toEqual(['i1']);
+    expect(await ui.run('window.announced')).toEqual([]);
     // Only the inbox and For me's count were read (the title's number): the list waits until someone looks.
     const after = ui.calls.slice(before);
     expect(after.filter((call) => call.method === 'GET').map((call) => call.path.split('?')[0])).toEqual(['/api/inbox', '/api/search']);
-    // The one write is the alert's receipt (#1596): shown while the tab was hidden.
+    // The one write is the alert's receipt (#1596): shown in app while the tab was hidden; no 'popup' surface.
     expect(after.filter((call) => call.method !== 'GET').map((call) => call.path)).toEqual(['/api/inbox/receipts']);
-    expect(after.find((call) => call.path === '/api/inbox/receipts')?.body).toMatchObject({
-      receipts: expect.arrayContaining([expect.objectContaining({ inboxId: 'i1', visible: false })]) });
+    const receipts = (after.find((call) => call.path === '/api/inbox/receipts')?.body as { receipts?: { surface: string }[] } | undefined)?.receipts ?? [];
+    expect(receipts).toEqual(expect.arrayContaining([expect.objectContaining({ inboxId: 'i1', surface: 'in-app', visible: false })]));
+    expect(receipts.map((receipt) => receipt.surface)).not.toContain('popup');
     await expect.poll(() => ui.run('[...heldReads.keys()].sort()')).toEqual(['search']);
     expect(ui.errors).toEqual([]);
   } finally { await ui.close(); }

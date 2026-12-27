@@ -47,6 +47,23 @@ export function passSecrets(body: string): Secrets {
   return { ...(!isOtp(first) ? { password: first } : {}), note, ...(totp ? { totp } : {}) };
 }
 
+/** The `username` a note carries: a gopass YAML key or a `username:` line. */
+function noteUsername(note: string): string | undefined {
+  const doc = yamlNote(note);
+  if (doc) return doc.has('username') ? String(doc.get('username') ?? '') : undefined;
+  const line = note.split(/\r?\n/).find((candidate) => /^username:(?:\s|$)/.test(candidate));
+  return line?.slice('username:'.length).trim();
+}
+
+/** A note that also says the username (in its YAML when it is YAML, else as
+ * the `username:` line gopass reads), unless it says one already. */
+export function withUsername(note: string, username: string | undefined): string {
+  if (!username || /[\r\n]/.test(username) || noteUsername(note) !== undefined) return note;
+  const doc = yamlNote(note);
+  if (doc) { doc.set('username', username); return doc.toString(); }
+  return `username: ${username}\n${note}`;
+}
+
 function totpUri(value: string): string {
   const trimmed = value.trim();
   if (isTotp(trimmed)) {
@@ -79,28 +96,31 @@ export function updatePassSecret(body: string, field: VaultFieldName, value: str
     return token && passSecrets(updated).totp !== token ? updatePassSecret(updated, 'totp', token) : updated;
   }
   if (field !== 'totp') throw new Error(`pass write-back does not support the "${field}" field`);
+  // Every TOTP tavya writes is a bare `otpauth://` line: the only form pass-otp
+  // reads (a line whose first word starts so), and one gopass and passSecrets
+  // read before a `totp` field. A token held in a `totp` or `otpauth` field
+  // moves to such a line; the other fields stay as they were.
   const uri = totpUri(value);
   const location = otpLocation(body);
   if (location?.doc) {
-    location.doc.set(location.key!, uri);
-    return `${first}\n${location.doc.toString()}`;
+    // Not inside the YAML: on line two, before its `---` (gopass still parses it).
+    location.doc.delete(location.key!);
+    const rest = isMap(location.doc.contents) && !location.doc.contents.items.length && !location.doc.commentBefore && !location.doc.comment
+      ? '' : location.doc.toString();
+    return `${first}\n${uri}\n${rest}`;
   }
   if (location?.index !== undefined) {
     // Keep line endings and all unrelated notes byte-for-byte.
     const parts = body.split(/(\r?\n)/);
-    parts[location.index * 2] = location.key ? `${location.key}: ${uri}` : uri;
+    parts[location.index * 2] = uri;
     return parts.join('');
   }
-  const doc = yamlNote(note);
-  if (doc) {
-    doc.set('totp', uri);
-    return `${first}\n${doc.toString()}`;
-  }
+  if (yamlNote(note)) return `${first}\n${uri}\n${note}`;
   return `${body}${body.endsWith('\n') ? '' : '\n'}${uri}\n`;
 }
 
 export function createPassBody(secrets: Secrets, username?: string): string {
-  const note = secrets.note ?? (username ? `username: ${username}\n` : '');
+  const note = withUsername(secrets.note ?? '', username);
   if (secrets.password === undefined && secrets.totp) return `${totpUri(secrets.totp)}\n${note}`;
   const body = `${secrets.password ?? ''}\n${note}`;
   return secrets.totp ? updatePassSecret(body, 'totp', secrets.totp) : body;

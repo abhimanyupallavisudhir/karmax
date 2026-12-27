@@ -6,7 +6,7 @@ import { CONNECTION_PREFIX } from '../src/integrations/connection-requests.js';
 import { DEFAULT_SHARING } from '../src/domain/personal-items.js';
 
 /**
- * Profile → Personal's Apps, with real sessions (wiki features/personal-items
+ * Profile → Vault & payments' Connected apps, with real sessions (wiki features/personal-items
  * § App connections): a person's own app accounts in every organization they
  * belong to, each still connected within its organization, and who reaches
  * each. Widening needs the person themself; an agent acting for them may only
@@ -48,7 +48,7 @@ describe('a person’s own app accounts', () => {
   it('lists them in every organization they belong to, with its name and sharing; never another’s or a secret', async () => {
     const listed = (await f.call('GET', '/api/user/connections')).body;
     expect(listed).toEqual([
-      expect.objectContaining({ id: here, label: 'Acme mail', organizationId: f.organization.id, organizationName: 'Acme', sharing: DEFAULT_SHARING }),
+      expect.objectContaining({ id: here, label: 'Acme mail', appName: 'Gmail', organizationId: f.organization.id, organizationName: 'Acme', sharing: DEFAULT_SHARING }),
       expect.objectContaining({ id: there, label: 'Lab mail', organizationId: lab.id, organizationName: 'Lab', sharing: DEFAULT_SHARING })]);
     expect(JSON.stringify(listed)).not.toMatch(/ca_conn|s_conn|Bob mail|Gone mail/);
   });

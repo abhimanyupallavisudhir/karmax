@@ -87,7 +87,9 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     // A phone: the rail floats over the conversation when asked for, in the same order.
     {
       const { context, page, errors } = await open({ viewport: { width: 390, height: 664 }, attempts: [first, second], mobile: true });
-      await page.locator('#tp-rail-toggle').click();
+      // A phone's toolbar has it in ⋯: Details.
+      await page.locator('#task-tools-more').click();
+      await page.locator('.tp-more-menu [role="menuitem"]', { hasText: 'Details' }).click();
       await page.locator('#tp-rail .attempt-card').nth(1).waitFor({ state: 'visible' });
       await page.locator('#tp-rail .checkout-row').first().waitFor({ state: 'visible' });
       const [attempts, branches] = await Promise.all(['#tp-rail .attempts', '#tp-rail .checkout-list']

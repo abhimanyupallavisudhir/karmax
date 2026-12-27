@@ -1,0 +1,92 @@
+{
+  "_comment": "tavya-kept app catalogue (wiki features/autonomy § Surfaces). Per app: its sites (`domains`: sites.json gives their category, so Gmail → mail.google.com → email → Sensitive), the Composio toolkits and MCP server hosts that are this app, and its tools by pattern (glob, `*` any run, case-insensitive, first match wins) → a row, or {row, recipients: arg name(s) whose values a send goes to, kind}. A known app's other tools: read verbs (list|get|search|fetch|read|find) → read; else Sensitive when its sites are sensitive, else Act. An unknown server's every tool → Act, whatever its MCP annotations say (they are its own hints).",
+  "apps": [
+    {
+      "id": "gmail", "name": "Gmail", "domains": ["mail.google.com"], "composio": ["gmail"], "mcp": ["gmailmcp.googleapis.com"],
+      "tools": {
+        "*FORWARDING*": "security", "*FILTER*": "security", "*SEND_AS*": "security", "*DELEGATE*": "security",
+        "GMAIL_SEND_EMAIL": { "row": "sensitive", "recipients": ["recipient_email", "to", "cc", "bcc", "extra_recipients"], "kind": "send" },
+        "GMAIL_SEND_DRAFT": { "row": "sensitive", "kind": "send" },
+        "GMAIL_REPLY_TO_THREAD": { "row": "sensitive", "recipients": ["recipient_email", "cc", "bcc", "extra_recipients"], "kind": "send" },
+        "GMAIL_FORWARD_*": { "row": "sensitive", "recipients": ["recipient_email", "to", "cc", "bcc"], "kind": "send" },
+        "*send_email*": { "row": "sensitive", "recipients": ["to", "cc", "bcc"], "kind": "send" },
+        "*CREATE_EMAIL_DRAFT*": "act", "*create_draft*": "act"
+      }
+    },
+    {
+      "id": "outlook", "name": "Outlook", "domains": ["outlook.office.com", "outlook.live.com"], "composio": ["outlook"], "mcp": [],
+      "tools": {
+        "*FORWARDING*": "security", "*INBOX_RULE*": "security", "*MAIL_RULE*": "security",
+        "OUTLOOK_SEND_EMAIL": { "row": "sensitive", "recipients": ["to_email", "to", "cc_emails", "bcc_emails"], "kind": "send" },
+        "OUTLOOK_REPLY_*": { "row": "sensitive", "recipients": ["cc_emails", "bcc_emails"], "kind": "send" },
+        "OUTLOOK_FORWARD_*": { "row": "sensitive", "recipients": ["to_email", "to", "to_recipients"], "kind": "send" },
+        "*CREATE_DRAFT*": "act"
+      }
+    },
+    {
+      "id": "slack", "name": "Slack", "domains": ["app.slack.com"], "composio": ["slack", "slackbot"], "mcp": ["mcp.slack.com"],
+      "tools": {
+        "*INVITE*": "security", "*KICK*": "security", "*ADMIN*": "security",
+        "*SEND_MESSAGE*": { "row": "sensitive", "recipients": ["channel", "channel_id", "user", "users"], "kind": "send" },
+        "*POST_MESSAGE*": { "row": "sensitive", "recipients": ["channel", "channel_id"], "kind": "send" },
+        "*send_message*": { "row": "sensitive", "recipients": ["channel", "channel_id"], "kind": "send" }
+      }
+    },
+    {
+      "id": "teams", "name": "Microsoft Teams", "domains": ["teams.microsoft.com"], "composio": ["microsoft_teams"], "mcp": [],
+      "tools": { "*ADD_MEMBER*": "security", "*SEND*": { "row": "sensitive", "recipients": ["chat_id", "channel_id"], "kind": "send" } }
+    },
+    {
+      "id": "discord", "name": "Discord", "domains": ["discord.com"], "composio": ["discord", "discordbot"], "mcp": [],
+      "tools": { "*ROLE*": "security", "*BAN*": "security", "*SEND_MESSAGE*": { "row": "sensitive", "recipients": ["channel_id"], "kind": "send" } }
+    },
+    {
+      "id": "googlecalendar", "name": "Google Calendar", "domains": ["calendar.google.com"], "composio": ["googlecalendar"], "mcp": [],
+      "tools": {
+        "*ACL*": "security",
+        "GOOGLECALENDAR_CREATE_EVENT": { "row": "act", "recipients": ["attendees"], "kind": "send" },
+        "GOOGLECALENDAR_UPDATE_EVENT": { "row": "act", "recipients": ["attendees"], "kind": "send" },
+        "GOOGLECALENDAR_PATCH_EVENT": { "row": "act", "recipients": ["attendees"], "kind": "send" }
+      }
+    },
+    {
+      "id": "googledrive", "name": "Google Drive", "domains": ["drive.google.com", "docs.google.com"], "composio": ["googledrive", "googledocs", "googlesheets", "googleslides"], "mcp": [],
+      "tools": { "*PERMISSION*": { "row": "security", "recipients": ["email_address", "emailAddress"], "kind": "share" }, "*SHARE*": { "row": "security", "recipients": ["email_address", "emailAddress"], "kind": "share" } }
+    },
+    {
+      "id": "github", "name": "GitHub", "domains": ["github.com"], "composio": ["github"], "mcp": ["api.githubcopilot.com"],
+      "tools": {
+        "*COLLABORATOR*": "security", "*DEPLOY_KEY*": "security", "*SECRET*": "security", "*MEMBERSHIP*": "security", "*TEAM_MEMBER*": "security",
+        "*BRANCH_PROTECTION*": "security", "*WEBHOOK*": "security", "*DELETE_A_REPOSITORY*": "security", "*TRANSFER*": "security",
+        "*add_collaborator*": "security", "*delete_repository*": "security"
+      }
+    },
+    {
+      "id": "notion", "name": "Notion", "domains": ["notion.so"], "composio": ["notion"], "mcp": ["mcp.notion.com"],
+      "tools": { "*PERMISSION*": "security", "*SHARE*": "security" }
+    },
+    {
+      "id": "linear", "name": "Linear", "domains": ["linear.app"], "composio": ["linear"], "mcp": ["mcp.linear.app"],
+      "tools": {}
+    },
+    {
+      "id": "atlassian", "name": "Jira and Confluence", "domains": ["atlassian.net"], "composio": ["jira", "confluence"], "mcp": ["mcp.atlassian.com"],
+      "tools": { "*PERMISSION*": "security", "*ADD_USER*": "security" }
+    },
+    {
+      "id": "stripe", "name": "Stripe", "domains": ["dashboard.stripe.com"], "composio": ["stripe"], "mcp": ["mcp.stripe.com"],
+      "tools": {
+        "*REFUND*": { "row": "money", "kind": "purchase" }, "*PAYOUT*": { "row": "money", "kind": "purchase" }, "*TRANSFER*": { "row": "money", "kind": "purchase" },
+        "*API_KEY*": "security", "*WEBHOOK*": "security"
+      }
+    },
+    {
+      "id": "whatsapp", "name": "WhatsApp", "domains": ["web.whatsapp.com"], "composio": ["whatsapp"], "mcp": [],
+      "tools": { "*SEND*": { "row": "sensitive", "recipients": ["phone_number", "to"], "kind": "send" } }
+    },
+    {
+      "id": "telegram", "name": "Telegram", "domains": ["web.telegram.org"], "composio": ["telegram"], "mcp": [],
+      "tools": { "*SEND*": { "row": "sensitive", "recipients": ["chat_id"], "kind": "send" } }
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 import type { AuthorizationSelection, TaskTemplate } from './types.js';
 import { ValidationError } from '../platform/errors.js';
+import { credentialGrants as credentialGrantsOf } from './credential-grants.js';
 
 /** What a template holds besides its name: a task form's contents. */
 export type TaskTemplateContent = Pick<TaskTemplate, 'workflow' | 'params' | 'notes' | 'authorization'
@@ -62,9 +63,7 @@ export function templateContent(input: Record<string, unknown>, ownProjectId?: s
   const params = templateParams(input.params);
   const notes = typeof input.notes === 'string' && input.notes.trim() ? input.notes : undefined;
   const authorization = templateAuthorization(input.authorization, ownProjectId);
-  const credentialGrants = Array.isArray(input.credentialGrants)
-    ? [...new Set(input.credentialGrants.filter((grant): grant is string => typeof grant === 'string' && grant.startsWith('use-credential:')))]
-    : undefined;
+  const credentialGrants = Array.isArray(input.credentialGrants) ? credentialGrantsOf(input.credentialGrants) : undefined;
   const credentialPolicies = input.credentialPolicies && typeof input.credentialPolicies === 'object' && !Array.isArray(input.credentialPolicies)
     ? input.credentialPolicies as Record<string, unknown> : undefined;
   const tags = Array.isArray(input.tags)

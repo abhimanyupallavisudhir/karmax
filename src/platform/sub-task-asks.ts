@@ -48,3 +48,16 @@ export function throughYouText(child: Pick<TaskRecord, 'id' | 'num' | 'title'>, 
     + `If its work does not need it, decline it: ${ask.decline}.`
     + (ask.why ? `\n${untrustedBlock('its reason', ask.why)}` : '');
 }
+
+/** Whether a request was put to the task `taskId`: through it to people (`via`),
+ * or to it to grant (a task it acts for holds it). Its escalate passes it on. */
+export function putTo(request: { via?: Via; taskRecipients?: string[] }, taskId: string): boolean {
+  return request.via?.taskId === taskId || (request.taskRecipients ?? []).includes(taskId);
+}
+
+/** The question a task asked of its parent, as the people the parent passes it
+ * on to read it: the question itself, the parent's note beside it. */
+export function escalatedQuestion(question: string | undefined, by: string, note: string): string {
+  const asked = question?.trim();
+  return asked ? `${asked}\n\n${by} adds: ${note}` : note;
+}

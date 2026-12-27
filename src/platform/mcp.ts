@@ -1,4 +1,5 @@
 import { explainQuery } from '../domain/authorization-explain.js';
+import { CREDENTIAL_GRANTS_TEXT } from '../domain/credential-grants.js';
 import type { GithubActionsInspectOptions } from '../integrations/github-actions.js';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { TOOL_NOTES, TOOL_OUTPUTS, structuredResult, toolAnnotations } from './mcp-tool-notes.js';
@@ -11,7 +12,7 @@ import { URGENCY_LEVELS, type AgentSpec, type AuthorizationSelection, type Provi
 import {
   AGENT_ROLE_NAMES, PLATFORM_REQUEST_BODY_SCHEMA, PLATFORM_REQUEST_EXCLUDED_PATHS,
   PRIORITY_NAMES, compactSearch, compactOrganizationSearch, compactTags, normalizePlatformPath, normalizeRequestBody,
-  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
+  platformRequestPathError, FIELDS_PARAMETER, UNSTARTED_TASK_READ, agentPlatformResponse, agentTaskView, CREATE_TASK_GRANTS, REQUEST_FOR_TASK, PERMISSION_ROUTING, WITHDRAW_PERMISSION_REQUEST, WITHDRAW_ASK, ASK_ONCE, ASK_EVIDENCE, ASK_ATTACHMENTS, TURN_CREDENTIALS, CREDENTIAL_ITEM_NOTE, CREDENTIAL_ITEM_PARAMETER_DESCRIPTION, QUEUE_TASK_DESCRIPTION, queuedTaskReply,
   type CompactTask,
 } from './platform-request.js';
 import os from 'node:os';
@@ -52,7 +53,8 @@ function personBrowserShape() {
     type: z.enum(['url', 'back', 'forward', 'reload']).optional(), uid: z.string().optional(), value: z.string().optional(),
     elements: z.array(z.object({ uid: z.string(), value: z.string() })).optional(), text: z.string().optional(), key: z.string().optional(),
     dbl_click: z.boolean().optional(), consequence: z.enum(PERSON_BROWSER_CONSEQUENCES).optional(), file_path: z.string().optional(),
-    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional() };
+    full_page: z.boolean().optional(), timeout_ms: z.number().optional(), person: z.string().optional(), why: z.string().optional(),
+    browser: z.enum(['extension', 'computer']).optional() };
 }
 
 // Re-exported so the platform MCP module stays the one place a reader looks for
@@ -174,7 +176,8 @@ export interface PlatformOps {
  * error can say *why* (403 escalate, 404 retry with another id, 5xx back off).
  */
 export class PlatformHttpError extends Error {
-  constructor(public status: number, message: string) {
+  /** A 403's refused capability (the gateway's `missing`), as the caller asks for it. */
+  constructor(public status: number, message: string, readonly missing?: string) {
     super(message);
     this.name = 'PlatformHttpError';
   }
@@ -308,7 +311,11 @@ export function httpOps(baseUrl: string, token: string | (() => Promise<string |
     // capability) from 404 (wrong id — retry with a different one) from 5xx
     // (transient — back off). Flattening everything to the message alone made
     // every failure look the same.
-    if (!res.ok) throw new PlatformHttpError(res.status, (body as any)?.error || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const answer = (body && typeof body === 'object' ? body : {}) as { error?: unknown; missing?: unknown };
+      throw new PlatformHttpError(res.status, typeof answer.error === 'string' && answer.error ? answer.error : `HTTP ${res.status}`,
+        typeof answer.missing === 'string' ? answer.missing : undefined);
+    }
     return body;
   };
   return {
@@ -474,8 +481,12 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         : typeof (e as { status?: unknown })?.status === 'number' ? (e as { status: number }).status : undefined;
       // In plain words: never a failed command line nor one of the server's folders.
       const said = publicErrorMessage(String((e as Error)?.message ?? e), [paths().home, paths().content, os.tmpdir(), process.cwd()]);
+      // An MCP caller is a model (an agent, or a person's AI client): it is told the capability to ask for,
+      // never more of the place than the words already say.
+      const refused = e instanceof CapabilityError || e instanceof PlatformHttpError ? e.missing : undefined;
+      const missing = refused && !said.includes(refused) ? ` (needs ${refused})` : '';
       const msg = e instanceof CapabilityError || status === 403
-        ? `permission denied: ${said}`
+        ? `permission denied: ${said}${missing}`
         : `error${status ? ` (HTTP ${status})` : ''}: ${said}`;
       return { content: [{ type: 'text' as const, text: msg }], isError: true };
     }
@@ -500,7 +511,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         params: z.record(z.string(), z.unknown()).optional(),
         authorization: z.object({ level: z.string().describe('viewer, developer or maintainer (scope projects or organization); administrator or superadmin (scope organization); god (scope global); or an organization role id'),
           scope: z.enum(['projects', 'organization', 'global']), projectIds: z.array(z.string()).optional() }).optional(),
-        credentialGrants: z.array(z.string()).optional(),
+        credentialGrants: z.array(z.string()).optional().describe(CREDENTIAL_GRANTS_TEXT),
         credentialPolicies: z.record(z.string(), z.object({ use: z.enum(['auto', 'ask']).optional(), reveal: z.enum(['auto', 'ask', 'never']).optional() }))
           .optional().describe('Per granted vault item id: its use/reveal policy for this task.'),
         authorizationAudience: z.array(z.string()).optional().describe('Whom to ask for what you cannot grant (default: the lowest level that can).'),
@@ -717,10 +728,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'escalate',
     {
       description:
-        'Redirect a request you received but cannot answer yourself to people who can — the question you were asked ' +
-        'as a Responder, or a request a sub-task routed to you (pass its task_id). A sub-task\'s credential, permission and app ' +
-        'requests that came through you go to them with your note, the context they lack. The request waits for them instead; ' +
-        'your own work is not interrupted. Audience selectors as for notify (people, teams, Authorizers).',
+        'Redirect a request you received but cannot answer yourself to people who can — the question you were asked as ' +
+        'a Responder, or a sub-task\'s request routed to you (pass its task_id). Its open requests go to them as ' +
+        'themselves (Allow/Deny), with your note; neither it nor you is stopped. One already decided is answered ' +
+        '"already …; nothing to do". Audience selectors as for notify (people, teams, Authorizers).',
       inputSchema: {
         to: z.array(z.string()).min(1).max(32),
         note: z.string().trim().min(1).max(4_000),
@@ -1073,8 +1084,11 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'request_credential',
     {
       description:
-        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
-      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(), urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
+        `Ask for access to a credential in the user's vault (site login, API key, SSH key, .env bag) that list_credentials does not show, by itemId or site domain. granted → proceed (fill_credential/get_credential); needs_approval or not_in_vault → a request is parked for the human and this turn may stop — ${BRAND} automatically resumes the task with the decision; denied → do not re-ask. If a stored credential turns out to be WRONG (the site rejects it) and you cannot self-reset (recovery goes to the human's own inbox, not the agent mailbox), report it with kind: "reset" — the human fixes the item or sends the reset code, then ${BRAND} resumes the task. Prefer an app connection (request_connection) when the service offers one, and ask for reveal only when use cannot work: a revealed secret is sent to your model provider.` + ' ' + CREDENTIAL_ITEM_NOTE.replace('env_var', 'envVar').replace('env_names', 'envNames') + ' ' + TURN_CREDENTIALS + ' ' + ASK_ONCE,
+      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), mode: z.enum(['use', 'reveal']).optional(), kind: z.enum(['access', 'reset']).optional(), why: z.string(),
+        item: z.object({ type: z.enum(['login', 'api-key', 'env', 'ssh-key']), label: z.string().optional(), envVar: z.string().optional(), envNames: z.array(z.string()).optional() })
+          .optional().describe(CREDENTIAL_ITEM_PARAMETER_DESCRIPTION.replace('env_var', 'envVar').replace('env_names', 'envNames')),
+        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/requests', a))),
   );
@@ -1082,9 +1096,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'fill_credential',
     {
       description:
-        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person) → a field in a person's own browser, the uid from person_browser take_snapshot (their tavya extension types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), field: z.enum(['username', 'password', 'totp', 'secret', 'privateKey']).optional(),
-        selector: z.string().optional(), uid: z.string().optional(), page_id: z.number().optional(), person: z.string().optional() },
+        selector: z.string().optional(), uid: z.string().optional(), page_id: z.number().optional(), person: z.string().optional(),
+        browser: z.enum(['extension', 'computer']).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/fill', a))),
   );
@@ -1137,10 +1152,10 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'generate',
     {
       description:
-        `Use any model OpenRouter serves, paid from your ${BRAND} organization's credit with no account at the lab: text (GPT, Gemini, DeepSeek, …), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…) or speech (ElevenLabs…). What it can cost at most is worked out from the model's price list first and held on the credit; it is refused when the credit cannot cover that (Out of credits, with the Plan & billing link where credits are added), or above maxCostUsd. Text, images and speech come back in this reply. A video returns a jobId: call again with jobId until it is completed, then download it from the URL given (with your ${BRAND} token). Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech.`,
+        `Use any model OpenRouter serves, paid from your ${BRAND} organization's credit with no account at the lab: text (GPT, Gemini, DeepSeek, …), an image (gpt-image, Nano Banana, Flux…), a video (Seedance, Veo, Kling…), speech (ElevenLabs…) or music (Lyria: a whole song, sung or instrumental). What it can cost at most is worked out from the model's price list first and held on the credit; it is refused when the credit cannot cover that (Out of credits, with the Plan & billing link where credits are added), or above maxCostUsd. Text, images, speech and music come back in this reply. A video returns a jobId: call again with jobId until it is completed, then download it from the URL given (with your ${BRAND} token). Models, prices, durations and voices: platform_request GET /api/generation-models?kind=text|image|video|speech|music.`,
       inputSchema: {
         organizationId: z.string(),
-        kind: z.enum(['text', 'image', 'video', 'speech']).optional(),
+        kind: z.enum(['text', 'image', 'video', 'speech', 'music']).optional(),
         provider: z.enum(['openrouter', 'fal', 'unifically']).optional().describe('Default openrouter; fal (music, sound effects, 3D, upscaling, lip-sync…) and unifically (Suno…) where the operator turned them on: pass model and input.'),
         input: z.record(z.string(), z.unknown()).optional().describe('fal/unifically: the model\'s own input object.'),
         prompt: z.string().optional().describe('The question or what to make; for speech, the text to say.'),

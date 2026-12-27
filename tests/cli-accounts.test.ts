@@ -216,6 +216,55 @@ describe('accounts', () => {
     expect((await tavya(config, ['api', 'GET', '/api/user/me', '--account', 'ada'], { cwd: folder })).code).toBe(0);
   }, 30_000);
 
+  // The owner, 2026-12-21: a workspace cloned before 1.5.0 recorded no account, so with Nisada signed in and active
+  // `tavya pull` asked for the project as Nisada and printed the server's bare "Not found".
+  it('a workspace that recorded no account settles on the one that can see it, records it; a 404 always says what, as whom, and what to run', async () => {
+    const config = fresh();
+    seed(config, [{ user: ada(), credential: await signIn(f.cookie) }, { user: nisada.user, credential: await signIn(nisada.cookie) }], f.user.id);
+    const folder = fresh();
+    const cloned = await tavya(config, ['clone', lab.id, 'lab', '--account', 'nisada'], { cwd: folder });
+    expect(cloned.code, cloned.stderr).toBe(0);
+    const ws = path.join(folder, 'lab');
+    const file = path.join(ws, '.tavya', 'workspace.json');
+    const state = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(state().account).toBe(nisada.user.id);
+    // As an older tavya left it: no account; Ada is active, and cannot see Lab.
+    const older = state(); delete older.account; fs.writeFileSync(file, JSON.stringify(older));
+    const pulled = await tavya(config, ['pull'], { cwd: ws });
+    expect(pulled.code, pulled.stderr).toBe(0);
+    expect(pulled.stderr).toContain(`as ${NISADA} (Ada cannot see this workspace; it acts as this account from now on)`);
+    expect(state().account).toBe(nisada.user.id);
+    expect(stored(config).active).toBe(f.user.id);
+    // Recorded: later commands act as Nisada without asking anyone else.
+    const status = await tavya(config, ['status', '--json'], { cwd: ws });
+    expect(status.code, status.stderr).toBe(0);
+    expect(status.stderr).not.toContain('cannot see');
+
+    // The other way round: recorded as Ada, who cannot see it, while Nisada can. Never acted as Nisada by itself;
+    // the error says what was not found, as whom, and the exact command.
+    fs.writeFileSync(file, JSON.stringify({ ...state(), account: f.user.id }));
+    const wrong = await tavya(config, ['pull'], { cwd: ws });
+    expect(wrong.code).toBe(5);
+    expect(wrong.stderr).toContain(`tavya: project nisada/Lab (${lab.id}) is not visible as Ada; ${NISADA} can see it: \`tavya pull --account nisadahermaphroditarchamsa\``);
+    expect(wrong.stderr).not.toMatch(/tavya: Not found/i);
+    expect(state().account).toBe(f.user.id);
+    expect((await tavya(config, ['pull', '--account', 'nisada'], { cwd: ws })).code).toBe(0);
+
+    // Nobody here can see it: said, with both accounts named.
+    const gone = JSON.parse(fs.readFileSync(file, 'utf8'));
+    gone.manifest.project = { ...gone.manifest.project, id: 'proj_gone' }; delete gone.account;
+    fs.writeFileSync(file, JSON.stringify(gone));
+    const none = await tavya(config, ['pull'], { cwd: ws });
+    expect(none.code).toBe(5);
+    expect(none.stderr).toContain(`tavya: project nisada/Lab (proj_gone) is not visible as Ada (nor as ${NISADA}): it was deleted, or this account lost access.`);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).account).toBeUndefined();
+
+    // Any other 404: the path asked for and the account, never the bare "Not found".
+    const api = await tavya(config, ['api', 'GET', `/api/projects/${lab.id}`, '--account', 'ada']);
+    expect(api.code).toBe(5);
+    expect(api.stderr).toContain(`/api/projects/${lab.id}: not found, or you cannot see it (as Ada; another account: --account nisadahermaphroditarchamsa)`);
+  }, 60_000);
+
   it('two signed-in accounts with the same name are told apart by email', () => {
     const one = { id: 'u1', name: 'Ada', email: 'ada@work.test' };
     const two = { id: 'u2', name: 'ada', email: 'ada@home.test' };

@@ -766,7 +766,7 @@ export async function evaluateThresholds(store: Store, organizationId: string, t
     const oldest = stale[0]?.answeredAt;
     const tasks = [...new Set(stale.map((t) => t.taskId))];
     const gaveUp = stale.filter((t) => t.judgeTries >= JUDGE_MAX_TRIES).length;
-    // Only a judge that is failing: an organization that never had an Explain key is told on its page (#1627).
+    // Only a judge that is failing: an organization that never had anything to pay the judge with is told on its page (#1627).
     const alarming = stale.length >= (rules.attentionUnjudged.min ?? 5)
       && judgeAlarming(judge, judge.okAt != null || await modelJudgedSince(store.db, organizationId, now - 90 * DAY_MS));
     findings.push({ rule: 'attentionUnjudged', scope: '', firing: alarming,
@@ -914,7 +914,9 @@ async function taskLinks(store: Store, taskIds: readonly string[]): Promise<Map<
     const project = await store.getProject(task.projectId).catch(() => undefined);
     if (!project) continue;
     const organization = project.organizationId ? await store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
-    const path = taskPath({ id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
+    // A later attempt's link names it: its number alone opens the task's principal attempt.
+    const pointer = await store.taskPointerAsync(task.id).catch(() => undefined);
+    const path = taskPath(pointer ?? { id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
     links.set(taskId, `[${task.num != null ? `#${task.num}` : task.title.slice(0, 40)}](${origin}${path})`);
   }
   return links;

@@ -457,7 +457,7 @@ export class FilesActivity {
     if (!actor) throw new FileAccessError('Only people and tasks bookmark.');
     const { info, inside } = await this.readablePlace(caller, projectId, filesPath);
     if (!(await caller.mayWrite(projectId, info, this.filesPath(info, inside)))) throw new FileAccessError(info.kind === 'data'
-      ? 'Bookmarking data needs permission to change it (project:settings:write).' : `Bookmarking here needs permission to land work on ${info.branch} (merge-into:${info.branch}).`);
+      ? 'Bookmarking data needs permission to change it.' : `Bookmarking here needs permission to land work on ${info.branch}.`);
     const access = await caller.access(projectId);
     const node = await this.deps.files.stat(projectId, this.filesPath(info, inside), { data: access.roots ? true : access.data, view: { kind: 'default' } });
     const row: FileBookmarkRow = { projectId, place: info.place, path: inside, kind: node.kind === 'directory' ? 'folder' : 'file', createdBy: actor, createdAt: this.now() };
@@ -474,7 +474,7 @@ export class FilesActivity {
   async unbookmark(caller: FilesCaller, projectId: string, filesPath: string): Promise<boolean> {
     const { info, inside } = await this.readablePlace(caller, projectId, filesPath);
     if (!(await caller.mayWrite(projectId, info, this.filesPath(info, inside)))) throw new FileAccessError(info.kind === 'data'
-      ? 'Removing a bookmark of data needs permission to change it (project:settings:write).' : `Removing a bookmark here needs permission to land work on ${info.branch} (merge-into:${info.branch}).`);
+      ? 'Removing a bookmark of data needs permission to change it.' : `Removing a bookmark here needs permission to land work on ${info.branch}.`);
     const removed = await removeFileBookmark(this.deps.store.db, projectId, info.place, inside);
     if (removed) await this.audit(caller, projectId, 'bookmark.removed', removed, filesPath);
     return Boolean(removed);

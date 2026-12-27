@@ -601,6 +601,24 @@ Node 22. Targets p50 < 50 µs, p95 < 2 ms. Wiki `features/autonomy`.
 | [PostgreSQL](autonomy-decide-postgres.json) | 17 µs | 30 µs | 1.0 ms | 1.9 ms |
 | [SQLite in memory](autonomy-decide-sqlite.json) | 21 µs | 34 µs | 333 µs | 498 µs |
 
+Phase 4 (task #1668, same E2B 8 vCPU machine, two rounds each; base = the phase-3 branch `a4082ff5c` run with this
+harness minus its organization surfaces, 2026-12-21; phase 4 after its review round, 2026-12-22). The JSON files above
+are phase 4's round 2. p50 / p95 in µs:
+
+| | base PG | phase 4 PG | base SQLite | phase 4 SQLite |
+|---|---|---|---|---|
+| person only, `quietWarm` | 71.2/123 · 70.2/119 | 71.8/122 · 73.4/129 | 52.2/83 · 48.3/78 | 51.3/82 · 51.2/83 |
+| vault use (own item), warm | 8.0/11 · 8.0/18 | 8.2/20 · 8.9/15 | 7.7/10 · 7.4/10 | 7.7/10 · 8.8/14 |
+| lending (permission), warm | 22.1/38 · 21.9/33 | 22.8/43 · 23.1/46 | 21.9/43 · 21.4/32 | 24.6/52 · 22.5/33 |
+| org card spend, warm / cold | – | 30.4/61 · 29.8/48 / 2,543/4,291 · 2,434/3,807 | – | 29.7/60 · 29.8/53 / 1,347/3,769 · 1,349/4,196 |
+| org vault use, warm / cold | – | 9.5/13 · 10.4/19 / 2,269/3,656 · 2,128/3,199 | – | 9.9/16 · 9.5/18 / 1,077/2,118 · 1,019/1,797 |
+| project app act, warm / cold | – | 34.5/54 · 35.4/62 / 2,473/4,006 · 2,536/4,030 | – | 34.7/66 · 36.5/70 / 1,372/3,726 · 1,322/4,162 |
+
+The person-only path is unchanged within noise: run to run, `quietWarm` moves ±5 µs on this machine. Phase 4 before
+and after its review round, run alternately three times, gave PG 73.6 · 78.9 · 70.2 against 72.9 · 80.3 · 72.2 and
+SQLite 47.9 · 54.8 · 49.7 against 53.0 · 48.8 · 52.5. An organization surface cold reads the organization's and the
+project's tables and the judges besides the person's (about +0.5–1 ms on PostgreSQL over a personal surface's cold call).
+
 ## Native writer memory (restic-native-write-memory-*)
 
 `benchmarks/restic-native-write-memory.ts`: N large native writes at once, each into its own restic repository, through
@@ -613,3 +631,17 @@ the process's RSS and Node's ArrayBuffer bytes every 25 ms; once with the proces
 - [10x256mib-no-budget.json](restic-native-write-memory-2026-12-17/10x256mib-no-budget.json) — the same without it: peak RSS 2,163 MiB, ArrayBuffers 894 MiB, 1,374 MiB counted, 56 MiB/s.
 - [20x128mib-budget.json](restic-native-write-memory-2026-12-17/20x128mib-budget.json) — 20 × 128 MiB with the budget: peak RSS 1,231 MiB, ArrayBuffers 400 MiB, 54 MiB/s.
 - [20x128mib-no-budget.json](restic-native-write-memory-2026-12-17/20x128mib-no-budget.json) — the same without it: peak RSS 2,393 MiB, ArrayBuffers 1,565 MiB, 54 MiB/s.
+
+## Merging newer data into a copy saved in parts (integrate-parts-*)
+
+`benchmarks/integrate-parts.ts` (task #1706, pramana#231): before Review, newer published data is merged into a world's
+copy of a resource saved in parts (`integratePublished` → `mergeParts`). Shape of the incident: 165 parts with its file
+distribution, every part saved again since the fork (54 with real changes), and a world holding one 13-file part of its
+own; real restic, local worktree worlds, E2B 8 vCPU. File counts scaled by `--scale`; the cost is per part and per file
+(each host comparison walks every tree of the part), not per byte. Before: master `d7e88ae2`, which compared every
+changed part on the host; after: parts the world does not hold take the newer snapshot without a comparison.
+
+| scale | files | before | after |
+|---|---|---|---|
+| 0.1 | 169,450 | [164.7 s, 165 host comparisons](integrate-parts-0.1-before-2026-12-22.json) | [1.79 s, 0](integrate-parts-0.1-after-2026-12-22.json) |
+| 0.01 | 17,012 | [37.6 s, 165 host comparisons](integrate-parts-0.01-before-2026-12-22.json) | [0.87 s, 0](integrate-parts-0.01-after-2026-12-22.json) |

@@ -42,7 +42,7 @@ Speech is turned into text by Apple; only the text reaches tavya, never audio. P
 "All or some functionality is restricted" → add instructions: the demo account's email and password in their fields, and in "Any other instructions" (kept under 500 characters; Play's help names no limit, so stay short):
 
 ```
-Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and password, tap "Sign in", then "Allow". The account has a demo organization with sample projects, so nothing needs buying (the app sells nothing; Plan & billing is read-only). Dictation: the mic in a task's message box. Ask hands-free: Profile → This app → Digital assistant.
+Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and password, tap "Sign in", then "Allow". The account has a demo organization with sample projects, so nothing needs buying (the app sells nothing; Plan & billing is read-only). Dictation: the mic in a task's message box. Ask hands-free: Profile → Preferences → This app → Digital assistant.
 ```
 
 ### Where each feature is (Android; for Play's reviewers on request, and the closed-test testers)
@@ -50,7 +50,7 @@ Tap "Sign in": the sign-in page opens in a Custom Tab. Enter the email and passw
 - Dictation: open the task "Which analytics provider should we use for the shop?" and tap the microphone in the message box. The app records only while the mic is on; each phrase is transcribed by tavya's speech service and the audio is not kept.
 - Notifications: Profile (avatar, bottom of the menu) → Notifications → "Push to this device".
 - Share to tavya: Share from Chrome, Photos or Files → tavya. A new task form opens with the text and files attached; "Add to task…" adds them to an existing task.
-- Assistant: Profile → This app → Digital assistant → Change, and pick tavya (or Settings → Apps → Default apps → Digital assistant app). Long-press the home button or power button: Ask opens, listening. Choosing tavya replaces Google's assistant for that person until they change it back.
+- Assistant: Profile → Preferences → This app → Digital assistant → Change, and pick tavya (or Settings → Apps → Default apps → Digital assistant app). Long-press the home button or power button: Ask opens, listening. Choosing tavya replaces Google's assistant for that person until they change it back.
 - Quick Settings tile: pull down Quick Settings → edit (pencil) → drag "Ask tavya" in → tap it.
 - Widget: long-press the home screen → Widgets → tavya: the count of tasks waiting on you and a mic.
 - Keep on this device: Files (menu) → project "Research" → ⋯ next to "README.md" → Keep on this device; the view menu at the top of Files → "Kept on this device". In airplane mode the app opens into the kept files.

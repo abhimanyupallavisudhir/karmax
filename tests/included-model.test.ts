@@ -10,7 +10,8 @@ import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store/db.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
-import { INCLUDED_MODEL_DEFAULT, INCLUDED_MODEL_OPTIONS, includedModel, includedModelName, offeredIncludedModelName, includedModelKey, includedModelRelativeCost, resetIncludedModelPrices, includedModelOutOfCredit, includedModelView, isIncludedModel,
+import { setZeroDataRetention } from '../src/agent/openrouter-routing.js';
+import { INCLUDED_MODEL_DEFAULT, includedModel, includedModelName, offeredIncludedModelName, includedModelKey, includedModelRelativeCost, resetIncludedModelPrices, includedModelOutOfCredit, includedModelView, isIncludedModel,
   openRouterCreditRefusal, removeIncludedModelKey, saveIncludedModel, syncIncludedModelUsage } from '../src/agent/included-model.js';
 import { openRouterTurnAuth } from '../src/agent/model-gateways.js';
 import { resetModelsDevCatalog } from '../src/agent/models.js';
@@ -432,15 +433,24 @@ describe('a turn on the included model', () => {
     expect(await f.core.resolveCredentialOrder({ taskId: f.task.id, projectId: f.project.id, provider: 'opencode', role: 'do', task: f.input as any }))
       .toEqual([]);
     await f.run();
-    // Only providers that keep no prompts, and no 4-bit builds.
-    expect(seen).toEqual({ apiKey: 'sk-or-hash1', modelOptions: INCLUDED_MODEL_OPTIONS });
-    expect(INCLUDED_MODEL_OPTIONS.provider).toMatchObject({ zdr: true });
+    // No provider that trains on prompts, and no 4-bit builds; zero data
+    // retention only where the organization asked for it.
+    expect(seen).toEqual({ apiKey: 'sk-or-hash1', modelOptions: { provider: { data_collection: 'deny',
+      quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] } } });
     const credit = await computeCredit(f.store, f.organization.id);
     expect(credit.usedMicros).toBe(500_000);
     const costs = await f.store.db.prepare("SELECT taskId, costMicros, fundingSource, metadata FROM usage_events WHERE kind='agent.cost'").all() as any[];
     expect(costs).toHaveLength(1);
     expect(costs[0]).toMatchObject({ taskId: f.task.id, costMicros: 250_000, fundingSource: 'managed' });
     expect(JSON.parse(costs[0].metadata)).toMatchObject({ costBasis: 'included-model-key-usage' });
+  });
+
+  it('asks for zero data retention on every turn once the organization requires it', async () => {
+    let seen: any;
+    const f = await turnFixture(async (input) => { seen = input.resolvedAuth; return { termination: { kind: 'success', status: 'end_turn' }, output: 'done' }; });
+    await setZeroDataRetention(f.store, f.organization.id, true);
+    await f.run();
+    expect(seen.modelOptions).toEqual({ provider: { data_collection: 'deny', zdr: true, quantizations: ['fp8', 'bf16', 'fp16', 'fp32', 'unknown'] } });
   });
 
   it('waits for more credit, Out of compute, when the credit ran out during the turn', async () => {

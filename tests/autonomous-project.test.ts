@@ -64,7 +64,7 @@ const stored = (params: Record<string, unknown>) => params._authorization as { p
 describe('autonomous project', () => {
   it('sets up an Authorizer with the project’s full authority that approves requests, plain agent Responder and Reviewer, a $50 budget, and installs its CEO as a co-ordinator draft', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     expect(autonomy).toMatchObject({ scope: 'project', wikiPage: { scope: 'project', path: AUTONOMY_WIKI_PATH } });
 
     // The Authorizer: the most a project grant reaches — Project maintainer here — and every vault credential.
@@ -108,14 +108,14 @@ describe('autonomous project', () => {
       expect(page.content).toMatch(duty);
 
     // Asking again returns what it has.
-    expect(await f.api.makeAutonomous(f.owner, f.project.id)).toMatchObject({ avatarTaskId: avatar.id, coordinatorTaskId: coordinator.id });
+    expect(await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true })).toMatchObject({ avatarTaskId: avatar.id, coordinatorTaskId: coordinator.id });
     expect(await f.api.autonomy(f.owner, f.project.id)).toMatchObject({ avatarTaskId: avatar.id, coordinatorTaskId: coordinator.id });
     expect((await f.store.listAvatars(f.project.id))).toHaveLength(1);
   });
 
   it('gives every task of the project — a developer’s too — a plain agent Responder and Reviewer, and nobody the Authorizer to direct, answer or review with', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     const common = (await f.store.getSettings(f.project.id, '__common__'))!;
     const agents = { responder: common.responder as any, confirm: (common.confirm as any).layers[0] };
     const actsFor = async (token: string) => {
@@ -140,7 +140,7 @@ describe('autonomous project', () => {
     const f = await fixture();
     const reviewer = { layers: [{ kind: 'agent', prompt: 'Check the numbers twice' }, { kind: 'agent' }] };
     await f.store.setSettings(f.project.id, '__common__', { responder: { kind: 'human', audience: ['@creator'] }, confirm: reviewer });
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     // …and its Authorizer, approving, names itself the Authorizer of new tasks (features/task-authorizer).
     expect(await f.store.getSettings(f.project.id, '__common__'))
       .toEqual({ responder: { kind: 'agent' }, confirm: reviewer, authorizer: [`avatar:${autonomy.avatarTaskId}`] });
@@ -148,7 +148,7 @@ describe('autonomous project', () => {
 
   it('lets the judge decide for the CEO’s agents’ tasks, as the person behind the CEO, and — callable by Everyone — for a task tavya made for nobody', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     // A task's agent, as a turn mints it: with its task's human delegation.
     const turnToken = async (taskId: string) => {
       const stored = (await f.store.getTask(taskId))!.params._authorization as { principal: string; delegationId?: string; capabilities: string[] };
@@ -187,14 +187,14 @@ describe('autonomous project', () => {
   it('keeps a budget someone already chose', async () => {
     const f = await fixture();
     await f.store.setSettings(f.project.id, 'payments', { budget: 0, currency: 'eur' });
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     expect(autonomy.budget).toBeUndefined();
     expect(await f.store.getSettings(f.project.id, 'payments')).toEqual({ budget: 0, currency: 'eur' });
   });
 
   it('sends a permission request it can grant to the Authorizer, which decides it in a fork of its own', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id);
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     const task = await f.api.createTask(await f.tokenFor('dev'), { projectId: f.project.id, prompt: 'Merge the release', draft: true });
     await f.store.saveView(task.id, { taskId: task.id, title: task.title, workflow: task.workflow, stage: 'do', status: 'active',
       messages: [], actions: [], state: {} } as any);
@@ -209,7 +209,7 @@ describe('autonomous project', () => {
   it('sends a vault request to the Authorizer when it may approve it: a project’s Authorizer for the project’s own items, an organization’s for all', async () => {
     for (const scope of ['project', 'organization'] as const) {
       const f = await fixture();
-      await f.api.makeAutonomous(f.owner, f.project.id, scope);
+      await f.api.makeAutonomous(f.owner, f.project.id, scope, { mayLoosen: true });
       const vault = new VaultItems(f.store, undefined, undefined, 'org_personal');
       const shared = await vault.save({ type: 'note', label: 'Stripe dashboard', domains: ['stripe.com'], policy: { use: 'ask', reveal: 'never' } });
       const own = await vault.save({ type: 'note', label: 'Shop admin', domains: ['shop.example'], ownerProjectId: f.project.id, policy: { use: 'ask', reveal: 'ask' } });
@@ -230,7 +230,7 @@ describe('autonomous project', () => {
 
   it('sends a task’s app connection request to a project’s Authorizer, which may connect it as the project’s own or decline it', async () => {
     const f = await fixture();
-    await f.api.makeAutonomous(f.owner, f.project.id);
+    await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true });
     const task = await f.api.createTask(f.owner, { projectId: f.project.id, prompt: 'Answer the shop’s mail', draft: true });
     const agent = await agentToken(f, task.id, 'dev');
     await f.api.routeConnectionRequest(agent, { id: 'conn_1', organizationId: 'org_personal', toolkit: 'gmail', label: 'gmail', projectIds: [],
@@ -262,21 +262,21 @@ describe('autonomous project', () => {
     const original = f.api.saveWikiPageResolved.bind(f.api);
     f.api.saveWikiPageResolved = async () => { throw new Error('wiki offline'); };
     await f.store.setSettings(f.project.id, '__common__', { otherAttempts: 'keep' });
-    await expect(f.api.makeAutonomous(f.owner, f.project.id)).rejects.toThrow('wiki offline');
+    await expect(f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true })).rejects.toThrow('wiki offline');
     // Nothing is left: no Authorizer, and no CEO (it had none).
     const left = (await f.store.listTasks(f.project.id)).filter((task) => task.params.avatar || task.params.coordinator);
     expect(left).toEqual([]);
     expect(await projectCeo(f.store, f.project.id)).toBeUndefined();
     expect(await f.store.getSettings(f.project.id, '__common__')).toEqual({ otherAttempts: 'keep' });
     f.api.saveWikiPageResolved = original;
-    expect((await f.api.makeAutonomous(f.owner, f.project.id)).scope).toBe('project');
+    expect((await f.api.makeAutonomous(f.owner, f.project.id, 'project', { mayLoosen: true })).scope).toBe('project');
   });
 });
 
 describe('autonomous organization', () => {
   it('gives its co-ordinator project an organization-wide Super-administrator Authorizer and the organization wiki the page', async () => {
     const f = await fixture();
-    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'organization');
+    const autonomy = await f.api.makeAutonomous(f.owner, f.project.id, 'organization', { mayLoosen: true });
     expect(autonomy.wikiPage).toEqual({ scope: 'organization', path: AUTONOMY_WIKI_PATH });
     const avatar = (await f.store.getTask(autonomy.avatarTaskId))!;
     expect(avatar.params.avatar).toEqual({ callableBy: ['@everyone'], roles: ['confirm'] });
@@ -298,7 +298,7 @@ describe('autonomous organization', () => {
 
     // A project made autonomous later in that organization relies on the organization's page.
     const other = await f.store.createProject('Shop');
-    const shop = await f.api.makeAutonomous(f.owner, other.id);
+    const shop = await f.api.makeAutonomous(f.owner, other.id, 'project', { mayLoosen: true });
     expect(shop.wikiPage).toEqual({ scope: 'organization', path: AUTONOMY_WIKI_PATH });
     expect((await f.api.readWiki(f.owner, 'project', other.id, AUTONOMY_WIKI_PATH) as any).page).toBeUndefined();
   });

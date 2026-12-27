@@ -86,6 +86,8 @@ import { claudeCodeExecutableOption } from './provider-cli.js';
  *   @heard                          report the conversation this turn was handed, one
  *                                   `role: first line` entry per message (shared conversations)
  *   @heardlast                      report the newest message this turn was handed, in full
+ *   @heardimages                    report the pictures of that message as the model gets them
+ *                                   (`heard images: <mediaType> <id>, …`; its files are in its text)
  *   @instructed <text>              report whether this turn's system prompt contains <text>
  *   @context <tokens> [compacted]   report the session's size (and a compaction), as a harness does
  *   @say <markdown>                 the turn's reply (\n decoded); replaces the directive log
@@ -624,6 +626,9 @@ export class MockAdapter implements AgentAdapter {
           break;
         case 'heardlast':
           outputs.push(`heard last: ${handed.at(-1)?.text ?? ''}`);
+          break;
+        case 'heardimages':
+          outputs.push(`heard images: ${(handed.at(-1)?.images ?? []).map((image) => `${image.mediaType} ${image.id}`).join(', ') || 'none'}`);
           break;
         case 'heard':
           outputs.push(`heard: ${handed.map((m) => `${m.role}: ${m.text.split('\n')[0]}`).join(' | ')}`);

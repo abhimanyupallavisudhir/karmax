@@ -22,6 +22,7 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
 import type { Store } from '../store/db.js';
 import { QUOTE_CEILING_USD, type Quote } from './generation-price.js';
+import { classifyLimitError } from './limits.js';
 
 export const TASK_PROVIDERS = ['fal', 'unifically'] as const;
 export type TaskProviderId = typeof TASK_PROVIDERS[number];
@@ -77,6 +78,11 @@ export async function removeTaskProvider(store: Store, broker: CredentialBroker,
   await store.kvSet(CONFIG_KEY, JSON.stringify({ ...settings, [id]: { enabled: false } }));
 }
 
+/** Whether the operator has switched the provider on. */
+export async function taskProviderEnabled(store: Store, id: TaskProviderId): Promise<boolean> {
+  return (await readSettings(store))[id]?.enabled ?? false;
+}
+
 /** The provider's key when it is on, else why it cannot be used. */
 export async function taskProviderKey(store: Store, broker: CredentialBroker | undefined, id: TaskProviderId): Promise<string> {
   const name = TASK_PROVIDER_INFO[id].name;
@@ -89,7 +95,7 @@ export async function taskProviderKey(store: Store, broker: CredentialBroker | u
 export class TaskProviderUnavailable extends Error {
   constructor(message: string) { super(message); this.name = 'TaskProviderUnavailable'; }
 }
-/** The provider refused the request as given (status 400/404) or for money (402: the operator's balance). */
+/** The provider refused the request as given (status 400/404) or for money (402: the operator's balance, however the provider said it). */
 export class TaskProviderError extends Error {
   constructor(message: string, readonly status: number) { super(message); this.name = 'TaskProviderError'; }
 }
@@ -106,6 +112,15 @@ export interface TaskProvider {
   cost(key: string, model: string, job: Submitted): Promise<number | undefined>;
 }
 
+/** The provider refused because the operator's account has no money left:
+ * a 402, or any refusal that says so (fal.ai answers 403 "User is locked.
+ * Reason: Exhausted balance"). Not a bad credential, not the request's fault. */
+export function balanceExhausted(status: number, message: string): boolean {
+  if (status === 402) return true;
+  const verdict = classifyLimitError(message, { providerOrigin: true });
+  return verdict.limited && verdict.hard === true && verdict.kind === 'quota';
+}
+
 const base = (env: string, fallback: string) => (process.env[env] ?? fallback).replace(/\/$/, '');
 async function request(url: string, init: RequestInit & { timeoutMs?: number }, provider: string): Promise<any> {
   const response = await fetch(url, { ...init, signal: AbortSignal.timeout(init.timeoutMs ?? 60_000) });
@@ -116,7 +131,7 @@ async function request(url: string, init: RequestInit & { timeoutMs?: number }, 
     const status = response.ok ? Number(body?.code) || 400 : response.status;
     const detail = body?.data?.message ?? body?.error?.message ?? body?.detail ?? body?.message ?? response.statusText;
     const message = `${provider}: ${typeof detail === 'string' ? detail : JSON.stringify(detail).slice(0, 300)}`;
-    if (status === 402) throw new TaskProviderError(message, 402);
+    if (status < 500 && balanceExhausted(status, message)) throw new TaskProviderError(message, 402);
     if (status >= 400 && status < 500) throw new TaskProviderError(message, status === 404 ? 404 : 400);
     throw new Error(`${message} (${status})`);
   }

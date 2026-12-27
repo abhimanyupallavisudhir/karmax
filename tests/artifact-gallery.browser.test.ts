@@ -103,11 +103,16 @@ it('shows a Markdown file’s own images in the viewer', async () => {
   const shows = (alt: string) => page.waitForFunction((name) =>
     [...document.querySelectorAll('dialog.artifact-reader .artifact-reader-content img')].some((img: any) => img.alt === name && img.naturalWidth === 160), alt);
   const close = async () => { await page.keyboard.press('Escape'); await viewer.waitFor({ state: 'detached' }); };
+  const artifacts = page.locator('#status-tab .todo-ov-artifacts');
+  const openSeenArtifacts = () => artifacts.getByRole('button', { name: /\d+ seen/ }).click();
 
   await step('from a Review with several files: an image beside the file, named by its absolute path', async () => {
-    // A finished task's review files are in its Status tab's Review section.
+    // A finished task's review files are the Artifacts at the top of its Status
+    // tab; attached before artifacts recorded their changes, they read as seen,
+    // folded under "N seen".
     await page.goto(`${f.server.url}/projects/site-builder/tasks/${f.tasks.first.num}/status`);
-    await page.locator('#status-foot .review-tile', { hasText: 'Report' }).click();
+    await openSeenArtifacts();
+    await artifacts.locator('.review-tile', { hasText: 'Report' }).click();
     await viewer.locator('.artifact-reader-content', { hasText: 'First draft.' }).waitFor();
     await shows('Draft chart');
     if (shots) { fs.mkdirSync(shots, { recursive: true }); await page.screenshot({ path: path.join(shots, 'artifact-markdown-images.png') }); }
@@ -116,7 +121,8 @@ it('shows a Markdown file’s own images in the viewer', async () => {
 
   await step('from a Review with one file: a folder up; a missing image is its alt text', async () => {
     await page.goto(`${f.server.url}/projects/site-builder/tasks/${f.tasks.notes.num}/status`);
-    await page.locator('#status-foot .review-tile', { hasText: 'Notes' }).click();
+    await openSeenArtifacts();
+    await artifacts.locator('.review-tile', { hasText: 'Notes' }).click();
     await shows('Notes chart');
     await viewer.locator('.artifact-reader-content', { hasText: 'Gone figure' }).waitFor();
     expect(await viewer.locator('img[alt="Gone figure"]').count()).toBe(0);

@@ -102,8 +102,10 @@ describe('installation-wide settings report who may manage them', () => {
     expect(allowed.status).toBe(200);
     expect(await allowed.json()).toMatchObject({ canManage: true });
 
-    const refused = await fetch(`${base}/api/settings/installation`, { headers: as(tenant) });
-    expect(refused.status).toBe(403);
+    // Anyone else learns only that they don't manage it: a flag, never a refusal on every console load (#1701).
+    const tenantView = await fetch(`${base}/api/settings/installation`, { headers: as(tenant) });
+    expect(tenantView.status).toBe(200);
+    expect(await tenantView.json()).toEqual({ canManage: false });
   });
 
   it('changes the public installation name without clobbering its icon', async () => {

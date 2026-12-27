@@ -186,8 +186,12 @@ describe('Review by the agent that created the task (real Temporal + git, mock a
       confirm: { layers: [{ kind: 'agent', provider: 'mock', resumeFrom: { taskId: t.creator.id, role: 'do' }, live: true, prompt: '@sleep 120000' }] },
     }] });
     try {
-      await expect.poll(async () => (await view(created)).agentTurn?.role, { timeout: 30_000 }).toBe('confirm');
-      expect((await view(created)).reviewerTask).toBe(t.creator.id);
+      await expect.poll(async () => { const v = await view(created); return `${v.agentTurn?.role}/${v.agentTurn?.state}`; }, { timeout: 30_000 }).toBe('confirm/running');
+      const reviewing = await view(created);
+      expect(reviewing.reviewerTask).toBe(t.creator.id);
+      // Its fork is this task's own Reviewer, deciding now: a person's Confirm would pass it unseen.
+      expect(reviewing.waitingFor?.reviewerTask).toBeUndefined();
+      expect(reviewing.actions.map((a: any) => a.name)).not.toContain('confirm');
       await creator.signal('followUp', { id: 'c1', role: 'user', ts: Date.now(), text: `@respond confirm ${t.created.id}` });
       expect((await created.result()).stage).toBe('done');
       const v = await view(created);
@@ -288,17 +292,39 @@ describe('Review by the agent that created the task (real Temporal + git, mock a
     }
   }, 150_000);
 
-  it('a person may still approve while the creator is asked', async () => {
+  // #1629 (2026-12-21): the CEO task held a Review for a day and its owner had
+  // no Confirm to step in with.
+  it('a person may still approve while the creator is asked: Confirm is offered, named, and the creator told', async () => {
     const t = await tasks('creator-person');
     const creator = await startCreator(t);
     await expect.poll(async () => (await h.store.getTask(t.creator.id))?.lastView?.waitingFor?.kind, { timeout: 20_000 }).toBe('timer');
     const created = await startCreated(t);
     try {
       await expect.poll(async () => (await view(created)).waitingFor?.reviewerTask, { timeout: 30_000 }).toBe(t.creator.id);
-      await created.signal('confirm');
+      // Offered while the creator holds it, beside who holds it.
+      const held = await view(created);
+      expect(held.waitingFor.detail).toMatch(/^Task #\d+ reviews it$/);
+      expect(held.actions.find((a: any) => a.name === 'confirm')).toMatchObject({ enabled: true });
+      await expect.poll(async () => asks(await view(creator), t.created.id).length, { timeout: 10_000 }).toBe(1);
+      await created.signal('confirm', { by: 'Ada Lovelace' });
       expect((await created.result()).stage).toBe('done');
-      // No Reviewer ran: the person's approval passed the step.
-      expect((await view(created)).messages.some((m: any) => m.author === 'confirm')).toBe(false);
+      const done = await view(created);
+      // No Reviewer ran: the person's approval passed the step, and says whose it was.
+      expect(done.messages.some((m: any) => m.author === 'confirm')).toBe(false);
+      expect(done.messages.filter((m: any) => m.role === 'system' && /confirmed it\.$|approved it\.$/.test(m.text)).map((m: any) => m.text))
+        .toEqual(['Ada Lovelace confirmed it.']);
+      // Its request is withdrawn in the creator's conversation.
+      await expect.poll(async () => asks(await view(creator), t.created.id).length, { timeout: 20_000 }).toBe(2);
+      const withdrawn = asks(await view(creator), t.created.id)[1];
+      expect(withdrawn.to).toEqual(['agent:do']);
+      expect(withdrawn.text).toMatch(/^Ada Lovelace confirmed Task #\d+ "Created" themselves: it no longer needs your review, and needs no answer\.$/);
+      // Its late answer is dropped, neither failing nor acting a second time.
+      await creator.signal('followUp', { id: 'late', role: 'user', ts: Date.now(), text: `@respond confirm ${t.created.id}\n@pause 30` });
+      await expect.poll(async () => (await h.store.eventsOfType(t.creator.id, 'subtask.response_refused')).length, { timeout: 30_000 }).toBe(1);
+      const after = await view(created);
+      expect(after.stage).toBe('done');
+      expect(after.messages.length).toBe(done.messages.length);
+      expect((await view(creator)).status).not.toBe('failed');
     } finally {
       await created.signal('cancel').catch(() => undefined);
       await creator.signal('cancel').catch(() => undefined);

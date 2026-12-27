@@ -72,17 +72,17 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Web Push (wiki features/push-and-voice): the server sends {title, body, url,
-// tag, urgency, renotify, id, ask}, encrypted for this browser. The tag is the
-// task's (`tavya:<task id>`), the same as the console's own popup for it, which
-// the console shows through this worker's registration (#1596: a page's
-// `new Notification` is a separate notification whatever its tag), so a
-// task shows one notification, replaced by its next. `renotify` is the
-// server's call (louder than the last, or critical); a replacement otherwise
-// stays silent. {close: tag} takes a notification away once nothing about its
-// task is unread (answered here or anywhere else): the push service's budget
-// for such a silent push is measured in tests/web-push-close.browser.test.ts.
-// After every push the shown notifications are checked against what is still
-// unread (/api/push/open-tags), so one whose close never came goes too.
+// tag, urgency, renotify, id, ask}, encrypted for this browser. It is the only
+// thing that puts up tavya's notifications here: pages post none (#1673). The
+// tag is the task's (`tavya:<task id>`), so a task shows one notification,
+// replaced by its next. `renotify` is the server's call (louder than the last,
+// or critical); a replacement otherwise stays silent.
+// After every push, and whenever a page reads its inbox, the shown
+// notifications are checked against what is still unread (/api/push/open-tags),
+// and the rest close. The server no longer sends silent {close: tag} pushes to
+// browsers (#1673: once Chrome's budget for pushes that show nothing is spent,
+// it posts "This site has been updated in the background" instead:
+// tests/push-close-budget-live.browser.test.ts); one already queued is still honoured.
 const TAG_PREFIX = 'tavya:';
 
 self.addEventListener('push', (event) => {
@@ -109,8 +109,7 @@ self.addEventListener('push', (event) => {
 });
 
 // Alert receipts (#1596, src/domain/alert-receipts.ts): each notification this
-// browser showed for an ask — a push, or a page's own popup (shown through this
-// worker so the two share one tag and replace each other) — and how it ended.
+// browser showed for an ask, and how it ended (a page's own popup, before #1673, too).
 // On Linux, Chrome reports any close by the desktop as the person's, so how long
 // it stood is what tells them apart.
 function receipt(entry) {

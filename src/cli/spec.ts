@@ -183,7 +183,7 @@ export const COMMANDS: CommandSpec[] = [
     { name: 'open', about: 'Open it in the browser', args: [task()] },
     { name: 'logs', aliases: ['events'], about: 'Its events', args: [task()], flags: [{ name: 'follow', short: 'f', about: 'Keep following' }] },
     { name: 'say', aliases: ['message'], about: 'Send its agent a message', args: [task(), { name: 'message', value: 'text', rest: true }], flags: [agent, role] },
-    { name: 'confirm', about: 'Confirm its Review (it lands)', args: [task()] },
+    { name: 'confirm', about: 'Confirm its Review (it lands)', args: [task()], flags: [attempt] },
     { name: 'cancel', about: 'Cancel it', args: [task()] },
     { name: 'retry', about: 'Retry a failed step', args: [task()] },
     { name: 'rename', about: 'Rename it', args: [task(), { name: 'title', value: 'text', rest: true }], flags: [{ name: 'title', value: 'text', about: 'Its title' }] },
@@ -237,7 +237,7 @@ export const COMMANDS: CommandSpec[] = [
       { name: 'name', value: 'text', about: 'Its name' }, { name: 'role', value: 'text', about: 'Its role' },
       { name: 'level', value: 'text', hidden: true, about: 'Former name of --role' }, project,
       { name: 'organization', value: 'organization', about: 'In this organization' },
-      { name: 'expires', value: 'text', about: 'In this many days' }] },
+      { name: 'expires', value: 'text', about: 'In this many days, or never' }] },
     { name: 'list', aliases: ['ls'], about: 'Your tokens and sign-ins' },
     { name: 'revoke', aliases: ['rm'], about: 'Revoke one', args: [{ name: 'id', value: 'text' }] }] },
   { name: 'personal', aliases: ['mine'], about: 'Your own logins, keys and cards', commands: [
@@ -284,6 +284,7 @@ export const COMMANDS: CommandSpec[] = [
     { name: 'max-connections', value: 'text', about: 'At most this many connections' },
     { name: 'max-mbps', value: 'text', about: 'At most this many Mbit/s' },
     { name: 'daily-gb', value: 'text', about: 'At most this many GB a day' },
+    { name: 'tavya-browser', negatable: true, about: 'Open tavya’s browser for agents here (default)', negated: 'Route browsing only' },
     { name: 'install', about: 'Keep it running as a service' }, { name: 'uninstall', about: 'Remove that service' },
     { name: 'service', hidden: true, about: 'Run as the service' }], commands: [
     { name: 'status', about: 'Whether your relay is online' },

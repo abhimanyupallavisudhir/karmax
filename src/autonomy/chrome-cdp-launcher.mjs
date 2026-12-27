@@ -45,6 +45,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { BrowserSecrets } from './browser-secrets.mjs';
 
 const PORT = Number(process.env.KARMAX_CDP_PORT) || 19222;
 // Never `latest`: an unreviewed release would run with the agent's browser.
@@ -436,7 +437,13 @@ function runMcp(browserUrl) {
   // With a port of our own, calls pass through the hung-page watchdog below.
   const mcp = spawn(command, args, { stdio: browserUrl ? ['pipe', 'pipe', 'inherit'] : 'inherit',
     env: { ...process.env, CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1' } });
-  if (browserUrl) watchCalls(mcp);
+  if (browserUrl) {
+    // Fills of this browser tell us what they type, so no answer below carries it.
+    const channel = filled.listen(PORT).catch(() => undefined);
+    process.on('exit', () => { void channel.then((close) => close?.()); });
+    channel.then((close) => { if (!close) log('filled secrets cannot be redacted from browser answers: no private directory for their channel'); });
+    watchCalls(mcp);
+  }
   const forward = (sig) => { try { mcp.kill(sig); } catch { /* already gone */ } };
   process.on('SIGTERM', () => forward('SIGTERM'));
   process.on('SIGINT', () => forward('SIGINT'));
@@ -460,6 +467,21 @@ function runMcp(browserUrl) {
  */
 const CALL_DEADLINE_MS = Number(process.env.KARMAX_CDP_CALL_DEADLINE_MS) || 25_000;
 const PROBE_MS = Number(process.env.KARMAX_CDP_PROBE_MS) || 5_000;
+
+/*
+ * Filled secrets (browser-secrets.mjs, wiki features/browser-secret-redaction).
+ * A password fill_credential typed, or a card number fill_payment_card did,
+ * comes back in what the page then does: the form's POST body, a GET form's
+ * URL, a log line. Every answer and notification the MCP sends the agent is
+ * scrubbed of each value filled into this browser while this launcher runs.
+ */
+const filled = new BrowserSecrets();
+
+/** A line of the MCP's for the agent, without any filled value. */
+function scrubbedLine(line, message) {
+  if (!filled.size) return line;
+  return message ? JSON.stringify(filled.scrubMessage(message)) : filled.scrub(line);
+}
 
 /** Calls lines of a stream, as MCP's stdio transport frames messages. */
 function eachLine(stream, onLine) {
@@ -548,7 +570,7 @@ function watchCalls(mcp) {
   const calls = [];
   let headSince = Date.now();
   let probing = false;
-  const reply = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  const reply = (message) => process.stdout.write(`${JSON.stringify(filled.scrubMessage(message))}\n`);
 
   /** tools/list requests whose answers get the relay tool. */
   const lists = new Set();
@@ -590,7 +612,7 @@ function watchCalls(mcp) {
       return;
     }
     const index = isAnswer ? calls.findIndex((call) => call.key === JSON.stringify(message.id)) : -1;
-    if (index < 0) { process.stdout.write(`${line}\n`); return; }
+    if (index < 0) { process.stdout.write(`${scrubbedLine(line, message)}\n`); return; }
     const [call] = calls.splice(index, 1);
     if (index === 0) headSince = Date.now();
     if (call.answered) return; // answered already, when its page was closed

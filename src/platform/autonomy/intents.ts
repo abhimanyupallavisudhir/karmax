@@ -1,6 +1,5 @@
 /**
- * decide()'s intent step (wiki features/autonomy § Intent; planned/autonomy §
- * decide() 4): an ask the person already agreed to stands for its next steps,
+ * decide()'s intent step (wiki features/autonomy § decide()): an ask the person already agreed to stands for its next steps,
  * so one intent is one card. Moved here unchanged from #1597's browser code,
  * kv keys included:
  *

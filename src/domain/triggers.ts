@@ -43,6 +43,14 @@ export interface DependencyTrigger {
   on?: DependencyOn;
   /** `all` = wait for every dep (default); `any` = fire on the first. */
   mode?: 'all' | 'any';
+  /**
+   * The ids name those exact attempts, not their tasks: it waits for that
+   * attempt's own outcome, and is void once that attempt can no longer reach it
+   * (`pinnedAttemptLost`). Unset, an id stands for its whole task, whichever
+   * attempt lands. A task an agent makes that depends on the agent's own task
+   * gets it by default (`pinOwnAttempt`).
+   */
+  exactAttempt?: boolean;
 }
 
 export interface ScheduleTrigger {
@@ -237,7 +245,8 @@ export async function validateFollowUpTriggers(triggers: FollowUpTrigger[], ctx:
 export function followUpTriggerSummary(triggers: FollowUpTrigger[]): string {
   return triggers.map((t) => t.kind === 'event' ? (t.type === '*' ? (t.subject ?? 'an event') : t.type)
     : t.kind === 'schedule' ? (t.cron ? `cron ${t.cron}` : 'a time')
-      : (t.tasks?.length === 1 ? 'a task' : `${t.tasks?.length ?? 0} tasks`)).join(', ');
+      : t.exactAttempt ? (t.tasks?.length === 1 ? 'an attempt' : `${t.tasks?.length ?? 0} attempts`)
+        : (t.tasks?.length === 1 ? 'a task' : `${t.tasks?.length ?? 0} tasks`)).join(', ');
 }
 
 /** A task that has not started work of its own: a draft, one waiting for its
@@ -280,6 +289,7 @@ export async function validateTriggers(triggers: TaskTrigger[], ctx: TriggerVali
   for (const t of triggers) {
     if (t.kind === 'dependency') {
       if (!t.tasks?.length) errs.push('dependency trigger needs at least one task id');
+      if (t.exactAttempt !== undefined && typeof t.exactAttempt !== 'boolean') errs.push('dependency trigger `exactAttempt` is true or false');
       errs.push(...(await validateDependencyGraph(t.tasks ?? [], ctx)));
     } else if (t.kind === 'schedule') {
       if (!t.cron && t.at === undefined) errs.push('schedule trigger needs a cron expression or an `at` time');
@@ -403,6 +413,70 @@ export function statusSatisfiesDependency(on: DependencyOn | undefined, status: 
     case 'settled':
       return (TERMINAL_STATUSES as readonly string[]).includes(status);
   }
+}
+
+/** What became of an attempt a dependency is pinned to (`exactAttempt`). */
+export interface PinnedAttemptState {
+  /** Its own status. */
+  status?: string;
+  /** Another attempt of its task that holds the Merge commitment. */
+  chosen?: { attemptNumber?: number; status?: string };
+  /** Its task keeps no alternatives once one is chosen (Cancel, the default):
+   *  any other attempt is refused at Merge. */
+  exclusive?: boolean;
+}
+
+/**
+ * Why a dependency pinned to an attempt can never be met, as the one line a
+ * person reads on the task it was to start (`ref`: "#18 attempt 3");
+ * `undefined` while it still can. `settled` is always met in the end (a
+ * cancelled attempt has settled); `failed` is lost once the attempt ended
+ * otherwise; `success` once the attempt was cancelled, or another attempt was
+ * chosen to land where only one may. A failed attempt alone can still land:
+ * Retry may (`Store.releaseCancelledCommitment` keeps its commitment for that).
+ */
+export function pinnedAttemptLost(on: DependencyOn | undefined, ref: string, a: PinnedAttemptState): string | undefined {
+  const cond = on ?? 'success';
+  if (cond === 'settled' || !a.status) return undefined;
+  const instead = a.chosen ? ` (attempt ${a.chosen.attemptNumber ?? '?'} ${a.chosen.status === 'done' ? 'landed' : 'is landing'} instead)` : '';
+  if (cond === 'failed') {
+    if (a.status === 'done') return `Not started: it was to follow ${ref} failing, and it landed.`;
+    if (a.status === 'cancelled') return `Not started: it was to follow ${ref} failing, and it was cancelled${instead}.`;
+    return undefined;
+  }
+  if (a.status === 'cancelled') return `Not started: it waited for ${ref}, which was cancelled${instead}.`;
+  if (a.status !== 'done' && a.chosen && a.exclusive) return `Not started: it waited for ${ref}, which can no longer land${instead}.`;
+  return undefined;
+}
+
+/**
+ * Pin the dependencies an agent's new task declares on the agent's own task to
+ * the agent's attempt (SPEC §3.3, attempts): "after my
+ * changes land" means this attempt's changes, not whichever attempt lands.
+ * `sameTask(id)` says whether an id names an attempt of the agent's task;
+ * the logical task's id (attempt 1's) becomes `attemptId`, a sibling attempt
+ * named outright stays that attempt. A trigger that says `exactAttempt`
+ * either way is left alone; one that mixes the agent's task with others is
+ * split when every dependency must be met, and left whole for `any`.
+ */
+export async function pinOwnAttempt<T extends TaskTrigger>(triggers: T[], attemptId: string, intentId: string,
+  sameTask: (id: string) => boolean | Promise<boolean>): Promise<T[]> {
+  const out: T[] = [];
+  for (const t of triggers) {
+    if (t.kind !== 'dependency' || t.exactAttempt !== undefined || !Array.isArray(t.tasks)) { out.push(t); continue; }
+    const own: string[] = [], others: string[] = [];
+    for (const id of t.tasks) ((await sameTask(id)) ? own : others).push(id);
+    if (!own.length) { out.push(t); continue; }
+    const pinned = [...new Set(own.map((id) => (id === intentId ? attemptId : id)))];
+    if (!others.length) out.push({ ...t, tasks: pinned, exactAttempt: true });
+    else if ((t.mode ?? 'all') === 'all') {
+      out.push({ ...t, tasks: others });
+      // A follow-up trigger's id stays with the first half; the second gets its own.
+      const { id: _id, ...rest } = t as T & { id?: string };
+      out.push({ ...rest, tasks: pinned, exactAttempt: true } as unknown as T);
+    } else out.push(t);
+  }
+  return out;
 }
 
 /** Does this task start only once `taskId` has succeeded (and so landed)? */

@@ -90,9 +90,12 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       assert.equal(await page.locator('.attach-file-button').evaluate((el) => el.getClientRects().length === 1 && el.getBoundingClientRect().height < 24), true,
         `${label}: "Attach files" stays on one line`);
       await shot(page, `${viewport.width}x${viewport.height}-long.png`);
-      await page.locator('#conversation-fullscreen').click();
-      await page.locator('.ck-pane.ck-fullscreen').waitFor();
-      await sendInView(page, viewport.height, `${label}, full screen`);
+      // Full screen is a wider screen's: a phone's toolbar leaves it out.
+      if (viewport.width > 700) {
+        await page.locator('#conversation-fullscreen').click();
+        await page.locator('.ck-pane.ck-fullscreen').waitFor();
+        await sendInView(page, viewport.height, `${label}, full screen`);
+      } else assert.equal(await page.locator('#conversation-fullscreen').isVisible(), false, `${label}: no Full screen on a phone`);
       assert.deepEqual(errors, []);
       await context.close();
     }
@@ -105,9 +108,6 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       await sendInView(page, 420, 'iOS keyboard open');
       assert.equal(Math.round(await page.locator('#app').evaluate((el) => el.getBoundingClientRect().height)), 420, 'the console fits above the keyboard');
       await shot(page, 'ios-keyboard.png');
-      await page.locator('#conversation-fullscreen').click();
-      await page.locator('.ck-pane.ck-fullscreen').waitFor();
-      await sendInView(page, 420, 'iOS keyboard open, full screen');
       await page.evaluate(() => window.showKeyboard());
       assert.equal(Math.round(await page.locator('#app').evaluate((el) => el.getBoundingClientRect().height)), 844, 'and fills the screen again once it closes');
       assert.deepEqual(errors, []);

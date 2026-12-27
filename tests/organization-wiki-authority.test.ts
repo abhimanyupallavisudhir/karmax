@@ -108,7 +108,7 @@ describe('organization wiki edits need organization-scoped maintainer authority'
   it('refuses a developer member, whose project wiki writes still succeed', async () => {
     const denied = await writeOrganizationPage('developer', 'developer');
     expect(denied.status).toBe(403);
-    expect(denied.body.error).toMatch(/organization's Memory/i);
+    expect(denied.body.error).toMatch(/organization’s Memory/i);
     expect((await call('developer', 'PUT', `/api/projects/${projectId}/wiki/page`,
       { path: 'notes/developer', content: 'Project notes.' })).status).toBe(200);
     expect((await call('developer', 'DELETE', `/api/organizations/${organizationId}/wiki/page?path=notes/owner`)).status).toBe(403);
@@ -127,14 +127,14 @@ describe('organization wiki edits need organization-scoped maintainer authority'
   it('keeps default-labelled pages behind organization:edit', async () => {
     const promptWide = { path: 'rules/everywhere', content: '---\nlabels: default\n---\nEverywhere.' };
     expect((await call('org-maintainer', 'PUT', `/api/organizations/${organizationId}/wiki/page`, promptWide)).body.error)
-      .toMatch(/organization:edit/);
+      .toMatch(/change the organization’s settings/);
     expect((await call('admin', 'PUT', `/api/organizations/${organizationId}/wiki/page`, promptWide)).status).toBe(200);
   });
 
   it('follows the task authorization for agents, through the wiki API and save_skill', async () => {
     const projectTask = await writeOrganizationPage('project-scoped maintainer task', 'project-agent');
     expect(projectTask.status).toBe(403);
-    expect(projectTask.body.error).toMatch(/organization's Memory/i);
+    expect(projectTask.body.error).toMatch(/organization['’]s Memory/i);
     expect((await writeOrganizationPage('organization-scoped developer task', 'developer-agent')).status).toBe(403);
     expect((await writeOrganizationPage('organization-scoped maintainer task', 'org-agent')).status).toBe(200);
     // Project wiki writes keep requiring only skill:write.
@@ -182,7 +182,7 @@ describe('organization wiki edits need organization-scoped maintainer authority'
     for (const prefix of [`${org}/memory`, `${org}/wiki`]) {
       const denied = await call('developer', 'PUT', `${prefix}/page`, { path: 'facts/x', content: 'x', kind: 'fact' });
       expect(denied.status, prefix).toBe(403);
-      expect(denied.body.error).toMatch(/organization's Memory/i);
+      expect(denied.body.error).toMatch(/organization’s Memory/i);
     }
     // A route that only starts like it is not it.
     expect((await call('owner', 'GET', `${org}/memoryx`)).status).toBe(404);

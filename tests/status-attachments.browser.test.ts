@@ -110,7 +110,7 @@ it('an answer\'s attachments show and open from their saved copies in the real c
     await page.reload();
     await page.locator('#status-tab .todo-ov-item[data-todo-id="q-landed"]').waitFor();
     const after = page.locator('#status-tab .todo-ov-item[data-todo-id="q-landed"]');
-    if (await after.getAttribute('aria-expanded') !== 'true') await after.locator('.todo-ov-title').click();
+    if (await after.locator('.todo-ov-title').getAttribute('aria-expanded') !== 'true') await after.locator('.todo-ov-title').click();
     await expect.poll(() => after.locator('.status-att > *').count()).toBe(1);
     expect(errors).toEqual([]);
   } finally {

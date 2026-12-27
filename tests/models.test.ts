@@ -34,6 +34,16 @@ describe('provider model discovery', () => {
     }
   });
 
+  // Claude Code 2.1.354: the new default Opus and Sonnet.
+  it('keeps Opus 5.6 and Sonnet 5.6 selectable when discovery is partial or unavailable', () => {
+    for (const discovered of [[], [{ id: 'sonnet' }]]) {
+      expect(claudeModelCatalog(discovered)).toEqual(expect.arrayContaining([
+        { id: 'claude-opus-5-6', displayName: 'Opus 5.6' },
+        { id: 'claude-sonnet-5-6', displayName: 'Sonnet 5.6' },
+      ]));
+    }
+  });
+
   // Claude Code 2.1.321: the new default Fable.
   it('keeps Fable 5.2 selectable when discovery is partial or unavailable', () => {
     for (const discovered of [[], [{ id: 'sonnet' }]]) {

@@ -327,13 +327,16 @@ export class OAuthRoutes {
     }
     if (p === '/api/user/tokens' && method === 'POST') {
       const body = await jsonBody(req);
-      const days = Number(body.expiresInDays);
-      if (!Number.isInteger(days) || days < 1 || days > 366) { json(res, 400, { error: 'expiresInDays must be a whole number of days from 1 to 366' }); return true; }
+      // `null`: never expires (works until revoked). Leaving it out stays an error, so no token is endless by accident.
+      const days = body.expiresInDays === null ? null : Number(body.expiresInDays);
+      if (days !== null && !(Number.isInteger(days) && days >= 1 && days <= 366)) {
+        json(res, 400, { error: 'expiresInDays must be a whole number of days from 1 to 366, or null to never expire' }); return true;
+      }
       if (typeof body.name !== 'string' || !body.name.trim()) { json(res, 400, { error: 'name is required' }); return true; }
       const approval = await this.approval(res, ctx, body);
       if (!approval) return true;
       const grant = await this.deps.grants.create({ userId: approval.userId, kind: 'token', clientId: PERSONAL_TOKEN_CLIENT,
-        name: body.name, ceiling: approval.ceiling, createdBy: approval.createdBy, expiresAt: Date.now() + days * 24 * 60 * 60_000 });
+        name: body.name, ceiling: approval.ceiling, createdBy: approval.createdBy, expiresAt: days === null ? null : Date.now() + days * 24 * 60 * 60_000 });
       const token = await this.deps.grants.personalToken(grant);
       await this.audit(ctx, 'app-grant.token-created', { grantId: grant.id, scope: ceilingScope(grant.ceiling), expiresAt: grant.expiresAt });
       json(res, 201, { id: grant.id, token, expiresAt: grant.expiresAt, scope: ceilingScope(grant.ceiling) }, NO_STORE);

@@ -208,7 +208,8 @@ describe("another task's files", () => {
     // Sees the task but not its conversation: told which right is missing.
     const noConversation = await f.mint(['task:read']);
     await expect(f.api.readTaskFile(noConversation, String(f.prover.num), { path: 'README.md' }))
-      .rejects.toThrow(new CapabilityError(`Reading task #${f.prover.num}'s files needs the right to read its conversation (task:conversation:read) in its project.`));
+      .rejects.toThrow(new CapabilityError(`Reading task #${f.prover.num}'s files needs the right to read its conversation in its project.`, { missing: 'task:conversation:read' }));
+    await expect(f.api.readTaskFile(noConversation, String(f.prover.num), { path: 'README.md' })).rejects.toMatchObject({ missing: 'task:conversation:read' });
     // Cannot see the task at all: as if there were none (#1102).
     const blind = await f.mint(['repository:read']);
     // The same words as a number no task has (src/platform/task-ref.ts), saying where it looked.

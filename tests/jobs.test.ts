@@ -358,11 +358,11 @@ exec /bin/cat "$@"
       expect(TOOL_SCHEMAS.find((tool) => tool.name === 'notify')!.description)
         .toContain('Notify a person only when you need them to do something; never for updates on your work.');
       const schema = pause.parameters as any;
-      expect(Object.keys(schema.properties)).toEqual(['minutes', 'jobs', 'needs_input', 'message', 'audience', 'urgency', 'headline', 'replaces']);
+      expect(Object.keys(schema.properties)).toEqual(['minutes', 'jobs', 'needs_input', 'message', 'audience', 'urgency', 'headline', 'replaces', 'attachments']);
       expect(schema.properties.urgency.enum).toEqual(['low', 'normal', 'high', 'critical']);
 
       // The ask's fields only mean something on an ask.
-      expect(await t.pause!({ minutes: 5, urgency: 'high' })).toBe('error: message, audience, urgency and headline apply only with needs_input: true');
+      expect(await t.pause!({ minutes: 5, urgency: 'high' })).toBe('error: message, audience, urgency, headline and attachments apply only with needs_input: true');
       expect(await t.pause!({ minutes: 5, replaces: 'form:ask-3:0' })).toBe('error: replaces applies only with needs_input: true');
       // A route nobody receives would park the task on an ask nobody sees.
       expect(await t.pause!({ minutes: 5, needs_input: true, audience: ['user:nobody'] }))

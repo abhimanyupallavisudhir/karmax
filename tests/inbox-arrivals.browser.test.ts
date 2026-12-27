@@ -1,14 +1,16 @@
 // #1673: an old ask must never be announced as if it had just arrived.
 //
 // A page reads the newest 200 rows of each organization's inbox and announces
-// the unread ones it had not seen (popup, In app banner, sound). The owner's
+// the unread ones it had not seen (In app banner, sound; a popup before #1673). The owner's
 // inbox held 1,097 rows, 934 of them unread "task finished" notices; whenever a
 // row left the window (a task resumed, an ask was answered) an older one slid
 // in and was announced. On 2026-12-20 a notice from 17 Nov popped 13 times.
 //
 // Real path: a hosted gateway, the real console and service worker, the page's
-// own inbox reads after a change notice. The person has every level's popup and
-// In app banner on (Profile → Notifications), so anything announced shows.
+// own inbox reads after a change notice. The person has every level's In app
+// banner and sound on (Profile → Notifications), so anything announced shows;
+// this browser also still holds the old System popup choice for every level,
+// which the page drops (#1673: pages post no notifications of their own).
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { hostedGateway, signIn, type HostedGateway } from './helpers/browser.js';
@@ -25,7 +27,7 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => { await g?.close(); await browser?.close(); });
 
-/** Every level pops up and shows its banner; every popup and sound is counted. */
+/** Every level shows its banner and sounds (and the old System choice is on); every popup and sound is counted. */
 const EVERYTHING_ON = () => {
   const w = globalThis as any;
   const all = { notify: true, sound: true, visual: true };
@@ -92,7 +94,7 @@ it('announces a new ask once, and never an old one the inbox window lets back in
   await expect.poll(() => read.includes('fresh'), READ).toBe(true);
   await expect.poll(async () => (await announced(page)).banners, READ).toEqual(['fresh']);
   const after = await announced(page);
-  expect(after.popups).toEqual(['fresh']);
+  expect(after.popups).toEqual([]);
   expect(after.sounds).toBeGreaterThan(0);
 
   // An ask held for an Authorizer (Authorizer first) is listed when its hold ends, minutes after it was raised:
@@ -101,7 +103,7 @@ it('announces a new ask once, and never an old one the inbox window lets back in
   g.gateway.inboxChanged([user.id]);
   await expect.poll(() => read.includes('held'), READ).toBe(true);
   await expect.poll(async () => (await announced(page)).banners, READ).toContain('held');
-  expect((await announced(page)).popups).toContain('held');
+  expect((await announced(page)).popups).toEqual([]);
 
   // An old row re-enters again (the new ones answered and gone): still nothing more.
   await db.prepare('DELETE FROM inbox WHERE id=?').run('fresh');
@@ -114,6 +116,8 @@ it('announces a new ask once, and never an old one the inbox window lets back in
   expect(last.banners.filter((id: string) => !['fresh', 'held'].includes(id))).toEqual([]);
   expect(last.popups.filter((id: string) => !['fresh', 'held'].includes(id))).toEqual([]);
 
+  // The old System choice is gone from this browser; its Sound and In app stay.
+  expect(await page.evaluate(() => JSON.parse((globalThis as any).localStorage.getItem('karmax-notify')).low)).toEqual({ sound: true, visual: true });
   expect(errors).toEqual([]);
   await context.close();
 }, 120_000);

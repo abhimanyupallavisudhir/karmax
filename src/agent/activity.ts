@@ -1,4 +1,8 @@
 import type { AgentActivity } from '../domain/types.js';
+import { desktopActionTitle, isDesktopTool } from './desktop-tool.js';
+import { isToolOutput } from './tool-output.js';
+import { MIN_SECRET_CHARS, secretForms } from '../autonomy/browser-secrets.mjs';
+import { publicAddress } from '../domain/loopback.js';
 
 const LIMIT = 1600;
 /**
@@ -20,6 +24,10 @@ const SECRET_PAIR = new RegExp(
 
 function clean(value: unknown, depth = 0): unknown {
   if (depth > 3) return '…';
+  // A screenshot a tool returned (MCP image content, a {text, images} answer,
+  // an API image block): never base64 in the timeline.
+  if (isImagePart(value)) return '[screenshot]';
+  if (isToolOutput(value)) return clean(value.text, depth);
   if (Array.isArray(value)) return value.slice(0, 12).map((v) => clean(v, depth + 1));
   if (value && typeof value === 'object') {
     return Object.fromEntries(
@@ -30,6 +38,14 @@ function clean(value: unknown, depth = 0): unknown {
   }
   if (typeof value === 'string') return redactString(value);
   return value;
+}
+
+const isImagePart = (value: unknown): boolean => !!value && typeof value === 'object' && !Array.isArray(value)
+  && ['image', 'inputImage', 'input_image'].includes(String((value as { type?: unknown }).type));
+
+/** The timeline title of a tool call: the desktop tool's in words (wiki features/computer-use), else its name. */
+export function toolTitle(name: string, input: unknown): string {
+  return isDesktopTool(name) ? desktopActionTitle(input) : name;
 }
 
 /**
@@ -62,7 +78,8 @@ function redactString(text: string): string {
  * see `echo $DATABASE_URL` or a `.env` printed in full, so wherever the task's
  * text is archived or served these values are replaced outright, in each form
  * `secretForms` lists. Short values are skipped: scrubbing "1" or "true" would
- * mangle ordinary text and protect nothing.
+ * mangle ordinary text and protect nothing; so are loopback addresses and
+ * `localhost` (`publicAddress`), which every machine shares.
  */
 export class SecretScrubber {
   private values: string[] = [];
@@ -72,7 +89,8 @@ export class SecretScrubber {
 
   add(...values: Array<string | undefined>): void {
     const next = new Set(this.values);
-    for (const value of values) if (value && value.length >= MIN_SECRET_CHARS) for (const form of secretForms(value)) next.add(form);
+    for (const value of values) if (value && value.length >= MIN_SECRET_CHARS && !publicAddress(value))
+      for (const form of secretForms(value)) next.add(form);
     if (next.size !== this.values.length) this.values = [...next].sort((a, b) => b.length - a.length);
   }
 
@@ -152,35 +170,8 @@ export class SecretScrubber {
   }
 }
 
-/** The shortest value worth scrubbing. */
-export const MIN_SECRET_CHARS = 8;
-
-/**
- * Every form of `value` the scrubber can cheaply recognize: as is; JSON-escaped
- * once (a tool result) and twice (that result inside a JSON transcript line);
- * URL-encoded (a query string, a form body); and base64/base64url at each of
- * the three byte alignments a value can have inside a longer encoded payload
- * (`Authorization: Basic …`, a data URL). For an alignment, only the characters
- * determined by the value's own bits are kept, so the form matches whatever
- * surrounds it. Forms shorter than MIN_SECRET_CHARS are dropped.
- */
-export function secretForms(value: string): string[] {
-  const forms = new Set<string>([value]);
-  const escaped = JSON.stringify(value).slice(1, -1);
-  forms.add(escaped);
-  forms.add(JSON.stringify(escaped).slice(1, -1));
-  const encoded = encodeURIComponent(value);
-  forms.add(encoded);
-  forms.add(encoded.replace(/%20/g, '+'));
-  const bytes = Buffer.from(value);
-  for (let offset = 0; offset < 3; offset++) {
-    const base64 = Buffer.concat([Buffer.alloc(offset), bytes]).toString('base64');
-    const core = base64.slice(Math.ceil((offset * 8) / 6), Math.floor(((offset + bytes.length) * 8) / 6));
-    forms.add(core);
-    forms.add(core.replace(/\+/g, '-').replace(/\//g, '_'));
-  }
-  return [...forms].filter((form) => form.length >= MIN_SECRET_CHARS);
-}
+// One definition with the browser's redaction of filled values (wiki features/browser-secret-redaction).
+export { MIN_SECRET_CHARS, secretForms };
 
 /** The shortest start of a secret a live publication may not end with. */
 const PARTIAL_SECRET_CHARS = 4;
@@ -287,7 +278,7 @@ export function codexItemActivity(item: any, phase: AgentActivity['phase']): Age
       const name = [item.server ?? item.namespace, item.tool].filter(Boolean).join(' · ') || 'Tool call';
       // Suppress the detail entirely for credential-bearing tools (see SECRET_TOOL_NAMES).
       const detail = toolActivityDetail(item.tool ?? name, failed ? item.error?.message ?? item.error : item.arguments);
-      return { id, kind: 'tool', phase: failed ? 'failed' : phase, title: name, ...(detail ? { detail } : {}) };
+      return { id, kind: 'tool', phase: failed ? 'failed' : phase, title: isDesktopTool(item.tool) ? desktopActionTitle(item.arguments) : name, ...(detail ? { detail } : {}) };
     }
     case 'collabAgentToolCall':
     case 'subAgentActivity': {
@@ -326,7 +317,7 @@ export function claudeToolActivity(block: any, phase: AgentActivity['phase'], re
     id: String(block?.id ?? block?.tool_use_id ?? `${name}-tool`),
     kind: command ? 'command' : isFile ? 'file' : /^(Task|Agent)$/i.test(name) ? 'subagent' : /search|fetch/i.test(name) ? 'search' : 'tool',
     phase,
-    title: command ?? (isFile && typeof input?.file_path === 'string' ? `${name} ${input.file_path}` : name),
+    title: command ?? (isFile && typeof input?.file_path === 'string' ? `${name} ${input.file_path}` : toolTitle(name, input)),
     ...(detail ? { detail } : {}),
   };
 }

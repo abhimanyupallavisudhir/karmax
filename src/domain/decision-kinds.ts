@@ -16,9 +16,9 @@ export type DecisionKind =
 export interface DecisionKindInfo {
   /** In a few words, for a tooltip: "Permission request". */
   label: string;
-  /** `authority`: anyone who holds what it needs now decides; `owner`: only
-   *  the people it names (a person's own account, named reviewers, people an
-   *  agent asked by name). */
+  /** `authority`: anyone who holds what it needs now decides (a Review: those
+   *  it asks, or a maintainer of its project for them, #1704); `owner`: only
+   *  the people it names (a person's own account, people an agent asked by name). */
   decidedBy: 'authority' | 'owner';
   /** What its ✕ does: `ignore` stops it notifying anyone, it stays
    *  answerable (as the request's Ignore); `not-now` hides a question
@@ -54,7 +54,8 @@ export const DECISION_KINDS: Readonly<Record<DecisionKind, DecisionKindInfo>> = 
   environment: { label: 'Environment change', decidedBy: 'authority', dismiss: 'ignore', events: ['environment.approval-requested'] },
   // (Any `…review-requested` event too: src/store/db.ts isReviewRequestEvent.)
   review: { label: 'Review', decidedBy: 'authority', events: ['view.updated:review', 'review.requested', 'software-dev.review-requested'] },
-  'review-named': { label: 'Review by named reviewers', decidedBy: 'owner', events: ['view.updated:review', 'review.requested'] },
+  // Its named reviewers are asked; a maintainer of its project may confirm in their place, recorded as an override (#1704).
+  'review-named': { label: 'Review by named reviewers', decidedBy: 'authority', events: ['view.updated:review', 'review.requested'] },
 };
 
 export const DECISION_KIND_NAMES = Object.keys(DECISION_KINDS) as DecisionKind[];

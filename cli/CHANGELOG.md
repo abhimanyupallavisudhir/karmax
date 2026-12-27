@@ -3,6 +3,70 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.11.0
+
+**Show tab.** When a task waits on you while its page is open in tavya’s
+browser on your computer, its question in tavya (the conversation, For you and
+its Status card) has a **Show tab** button: it brings that window to the front
+with the page showing. Agents can also link a page in what they write
+(“finish signing up in [the Trello tab](…)”); the link is the same button.
+
+## 1.10.0
+
+**tavya’s browser, shared with the tavya app.** The desktop app (1.2.0) can now
+open tavya’s browser too, on the very same profile under the CLI’s config
+directory. Only one of them runs it for an account at a time:
+
+- If the app already has it open, `tavya relay` says so (“tavya’s browser is
+  open in the tavya app: your agents use that one.”) and opens nothing. Once
+  the app lets it go, the relay opens it by itself.
+- The other way round, the app says “open in tavya relay” and waits.
+
+## 1.9.0
+
+**tavya’s browser on your computer.** `tavya relay` now also opens a Chrome
+window of its own for your agents, one per signed-in account, titled
+`tavya — <account>`. Sign in to sites there once, as you would in any browser.
+Agents then use it for what a cloud computer can’t do: sites that turn cloud
+computers away, Chrome Web Store pages (no extension may touch them), and
+anything else the tavya extension can’t reach.
+
+- Your Autonomy settings decide every action it takes, exactly as in your own
+  browser with the extension: the same sites, the same cards for purchases,
+  security changes and sensitive sites, and the same Stop.
+- It runs on a profile of its own under the CLI’s config directory, never your
+  everyday Chrome profile. Chrome is driven over a pipe only the relay holds, so
+  no debugging port is open on your computer, not even on localhost.
+- Closing its window stops it. A sleep or a network change heals by itself:
+  agents waiting on it carry on when it is back.
+- It finds Chrome, then Chromium, then Edge (macOS, Windows, Linux).
+  `TAVYA_BROWSER=/path/to/chrome` picks another. `--no-tavya-browser` keeps the
+  relay to routing browsing only. It is not opened for `--service`, for a
+  `TAVYA_TOKEN` relay, or on Linux without a display.
+- It needs a sign-in you made yourself, with nothing held back (`tavya login`).
+
+## 1.8.0
+
+**`tavya pull` brings your commits along.** When you have commits GitHub doesn't
+and GitHub has commits you don't, `pull` now puts yours on top of GitHub's
+(`git rebase`), as long as the checkout is clean. If they conflict, nothing is
+changed and `pull` prints the exact commands to resolve it by hand. With
+uncommitted changes it leaves the checkout alone and says how to commit them.
+
+**`tavya push` says what to do when GitHub is ahead:** “GitHub has commits you
+don't have; run `tavya pull`, then `tavya push`.”, instead of git's hints. Its
+warning about uncommitted changes now gives the command to commit them.
+
+**Workspaces from before 1.5.0 act as the right account.** Such a workspace
+recorded no account, so with a second account signed in it acted as whichever
+was active, and `pull` failed with a bare “Not found”. Now the first command in
+it uses the account that can see the project, says so, and records it in
+`.tavya/workspace.json`.
+
+**“Not found” always says what.** A project, task or path that can't be found
+is named, with the account that asked and, if another of your accounts can see
+it, the command to use that one (`tavya pull --account …`).
+
 ## 1.6.0
 
 **Tab completes everything.** Commands and their subcommands (`tavya task l<Tab>`

@@ -59,6 +59,8 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   store?: string;
   /** More of the gateway's dependencies (an email service, say). */
   gateway?: Record<string, unknown>;
+  /** The Temporal client (default: one that starts nothing), e.g. one recording the signals a task is sent. */
+  client?: unknown;
   /**
    * A derivation worker beside the gateway, as main.ts runs one (C5b: plain
    * text for search is read on its queue; no converter host here, so nothing
@@ -122,7 +124,7 @@ export async function projectFilesFixture(cleanups: Array<() => Promise<void> | 
   worlds.register(new WorktreeProvider(path.join(dir, 'worlds')));
   const resources = new ProjectResourceService(store, worlds, new ObjectSnapshotEngine(objects, broker), broker);
   const tokens = new TokenAuthority(store);
-  const client = { workflow: { getHandle: () => ({}) } } as any;
+  const client = (extra.client ?? { workflow: { getHandle: () => ({}) } }) as any;
   const authorization = extra.authorization ? await AuthorizationService.create(store) : undefined;
   const api = new KarmaxApi({ store, tokens, client, worlds, taskQueue: 'test', resources, ...(authorization ? { authorization } : {}) });
   const gateway = await Gateway.create({ api, store, tokens, client, worlds, taskQueue: 'test', resources, broker, objects, ...(authorization ? { authorization } : {}),

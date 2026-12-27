@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { SDK_CONTROL_TOOL_SCHEMAS, type ToolSchema } from './tools.js';
+import { outputImages, outputText, type ToolHandlers } from './tool-output.js';
 
 /**
  * Turn-local control-tool bridge (SPEC §5.2 gates).
@@ -136,7 +137,7 @@ export function controlMcpEntry(): string {
  *  when the bound handler map really has it, so a partially-wired context can
  *  never show the model a tool that would fail. */
 export function controlBridgeTools(
-  handlers: Record<string, (args: any) => Promise<string>>,
+  handlers: ToolHandlers,
   schemas: ToolSchema[] = SDK_CONTROL_TOOL_SCHEMAS,
 ): ToolSchema[] {
   return schemas.filter((schema) => typeof handlers[schema.name] === 'function');
@@ -162,7 +163,7 @@ export function controlMcpServerSpec(bridge: ControlBridge): { command: string; 
  * or has nothing to serve — callers then simply omit the MCP server.
  */
 export async function startControlBridge(
-  handlers: Record<string, (args: any) => Promise<string>>,
+  handlers: ToolHandlers,
   schemas: ToolSchema[] = SDK_CONTROL_TOOL_SCHEMAS,
 ): Promise<ControlBridge | undefined> {
   if (!controlBridgeAvailable()) return undefined;
@@ -253,7 +254,7 @@ interface ControlPeer {
 async function handleLine(
   line: string,
   peer: ControlPeer,
-  handlers: Record<string, (args: any) => Promise<string>>,
+  handlers: ToolHandlers,
   schemas: ToolSchema[],
   token: string,
 ): Promise<void> {
@@ -293,7 +294,9 @@ async function handleLine(
     return;
   }
   try {
-    reply({ ok: true, text: await handler(request.args ?? {}) });
+    // Images (the desktop tool's screenshots) travel beside the text: control-mcp.mjs makes them MCP image content.
+    const output = await handler(request.args ?? {});
+    reply({ ok: true, text: outputText(output), ...(outputImages(output).length ? { images: outputImages(output) } : {}) });
   } catch (error) {
     reply({ ok: false, error: error instanceof Error ? error.message : String(error) });
   }
@@ -326,7 +329,7 @@ export interface RemoteControlBridge {
  * every frame, only the advertised tools, and nothing after `close()`.
  */
 export function remoteControlBridge(
-  handlers: Record<string, (args: any) => Promise<string>>,
+  handlers: ToolHandlers,
   schemas: ToolSchema[] = SDK_CONTROL_TOOL_SCHEMAS,
 ): RemoteControlBridge | undefined {
   const available = controlBridgeTools(handlers, schemas);

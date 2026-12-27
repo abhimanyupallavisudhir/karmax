@@ -39,14 +39,21 @@ export function isPullRequestView(handle: Pick<WorldHandle, 'meta'> | undefined)
   return typeof handle?.meta?.pullRequest === 'string';
 }
 
-/** `world` seen through a pull request's view: its handle is the view's, and
- * nothing else changes. The world object itself is shared and left untouched. */
-export function pullRequestView(world: World, view: WorldHandle): World {
+/** `view`, a view's handle, laid over `world`, a handle of the same world:
+ * possibly a newer generation than the one the view was made on (a restore,
+ * a move, a resize), whose kind, generation and meta it takes. */
+export function viewHandle(world: WorldHandle, view: WorldHandle): WorldHandle {
   // What makes it a view travels with it: whatever is handed the world can tell
   // its checkouts are not all of the world's.
   const covers = proposalCheckouts(view);
-  let handle: WorldHandle = { ...world.handle, branch: view.branch, base: view.base, target: view.target, workdir: view.workdir,
-    repos: view.repos, meta: { ...world.handle.meta, pullRequest: view.meta?.pullRequest, ...(covers ? { proposalCheckouts: covers } : {}) } };
+  return { ...world, branch: view.branch, base: view.base, target: view.target, workdir: view.workdir,
+    repos: view.repos, meta: { ...world.meta, pullRequest: view.meta?.pullRequest, ...(covers ? { proposalCheckouts: covers } : {}) } };
+}
+
+/** `world` seen through a pull request's view: its handle is the view's, and
+ * nothing else changes. The world object itself is shared and left untouched. */
+export function pullRequestView(world: World, view: WorldHandle): World {
+  let handle: WorldHandle = viewHandle(world.handle, view);
   return new Proxy(world, {
     get(target, property, receiver) {
       if (property === 'handle') return handle;

@@ -142,21 +142,29 @@ describe('create_review_info validation', () => {
     expect(published).toHaveLength(1);
   });
 
+  // xatra #18: a server action that names no loopback port is kept, but the
+  // agent is told, so it fixes it while it can still reach the world.
+  it('warns about a server action that names no port to free', async () => {
+    const { results, reviewInfo } = await attempt({ actions: [{ kind: 'run', label: 'Preview', command: 'npm run dev', server: true }] });
+    expect(results).toEqual([expect.stringMatching(/^review info recorded\nWarning: "Preview" is a server but its openUrls name no http:\/\/localhost:<port>\/ address/)]);
+    expect(reviewInfo?.actions).toHaveLength(1);
+  });
+
   // Agents are told to re-attach review info after changing what it shows, since
   // open targets are snapshotted when attached: re-attaching must update the
   // buttons in place, not pile up duplicates until the action cap rejects it.
   it('replaces a re-attached action instead of duplicating it', async () => {
     const first = [{ kind: 'open', label: 'Report', target: 'out/report.html' },
-      { kind: 'run', label: 'Start app', command: 'npm start', server: true }];
+      { kind: 'run', label: 'Start app', command: 'npm start', server: true, openUrls: ['http://localhost:3000/'] }];
     const second = [{ kind: 'open', label: 'Updated report', target: 'out/report.html' },
-      { kind: 'run', label: 'Start app', command: 'npm run dev', server: true },
+      { kind: 'run', label: 'Start app', command: 'npm run dev', server: true, openUrls: ['http://localhost:3000/'] },
       { kind: 'open', label: 'Screenshot', target: 'out/shot.png' }];
     const { results, reviewInfo } = await attempt({ actions: first }, { actions: second },
       ...Array.from({ length: 20 }, () => ({ actions: second })));
     expect(results.every((r) => r === 'review info recorded')).toBe(true);
     expect(reviewInfo?.actions).toEqual([
       { kind: 'open', label: 'Updated report', target: 'out/report.html' },
-      { kind: 'run', label: 'Start app', command: 'npm run dev', server: true },
+      { kind: 'run', label: 'Start app', command: 'npm run dev', server: true, openUrls: ['http://localhost:3000/'] },
       { kind: 'open', label: 'Screenshot', target: 'out/shot.png' },
     ]);
   });

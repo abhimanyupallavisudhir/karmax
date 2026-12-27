@@ -6,6 +6,7 @@ import { TokenAuthority } from '../src/platform/tokens.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
 import { ServiceConnections } from '../src/integrations/service-connections.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
+import { ConflictError } from '../src/platform/errors.js';
 import { DELEGATED_PROFILE } from '../src/platform/delegation.js';
 import type { TaskView } from '../src/domain/types.js';
 import fs from 'node:fs';
@@ -28,6 +29,7 @@ describe('a sub-task asks people through its parent', () => {
   async function fixture() {
     const store = await Store.create(':memory:');
     const organization = await store.createOrganization({ name: 'Acme', ownerUserId: 'owner' });
+    store.connectUserNames(() => [{ id: 'owner', name: 'Ada Owner' }]);
     const project = await store.createProject('Site', {}, organization.id);
     const authorization = await AuthorizationService.create(store);
     await authorization.bootstrapOrganizationOwner('system:test', 'owner', organization.id);
@@ -36,6 +38,7 @@ describe('a sub-task asks people through its parent', () => {
     await authorization.grant('system:test', { principalId: 'user:dev', scopeKey: projectScope(project.id), profileId: 'developer' });
     const tokens = new TokenAuthority(store);
     const delivered: Array<{ taskId: string; name: string; message: any }> = [];
+    const starts: string[] = [];
     const client = { workflow: {
       getHandle: (id: string) => ({
         describe: async () => ({ runId: 'run', status: { name: 'RUNNING' } }),
@@ -48,7 +51,7 @@ describe('a sub-task asks people through its parent', () => {
         },
         signal: async (name: string, message: any) => { delivered.push({ taskId: id, name, message }); },
       }),
-      start: async () => ({}),
+      start: async (_type: string, options: { workflowId: string }) => { starts.push(options.workflowId); return {}; },
     } } as any;
     const api = new KarmaxApi({ store, client, taskQueue: 'test', tokens, authorization });
     const view = async (taskId: string, status = 'active', extra: Partial<TaskView> = {}) => store.saveView(taskId, { taskId, title: 'T',
@@ -66,7 +69,7 @@ describe('a sub-task asks people through its parent', () => {
       principal: `task-agent:${taskId}:do`, projectId: project.id, organizationId: organization.id, ceiling: caps, grantorCaps: caps })).token;
     const inbox = async (userId: string) => (await store.listInbox(userId, organization.id)).filter((row) => row.taskId === child.id);
     const toLead = () => delivered.filter((entry) => entry.taskId === lead.id && entry.message?.author === `task:${child.id}`);
-    return { store, organization, project, api, tokens, client, lead, child, devCaps, agentOf, view, inbox, toLead, delivered };
+    return { store, organization, project, api, tokens, client, lead, child, devCaps, agentOf, view, inbox, toLead, delivered, starts };
   }
 
   it('asks people at once for a permission its parent lacks, via the parent, whose agent can add a note', async () => {
@@ -89,7 +92,9 @@ describe('a sub-task asks people through its parent', () => {
       const parent = await f.agentOf(f.lead.id, [...f.devCaps, 'task:escalate']);
       const noted = await f.api.escalateToHuman(parent, { taskId: f.child.id, audience: ['user:owner'],
         message: 'The launch needs previews on; Billing page is part of it.' });
-      expect(noted.waitingFor).toMatchObject({ kind: 'human', audience: ['user:owner'] });
+      // The request goes on to them as itself; the sub-task's own wait is left as it was.
+      expect((noted as any).note).toContain('Passed its request on to user:owner');
+      expect(f.delivered.filter((entry) => entry.taskId === f.child.id && entry.name === 'reroute')).toEqual([]);
       const [annotated] = await new PermissionRequests(f.store, f.organization.id).requests({ taskId: f.child.id });
       expect(annotated).toMatchObject({ recipients: ['owner'], via: { taskId: f.lead.id, note: 'The launch needs previews on; Billing page is part of it.' } });
       expect((await f.inbox('owner')).map((row) => row.kind)).toEqual(['approval-requested']);
@@ -114,7 +119,8 @@ describe('a sub-task asks people through its parent', () => {
       const parent = await f.agentOf(f.lead.id, [...f.devCaps, 'task:escalate']);
       const noted = await f.api.escalateToHuman(parent, { taskId: f.child.id, audience: ['user:owner'], message: 'Billing needs our Stripe login.' });
       // The sub-task is not stopped: it goes on with what it can do meanwhile.
-      expect((noted as any).note).toBe('Passed its request on to user:owner.');
+      expect((noted as any).note).toMatch(/^Passed its request on to user:owner, with your note/);
+      expect(f.starts).toEqual([]);
       expect((await f.store.getTask(f.child.id))!.lastView!.status).toBe('active');
       const [request] = await vault.requests({ taskId: f.child.id });
       expect(request).toMatchObject({ audience: ['user:owner'], via: { taskId: f.lead.id, note: 'Billing needs our Stripe login.' } });
@@ -203,9 +209,104 @@ describe('a sub-task asks people through its parent', () => {
       const passed = await f.api.escalateToHuman(creator, { taskId: created.id, audience: ['user:owner'],
         message: 'Only the owner can approve the App permission it needs.' });
       expect(passed.waitingFor).toMatchObject({ kind: 'human', audience: ['user:owner'] });
-      // The same wait now asks them, with its words (software-dev's `reroute`).
+      // The same wait now asks them (software-dev's `reroute`): its question, with the note beside it.
       expect(f.delivered.filter((entry) => entry.taskId === created.id)).toEqual([{ taskId: created.id, name: 'reroute',
-        message: { audience: ['user:owner'], detail: 'Only the owner can approve the App permission it needs.' } }]);
+        message: { audience: ['user:owner'], detail: `Pull request acme/app#1 is a draft.\n\nTask #${f.lead.num} adds: Only the owner can approve the App permission it needs.` } }]);
     } finally { await f.store.close(); }
+  });
+
+  // #1668: a parent's escalate of its sub-task's permission request, approved a
+  // moment before, held the sub-task (resumed with the grant) 19 hours on a
+  // free-text question with nothing to approve.
+  describe('escalate of a sub-task\'s request (#1668)', () => {
+    async function asked(f: Awaited<ReturnType<typeof fixture>>) {
+      const asker = await f.agentOf(f.child.id, [...f.devCaps, 'task:escalate']);
+      const { requestId } = await f.api.requestPermission(asker, { capabilities: ['project:settings:write'], reason: 'Turn on previews.' });
+      // Held for it, as requestPermission's replacement run publishes.
+      await f.view(f.child.id, 'waiting', { waitingFor: { kind: 'human', audience: ['@admins'], detail: 'Allow it to edit project settings? — Turn on previews.' } } as any);
+      f.starts.length = 0;
+      const owner = (await f.tokens.mintPrincipal('user:owner', await f.api['deps'].authorization!.capabilities('user:owner', f.project.id, f.organization.id),
+        undefined, undefined, f.organization.id)).token;
+      return { requestId: requestId!, owner, parent: await f.agentOf(f.lead.id, [...f.devCaps, 'task:escalate']) };
+    }
+    const untouched = async (f: Awaited<ReturnType<typeof fixture>>, before: TaskView) => {
+      expect(f.starts).toEqual([]);
+      expect(f.delivered.filter((entry) => entry.taskId === f.child.id && entry.name !== 'followUp')).toEqual([]);
+      expect((await f.store.getTask(f.child.id))!.lastView).toEqual(before);
+      expect((await f.store.eventsOfType(f.child.id, 'task.escalated'))).toEqual([]);
+    };
+
+    it('answers "already approved by …; nothing to do" for a request approved before, and leaves the resumed sub-task working', async () => {
+      const f = await fixture();
+      try {
+        const { requestId, owner, parent } = await asked(f);
+        const approved = await f.api.resolvePermissionRequest(owner, { organizationId: f.organization.id, requestId, action: 'approve' });
+        expect(approved).toMatchObject({ status: 'granted', resume: { resumed: true } });
+        // Its agent resumes with the grant.
+        await f.view(f.child.id, 'active');
+        const before = (await f.store.getTask(f.child.id))!.lastView!;
+        const refused = await f.api.escalateToHuman(parent, { taskId: f.child.id, audience: ['@maintainers'], message: 'Please approve.' })
+          .then(() => undefined, (error: Error) => error);
+        expect(refused).toBeInstanceOf(ConflictError);
+        expect(refused?.message).toMatch(new RegExp(`^Task #${f.child.num}'s request ${requestId} for permission to .+ was already granted by Ada Owner `
+          + `at \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC; nothing to do: nothing was escalated, and Task #${f.child.num} asks you nothing now \\(it is working\\)\\.$`));
+        await untouched(f, before);
+        expect((await new PermissionRequests(f.store, f.organization.id).requests({ taskId: f.child.id }))[0]).toMatchObject({ status: 'granted' });
+      } finally { await f.store.close(); }
+    });
+
+    it('checks the request still open in the transaction that passes it on: one decided meanwhile is not escalated', async () => {
+      const f = await fixture();
+      const passOn = PermissionRequests.prototype.passOn;
+      try {
+        const { requestId, owner, parent } = await asked(f);
+        // Decided between the escalate reading it open and passing it on.
+        PermissionRequests.prototype.passOn = async function (this: PermissionRequests, ...args: Parameters<typeof passOn>) {
+          PermissionRequests.prototype.passOn = passOn;
+          await f.api.resolvePermissionRequest(owner, { organizationId: f.organization.id, requestId, action: 'deny' });
+          return passOn.apply(this, args);
+        };
+        const before = (await f.store.getTask(f.child.id))!.lastView!;
+        const [open] = await new PermissionRequests(f.store, f.organization.id).requests({ taskId: f.child.id });
+        await expect(f.api.escalateToHuman(parent, { taskId: f.child.id, audience: ['user:dev'], message: 'Please approve.' }))
+          .rejects.toThrow(`Task #${f.child.num}'s request ${requestId} was already denied by`);
+        await untouched(f, before);
+        expect((await new PermissionRequests(f.store, f.organization.id).requests({ taskId: f.child.id }))[0])
+          .toMatchObject({ status: 'denied', audience: open!.audience, recipients: open!.recipients, via: open!.via });
+      } finally { PermissionRequests.prototype.passOn = passOn; await f.store.close(); }
+    });
+
+    it('forwards the request itself, with the note on its card; the audience\'s approval grants it and resumes the sub-task', async () => {
+      const f = await fixture();
+      try {
+        const { requestId, owner, parent } = await asked(f);
+        const before = (await f.store.getTask(f.child.id))!.lastView!;
+        await f.api.escalateToHuman(parent, { taskId: f.child.id, audience: ['user:owner'], message: 'Phase 4 of the launch needs it.' });
+        // Nothing about the sub-task changed: not stopped, not re-held, no question of the parent's.
+        await untouched(f, before);
+        const [card] = await new PermissionRequests(f.store, f.organization.id).requests({ taskId: f.child.id });
+        expect(card).toMatchObject({ id: requestId, status: 'pending', recipients: ['owner'],
+          via: { taskId: f.lead.id, note: 'Phase 4 of the launch needs it.' } });
+        // The owner's row is the request's Allow/Deny, not a question.
+        expect((await f.inbox('owner')).map((row) => row.kind)).toEqual(['approval-requested']);
+
+        const approved = await f.api.resolvePermissionRequest(owner, { organizationId: f.organization.id, requestId, action: 'approve' });
+        expect(approved).toMatchObject({ status: 'granted', resume: { resumed: true } });
+        expect(f.delivered.filter((entry) => entry.taskId === f.child.id && entry.name === 'followUp').map((entry) => entry.message.text ?? entry.message))
+          .toEqual([expect.stringContaining('Approved')]);
+        expect(await new PermissionRequests(f.store, f.organization.id).extensionCaps(f.child.id, 'do')).toEqual(['project:settings:write']);
+      } finally { await f.store.close(); }
+    });
+
+    it('never stops a sub-task at work that asks its parent nothing', async () => {
+      const f = await fixture();
+      try {
+        const parent = await f.agentOf(f.lead.id, [...f.devCaps, 'task:escalate']);
+        const before = (await f.store.getTask(f.child.id))!.lastView!;
+        await expect(f.api.escalateToHuman(parent, { taskId: f.child.id, audience: ['user:owner'], message: 'Please look.' }))
+          .rejects.toThrow(`Task #${f.child.num} asks you nothing now (it is working); nothing was escalated.`);
+        await untouched(f, before);
+      } finally { await f.store.close(); }
+    });
   });
 });

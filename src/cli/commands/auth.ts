@@ -262,9 +262,9 @@ export async function token(api: Api, args: string[], out: Output, flags: { name
   organization?: string; expires?: string }) {
   const [action = 'list', id] = args;
   if (action === 'create') {
-    const days = Number(flags.expires ?? 30);
-    if (!Number.isInteger(days) || days < 1) throw new CliError('--expires is a number of days', EXIT.usage);
-    const created = await api.post<{ id: string; token: string; expiresAt: number }>('/api/user/tokens', {
+    const days = flags.expires?.trim().toLowerCase() === 'never' ? null : Number(flags.expires ?? 30);
+    if (days !== null && (!Number.isInteger(days) || days < 1)) throw new CliError('--expires is a number of days, or never', EXIT.usage);
+    const created = await api.post<{ id: string; token: string; expiresAt: number | null }>('/api/user/tokens', {
       name: flags.name ?? `token ${new Date().toISOString().slice(0, 10)}`, ...(flags.level ? { level: flags.level } : {}),
       ...(flags.project?.length ? { projectIds: flags.project } : {}), ...(flags.organization ? { organizationId: flags.organization } : {}),
       expiresInDays: days });
@@ -272,10 +272,11 @@ export async function token(api: Api, args: string[], out: Output, flags: { name
   }
   if (action === 'list' || action === 'ls') {
     const { grants } = await api.get<{ grants: Array<{ id: string; name: string; kind: string; scope: string; createdAt: number;
-      lastUsedAt?: number | null; expiresAt?: number; current?: boolean }> }>('/api/user/app-grants');
+      lastUsedAt?: number | null; expiresAt?: number | null; current?: boolean }> }>('/api/user/app-grants');
     const date = (value?: number | null) => value ? new Date(value).toISOString().slice(0, 10) : '—';
+    const expires = (grant: { kind: string; expiresAt?: number | null }) => grant.kind === 'token' && grant.expiresAt === null ? 'never' : date(grant.expiresAt);
     return out.result(grants, table([['ID', 'NAME', 'KIND', 'SCOPE', 'LAST USED', 'EXPIRES'],
-      ...grants.map((grant) => [grant.id, `${grant.name}${grant.current ? ' (this one)' : ''}`, grant.kind, grant.scope, date(grant.lastUsedAt), date(grant.expiresAt)])]));
+      ...grants.map((grant) => [grant.id, `${grant.name}${grant.current ? ' (this one)' : ''}`, grant.kind, grant.scope, date(grant.lastUsedAt), expires(grant)])]));
   }
   if (action === 'revoke' || action === 'rm') {
     if (!id) throw new CliError('usage: tavya token revoke <id>', EXIT.usage);

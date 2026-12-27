@@ -65,12 +65,10 @@ describe('asking for more authorization than you have', () => {
     expect(body.missingCapabilities).toEqual(['*']);
     expect(body.users).toEqual([]);
 
-    // Naming the project only in the body cannot scope the session, so the
-    // refusal says so instead of pretending the person lacks task:create.
+    // Naming the project only in the body cannot scope the session: the request asks across the installation.
     const unscoped = await post('/api/authorization/escalation-targets', { projectId: project.id, authorization: god });
     expect(unscoped.status).toBe(403);
-    expect((await unscoped.json() as any).error)
-      .toContain('missing capability task:create across the installation (the request names no project or organization)');
+    expect((await unscoped.json() as any).error).toBe('Only this installation’s operator can start tasks across the whole installation.');
 
     const mismatched = await post(`/api/authorization/escalation-targets?projectId=${project.id}`, { projectId: 'proj_other', authorization: god });
     expect(mismatched.status).toBe(400);
@@ -82,9 +80,9 @@ describe('asking for more authorization than you have', () => {
     await authorization.grant('test', { principalId: 'user:viewer', scopeKey: organizationScope(organization.id), profileId: 'viewer' });
     const refused = await post(`/api/projects/${project.id}/tasks`, { workflow: 'just-do', params: { prompt: 'hi' } });
     expect(refused.status).toBe(403);
+    // In plain words: where, their role there, the role it takes, and who can fix it — no ids or capability names.
     expect((await refused.json() as any).error).toBe(
-      `missing capability task:create in project "Website" (${project.id}) of organization "Mal'ta parivar" (${organization.id}). `
-      + 'Your authorization there is Viewer; Developer and above have it.');
+      'You can’t start tasks in project Website: you’re a Viewer there, and it takes Developer or above. Ask an administrator of this organization for access.');
   });
 
   it('refuses a grant beyond the caller with whom to summon and how to proceed', async () => {

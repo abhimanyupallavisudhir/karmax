@@ -72,6 +72,12 @@ it('signs in with the device flow, refreshes, makes a scoped token, and signs ou
   const byRole = JSON.parse((await tavya(['token', 'create', '--name', 'ci-role', '--role', 'viewer', '--project', f.site.id, '--expires', '7', '--json'])).stdout);
   expect(JSON.parse((await tavya(['api', 'GET', '/api/projects'], { token: byRole.token })).stdout).map((project: { name: string }) => project.name)).toEqual(['Site']);
   expect((await tavya(['token', 'revoke', byRole.id])).code).toBe(0);
+  // `--expires never`: a token that works until revoked; the table says so.
+  const endless = JSON.parse((await tavya(['token', 'create', '--name', 'ci-forever', '--expires', 'never', '--json'])).stdout);
+  expect(endless).toMatchObject({ token: expect.stringMatching(/^tvp_/), expiresAt: null });
+  expect((await tavya(['token', 'list'])).stdout).toMatch(/ci-forever .* never\b/);
+  expect((await tavya(['token', 'revoke', endless.id])).code).toBe(0);
+  expect((await tavya(['token', 'create', '--name', 'x', '--expires', 'forever'])).code).not.toBe(0);
   const grants = await tavya(['token', 'list', '--json']);
   expect(JSON.parse(grants.stdout).map((grant: { name: string }) => grant.name)).toEqual(expect.arrayContaining(['ci', 'test laptop']));
   expect((await tavya(['token', 'revoke', created.id])).code).toBe(0);

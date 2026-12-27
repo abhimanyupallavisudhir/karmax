@@ -49,6 +49,38 @@ it('protects a replacement allocation from orphan cleanup until provisioning reg
 });
 
 
+// A task's first setup has no world to compare with until it registers one,
+// and a machine of a live task with no world is otherwise what a setup cut
+// short leaves behind (pramana #316): only the setup's operation spares it.
+it('never reaps the machine of a first setup in flight, which has no world yet, and does not wait on it', async () => {
+  store = await Store.create(':memory:');
+  const project = await store.createProject('First setup');
+  const task = await store.createTask({ projectId: project.id, title: 'First', workflow: 'software-dev',
+    workflowVersion: '1.0.0', params: { prompt: 'fixture' } });
+  const entered = deferred(), finish = deferred();
+  const destroyed = vi.fn(async () => {});
+  const handle = { id: task.id, kind: 'memory', root: '/fixture', branch: 'task', base: 'main', generation: 1, sealedProviderRef: 'first' };
+  const worlds = new WorldRegistry();
+  worlds.register({ kind: 'memory',
+    create: async () => ({ handle, destroy: destroyed }),
+    listSandboxes: async () => [{ taskId: task.id, sandboxId: 'first',
+      matches: (current: any) => current.sealedProviderRef === 'first', destroy: destroyed }],
+  } as any);
+  const core = makeCoreActivities({ store, worlds, adapters: new Map(), profiles: new ProfileResolver(store, 'mock'),
+    resources: { materialize: async () => { entered.resolve(); await finish.promise; return handle; } } as any });
+  const creating = core.createWorld({ taskId: task.id, projectId: project.id, kind: 'memory', base: 'main' });
+  await Promise.race([entered.promise, creating.then(() => { throw new Error('provisioning gate not reached'); })]);
+  expect(await store.currentWorld(task.id)).toBeUndefined();
+  const lifecycle = new WorldLifecycleManager(store, worlds, {} as any);
+  try {
+    await lifecycle.sweep();
+    expect(destroyed).not.toHaveBeenCalled();
+  } finally { finish.resolve(); await creating; }
+  await lifecycle.sweep();
+  expect(destroyed).not.toHaveBeenCalled();
+  expect(await store.currentWorld(task.id)).toMatchObject({ generation: 1, sealedProviderRef: 'first' });
+});
+
 it('RT-6 heartbeats local provisioning until durable registration completes', async () => {
   store = await Store.create(':memory:');
   const entered = deferred(), finish = deferred();

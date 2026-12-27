@@ -80,9 +80,10 @@ export interface TodoAskContext {
   responderAnswers?: { mayDecide: false; waitingOn: string };
   /** The current wait's question: whether this reader is whom it asks. */
   question?: { mayDecide: boolean; waitingOn?: string };
-  /** The Review: named reviewers decide it (a confirmation policy), and whom it waits on when not on the reader.
-   * `mayDecide`: while it waits on people, whether the reader may Confirm it (the engine's `confirmation` rule). */
-  review?: { named?: boolean; waitingOn?: string; mayDecide?: boolean };
+  /** The Review: named reviewers are asked (a confirmation policy), and whom it waits on.
+   * `mayDecide`: while it waits on people, whether the reader may Confirm it (the engine's `confirmation` rule);
+   * `asMaintainer`: only as a maintainer of its project, the Review waiting on others (#1704). */
+  review?: { named?: boolean; waitingOn?: string; mayDecide?: boolean; asMaintainer?: true };
   /** A question's Not now, for a reader who may put it aside. */
   notNowRoute?: (itemId: string) => TodoRoute;
   /** The task's Artifacts (§ Artifacts): its review info's actions, each open file named by
@@ -398,9 +399,11 @@ export class TaskTodos {
     const reviewKind = asked.review?.named ? 'review-named' as const : 'review' as const;
     const reviews: TodoAsk[] = reviewsForYou.map((id) => ({ id: `review:${id}`, kind: reviewKind, done: false, createdAt: Number.MAX_SAFE_INTEGER,
       mayDecide: true, title: id === taskId ? 'Review and confirm' : `Review and confirm ${checkout(id) ?? 'the pull request'}`, requestId: id }));
-    // A Review waiting on someone else: listed for the reader as whom it waits on.
+    // A Review waiting on someone else: listed for the reader as whom it waits on — and, for a
+    // maintainer of its project, theirs to confirm too, though not asked of them (#1704).
     if (!reviews.length && asked.review?.waitingOn && view?.stage === 'review' && !['done', 'cancelled', 'failed'].includes(view.status ?? ''))
-      reviews.push({ id: `review:${taskId}`, kind: reviewKind, done: false, createdAt: Number.MAX_SAFE_INTEGER, mayDecide: false,
+      reviews.push({ id: `review:${taskId}`, kind: reviewKind, done: false, createdAt: Number.MAX_SAFE_INTEGER,
+        mayDecide: !!asked.review.asMaintainer, ...(asked.review.asMaintainer ? { asMaintainer: true as const } : {}),
         waitingOn: asked.review.waitingOn, title: 'Review and confirm', requestId: taskId });
     // Oldest ask first; a Review, the last step, last.
     return withDismissals([...questions, ...requests].sort((a, b) => a.createdAt - b.createdAt).concat(reviews)

@@ -110,7 +110,7 @@ describe('task messages, mentions, notify and escalation (real Temporal + git, m
       projectId: p.id, ceiling: ['*'], grantorCaps: ['*'] })).token;
     // The agent is told who it reached and through what, not just the selectors it named (#1456).
     const told = await h.api.notify(agent, { to: ['user:b'], message: 'Deploy window starts at 3.', urgency: 'critical' });
-    expect(told).toMatchObject({ notified: ['user:b'], reached: [expect.stringMatching(/: nothing can alert them \(no device of theirs has push on; email off\)/)],
+    expect(told).toMatchObject({ notified: ['user:b'], reached: [expect.stringMatching(/: nothing can alert them \(no device of theirs has notifications on; email off\)/)],
       note: expect.stringMatching(/No device can alert them now/) });
     await expect.poll(() => inbox('b', task.id), { timeout: 10_000 }).toContainEqual({ kind: 'mentioned', actionable: true });
     await h.store.savePushSubscription('b', { endpoint: 'https://fcm.googleapis.com/fcm/send/bea', keys: { p256dh: 'k', auth: 'a' } });

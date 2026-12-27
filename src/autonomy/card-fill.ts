@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import type { World } from '../world/types.js';
 import { ADVANCE_WAIT_MS, FOCUSED_ELEMENT, MASK_FIELD, fillViaCdp, type FillField } from './fill.js';
 
@@ -117,6 +119,9 @@ export async function fillCardInWorld(world: World, args: {
   if (typeof value?.origin !== 'string') throw new Error('secure card fill did not verify a browser origin');
   return { origin: value.origin, masked: value.masked === true };
 }
+
+/** browser-secrets.mjs, carried inside the helper: it needs no file of its own in the world. */
+const BROWSER_SECRETS_MODULE = `data:text/javascript;base64,${fs.readFileSync(fileURLToPath(new URL('./browser-secrets.mjs', import.meta.url))).toString('base64')}`;
 
 // Self-contained because a remote World does not have Karmax's source tree.
 // Values beginning with @ are focus controls: @focused types into the field the
@@ -273,6 +278,8 @@ const type = async (selector, text) => {
   last = field;
   return field;
 };
+// The browser's tool launcher redacts the number from every answer, told before it is typed.
+await import(${JSON.stringify(BROWSER_SECRETS_MODULE)}).then((secrets) => secrets.registerBrowserSecrets(cdp.port, [card.number, card.cvc]), () => 0);
 const typed = [await type(selectors.number, card.number)];
 if (selectors.expiry) await type(selectors.expiry, card.month + '/' + card.year.slice(-2));
 else {

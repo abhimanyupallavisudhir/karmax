@@ -61,7 +61,7 @@ export function reachLine(reach: AlertReach): string {
   ];
   if (via.length) return `${who}: ${via.join(' and ')}${reach.heldUntil ? ` at ${utcTime(reach.heldUntil)} (they were rung about this task a moment ago)` : ''}`;
   if (!reach.wanted) return `${who}: in their inbox only (they don't get alerts for ${reach.urgency} asks)`;
-  const missing = reach.devices ? 'push is off for this level on their devices' : 'no device of theirs has push on';
+  const missing = reach.devices ? 'Notify is off for this level' : 'no device of theirs has notifications on';
   return `${who}: nothing can alert them (${missing}; email off): they see it only when they open tavya`;
 }
 

@@ -189,20 +189,25 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
   /**
    * Close the notifications of asks nobody needs any more (#1546): answered,
    * withdrawn, read on another device, or their task ended
-   * (Store.pushClearsDue). Each device the ring reached gets `{close: tag}`,
-   * under the ring's own Topic, so a push service still holding the ring for an
-   * offline device drops it. Browsers and running desktop apps only: the phone
+   * (Store.pushClearsDue). Each running desktop app the ring reached gets
+   * `{close: tag}` over its own connection. Never a browser (#1673): a web push
+   * that shows nothing spends Chrome's budget for silent pushes, and once it is
+   * spent Chrome posts "This site has been updated in the background" in its
+   * place, a notification tavya never meant. A browser's notification closes
+   * when its next push arrives or a tavya page opens there (the service worker
+   * checks what is still open, /api/push/open-tags), or on a tap. The phone
    * apps' notifications are cleared when the app next opens.
    */
   async sweepClears(): Promise<number> {
     const { store } = this.options;
     let closed = 0;
     for (const due of await store.pushClearsDue(this.options.now?.() ?? Date.now())) {
-      const devices = (await this.devices(due.userId)).filter((device) => device.kind !== 'fcm' && due.deviceIds.includes(device.id));
+      const devices = (await this.devices(due.userId)).filter((device) => device.kind === 'desktop' && due.deviceIds.includes(device.id));
       const sends = devices.length ? await this.send(due.userId, devices, { close: due.tag }, { taskId: due.taskId, tag: due.tag, urgency: due.urgency, kind: 'clear' }) : [];
-      // Nothing to send it to (a device removed, a desktop closed): settled all the same, so it is not looked at again.
+      // Nothing to send it to (only browsers or phones, which close it themselves; a device removed, a desktop closed):
+      // settled all the same, so it is not looked at again.
       if (!sends.some((send) => send.outcome === 'accepted'))
-        await store.recordPushSends(due.userId, [{ deviceId: due.deviceIds[0]!, kind: 'web', service: 'none', outcome: 'accepted', detail: 'no device to close it on' }],
+        await store.recordPushSends(due.userId, [{ deviceId: due.deviceIds[0]!, kind: 'web', service: 'none', outcome: 'accepted', detail: 'no close sent' }],
           { at: this.options.now?.() ?? Date.now(), taskId: due.taskId, tag: due.tag, urgency: due.urgency, kind: 'clear' });
       closed++;
     }

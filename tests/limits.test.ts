@@ -110,6 +110,12 @@ describe('classifyLimitError', () => {
     '{"message":"Your API project has reached its spend limit.","codexErrorInfo":"projectSpendLimitExceeded"}',
     'Your API organization has reached its spend limit. (organizationSpendLimitExceeded)',
     'OpenAI Responses API 429: {"error":{"type":"insufficient_quota","code":"organization_spend_limit_exceeded"}}',
+    // Codex 0.180.0 (#66999): a model gateway's spend limit (HTTP 429,
+    // usage_limit_reached / spend_limit_reached). Its message is the gateway's
+    // own, or Codex's default; the code is what is stable.
+    '{"error":{"message":"You\'ve reached your spend limit. Contact your administrator for more access.","codexErrorInfo":"gatewaySpendLimitExceeded"},"willRetry":false}',
+    '{"error":{"message":"Ask in #ai-access.","codexErrorInfo":"gatewaySpendLimitExceeded"},"willRetry":false}',
+    'Ask in #ai-access. (gatewaySpendLimitExceeded)',
   ])('flags a Codex/OpenAI API spend limit as a HARD quota: %s', (message) => {
     expect(classifyLimitError(message, { providerOrigin: true })).toMatchObject({ limited: true, hard: true, kind: 'quota' });
     expect(classifyLimitError(message)).toMatchObject({ limited: true, hard: true, kind: 'quota' });

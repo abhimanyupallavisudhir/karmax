@@ -48,7 +48,7 @@ describe.skipIf(!runnable)('Web Push through Google\'s push service, in Google C
       payload: { recipients: ['@creator'], by: 'do', text: 'May I switch the DNS now?', urgency: 'normal' } });
     const banner = page.locator('#alert-banner');
     await banner.waitFor({ timeout: 20_000 });
-    await banner.getByRole('button', { name: 'Turn on push here' }).click();
+    await banner.getByRole('button', { name: 'Notify this device', exact: true }).click();
     await expect.poll(async () => (await g.store.listPushSubscriptions(user.id)).length, { timeout: 30_000 }).toBe(1);
     const [device] = await g.store.listPushSubscriptions(user.id);
     // A real subscription at Google's push service.

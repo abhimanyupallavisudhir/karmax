@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import { VmWorldProvider } from '../src/world/vm/provider.js';
 import type { ResolvedWorldProviderConnection } from '../src/world/connections.js';
 import type { WorldHandle } from '../src/world/types.js';
 import { serviceHomeLabel } from '../src/world/services.js';
+import { RUN_SLICE_MS } from '../src/world/vm/runs.js';
 import { FakeFly } from './helpers/fake-fly.js';
 import { sshdAvailable } from './helpers/local-sshd.js';
 
@@ -43,19 +44,84 @@ describe('Fly.io sizes and prices', () => {
     expect(flyComputeDollarsPerSecond({ cpu_kind: 'performance', cpus: 2, memory_mb: 4096 }, 'iad') * 30 * 86_400).toBeCloseTo(66, 2);
   });
 
-  it('reads billable runs from a machine’s event log, ignoring one still running', () => {
+  it('reads a machine’s runs from its event log, the one still running too', () => {
     expect(machineRuns([
       { type: 'launch', status: 'created', timestamp: 1 },
       { type: 'start', status: 'started', timestamp: 10 },
       { type: 'exit', status: 'stopped', timestamp: 70 },
       { type: 'start', status: 'started', timestamp: 100 },
-    ])).toEqual([{ startedAt: 10, endedAt: 70 }]);
+    ])).toEqual([{ start: 10, end: 70 }, { start: 100 }]);
     // Deleted while running: that run ends then.
     expect(machineRuns([
       { type: 'start', status: 'started', timestamp: 10 },
       { type: 'exit', status: 'stopped', timestamp: 70 },
       { type: 'start', status: 'started', timestamp: 100 },
-    ], 130)).toEqual([{ startedAt: 10, endedAt: 70 }, { startedAt: 100, endedAt: 130 }]);
+    ], 130)).toEqual([{ start: 10, end: 70 }, { start: 100, end: 130 }]);
+  });
+
+  // tavya-error 832ea345d0b219f9 (2026-12-27): a Fly machine left running
+  // idle for 7 days (#1755's bug) booked nothing until it stopped, then
+  // $35.67 at once, and its last 27 hours landed 21 minutes after the
+  // customer had read "fixed": a running machine's time must show as it
+  // accrues, slice by slice, as AWS and Google Cloud already report it.
+  describe('a running machine’s time is booked as it accrues', () => {
+    const HOUR = 3_600_000;
+    const now = Date.UTC(2026, 11, 27, 4, 20);
+    const started = now - 27 * HOUR;
+    let fly: FakeFly;
+    const app = `kx-${serviceHomeLabel().slice(0, 10)}-0123456789ab`;
+    const guest = { cpu_kind: 'performance' as const, cpus: 4, memory_mb: 8192 };
+    const machine = (events: any[]) => {
+      fly.apps.set(app, { org: 'personal', ips: [] });
+      fly.machines.set('m_1', { id: 'm_1', app, region: 'fra', state: 'started', events,
+        config: { guest, metadata: { karmaxHome: serviceHomeLabel(), karmaxTaskId: 'task_idle', karmaxOrganizationId: 'org_a' } } });
+    };
+    const runs = async (since?: number, final?: { ref: Record<string, string>; at: number }) =>
+      (await new FlyDriver(fly.fetch).usage(connection(fly.token), serviceHomeLabel(), since, final)).filter((event) => event.kind !== 'disk');
+    const total = (events: Array<{ activeMs: number }>) => events.reduce((sum, event) => sum + event.activeMs, 0);
+    beforeEach(() => { fly = new FakeFly(); });
+    afterEach(async () => { await fly.close(); });
+
+    it('reports a machine still running in finished slices up to now, each named once', async () => {
+      machine([{ type: 'start', status: 'started', timestamp: started }]);
+      vi.useFakeTimers({ now, toFake: ['Date'] });
+      try {
+        const events = await runs();
+        // 27 hours of whole five-minute slices, booked while it still runs.
+        expect(total(events)).toBe(27 * HOUR);
+        expect(events.every((event) => event.endedAt - event.startedAt <= RUN_SLICE_MS && event.endedAt <= now)).toBe(true);
+        expect(new Set(events.map((event) => event.id)).size).toBe(events.length);
+        expect(events[0]).toMatchObject({ taskId: 'task_idle', organizationId: 'org_a', cpu: 4, memoryMb: 8192 });
+        expect(events.reduce((sum, event) => sum + event.costMicros!, 0))
+          .toBe(events.reduce((sum, event) => sum + Math.round(event.activeMs / 1000 * flyComputeDollarsPerSecond(guest, 'fra') * 1e6), 0));
+        // Read again later, the same slices keep their names; the newer ones are added.
+        vi.setSystemTime(now + HOUR);
+        const later = await runs(now);
+        const ids = new Set(later.map((event) => event.id));
+        expect(events.filter((event) => event.endedAt > now - 2 * HOUR).every((event) => ids.has(event.id))).toBe(true);
+        expect(later.at(-1)!.endedAt).toBe(now + HOUR);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('books a finished run whole in slices, and names the row an earlier release booked it as', async () => {
+      const ended = started + 2 * HOUR + 7_000;
+      machine([{ type: 'start', status: 'started', timestamp: started }, { type: 'exit', status: 'stopped', timestamp: ended }]);
+      const events = await runs();
+      expect(total(events)).toBe(ended - started);
+      expect(events.at(-1)!.endedAt).toBe(ended);
+      // Until 2026-12-27 a run was one row, `<machine>:<start>`, booked when it
+      // ended: its slices must not book it a second time.
+      expect(events.every((event) => event.partOf === `m_1:${started}`)).toBe(true);
+      expect(events.every((event) => event.id !== `m_1:${started}`)).toBe(true);
+    });
+
+    it('ends a run still going at a world’s deletion, in slices too', async () => {
+      machine([{ type: 'start', status: 'started', timestamp: started }]);
+      const at = started + HOUR + 1_000;
+      const events = await runs(undefined, { ref: { app }, at });
+      expect(total(events)).toBe(HOUR + 1_000);
+      expect(events.at(-1)!.endedAt).toBe(at);
+    });
   });
 
   it('refuses a disk larger than a Fly volume can be', () => {

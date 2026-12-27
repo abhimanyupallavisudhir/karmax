@@ -130,8 +130,10 @@ export interface TodoRoute { method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'; path: 
 export interface AskShortcut { kind: 'here' | 'kind' | 'preset'; label: string; preview?: string; needsAuthorizer?: true; route: TodoRoute }
 /** An answer on an item: a call through its request's own route, or (`href`) a page elsewhere it opens, as Stripe's to fund a card. */
 export interface TodoAction { label: string; route?: TodoRoute; href?: string; primary?: boolean; tip?: string; disabled?: boolean;
-  /** Ask the person why first (this is the box's placeholder): their words go as the body's `reason`. */
-  reason?: string }
+  /** Ask the person why first (this is the box's label): their words go as the body's `reason`. */
+  reason?: string;
+  /** What that box starts with, so the usual answer is one Enter. */
+  reasonInitial?: string }
 
 /** An item as a reader sees it: names for its actors, and whether they may edit it. */
 export interface TodoItemView extends Omit<TodoItem, 'section'> {
@@ -155,12 +157,16 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   messageId?: string;
   /** A request: its id, as its own routes name it. */
   requestId?: string;
+  /** One short plain line under its title wherever it shows (For you, the Status card): a reported payment's agent's words. */
+  line?: string;
   /** The ask the task's current wait is (its waiting card). */
   wait?: boolean;
   /** Whether the reader may decide it (task #1093's rule, the same as its
    *  buttons'); false: it waits on someone else, named in `waitingOn`. */
   mayDecide?: boolean;
   waitingOn?: string;
+  /** A Review the reader may confirm only as a maintainer of its project: it waits on `waitingOn`, not on them (#1704). */
+  asMaintainer?: true;
   /** The reader's own other account that decides it (#1596's linked accounts): "Open in your … window". */
   linkedDecider?: { userId: string; name: string };
   /** A request an Authorizer was called in to decide: deciding, what it decided,
@@ -170,6 +176,10 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
    *  POST /api/autonomy/shortcut, and that no Authorizer was there to decide it. */
   shortcuts?: AskShortcut[];
   noAuthorizer?: boolean;
+  /** A credential request for an item the vault lacks, which the reader may approve:
+   *  the fields its card asks for, saved through `fillRoute` (src/domain/credential-fill.ts). */
+  fill?: import('./credential-fill.js').CredentialFill;
+  fillRoute?: TodoRoute;
   /** What its ✕ does for this reader (src/domain/decision-kinds.ts), and the
    *  call that does it: a request's own Ignore, or a question's Not now. */
   dismiss?: 'ignore' | 'not-now';

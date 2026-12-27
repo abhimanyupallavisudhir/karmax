@@ -73,7 +73,8 @@ describe('public pages for search engines and link previews (hosted)', () => {
     // Readers that run no script get the content and a link to every public page.
     expect(page.body).toMatch(/<div id="app"><div class="prerendered">[\s\S]*<h1>The best agent workspace for all your work\.<\/h1>/);
     expect(page.body).toContain('<a href="/media/tavya-launch.mp4">Watch the launch film (1:33)</a>');
-    expect(page.body).toContain('<p><a href="/signup">Start free</a> · <a href="#built-with-tavya">See what’s built with it</a></p>');
+    expect(page.body).toContain('<p><a href="/signup">Start free</a> · <a href="/tavya-demo/showcase">Explore a live project</a></p>');
+    expect(page.body).toContain('<p><a href="/signup">Start free</a> · <a href="/tavya-demo/showcase">Explore a live project</a> · <a href="/pricing">See pricing</a> · ');
     expect(page.body).toContain('<p>Open source (AGPL-3.0) · Self-host or managed cloud</p>');
     // What has been built with it, then where other agents stop, in the console's words.
     expect(page.body).toContain('<h2 id="built-with-tavya">Built with tavya.io</h2>');
