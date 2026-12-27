@@ -296,7 +296,8 @@ export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; ti
     : '';
   return `${args.joined ? `${whose} already has` : `Asked ${whose}:`} “${args.title}” — one step for every task waiting on ${THEIR[args.kind]}.${when} `
     + 'It ticks itself, and this task resumes by itself the moment it is back. End your turn now (or pause with minutes to give up after a while); '
-    + 'do not ask again, and do not tell them in a message: copy the exact command tavya gave if you must mention it.';
+    + 'do not ask again, and do not tell them in a message: copy the exact command tavya gave if you must mention it. '
+    + `No longer needed: withdraw_ask("device:${args.kind}").`;
 }
 
 /**

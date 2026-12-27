@@ -33,16 +33,19 @@ export const PERMISSION_ROUTING = 'Audience selectors: task:<id>, authorizer:<ta
   + 'else the lowest of @maintainers, @admins and @superadmins that can. platform_request(GET, "/api/agent/escalation-targets?capabilities=<a,b>") lists '
   + 'everyone who can, nearest first; the result names them too (canGrant). A sub-task already holds everything its parent does. ';
 
-/** withdraw_permission_request (both tool surfaces): take back what request_permission asked. */
-export const WITHDRAW_PERMISSION_REQUEST = 'Withdraw a pending request you made with request_permission (for this task, '
-  + 'or for a task you created) once you no longer need it: it leaves the inboxes of everyone asked and can no longer be approved. '
-  + 'A held draft stays a draft. A request already decided is returned as it is; nothing granted is taken away.';
+/** withdraw_permission_request (both tool surfaces): withdraw_ask, named by the request's id. */
+export const WITHDRAW_PERMISSION_REQUEST = 'Withdraw a pending request by its id (the requestId request_permission or another request tool returned), '
+  + 'for this task or a task you created (a held draft stays a draft): the same as withdraw_ask. '
+  + 'A request already decided is returned as it is; nothing granted is taken away.';
 
-/** withdraw_ask (both tool surfaces): take back a question or request this task asked of people. */
-export const WITHDRAW_ASK = 'Take back something this task asked of people and no longer needs: a question or form, or a request of any kind '
-  + '(permission, authorization, vault credential, app connection, GitHub repository access, spend, browsing through a person\'s computer). Pass its id as update_todo lists it under "You" '
-  + '(e.g. "form:ask-12:0", "question:ask-7", "credential:<request id>"). It closes everywhere at once: off the task\'s list, For me and the inbox, '
-  + 'and nobody can answer or approve it any more. To change a question instead, ask the new version with replaces: its id (pause, escalate_to_human). '
+/** withdraw_ask (both tool surfaces): take back any ask of a task (wiki features/task-status § Withdrawing an ask). */
+export const WITHDRAW_ASK = 'Take back something a task asked and no longer needs, whichever of its agents asked it: a question or form, '
+  + 'a Needs-you step on its Status card, or a request of any kind (permission, authorization, vault credential, app connection, '
+  + 'GitHub repository access, spend, browsing through a person\'s computer, an app\'s or a browser\'s card; "device:<kind>" for '
+  + 'a person\'s step to turn their browser or computer on). Pass its id as update_status lists it under "Needs you" '
+  + '(e.g. "form:ask-12:0", "question:ask-7", "credential:<request id>"); task_id: a task you created, else your own. '
+  + 'It closes everywhere at once: off the Status card, For me and the inbox, and nobody can answer or approve it any more. '
+  + 'To change a question instead, ask the new version with replaces: its id (pause, escalate_to_human). '
   + 'A request cannot be reworded: withdraw it, then request again. Already answered or decided: returned as it is.';
 
 /** What every ask says about asking twice (pause, escalate_to_human, the request tools). */

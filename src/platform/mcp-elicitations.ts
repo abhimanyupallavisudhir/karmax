@@ -108,6 +108,8 @@ export interface McpElicitation {
   completed?: boolean;
   /** Ignored: it notifies nobody any more, and stays answerable (the call keeps waiting). */
   dismissed?: { by: string; at: number };
+  /** Taken back by its task (withdraw_ask): closed as `expired`, so a call still waiting on it gets "cancel". */
+  withdrawn?: { by: string; at: number; reason: string };
   decidedBy?: string;
   decidedAt?: number;
   createdAt: number;
@@ -638,6 +640,29 @@ export class McpElicitations {
       if (next) await this.resolved(next, 'expired');
     }
   }
+}
+
+/**
+ * The task that asked takes a card back (withdraw_ask, wiki features/task-status
+ * § Withdrawing an ask): closed as `expired` — what a card nobody answered in
+ * time is — so a call still waiting on it gets "cancel", and nobody can answer
+ * it any more. The caller emits its `mcp.elicitation-resolved`, which discharges
+ * every inbox. An answered card stays as it was. Without a service: withdrawing
+ * needs no broker.
+ */
+export async function withdrawElicitation(store: Pick<Store, 'kvGet' | 'kvCompareAndSet'>, taskId: string, id: string,
+  by: string, reason: string): Promise<McpElicitation | undefined> {
+  const key = recordKey(taskId, id);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const raw = await store.kvGet(key);
+    if (!raw) return undefined;
+    const record = JSON.parse(raw) as McpElicitation;
+    if (record.status !== 'open') return undefined;
+    const at = Date.now();
+    const next: McpElicitation = { ...record, status: 'expired', withdrawn: { by, at, reason } };
+    if (await store.kvCompareAndSet(key, raw, JSON.stringify(next))) return next;
+  }
+  throw new Error('This request changed while it was being withdrawn; try again');
 }
 
 /** Open cards of a task, without a service (settled-requests counts them). */

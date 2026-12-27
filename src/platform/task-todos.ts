@@ -192,7 +192,7 @@ export class TaskTodos {
       ...(doneBy ? { doneBy } : {}), ...(doneAt ? { doneAt } : {}), createdBy, createdAt, updatedAt, changedAt,
       ...(sourceAt != null ? { sourceAt } : {}), ...(seenAllAt != null ? { seenAllAt } : {}),
       ...(createdByLabel ? { createdByLabel } : {}), ...(doneByLabel ? { doneByLabel } : {}),
-      ...(caller && caller.actor === createdBy ? { mine: true } : {}),
+      ...(caller && sameAuthor(createdBy, caller.actor) ? { mine: true } : {}),
       ...(read?.marks ? { ...(seen.unseen ? { unseen: true } : {}), ...(seen.updated ? { updated: true } : {}), ...(seen.seenAt != null ? { seenAt: seen.seenAt } : {}),
         ...(seen.putAway ? { putAway: true } : {}), ...(seen.archived ? { archived: true } : {}) } : {}),
       ...(from ? { from } : {}) };
@@ -350,7 +350,8 @@ export class TaskTodos {
    * follow it (they replied to it since). Open work is not put away: it shows
    * while it is open.
    */
-  async dismissItem(taskId: string, projectId: string, caller: TodoCaller, id: string): Promise<{ shared: boolean; item?: TodoItemView; alreadyGone?: true }> {
+  async dismissItem(taskId: string, projectId: string, caller: TodoCaller, id: string,
+    withdrawn?: { reason: string }): Promise<{ shared: boolean; item?: TodoItemView; alreadyGone?: true }> {
     const current = (await this.store.todoRows(taskId)).find((row) => row.id === id);
     // Gone meanwhile (deleted by whoever added it): nothing left to put away, which is what was asked.
     if (!current) return { shared: false, alreadyGone: true };
@@ -367,7 +368,9 @@ export class TaskTodos {
       if (!step || step.deletedAt) { gone = true; return null; }
       if (todoClosed(step)) return null;
       changed = true;
-      const next: TodoRow = { ...step, status: 'dropped', updatedAt: now, changedAt: now, doneBy: caller.actor, doneAt: now };
+      // Withdrawn by an agent (withdraw_ask): dropped, saying why.
+      const note = withdrawn ? [...`Withdrawn: ${withdrawn.reason}`].slice(0, STATUS_NOTE_MAX).join('') : undefined;
+      const next: TodoRow = { ...step, status: 'dropped', updatedAt: now, changedAt: now, doneBy: caller.actor, doneAt: now, ...(note ? { note } : {}) };
       if (caller.actor !== OWN_AGENT) {
         const notice = mergedNotice(step.notice, 'dismissed');
         if (notice && notice !== 'drop') { next.notice = notice; next.noticeBy = caller.actor; }
@@ -375,7 +378,7 @@ export class TaskTodos {
       return next;
     });
     if (gone) return { shared: true, alreadyGone: true };
-    if (changed && row) await this.audit(caller, projectId, 'todo.dismissed', taskId, row);
+    if (changed && row) await this.audit(caller, projectId, withdrawn ? 'todo.withdrawn' : 'todo.dismissed', taskId, row);
     return { shared: true, item: await this.view(taskId, row ?? current, caller) };
   }
 
@@ -518,7 +521,7 @@ export class TaskTodos {
     const row = await this.store.changeTodo(taskId, id, (current, live) => {
       before = live;
       previous = current && !current.deletedAt ? current : undefined;
-      if (current?.deletedAt && current.createdBy !== caller.actor) throw new ValidationError(`id ${id} was used by another item: pick another`);
+      if (current?.deletedAt && !sameAuthor(current.createdBy, caller.actor)) throw new ValidationError(`id ${id} was used by another item: pick another`);
       if (previous) {
         this.assertMayEdit(previous, caller, change);
         const next = this.changed(previous, caller, now, change);
@@ -582,7 +585,7 @@ export class TaskTodos {
       // delete, a retry) is done, and said so (wiki features/task-status § One click).
       if (!current) throw new NotFoundError(`no Status item ${id} on task ${taskId}`);
       if (current.deletedAt) { gone = true; return null; }
-      if (current.createdBy !== caller.actor)
+      if (!sameAuthor(current.createdBy, caller.actor))
         throw new CapabilityError(`only whoever added "${current.title}" may delete it; tick it off instead`);
       removed = current;
       // The agent's own, or a person's the agent never heard of: nothing to tell,
@@ -657,13 +660,13 @@ export class TaskTodos {
       + 'the question is listed under Needs you by itself and ticks when answered.');
   }
 
-  /** Ticking and a status are anyone's; the words, the section and the sub-section are the maker's. */
+  /** Ticking and a status are anyone's; the words, the section and the sub-section are the maker's (sameAuthor). */
   private assertMayEdit(current: TodoRow, caller: TodoCaller, change: ItemChange): void {
     const edits = (change.title !== undefined && change.title !== current.title) || (change.section !== undefined && change.section !== current.section)
       || (change.body !== undefined && (change.body ?? undefined) !== current.body)
       || (change.group !== undefined && (change.group ?? undefined) !== current.group)
       || (change.attachments !== undefined && !sameAttachments(change.attachments ?? undefined, current.attachments));
-    if (edits && current.createdBy !== caller.actor)
+    if (edits && !sameAuthor(current.createdBy, caller.actor))
       throw new CapabilityError(`only whoever added "${current.title}" may edit it; change its status, or add an item of your own`);
   }
 
@@ -700,6 +703,19 @@ export class TaskTodos {
         ...(item.attachments?.length ? { attachments: item.attachments.map(({ kind, label, target, command, artifact }) => ({ kind, label, ...(target ? { target } : {}),
           ...(command ? { command } : {}), ...(artifact ? { artifact } : {}) })) } : {}), done: item.done, by: caller.actor } });
   }
+}
+
+/**
+ * Whether `actor` may change the words of an item `maker` added (wiki
+ * features/task-status § Who edits what): a person's words are theirs alone;
+ * an item no person wrote — the task's agents', another task's agent's (its
+ * creator's, or a fork of it working elsewhere: #1601's Responder, a fork of
+ * the CEO, could not update the CEO's own item), tavya's — is any agent's to
+ * keep current. People never rewrite an agent's item: they add their own.
+ */
+export function sameAuthor(maker: TodoActor, actor: TodoActor): boolean {
+  const person = (who: TodoActor) => who.startsWith('user:');
+  return maker === actor || (!person(maker) && !person(actor));
 }
 
 /**

@@ -154,11 +154,11 @@ describe('one open copy of a question (#1190)', () => {
 describe('agents withdraw or replace what they asked', () => {
   const OPEN_FORM = [PROMPT, ask('ask-9', 100), note('wait-10', 200, 45)];
 
-  it('withdraw_ask closes a question everywhere; only the asking task may', async () => {
+  it('withdraw_ask closes a question everywhere', async () => {
     const f = await fixture();
     await f.save({ messages: OPEN_FORM });
     const owner = await f.tokenFor('user:owner');
-    await expect(f.api.withdrawAsk(owner, 'form:ask-9:0')).rejects.toThrow(/Only the task that asked/);
+    await expect(f.api.withdrawAsk(owner, 'form:ask-9:0')).rejects.toThrow(/Name the task whose ask it is/);
     await expect(f.api.withdrawAsk(f.agentToken, 'form:ask-1:0')).rejects.toThrow(/no question or request form:ask-1:0 on this task; its open ones: form:ask-9:0/);
     const item = await f.api.withdrawAsk(f.agentToken, 'form:ask-9:0', { reason: 'Found the key in the vault' });
     expect(item).toMatchObject({ id: 'form:ask-9:0', done: false, withdrawn: { by: 'agent', byLabel: 'Agent', reason: 'Found the key in the vault' } });
@@ -233,15 +233,16 @@ describe('agents withdraw or replace what they asked', () => {
     }
   });
 
-  it('refuses what the task did not ask: an error to look at, a Review, an app\'s question; a sign-in in progress', async () => {
+  it('refuses what is not an ask: an error tavya holds the task on; withdraws a sign-in in progress (its person is told why)', async () => {
     const f = await fixture();
     await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'error', detail: 'The deploy keeps failing.' } });
-    await expect(f.api.withdrawAsk(f.agentToken, 'question:wait')).rejects.toThrow(/look at an error/);
+    await expect(f.api.withdrawAsk(f.agentToken, 'question:wait')).rejects.toThrow(/holding the task on an error/);
     const now = Date.now();
     await f.save();
     await f.store.kvSet('service-connection:conn_mine', JSON.stringify({ id: 'conn_mine', organizationId: 'org_personal', toolkit: 'gmail', label: 'Gmail',
       projectIds: [], taskId: f.task.id, role: 'do', why: 'x', status: 'connecting', ownerId: 'owner', reconnects: 'conn_old', createdAt: now, updatedAt: now }));
-    await expect(f.api.withdrawAsk(f.agentToken, 'account:conn_mine')).rejects.toThrow(/signing in to it now/);
+    expect(await f.api.withdrawAsk(f.agentToken, 'account:conn_mine')).toMatchObject({ open: false });
+    expect(JSON.parse((await f.store.kvGet('service-connection:conn_mine'))!)).toMatchObject({ status: 'withdrawn' });
   });
 });
 
@@ -395,7 +396,7 @@ describe('what agents are told', () => {
     for (const role of ['do', 'responder', 'confirm']) {
       const prompt = assemblePrompt({ profile: { id: 'p', name: 'p', provider: 'claude', role, capabilities: [] } as any, role: role as any, task, world });
       expect(prompt, role).toContain('never send an unanswered question or request again');
-      expect(prompt, role).toContain('withdraw_ask(id, reason?)');
+      expect(prompt, role).toContain('withdraw_ask(id, reason?, task_id?)');
       expect(prompt, role).toContain('with minutes too, you carry on without it once they pass, and the question stays open');
     }
     const tool = (name: string) => TOOL_SCHEMAS.find((schema) => schema.name === name)!;

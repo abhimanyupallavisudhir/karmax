@@ -825,8 +825,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/agent/environment-changes') return 'task:review:write';
   if (p === '/api/agent/escalate' || p === '/api/agent/escalation-targets'
     || p === '/api/agent/permission-requests' || /^\/api\/agent\/permission-requests\/[^/]+\/withdraw$/.test(p)) return 'task:escalate';
-  // A task takes back a question or request it asked (withdraw_ask), or saves the evidence for one (pause's attachments).
-  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p) || p === '/api/agent/ask-attachments') return 'task:escalate';
+  // A task's ask taken back (withdraw_ask: the API decides who may), or the evidence for one saved (pause's attachments).
+  if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p) || /^\/api\/tasks\/[^/]+\/asks\/[^/]+\/withdraw$/.test(p)
+    || p === '/api/agent/ask-attachments') return 'task:escalate';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/repository-access-requests' || /^\/api\/repository-access-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
   if (p === '/api/agent/notify') return 'task:conversation:message';
@@ -8729,12 +8730,15 @@ export class Gateway {
           return this.json(res, 201, await api.runStoreTask(token, storeMatch[1]!, storeMatch[2], overrides));
         }
       }
-      // withdraw_ask: the calling task takes back a question or request it asked.
-      const withdrawMatch = p.match(/^\/api\/agent\/asks\/([^/]+)\/withdraw$/);
+      // withdraw_ask: a task's agents (or whoever created it) take back an ask of the task — the calling
+      // task's, or the one named (`taskId`, or the path's) — of any kind (wiki features/task-status § Withdrawing an ask).
+      const withdrawMatch = p.match(/^\/api\/agent\/asks\/([^/]+)\/withdraw$/) ?? p.match(/^\/api\/tasks\/([^/]+)\/asks\/([^/]+)\/withdraw$/);
       if (withdrawMatch) {
-        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/agent/asks/:itemId/withdraw' });
+        const onTask = withdrawMatch.length > 2 && withdrawMatch[2] !== undefined;
+        if (method !== 'POST') return this.json(res, 405, { error: onTask ? 'POST /api/tasks/:id/asks/:itemId/withdraw' : 'POST /api/agent/asks/:itemId/withdraw' });
         const b = await this.body(req);
-        return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[1]!), { reason: b.reason, replaced: b.replaced }));
+        return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[onTask ? 2 : 1]!),
+          { reason: b.reason, replaced: b.replaced, task: onTask ? decodeURIComponent(withdrawMatch[1]!) : b.taskId }));
       }
       // An attachment of a Status item (wiki features/task-status § Attachments): open a
       // file (its copy saved when attached) or a page, for whoever reads the task; run a
