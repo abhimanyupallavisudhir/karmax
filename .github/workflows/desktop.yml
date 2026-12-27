@@ -138,11 +138,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+      - uses: ./.github/actions/apt-sources
       - name: GNOME Shell
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          for attempt in 1 2 3; do apt-get update -q && apt-get install -y -q --no-install-recommends gnome-shell xwayland zenity dbus dbus-x11 dbus-user-session libglib2.0-bin dconf-gsettings-backend dconf-service fonts-dejavu-core libgl1-mesa-dri sudo && break; sleep 15; done
+          .github/actions/apt-sources/retry.sh bash -c 'apt-get update -q && apt-get install -y -q --no-install-recommends gnome-shell xwayland zenity dbus dbus-x11 dbus-user-session libglib2.0-bin dconf-gsettings-backend dconf-service fonts-dejavu-core libgl1-mesa-dri sudo'
           command -v gnome-shell
           # The image has its own uid-1000 user (ubuntu): the test runs as uid 1000 under the name person.
           userdel -r ubuntu 2>/dev/null || true

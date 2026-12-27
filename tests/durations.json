@@ -847,6 +847,7 @@
   "tests/person-browser.browser.test.ts": 118.4,
   "tests/person-browser.test.ts": 146.4,
   "tests/person-devices.test.ts": 23.7,
+  "tests/person-screen.test.ts": 2.7,
   "tests/personal-apps.browser.test.ts": 3.2,
   "tests/personal-cards-http.test.ts": 4.1,
   "tests/personal-cards-profile.test.ts": 2.9,
