@@ -13,6 +13,12 @@ const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** A refusal: its message for the agent, and `extra` (its code, the site…) for tavya. */
 export const refuse = (message, extra = {}) => Object.assign(new Error(message), { extra });
 
+/** What the opener's next answer says of a page it opened. */
+export function openedNote(pageId, url) {
+  const where = /^https?:/i.test(String(url ?? '')) ? ` (${String(url).slice(0, 200)})` : '';
+  return `It opened a new tab or window${where}: page ${pageId} of this task (list_pages; pass page_id ${pageId} to use it).`;
+}
+
 /**
  * The commands, for a host:
  * - `cdp`: browser-extension/driver.js (its debugger set with useDebugger where it is not chrome.debugger);
@@ -40,6 +46,10 @@ export function agentCommands(host) {
   }
   /** The same, for a tab agents drive (judged for the task it belongs to). */
   const tabAccess = async (tabId, url) => access(url, await host.taskOf(tabId));
+  /** May agents read and act in a frame of the page at `url`? A frame is part of its page (its loads are never
+   *  stopped: only the page's are), but a site the person blocked for agents stays out of reach there too. One that
+   *  is not a web address (about:blank, srcdoc, blob:) is the page's own. */
+  const frameJudge = (tabId) => async (url) => !/^https?:/i.test(String(url)) || (await tabAccess(tabId, url)).access !== 'blocked';
 
   /** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it.
    * `acted`: the command already did what it was asked (a click whose page then went there); else nothing happened.
@@ -84,10 +94,14 @@ export function agentCommands(host) {
     return { url, site: verdict.site };
   }
 
-  /** After an action: where the page went, and what tavya stopped on the way (a blocked navigation, a download). */
+  /** After an action: where the page went, what it opened, and what tavya stopped on the way (a blocked navigation, a download). */
   async function outcome(tabId, pageId) {
     await cdp.settle(tabId);
     const entry = cdp.state(tabId);
+    // It just opened a tab or a window (Page.windowOpen): the host makes it the task's in a moment (`opening` while it
+    // does), and its note says which page it is. One that never came (a popup Chrome blocked) holds nothing up later.
+    const pending = () => entry.opening > 0 || (entry.openedAt !== undefined && Date.now() - entry.openedAt < 1500);
+    for (const end = Date.now() + 1500; pending() && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
     const notes = entry.notes.splice(0);
     if (entry.blocked) {
       const { url, method } = entry.blocked;
@@ -114,10 +128,16 @@ export function agentCommands(host) {
   /** What a flagged action did, for tavya's audit (it checks what ran without its approval). */
   const did = (verdict, site) => verdict ? { did: { kind: verdict.kind, label: verdict.label, site } } : {};
 
-  /** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows, for a spend the person approved. */
-  async function needsApproval(verdict, site, extra = {}, tabId) {
-    const totals = verdict.kind === 'purchase' && tabId !== undefined
-      ? await cdp.evaluate(tabId, `(${cdp.PAGE_TOTAL.toString()})()`).catch(() => undefined) : undefined;
+  /** The totals the page shows, and the frame of `ref` (a payment form of another site) when it is in one. */
+  async function totalsOf(tabId, ref) {
+    const read = (where) => cdp.evaluate(tabId, `(${cdp.PAGE_TOTAL.toString()})()`, where).catch(() => undefined);
+    const lists = [await read({}), ref?.frame ? await read({ frame: ref.frame, session: ref.session }) : undefined].filter(Array.isArray);
+    return lists.length ? [...lists[0], ...(lists[1] ?? [])].slice(0, 10) : undefined;
+  }
+
+  /** `rules`: these rules judged it (tavya re-judges an older extension's). A payment says what totals the page shows (`ref`: the node acted on), for a spend the person approved. */
+  async function needsApproval(verdict, site, extra = {}, tabId, ref) {
+    const totals = verdict.kind === 'purchase' && tabId !== undefined ? await totalsOf(tabId, ref) : undefined;
     return refuse(`Asks the person first: this ${CONSEQUENCES[verdict.kind]} (${verdict.why}).`,
       { code: 'needs_approval', kind: verdict.kind, label: verdict.label, site, rules: RULES, ...(Array.isArray(totals) ? { totals } : {}), ...extra });
   }
@@ -220,7 +240,7 @@ export function agentCommands(host) {
       case 'take_snapshot': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
-        const text = await cdp.snapshot(tabId);
+        const text = await cdp.snapshot(tabId, frameJudge(tabId));
         await logged(site);
         return { ...(await pageInfo(tabId, pageId)), site, snapshot: text };
       }
@@ -231,7 +251,7 @@ export function agentCommands(host) {
         const described = await describe(tabId, target);
         const verdict = classifyAction('click', described, args.consequence);
         if (verdict && verdict.kind === 'upload') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
+        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
         await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
         const result = await outcome(tabId, pageId);
         await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
@@ -248,7 +268,7 @@ export function agentCommands(host) {
           // Ticking a box is a click on it.
           const verdict = classifyAction('fill', described, undefined)
             ?? (/^(checkbox|radio)$/.test(described.inputType ?? '') || /checkbox|switch|radio/.test(described.role ?? '') ? classifyAction('click', described, undefined) : undefined);
-          if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
+          if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
           targets.push([target, element.value ?? '']);
         }
         for (const [target, value] of targets) await cdp.fill(tabId, target, value);
@@ -268,7 +288,7 @@ export function agentCommands(host) {
         if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         // Asked about as typing it would be: a sign-in form's password never asks, a change-password form does.
         const verdict = classifyAction('fill', described, undefined);
-        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId);
+        if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, {}, tabId, target);
         const value = typeof args.value === 'string' ? args.value : null;
         const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
@@ -289,10 +309,11 @@ export function agentCommands(host) {
         if (args.text) await cdp.send(tabId, 'Input.insertText', { text: String(args.text) });
         if (args.key) {
           const { key, modifiers } = cdp.parseKey(args.key);
-          const active = await cdp.activeNode(tabId);
+          // What has focus, in whichever frame has it (Tab moves it into a payment form of another site, and the key goes there).
+          const active = await cdp.activeNode(tabId, frameJudge(tabId));
           const described = active ? await describe(tabId, active) : { tag: 'body' };
           const verdict = classifyAction('key', { ...described, key, modifiers }, args.consequence);
-          if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId);
+          if (await unapproved(verdict, site, approved)) throw await needsApproval(verdict, site, args.text ? { typed: true } : {}, tabId, active);
           await cdp.press(tabId, args.key);
           const result = await outcome(tabId, pageId);
           await logged(site, approved ? 'done (approved)' : 'done', verdict?.kind);
@@ -323,7 +344,8 @@ export function agentCommands(host) {
         const until = Date.now() + Math.min(Number(args.timeout_ms) || 10_000, 60_000);
         const text = String(args.text ?? '');
         for (;;) {
-          const found = await cdp.evaluate(tabId, `(document.body?.innerText ?? '').includes(${JSON.stringify(text)})`).catch(() => false);
+          // In any of its frames (a payment form of another site says “Purchase complete” in its own).
+          const found = (await cdp.texts(tabId, frameJudge(tabId)).catch(() => [])).some((shown) => shown.includes(text));
           if (found) break;
           if (Date.now() > until) throw refuse(`“${text}” did not appear on the page.`, { code: 'timeout' });
           await new Promise((resolve) => setTimeout(resolve, 300));
@@ -350,9 +372,14 @@ export function agentCommands(host) {
   }
 
   // ── what happens in the agents' tabs ──
-  function onEvent(tabId, method, params) {
+  /** A CDP event of a tab agents drive; `session` set when it came from one of its other sites' frames (driver.js § Other
+   *  sites' frames): only what such a frame opens, downloads or asks a file for is the tab's business. */
+  function onEvent(tabId, method, params, session) {
     if (tabId === undefined || !cdp.tabs.has(tabId)) return;
     const entry = cdp.state(tabId);
+    if (method === 'Target.attachedToTarget') return cdp.frameAttached(tabId, params, session);
+    if (method === 'Target.detachedFromTarget') return cdp.frameDetached(tabId, params.sessionId);
+    if (session && !['Page.windowOpen', 'Page.downloadWillBegin', 'Page.fileChooserOpened'].includes(method)) return;
     if (method === 'Fetch.requestPaused') {
       void (async () => {
         const main = params.frameId === entry.mainFrameId;
@@ -362,7 +389,7 @@ export function agentCommands(host) {
         return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
       })().catch(() => {});
     } else if (method === 'Page.windowOpen') {
-      // The page itself opens a tab (a link to a new tab, window.open): tabs.onCreated claims it for the agent.
+      // The page itself (or a frame in it) opens a tab or window (a link to a new tab, window.open): its host claims it for the agent.
       entry.openedAt = Date.now();
       for (const waiter of entry.openWaiters.splice(0)) waiter();
     } else if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
