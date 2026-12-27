@@ -11,7 +11,8 @@ import type { Store } from '../store/db.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
 import { addRelayEvents, boundRelayEvents, RELAY_LOG_DAYS, RELAY_LOG_LIMIT, type RelayBinding, type RelayDropCause, type RelayEvent, type RelayLogEntry } from '../domain/browsing-relay.js';
 import { markPersonDeviceUse } from '../scheduling/live-flow.js';
-import { ValidationError } from './errors.js';
+import { CapabilityError } from './errors.js';
+import { DECIDE_IN_BROWSER } from './authz/presence.js';
 
 type Kv = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries'>;
 
@@ -52,7 +53,8 @@ export async function saveRelaySharing(store: Pick<Store, 'kvGet' | 'kvSet'>, us
   const prior = (await relaySettings(store, userId)).sharing;
   const next = normalizeSharing(patch, prior);
   const widens = widensSharing(prior, next);
-  if (widens && !opts.person) throw new ValidationError(`Only you can ${widens}: an agent acting for you may only narrow who your relay serves.`);
+  // The person in their browser (#1816): a token (the CLI) or an agent acting for them may only narrow it.
+  if (widens && !opts.person) throw new CapabilityError(`Only you can ${widens}, from tavya in your browser: a token or an agent acting for you may only narrow who your relay serves.`, { code: DECIDE_IN_BROWSER });
   const tables = await tablesOf(store);
   await applyLegacySharing(tables, userId, RELAY_PLACE, 'read', patch,
     { by: opts.by ?? `user:${userId}`, mayLoosen: opts.person, label: 'Browsing relay' });

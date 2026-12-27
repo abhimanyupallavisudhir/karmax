@@ -11,10 +11,11 @@ export class CapabilityError extends Error {
   readonly detail?: string;
   /** The capability refused, as an agent requests it (`request_permission`). */
   readonly missing?: string;
-  constructor(message: string, extra: { detail?: string; missing?: string } = {}) {
+  constructor(message: string, extra: { detail?: string; missing?: string; code?: string } = {}) {
     super(message);
     if (extra.detail && extra.detail !== message) this.detail = extra.detail;
     if (extra.missing) this.missing = extra.missing;
+    if (extra.code) this.code = extra.code;
   }
 }
 

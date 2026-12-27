@@ -2,12 +2,12 @@
  * Autonomy over HTTP (wiki features/autonomy § API): every control of
  * Profile → Autonomy and of a card's "Always ▾" is one of these routes.
  * - `GET|PATCH /api/user/autonomy`: the caller's own table (preset, cells,
- *   exceptions, burst brake). The person's own session (console or CLI) may
- *   loosen it; an agent acting for them may only tighten it (403 otherwise),
+ *   exceptions, burst brake). The person in their browser may loosen it; a
+ *   token (the CLI, an app) or an agent acting for them may only tighten it (403 otherwise),
  *   and its change is logged with `by` = its task.
  * - `GET /api/user/autonomy/history`, `POST /api/user/autonomy/undo {version}`.
  * - `POST /api/autonomy/shortcut {card, task, kind: here|kind|preset}`: the
- *   card's own person, interactively, on a card they answer themself (never an
+ *   card's own person, in their browser, on a card they answer themself (never an
  *   Authorizer's): changes the table, answers the card, returns the version to Undo.
  *   `{request, id, task, organizationId, kind}`: the same for a request kept with
  *   a card of its own (a vault use, a spend, a permission, an authorization,
@@ -22,7 +22,8 @@
  */
 import type http from 'node:http';
 import type { Store } from '../store/db.js';
-import { actorPrincipal, requireInteractiveHuman, type CallerIdentity } from '../platform/identity.js';
+import { actorPrincipal, onlyYouText, personDecides, type CallerIdentity } from '../platform/identity.js';
+import { DECIDE_IN_BROWSER } from '../platform/authz/presence.js';
 import {
   applyShortcut, AutonomyValidationError, loosening, PROJECT_RUNS_ITSELF, changeSummary, DEFAULT_PRESET, nextPreset, normalizeException, normalizeSettings, ORG_PRESETS, OWNER_DO_ROWS, OWNER_DO_WARNING,
   presetNeedsAuthorizer, presetPreview, PRESETS, presetsFor, ROWS, SHORTCUT_KINDS, stricter, tableOf, type AutonomySettings, type CardSubject, type ShortcutKind, type Table,
@@ -181,7 +182,7 @@ export class AutonomyRoutes {
    * the others only change its table. An agent may only tighten.
    */
   async setProjectPreset(projectId: string, preset: unknown, identity: CallerIdentity) {
-    const themself = identity.actor.kind === 'interactive-human';
+    const themself = personDecides(identity);
     const organizationId = await this.organizationOf({ kind: 'project', id: projectId });
     const owner = organizationId ? await this.ownerOf(organizationId, identity.humanSubject?.userId) : false;
     if (preset === 'inherit') return this.patchScope({ kind: 'project', id: projectId }, { inherit: true }, { by: actorPrincipal(identity.actor), themself, ownerDo: themself && owner });
@@ -200,7 +201,7 @@ export class AutonomyRoutes {
     const scope = { kind: route.kind, id: route.id };
     const organizationId = await this.organizationOf(scope);
     if (!organizationId) return json(res, 404, { error: `${route.kind} not found` }), true;
-    const themself = identity.actor.kind === 'interactive-human';
+    const themself = personDecides(identity);
     const by = actorPrincipal(identity.actor);
     const owner = await this.ownerOf(organizationId, identity.humanSubject?.userId);
     const view = async () => this.scopeView(scope, { canEdit: ctx.token && this.deps.mayEditScope ? await this.deps.mayEditScope(ctx.token, scope) : method !== 'GET', owner: owner && themself });
@@ -220,7 +221,8 @@ export class AutonomyRoutes {
       await this.tables.undo(scope, b.version, { by, mayLoosen: themself, ownerDo: themself && owner });
       return json(res, 200, await view()), true;
     } catch (error) {
-      if (error instanceof LooseningRefused || error instanceof OwnerDoRefused) return json(res, 403, { error: error.message }), true;
+      if (error instanceof LooseningRefused || error instanceof OwnerDoRefused) return json(res, 403, { error: error.message,
+        ...(error instanceof LooseningRefused ? { code: error.code } : {}) }), true;
       if (error instanceof AutonomyValidationError || error instanceof ValidationError) return json(res, 400, { error: error.message }), true;
       throw error;
     }
@@ -326,8 +328,8 @@ export class AutonomyRoutes {
     if (!subject) return json(res, 403, { error: 'a person (or an agent acting for one) is required' }), true;
     const userId = subject.userId;
     const scope = { kind: 'user' as const, id: userId };
-    // Only the person themself (their console or CLI) loosens; an agent acting for them may only tighten.
-    const themself = identity.actor.kind === 'interactive-human';
+    // Only the person themself, in their browser, loosens; a token or an agent acting for them may only tighten (#1816).
+    const themself = personDecides(identity);
     const by = actorPrincipal(identity.actor);
     const organizationId = url.searchParams.get('organizationId') ?? undefined;
     // What this caller may see of Profile → Autonomy (an agent: its own organization's tasks it may read).
@@ -410,7 +412,7 @@ export class AutonomyRoutes {
       if (p === '/api/user/autonomy/release') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/user/autonomy/release {task}' }), true;
         // Letting a paused task act again loosens: the person themself only.
-        if (!themself) return json(res, 403, { error: 'Only you can let a paused task go on, from your own session; an agent cannot.' }), true;
+        if (!themself) return json(res, 403, { error: onlyYouText('let a paused task go on'), code: DECIDE_IN_BROWSER }), true;
         const b = (await ctx.body(req)) ?? {};
         if (typeof b.task !== 'string' || !b.task) return json(res, 400, { error: 'task: the paused task' }), true;
         // Its open card is answered too (the brake's released hook: one place to say it; the agent is told).
@@ -419,9 +421,8 @@ export class AutonomyRoutes {
       }
       if (p === '/api/autonomy/shortcut') {
         if (method !== 'POST') return json(res, 405, { error: 'POST /api/autonomy/shortcut {card, task, kind: here|kind|preset}' }), true;
-        // The card's own person, from their own session: never an agent, never the Authorizer.
-        try { requireInteractiveHuman(identity); }
-        catch { return json(res, 403, { error: 'Only you can choose “Always…”, from your own session; an agent cannot.' }), true; }
+        // The card's own person, in their browser: never a token, an agent or the Authorizer.
+        if (!personDecides(identity)) return json(res, 403, { error: onlyYouText('choose “Always…”'), code: DECIDE_IN_BROWSER }), true;
         const b = (await ctx.body(req)) ?? {};
         const kind = b.kind as ShortcutKind;
         if (!SHORTCUT_KINDS.includes(kind)) return json(res, 400, { error: 'kind must be here, kind or preset' }), true;
@@ -453,7 +454,7 @@ export class AutonomyRoutes {
       }
       return json(res, 404, { error: 'not found' }), true;
     } catch (error) {
-      if (error instanceof LooseningRefused) return json(res, 403, { error: error.message }), true;
+      if (error instanceof LooseningRefused) return json(res, 403, { error: error.message, code: error.code }), true;
       if (error instanceof AutonomyValidationError || error instanceof ValidationError) return json(res, 400, { error: error.message }), true;
       throw error;
     }

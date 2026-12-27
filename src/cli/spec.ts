@@ -110,7 +110,6 @@ function statusCard(name: string, aliases?: string[]): CommandSpec {
       { name: 'seen', about: 'Mark seen', args: [task(), { name: 'id', value: 'text', rest: true }] },
       { name: 'unseen', about: 'Mark new again', args: [task(), { name: 'id', value: 'text', rest: true }] },
       { name: 'now', about: 'Set the Now line', args: [task(), { name: 'text', value: 'text', rest: true }] },
-      { name: 'order', about: 'Put these first', args: [task(), { name: 'id', value: 'text', rest: true }] },
       { name: 'dismiss', about: 'Put it aside', args: [task(), { name: 'id', value: 'text' }] },
     ],
   };
@@ -276,8 +275,8 @@ export const COMMANDS: CommandSpec[] = [
       { name: 'share', about: 'Who may use it', args: [{ name: 'id', value: 'text' }], flags: sharing },
       { name: 'limit', about: 'Change your budget for it', args: [{ name: 'id', value: 'text' }, { name: 'amount', value: 'text' }] },
       { name: 'rm', aliases: ['delete'], about: 'Remove it', args: [{ name: 'id', value: 'text' }] },
-      { name: 'approve', about: 'Approve a payment', args: [{ name: 'id', value: 'text' }], flags: [{ name: 'always', about: 'And every later one like it' }] },
-      { name: 'deny', about: 'Deny a payment', args: [{ name: 'id', value: 'text' }] }] }] },
+      { name: 'approve', about: 'Approve a payment (opens your browser)', args: [{ name: 'id', value: 'text' }], flags: [{ name: 'always', about: 'And every later one like it' }] },
+      { name: 'deny', about: 'Deny a payment (opens your browser)', args: [{ name: 'id', value: 'text' }] }] }] },
   { name: 'relay', about: 'Route your agents’ browsing through this computer', flags: [
     { name: 'name', value: 'text', about: 'Its name (default: this computer’s)' },
     { name: 'allow-lan', value: 'text', multiple: true, about: 'Also reach this LAN host[:port]' },

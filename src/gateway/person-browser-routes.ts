@@ -19,7 +19,8 @@ import type { Store } from '../store/db.js';
 import { onceGiven } from '../platform/browser-connections.js';
 import type { AppGrants } from '../auth/app-grants.js';
 import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../auth/oauth-server.js';
-import { requireHumanSubject, actorPrincipal, type CallerIdentity } from '../platform/identity.js';
+import { requireHumanSubject, actorPrincipal, onlyYouText, personDecides, type CallerIdentity } from '../platform/identity.js';
+import { DECIDE_IN_BROWSER } from '../platform/authz/presence.js';
 import type { ScopedToken } from '../platform/tokens.js';
 import { defaultParticipant } from '../platform/agent-authority.js';
 import type { AgentRole } from '../domain/types.js';
@@ -257,8 +258,10 @@ export class PersonBrowserRoutes {
       let userId: string;
       try { userId = requireHumanSubject(ctx.identity).userId; }
       catch { return json(res, 403, { error: 'a person (or an agent acting for one) is required' }), true; }
-      // The person themself: their session or their CLI. An agent acting for them may only narrow.
+      // The person themself: their session or their CLI. Only their browser widens what agents may do in it;
+      // a token or an agent acting for them may only narrow (#1816).
       const themself = ctx.identity.actor.kind === 'interactive-human';
+      const decides = personDecides(ctx.identity);
       const by = actorPrincipal(ctx.identity.actor);
       const audit = (action: string, detail: Record<string, unknown>) => store.appendAudit({ principalId: by, action: `person-browser.${action}`, detail: { owner: userId, ...detail } });
 
@@ -269,16 +272,16 @@ export class PersonBrowserRoutes {
           if (b.sharing !== undefined) {
             const next = normalizeSharing(b.sharing, prior.sharing);
             const widens = widensSharing(prior.sharing, next);
-            if (widens && !themself) return json(res, 403, { error: `Only you can ${widens}, from your own session or the CLI; an agent acting for you cannot.` }), true;
-            await service.setSharing(userId, next, { by, mayLoosen: themself });
+            if (widens && !decides) return json(res, 403, { error: onlyYouText(widens), code: DECIDE_IN_BROWSER }), true;
+            await service.setSharing(userId, next, { by, mayLoosen: decides });
             await audit('sharing', { sharing: next });
           }
-          if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !themself }); await audit('other-sites', { value: b.otherSites }); }
-          if (b.ordinaryActions !== undefined) { await service.setOrdinaryActions(userId, b.ordinaryActions, { narrowOnly: !themself }); await audit('ordinary-actions', { value: b.ordinaryActions }); }
+          if (b.otherSites !== undefined) { await service.setOtherSites(userId, b.otherSites, { narrowOnly: !decides }); await audit('other-sites', { value: b.otherSites }); }
+          if (b.ordinaryActions !== undefined) { await service.setOrdinaryActions(userId, b.ordinaryActions, { narrowOnly: !decides }); await audit('ordinary-actions', { value: b.ordinaryActions }); }
           // Who answers their browser's requests: their own choice, only ever for themself (an admin sets their own);
           // an agent acting for them may only take it back towards them.
           if (b.answeredBy !== undefined) {
-            await service.setAnsweredBy(userId, b.answeredBy, { narrowOnly: !themself });
+            await service.setAnsweredBy(userId, b.answeredBy, { narrowOnly: !decides });
             await audit('answered-by', { from: prior.answeredBy ?? 'me', value: b.answeredBy });
           }
         } else if (method !== 'GET') return json(res, 405, { error: 'GET or PATCH /api/user/browser' }), true;
@@ -288,8 +291,8 @@ export class PersonBrowserRoutes {
         if (method !== 'POST') return json(res, 405, { error: 'POST {stopped}' }), true;
         const b = await ctx.body(req);
         const stopped = b?.stopped !== false;
-        if (!stopped && !themself) return json(res, 403, { error: 'Only you can let agents back into your browser.' }), true;
-        await service.setStopped(userId, stopped, by, { mayLoosen: themself });
+        if (!stopped && !decides) return json(res, 403, { error: onlyYouText('let agents back into your browser'), code: DECIDE_IN_BROWSER }), true;
+        await service.setStopped(userId, stopped, by, { mayLoosen: decides });
         await audit(stopped ? 'stop' : 'resume', {});
         return json(res, 200, await this.view(userId)), true;
       }
@@ -297,7 +300,7 @@ export class PersonBrowserRoutes {
       if (site) {
         if (method !== 'PUT' && method !== 'DELETE') return json(res, 405, { error: 'PUT {access, approvals?, downloads?, uploads?} or DELETE' }), true;
         const b = method === 'DELETE' ? { access: 'ask' } : await ctx.body(req);
-        await service.setSite(userId, decodeURIComponent(site[1]!), b, by, { narrowOnly: !themself });
+        await service.setSite(userId, decodeURIComponent(site[1]!), b, by, { narrowOnly: !decides });
         await audit('site', { site: decodeURIComponent(site[1]!), rule: b });
         return json(res, 200, await this.view(userId)), true;
       }

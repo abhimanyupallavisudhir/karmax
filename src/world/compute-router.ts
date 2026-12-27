@@ -94,6 +94,16 @@ export function computeNeeds(config: Partial<ProjectConfig> | undefined): Comput
 
 export type ComputeFunding = 'own' | 'managed';
 
+/** One account a machine comes from: a provider, and whose account of it —
+ * the organization's own or tavya's (managed). A provider alone names no
+ * account: an organization may reach both its own E2B and tavya's, at very
+ * different prices to it. */
+export interface ComputeAccount { provider: string; funding: ComputeFunding }
+
+/** Whether `candidate` is `account`. */
+export const isAccount = (candidate: ComputeAccount, account: ComputeAccount | undefined): boolean =>
+  !!account && candidate.provider === account.provider && candidate.funding === account.funding;
+
 /** One account "Any" could use. */
 export interface ComputeOption {
   provider: string;
@@ -200,8 +210,9 @@ export interface ComputeRoute {
   /** In the order they are tried. */
   candidates: ComputeCandidate[];
   rejected: RejectedOption[];
-  /** The provider a restored world was on, tried first. */
-  prefer?: string;
+  /** The account a task's live world is on, tried first (a quote: the world
+   * wakes where it is). Never another account of the same provider. */
+  prefer?: ComputeAccount;
   /** The task routed: it waits in the queue of each account that has no room for it. */
   taskId?: string;
   /** The task's price ceiling, when it has one (ComputePricing.ceiling). */
@@ -248,7 +259,7 @@ export function unfit(asked: ComputeNeeds, option: ComputeOption): string | unde
 const dataReasonEnd = (data: DataDiskNeed) => `, and its data needs ${data.diskGb}`;
 
 /** Filter and order the options (the rule above). Pure, so it is tested alone. */
-export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[], prefer?: string, pricing?: ComputePricing): ComputeRoute {
+export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[], prefer?: ComputeAccount, pricing?: ComputePricing): ComputeRoute {
   const order = cloudProviders();
   const rejected: RejectedOption[] = [];
   const candidates: ComputeCandidate[] = [];
@@ -275,7 +286,7 @@ export function rankComputeOptions(needs: ComputeNeeds, options: ComputeOption[]
   }
   const cost = new Map(candidates.map((candidate) => [candidate, customerCost(candidate, pricing)]));
   const rank = (candidate: ComputeCandidate): number[] => [
-    candidate.provider === prefer ? 0 : 1,
+    isAccount(candidate, prefer) ? 0 : 1,
     candidate.doubt ? 1 : 0,
     candidate.first ? 0 : 1,
     cost.get(candidate) ?? Number.MAX_SAFE_INTEGER,
@@ -416,7 +427,7 @@ export class ComputeRouter {
    * each priced for this organization, and none dearer than the task's
    * ceiling (`config.maxPriceMicrosPerHour`). With `task.peek` it only looks:
    * it joins no queue and asks for no top-up. */
-  async route(organizationId: string, config: Partial<ProjectConfig> | undefined, prefer?: string,
+  async route(organizationId: string, config: Partial<ProjectConfig> | undefined, prefer?: ComputeAccount,
     task?: { taskId: string; worldId?: string; peek?: boolean }, more: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData' | 'auto'> = {},
     only?: string): Promise<ComputeRoute> {
     const needs = { ...computeNeeds(config), ...(more.reachesTavya ? { reachesTavya: more.reachesTavya } : {}),
@@ -437,11 +448,12 @@ export class ComputeRouter {
    * Where a task of `config` would run if it started now, and what an hour of
    * it would take from the compute credit (wiki features/compute-routing §
    * Quote). Read-only: it joins no queue, remembers nothing and asks for no
-   * top-up, so a form may ask as often as it likes. `prefer`: the provider a
-   * task's world is on (a resize or restore stays there when it can).
+   * top-up, so a form may ask as often as it likes. `prefer`: the account a
+   * task's live world is on, where it wakes; it is tried first only while
+   * that account is one of the candidates (enabled, fitting, with room).
    */
   async preview(organizationId: string, config: Partial<ProjectConfig> | undefined,
-    options: { prefer?: string; taskId?: string; worldId?: string; more?: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData' | 'auto'> } = {}): Promise<RoutePreview> {
+    options: { prefer?: ComputeAccount; taskId?: string; worldId?: string; more?: Pick<ComputeNeeds, 'reachesTavya' | 'holdsData' | 'auto'> } = {}): Promise<RoutePreview> {
     // A named provider is the task's choice: only its account is judged.
     const named = config?.worldProvider && config.worldProvider !== ANY ? config.worldProvider : undefined;
     const route = await this.route(organizationId, config, options.prefer,
@@ -620,7 +632,7 @@ const REFUSALS_KEPT = 8;
 /** Why the chosen candidate, in a few words. */
 export function routeReason(route: ComputeRoute, chosen: ComputeCandidate,
   tried: Array<{ candidate: ComputeCandidate; outage?: boolean }>): string {
-  const why = chosen.provider === route.prefer ? 'where it ran before'
+  const why = isAccount(chosen, route.prefer) ? 'where it ran before'
     : route.candidates.length + route.rejected.length <= 1 ? 'the only one'
     // Tried first by the organization's choice, not its price (it may still be the cheapest).
     : chosen.first && route.candidates.some((candidate) => !candidate.first) ? ALWAYS_FIRST_REASON

@@ -11,6 +11,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
+import { formMediaOf } from '../store/form-media.js';
 import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -25,6 +26,7 @@ import { JUDGE_AVATAR_ROLES, JUDGE_SCOPES, JUDGE_TEMPLATE_ID, judgeAuthorityText
 import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { fillReportAsk } from '../domain/fill-reports.js';
+import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent } from '../domain/card-shortfall.js';
 import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
 import { approvalPillTone, approvalPool, money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
@@ -35,7 +37,7 @@ import { notifyChildSettlement } from './child-settlement.js';
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, type Client, type WorkflowExecutionDescription } from '@temporalio/client';
 import { WorkflowIdReusePolicy } from '@temporalio/common';
 import { Store, slugify, type CollaborationRequest, type PersonDelegationScope } from '../store/db.js';
-import { connectPersonSessions, personSessionUser, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
+import { connectPersonSessions, personSessionUser, tokenDecides, TokenAuthority, type HumanDelegationArgs, type RevokedBy, type ScopedToken } from './tokens.js';
 import { TOOL_CAPABILITY, Capability, IRREVERSIBLE_CAPABILITIES, ORGANIZATION_WIKI_WRITE_DENIED, allows, attenuate, heldBackCapabilities, withoutCapabilities } from './capabilities.js';
 import { engineFor, PUBLIC_PRINCIPAL, PUBLIC_READ, type Decision } from './authz/index.js';
 import { confirmedAsMaintainer, elicitationDecidersText, type ConfirmationSignal } from './authz/rules/requests.js';
@@ -73,7 +75,7 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
+import { ANSWER_REF, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
@@ -191,6 +193,8 @@ import { avatarAllows, avatarAuthorizationCapabilities, avatarCallableBy, avatar
 import { principalName, TaskHistoryService, type HistoryScope, type HistoryScopeTask } from './task-history.js';
 import type { HistoryKind } from '../store/task-history.js';
 import { CapabilityError, ConflictError, FeatureOffError, NotFoundError, TaskStartedError, ValidationError, WouldDisarmError } from './errors.js';
+import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, confirmsOwnTask, refusedForPresence } from './authz/presence.js';
+import { onlyYouText } from './identity.js';
 import { slug } from '../cli/ref-syntax.js';
 import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
@@ -222,7 +226,7 @@ import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
-import { money as askMoney, offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
+import { approverName, money as askMoney, offeredOwners, personalRequestTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
@@ -787,6 +791,17 @@ const waitsForMachinePrice = (lastView: TaskRecord['lastView']) => {
   return retryAvailable && forMachine;
 };
 
+/**
+ * A task's budget raised is spend approved ahead of asking (wiki features/approval-budgets): so, like
+ * approving, never from a token standing for a person — the CLI, an app, one an agent made (#1816).
+ * Lowering it, or a raise by an agent with its own authority, is unchanged.
+ */
+function refuseUndecidedRaise(caller: ScopedToken | undefined, before: number | null, after: number | null): void {
+  const raises = before !== null && (after === null || after > before);
+  if (raises && caller?.kind === 'human' && !caller.delegationId && !tokenDecides(caller))
+    throw new CapabilityError(onlyYouText('raise a task’s budget'), { code: DECIDE_IN_BROWSER });
+}
+
 export class KarmaxApi {
   private remoteWikiReadCache?: RemoteWikiSnapshots;
   /** What the wiki's remote last said of a branch, per project and branch (wikiRemoteHas). */
@@ -895,7 +910,8 @@ export class KarmaxApi {
     const decision = await this.authz.authorize(reader, { kind: 'decide-request', ...action } as never);
     if (!decision.allow) {
       const missing = decision.missing?.capability;
-      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}) });
+      throw new CapabilityError(await this.authz.refusal(reader, decision), { ...(decision.detail ? { detail: decision.detail } : {}), ...(missing ? { missing } : {}),
+        ...(refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {}) });
     }
   }
 
@@ -2194,7 +2210,8 @@ export class KarmaxApi {
       if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
         || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
         || !/^[a-z0-9][a-z0-9!#$&^_.+\-]*\/[a-z0-9][a-z0-9!#$&^_.+\-]*$/.test(file.mediaType)
-        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES)
+        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES
+        || (file.answer !== undefined && (typeof file.answer !== 'string' || !ANSWER_REF.test(file.answer))))
         throw new Error('invalid file attachment reference');
       if (!(await this.deps.store.attachmentAllowed(file.id, projectId)))
         throw new Error(`file attachment is not available in this project: ${file.name}`);
@@ -2289,8 +2306,7 @@ export class KarmaxApi {
     catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
     const config = computer ? applyComputer(await this.deps.store.effectiveProjectConfig(project), computer)
       : await this.deps.store.effectiveTaskConfig(project, taskId);
-    const world = await this.deps.store.currentWorld(taskId);
-    return computerRoute(this.routeDeps(), project, config, { taskId, ...(world ? { worldKind: world.kind } : {}) });
+    return computerRoute(this.routeDeps(), project, config, { taskId });
   }
 
   /**
@@ -2972,8 +2988,10 @@ export class KarmaxApi {
       taskOverrides.paymentPolicy = withPolicyCurrency(taskOverrides.paymentPolicy, paymentDefaults.currency);
       (await validatePaymentPolicy(this.deps.store, project.id, project.organizationId ?? 'org_personal', taskOverrides.paymentPolicy));
       // Within an Authorizer's pool any policy only narrows it.
-      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults))
+      if (!mainAvatar && !samePaymentPolicy(taskOverrides.paymentPolicy, paymentDefaults)) {
         (await this.require(token, 'manage_payments', { projectId: project.id }));
+        refuseUndecidedRaise(caller, paymentDefaults.budget, (taskOverrides.paymentPolicy as PaymentPolicy).budget ?? null);
+      }
     }
     taskOverrides.paymentPolicy ??= paymentDefaults;
     this.assertBranchParams(taskOverrides);
@@ -6078,6 +6096,11 @@ export class KarmaxApi {
   private async legacyMayConfirm(token: string, caller: ScopedToken, task: TaskRecord, signal: ConfirmationSignal): Promise<boolean> {
     if (signal === 'confirm' && caller.kind === 'agent' && !allows(caller.caps, 'review:approve')) return false;
     const userId = caller.humanSubject?.userId;
+    // A token standing for the person (#1816): only the Review of a task it created, where its person is asked, never by rank.
+    if (caller.kind === 'human' && !tokenDecides(caller))
+      return !!userId && await confirmsOwnTask(this.deps.store, await this.authz.principalOf(caller, token),
+        { kind: 'decide-request', type: 'confirmation', signal, request: { taskId: task.id } })
+        && (await this.deps.store.humanAudience(task.id)).includes(userId);
     const delegatedReviewer = !userId && caller.kind === 'agent' && allows(caller.caps, 'review:approve');
     if (!userId && !delegatedReviewer) return false;
     const actingUserId = userId ?? (caller.taskId !== '*' ? (await this.deps.store.taskPersonUserId(caller.taskId)) : undefined);
@@ -6096,6 +6119,78 @@ export class KarmaxApi {
    * Approve its route refused. `card` is the card that would pay, when the
    * caller has bound it already.
    */
+  /**
+   * Whether `token` may raise an organization's or project's card's limit (POST /api/cards/:id/fund; "Raise limit and
+   * pay"): payment:write where the card is (wiki features/payments § A card's limit too low). A person's card is theirs
+   * to change from their profile.
+   */
+  async mayRaiseCardLimit(token: string, card: { scope: string; scopeId?: string | null }, organizationId: string): Promise<boolean> {
+    if (card.scope === 'user') return false;
+    if (card.scope === 'project' && card.scopeId && (await this.deps.store.getProject(card.scopeId))?.organizationId !== organizationId) return false;
+    if (card.scope === 'organization' && card.scopeId !== organizationId) return false;
+    return (await this.authz.check(token, 'payment:write', card.scope === 'project' && card.scopeId
+      ? { projectId: card.scopeId, organizationId } : { organizationId })).ok;
+  }
+
+  /** The people who may raise a card's limit (`user:<id>`): payment:write where it is; a person's card, its owner. */
+  async cardRaisers(card: { scope: string; scopeId?: string | null }, organizationId: string): Promise<string[]> {
+    if (card.scope === 'user') return card.scopeId ? [`user:${card.scopeId}`] : [];
+    const authorization = this.deps.authorization;
+    if (!authorization) return [];
+    const projectId = card.scope === 'project' && card.scopeId ? card.scopeId : undefined;
+    const members = (await this.deps.store.listOrganizationMemberships(organizationId)).map((member) => member.userId);
+    return (await __asyncCollections.filter(members, async (userId) =>
+      allows(await authorization.capabilities(`user:${userId}`, projectId, organizationId), 'payment:write'))).map((id) => `user:${id}`);
+  }
+
+  /** The people who may raise a card's limit, by name ("Olga and Ada"); undefined when there are none to name. */
+  async cardRaisersText(card: { scope: string; scopeId?: string | null }, organizationId: string): Promise<string | undefined> {
+    const raisers = await this.cardRaisers(card, organizationId);
+    return raisers.length ? decidersText(this.deps.store, raisers) : undefined;
+  }
+
+  /** A payment its organization's or project's card is short for, as a list row says it: its ask, and the reader's one click if theirs. */
+  async spendShortfallAsk(token: string, request: { amount: number; currency: string; merchant?: string | null; resolvedBy?: string | null; organizationId: string },
+    card: import('../autonomy/payments.js').Card): Promise<{ ask: { title: string; line: string }; shortfall: number; mayRaiseLimit?: true; raiseTip?: string; raisers?: string }> {
+    const shortfall = request.amount - card.available;
+    const ask = shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant, shortfall,
+      approvedBy: await approverName(this.deps.store, request.resolvedBy) });
+    if (shortfall <= 0) return { ask, shortfall };
+    if (raisesInOneStep(fundingRail(card.provider)) && await this.mayRaiseCardLimit(token, card, request.organizationId))
+      return { ask, shortfall, mayRaiseLimit: true, raiseTip: raiseTip({ card, currency: request.currency, shortfall }) };
+    const raisers = await this.cardRaisersText(card, request.organizationId);
+    return { ask, shortfall, ...(raisers ? { raisers } : {}) };
+  }
+
+  /**
+   * Ask the people who may raise a card's limit to raise it for a payment it is short for (wiki features/payments
+   * § A card's limit too low), once per payment: their For you row, bell and push ("Raise a card's limit for #12").
+   */
+  async askToRaiseCardLimit(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; why?: string | null;
+    cardId?: string | null; resolvedBy?: string | null; organizationId: string; status?: string }, card: import('../autonomy/payments.js').Card): Promise<string[]> {
+    if (card.scope === 'user' || request.status !== 'needs_funding') return [];
+    const key = `spend-raise-asked:${request.id}`;
+    if (await this.deps.store.kvGet(key)) return [];
+    await this.deps.store.kvSet(key, String(Date.now()));
+    const audience = await this.cardRaisers(card, request.organizationId);
+    const { title } = shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant,
+      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy) });
+    return this.announceSpend(request, card, undefined, audience, [], { ask: title, funding: fundingRail(card.provider) });
+  }
+
+  /**
+   * A payment its card is short for, in words its agent (or the decider whose approval left it short) can act on:
+   * which card, by how much, who may raise it (wiki features/payments § A card's limit too low).
+   */
+  async spendShortfallWords(request: { id: string; amount: number; currency: string; merchant?: string | null; cardId?: string | null;
+    resolvedBy?: string | null; organizationId: string }): Promise<string | undefined> {
+    const card = request.cardId ? (await this.deps.store.getCard(request.cardId).catch(() => undefined)) as import('../autonomy/payments.js').Card | undefined : undefined;
+    if (!card) return undefined;
+    return shortfallForAgent({ card, cardId: card.id, requestId: request.id, amount: request.amount, currency: request.currency, merchant: request.merchant,
+      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy),
+      raisers: await this.cardRaisersText(card, request.organizationId) });
+  }
+
   async spendDecision(token: string, caller: ScopedToken,
     request: { id: string; taskId: string; projectId?: string; organizationId: string; cardId?: string | null },
     opts: { verb?: 'approve' | 'deny'; card?: import('../autonomy/payments.js').Card } = {}) {
@@ -6144,7 +6239,7 @@ export class KarmaxApi {
    * show — else whom it waits on, and its Ignore if they may use it.
    */
   private async decideTaskRequest(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute' | 'line'>> {
     const decided = await this.decideTaskRequestOnly(token, reader, task, organizationId, raw, notNowRoute);
     if (!decided.mayDecide || decided.shortcuts) return decided;
     const shortcuts = await this.requestShortcuts(speakingUser(reader), raw, task.id, organizationId, token);
@@ -6152,7 +6247,8 @@ export class KarmaxApi {
     if (!shortcuts) return decided;
     // Its answers are the card's Allow once · Deny (a payment's old Approve · Always · Deny too: Always ▾ is its Always now),
     // unless it asks something else first (a card the task may not use yet, money to add).
-    const card = decided.actions?.some((action) => ['Pay once', 'Retry'].includes(action.label)) ? [] : requestCardActions(raw, organizationId);
+    const asksElse = decided.actions?.some((action) => action.label === 'Pay once') || (raw.kind === 'spend' && raw.request.status === 'needs_funding');
+    const card = asksElse ? [] : requestCardActions(raw, organizationId);
     return { ...decided, ...shortcuts, ...(card.length ? { actions: card } : {}) };
   }
 
@@ -6186,7 +6282,7 @@ export class KarmaxApi {
   }
 
   private async decideTaskRequestOnly(token: string, reader: ScopedToken, task: TaskRecord, organizationId: string, raw: RawRequest,
-    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute'>> {
+    notNowRoute: (itemId: string) => TodoRoute): Promise<Pick<RequestRecord, 'mayDecide' | 'waitingOn' | 'linkedDecider' | 'dismissRoute' | 'actions' | 'afterActions' | 'shortcuts' | 'noAuthorizer' | 'fillRoute' | 'line'>> {
     const org = `?organizationId=${encodeURIComponent(organizationId)}`;
     const resolve = (base: string, id: string): TodoRoute => ({ method: 'POST', path: `${base}/${encodeURIComponent(id)}/resolve${org}`, body: { action: 'dismiss' } });
     const userId = speakingUser(reader);
@@ -6313,6 +6409,31 @@ export class KarmaxApi {
             : { mayDecide: false, ...(may ? { afterActions: [release] } : {}) };
         }
         const funding = raw.request.status === 'needs_funding';
+        // A card too low for it (wiki features/payments § A card's limit too low): nothing failed. Whoever may raise
+        // its limit raises it by exactly what is missing and pays, in one click; anyone else sees who may.
+        if (funding && card && card.scope !== 'user') {
+          const shortfall = raw.request.amount - card.available;
+          const rail = fundingRail(card.provider);
+          const deny = { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } };
+          const raise = shortfall > 0 && raisesInOneStep(rail) && await this.mayRaiseCardLimit(token, card, organizationId);
+          const raisers = shortfall > 0 && !raise ? await this.cardRaisersText(card, organizationId) ?? 'whoever manages payments here' : undefined;
+          const pay = (primary: boolean, tip?: string) => ({ label: 'Pay', ...(primary ? { primary: true } : {}),
+            route: { method: 'POST' as const, path: `${route}/approve`, body: {} }, ...(tip ? { tip } : {}) });
+          const stripe = shortfall > 0 && rail === 'balance'
+            ? await this.budgets().fundingUrl({ ...raw.request, organizationId }).then((href) => href ? [{ label: 'Add funds in Stripe', href }] : [], () => []) : [];
+          const actions = !decide.allow ? undefined
+            : shortfall <= 0 ? [pay(true), deny]
+            : raise ? [{ label: rail === 'test' ? 'Add funds and pay' : 'Raise limit and pay', primary: true,
+              route: { method: 'POST' as const, path: `${route}/approve`, body: { raiseLimit: true } },
+              tip: raiseTip({ card, currency: raw.request.currency, shortfall }) }, deny]
+            : rail === 'balance' ? [...stripe, pay(false, 'Once the Stripe balance covers it'), deny]
+            : [deny];
+          if (!decide.allow) return { mayDecide: false, ...(raisers ?? waitingOn ? { waitingOn: raisers ?? waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}) };
+          // Someone who may approve it but not raise the limit: who may, on its line.
+          const line = raisers && rail !== 'balance' ? `${shortfallAsk({ card, amount: raw.request.amount, currency: raw.request.currency,
+            shortfall, approvedBy: await approverName(this.deps.store, (raw.request as { resolvedBy?: string }).resolvedBy) }).line} · ${raisers} can raise it` : undefined;
+          return { mayDecide: true, dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions, ...(line ? { line } : {}) };
+        }
         // A card the task may not use yet (wiki features/payments § Asking for a card): how far to let it.
         const cardAsk = !funding && raw.request.cardId && await this.deps.store.kvGet(`spend-card-ask:${raw.request.id}`);
         const approve = (label: string, body: Record<string, unknown>, tip: string, primary = false) =>
@@ -6323,8 +6444,8 @@ export class KarmaxApi {
           approve('Always', { grant: 'always' }, card?.scope === 'user' ? 'This task’s person may pay with this card from now on, without asking'
             : 'This project’s tasks may pay with this card from now on, within their budgets'),
           { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } }] : [
-          { label: funding ? 'Retry' : 'Approve', primary: true, route: { method: 'POST' as const, path: `${route}/approve`, body: {} },
-            ...(funding ? { tip: 'Once the card is funded' } : {}) },
+          { label: funding ? 'Pay' : 'Approve', primary: true, route: { method: 'POST' as const, path: `${route}/approve`, body: {} },
+            ...(funding ? { tip: 'Once the card covers it' } : {}) },
           ...(!funding && card?.scope === 'user' ? [{ label: 'Always', route: { method: 'POST' as const, path: `${route}/approve`, body: { always: true } },
             tip: 'This task’s person may pay with this card from now on, without asking' }] : []),
           { label: 'Deny', route: { method: 'POST' as const, path: `${route}/deny`, body: {} } },
@@ -6648,11 +6769,15 @@ export class KarmaxApi {
     return (await find()) ?? (await closedRequest(item, { by: OWN_AGENT, byLabel: 'Agent', at: Date.now(), reason })) ?? item;
   }
 
-  /** `PUT /api/tasks/:id/todos` {order}: put the items in this order. */
-  async orderTodos(token: string, taskId: string, order: unknown): Promise<TodoList> {
-    const { task, caller } = await this.todoTask(token, taskId, true);
-    await this.todos.order(taskId, task.projectId, caller, order);
-    return this.listTodos(token, taskId);
+  /**
+   * `PUT /api/tasks/:id/status` {order}: refused. The card lists each section
+   * newest first by its last change (wiki features/task-status § Order), so a
+   * hand-made order would hold only until the next edit; a console from before
+   * that still offers dragging, and hears why it did nothing.
+   */
+  async orderTodos(token: string, taskId: string, _order: unknown): Promise<never> {
+    await this.todoTask(token, taskId, true);
+    throw new ValidationError('The Status card lists each section newest first (what changed last is on top), so its items are not reordered by hand');
   }
 
   /** `POST /api/tasks/:id/todos`: add an item, or update the one with that `id`. */
@@ -6802,11 +6927,22 @@ export class KarmaxApi {
   async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
     const { task, caller } = await this.todoTask(token, taskId, false);
     const ask = /^(?:form|question):/.test(itemId);
-    const attachments = ask ? (await this.askMessage(taskId, itemId))?.attachments ?? []
+    const message = ask ? await this.askMessage(taskId, itemId) : undefined;
+    const attachments = ask ? message?.attachments ?? []
       : (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
-    const attachment = typeof pick.target === 'string'
+    let attachment = typeof pick.target === 'string'
       ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
       : attachments[Number(pick.index)];
+    // A picture or clip its form shows, saved when it was asked (wiki features/form-media § Media).
+    if (!attachment && message && typeof pick.target === 'string') {
+      const copy = (await formMediaOf(this.deps.store, taskId, message.text)).find((saved) => saved.ref === pick.target);
+      if (copy) attachment = { kind: 'open', label: copy.ref.split(/[\\/]/).pop() || copy.ref, target: copy.ref, artifact: copy.artifact };
+      // Without an object store (a bare self-host) nothing was saved: it opens from the world, as a Review's file does.
+      else if (!this.deps.objects && formFences(message.text).some((fence) => {
+        const parsed = parseForm(fence.source);
+        return parsed.error === undefined && formMediaRefs(parsed.form).includes(pick.target as string);
+      })) attachment = { kind: 'open', label: pick.target.split(/[\\/]/).pop() || pick.target, target: pick.target };
+    }
     if (!attachment) throw new NotFoundError('This attachment is no longer on the item');
     return { task, attachment };
   }
@@ -7055,8 +7191,9 @@ export class KarmaxApi {
     if (!caller) throw new CapabilityError('sign in to link chat accounts');
     if (linking) {
       const grant = caller.identitySessionId ? (await new AppGrants(this.deps.store).get(caller.identitySessionId)) : undefined;
-      if (caller.kind !== 'human' || caller.actor?.kind !== 'interactive-human' || grant?.ceiling)
-        throw new CapabilityError('only the person themself can link a chat account to their account, signed in without a limited app');
+      // In their browser (#1816): a linked chat account acts as them, so no token links one.
+      if (caller.kind !== 'human' || caller.actor?.kind !== 'interactive-human' || grant?.ceiling || !tokenDecides(caller))
+        throw new CapabilityError('only the person themself can link a chat account to their account, from tavya in their browser', { code: DECIDE_IN_BROWSER });
     }
     const userId = caller.humanSubject?.userId;
     if (!userId) throw new CapabilityError('chat accounts are linked to people; this caller acts for nobody');
@@ -9974,7 +10111,8 @@ Read the task (get_task, get_conversation) and judge whether this payment is wor
     if (!task || (project?.organizationId ?? 'org_personal') !== organizationId) throw new NotFoundError(`no ${principal} in that organization`);
     if ((await this.checkTool(token, 'manage_payments', { projectId: task.projectId, taskId: task.id })).ok) return { pool };
     const avatar = await store.getAvatar(task.id);
-    if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId) return { pool };
+    // Its owner, in their browser: a token standing for them never widens what their Authorizer may approve (#1816).
+    if (avatar?.ownerUserId && !avatar.duties && caller.kind === 'human' && caller.humanSubject?.userId === avatar.ownerUserId && tokenDecides(caller)) return { pool };
     throw new CapabilityError('Topping up an approval budget needs the right to manage its payments.', { missing: 'payment:write' });
   }
 
@@ -10362,7 +10500,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
   }
 
   /** A short-lived token of a person, holding what they hold in the task's project now: how
-   *  their "Approve all I hold" decides, through the same checks as their click. */
+   *  their "Approve all I hold" decides, through the same checks as their click. It decides
+   *  (`ScopedToken.decides`): tavya carries out a choice they made in their browser, and it never leaves the server. */
   async autoApproverToken(userId: string, task: TaskRecord, organizationId: string): Promise<string | undefined> {
     if (!this.deps.authorization) return undefined;
     const caps = await this.deps.authorization.capabilities(`user:${userId}`, task.projectId, organizationId);
@@ -13845,7 +13984,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (verified && scopedTask) {
         const organizationId = (await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined))?.organizationId ?? 'org_personal';
         const decision = await this.confirmationDecision(token, verified, scopedTask, organizationId, signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
-        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision));
+        if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(verified, token), decision),
+          refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
       }
       // Anything else in the requireCapability words: plain for a person, precise for an agent.
       const capability = (TOOL_CAPABILITY[tool] ?? tool) as Capability;
@@ -13993,7 +14133,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const project = await this.deps.store.getProject(scopedTask.projectId).catch(() => undefined);
       const decision = await this.confirmationDecision(token, caller, scopedTask, project?.organizationId ?? 'org_personal',
         signal === SIG.openPr ? 'openPr' : 'confirm', 'confirmation.decide');
-      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision));
+      if (!decision.allow) throw new CapabilityError(await this.authz.refusal(await this.authz.principalOf(caller, token), decision),
+          refusedForPresence(decision) ? { code: DECIDE_IN_BROWSER } : {});
       // Opening a proposal defers its confirmation until Review is ready.
       // Only a direct Confirm decision is journalled at this point.
       if (signal === SIG.confirm) {
@@ -14006,6 +14147,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     } else if (signal === SIG.confirm && scopedTask?.confirmationPolicy) {
       const userId = caller.humanSubject?.userId;
       if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
+      // A reviewer's vote is theirs, from their browser: never a token standing for them nor an agent acting for
+      // them, whose token names them as its subject too (#1816).
+      if (!tokenDecides(caller)) throw new CapabilityError(caller.kind === 'human' ? DECIDE_IN_BROWSER_TEXT
+        : 'only its reviewers vote, from tavya in their browser: an agent can’t vote for them, so ask them (escalate_to_human)', { code: DECIDE_IN_BROWSER });
       // Named reviewers are who is asked; a maintainer of the project (a person,
       // never an agent: review:approve from their own session) may confirm in
       // their place, recorded as an override of the policy (#1704).
@@ -14441,7 +14586,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const organizationId = entry.authority.organizationId ?? (await this.deps.store.getProject(task.projectId))?.organizationId;
     const now = await this.deps.authorization.capabilitiesAsync(entry.by, task.projectId, organizationId);
     const caps = entry.authority.caps.filter((cap) => allows(now, cap));
-    const { token } = await this.deps.tokens.mintPrincipal(entry.by, caps, task.projectId, 10 * 60_000, organizationId);
+    // It continues a conversation, never decides for them: what they decide they decide in their browser.
+    const { token } = await this.deps.tokens.mintPrincipal(entry.by, caps, task.projectId, 10 * 60_000, organizationId, undefined, { decides: false });
     try {
       const { message } = entry;
       return await this.continueTask(token, task.id, { text: message.text,
@@ -14684,6 +14830,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const caller = await this.deps.tokens.verify(token).catch(() => undefined);
     const before = await resolvePaymentPolicy(this.deps.store, task.projectId, task.id);
     const after = next as PaymentPolicy;
+    refuseUndecidedRaise(caller, before.budget, after.budget ?? null);
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
     await this.budgets().budgetEdited(organizationId, task, before.budget, after.budget ?? null, after.currency ?? before.currency,
       caller ? decidingPrincipal(caller) : 'system:unknown', apply, opts);
@@ -16488,7 +16635,7 @@ function taskLink(task: TaskRecord): TaskLink {
 function uniqueFileRefs(files: FileRef[]): FileRef[] {
   const seen = new Set<string>();
   return files.filter((file) => {
-    const key = `${file?.id ?? ''}\0${file?.name ?? ''}`;
+    const key = `${file?.id ?? ''}\0${file?.name ?? ''}\0${file?.answer ?? ''}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

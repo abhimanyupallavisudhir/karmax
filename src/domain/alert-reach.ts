@@ -1,4 +1,5 @@
 import type { Urgency } from './types.js';
+import { formFences, parseForm } from './message-forms.js';
 
 /**
  * What can interrupt one person for an ask at one urgency, in one organization,
@@ -126,9 +127,18 @@ export const ASK_LINE_MAX = 120;
  * caller's to scrub first.
  */
 export function askFirstLine(text: unknown, max = ASK_LINE_MAX): string {
-  const line = String(text ?? '').replace(/\r\n?/g, '\n').replace(/```[\s\S]*?(?:```|$)/g, '\n').split('\n')
+  const said = String(text ?? '').replace(/\r\n?/g, '\n');
+  const line = said.replace(/```[\s\S]*?(?:```|$)/g, '\n').split('\n')
     .map((part) => part.replace(/^[#>*\-\s]+/, '').replace(/\*\*|__|`/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').trim())
-    .find(Boolean) ?? '';
+    .find(Boolean) ?? formQuestion(said);
   const chars = [...line];
   return chars.length > max ? `${chars.slice(0, max - 1).join('').trimEnd()}…` : line;
 }
+
+/** A message that is only a form says what it asks by its title or its first question ("Which logo?"). */
+function formQuestion(text: string): string {
+  const fence = formFences(text)[0];
+  const parsed = fence ? parseForm(fence.source) : undefined;
+  return (parsed?.form?.title || parsed?.form?.fields[0]?.label || '').trim();
+}
+

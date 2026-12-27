@@ -25,9 +25,9 @@ export class ArtifactUrls {
   private key?: Promise<Buffer>;
   constructor(private broker?: CredentialBroker) {}
 
-  async mint(grant: ArtifactGrant, now = Date.now()): Promise<string> {
+  async mint(grant: ArtifactGrant, now = Date.now(), ttlMs = ArtifactUrls.TTL_MS): Promise<string> {
     const body = Buffer.from(JSON.stringify({ t: grant.taskId, p: grant.path, ...(grant.artifact ? { a: grant.artifact } : {}),
-      e: now + ArtifactUrls.TTL_MS })).toString('base64url');
+      e: now + ttlMs })).toString('base64url');
     return `${body}.${this.sign(await this.secret(), body)}`;
   }
 

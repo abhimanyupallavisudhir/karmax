@@ -111,7 +111,7 @@ describe('payment policy currency through the API', () => {
   it('shows the approver each amount in its own currency', () => {
     expect(spendAskTitle({ status: 'pending_approval', amount: 1_250, currency: 'jpy', merchant: 'shop.example.jp', cardId: 'card' }))
       .toBe('Approve ¥1,250 at shop.example.jp');
-    expect(spendAskTitle({ status: 'needs_funding', amount: 12_500, currency: 'kwd', cardId: 'card' })).toBe('Fund the card for KWD\u00a012.500');
+    expect(spendAskTitle({ status: 'needs_funding', amount: 12_500, currency: 'kwd', cardId: 'card' })).toBe('Make the card cover KWD\u00a012.500');
     expect(spendAskTitle({ status: 'pending_approval', amount: 1_250, currency: 'usd' })).toBe('Approve $12.50');
     expect(evaluateSpend({ amount: 1_250, allowance: 1_000, spent: 0, available: 50_000, hardCap: 50_000, currency: 'jpy' }))
       .toMatchObject({ status: 'needs_approval', reason: 'over the task budget (0 JPY spent + 1250 JPY > 1000 JPY)' });

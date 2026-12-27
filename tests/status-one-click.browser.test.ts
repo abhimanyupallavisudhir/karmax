@@ -199,8 +199,9 @@ it('side card: a press and release that straddle a repaint of the card are one c
     const box = (await button.boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
-    // The agent adds an answer at the end of the section: the card is drawn again under the pressed button.
-    await f.api.addTodo(f.agent, f.task.id, { id: 'late', title: 'A late question?', section: 'answers', body: 'Late.' });
+    // The agent adds an item below this one (its work, after Answers; a new answer would go on top, wiki
+    // features/task-status § Order, and move the row): the card is drawn again under the pressed button.
+    await f.api.addTodo(f.agent, f.task.id, { id: 'late', title: 'A late step', section: 'work', status: 'working' });
     await f.store.appendEvent({ taskId: f.task.id, type: 'view.updated', ts: Date.now(), payload: { stage: 'do', status: 'active' } } as any);
     await page.locator(cardRow('late')).waitFor();
     await page.mouse.up();
