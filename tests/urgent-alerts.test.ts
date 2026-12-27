@@ -403,6 +403,11 @@ describe('an ask in a line (askFirstLine)', () => {
     expect(askFirstLine('```form\n{"fields": [{"name": "a", "default": "secret"}]}')).toBe('');
     expect(askFirstLine('x'.repeat(200))).toBe(`${'x'.repeat(ASK_LINE_MAX - 1)}…`);
   });
+  it('says what a message that is only a form asks: its title, else its first question (never a default)', () => {
+    expect(askFirstLine('```form\n{"label": "Which logo?", "options": [{"label": "Bold", "media": "a.png"}]}\n```')).toBe('Which logo?');
+    expect(askFirstLine('```form\n{"title": "Damaged parcel", "fields": [{"name": "photo", "type": "photo"}]}\n```')).toBe('Damaged parcel');
+    expect(askFirstLine('```form\n{"fields": [{"name": "reply", "type": "draft", "default": "Dear Leo"}]}\n```')).toBe('Reply');
+  });
   it('tells the asking agent, on its next turn, whom its question reached', () => {
     expect(askReachNotice(Date.UTC(2026, 11, 15, 20, 50, 24), ['Abhimanyu: push to 2 devices']))
       .toBe('Your question at 20:50 UTC reached Abhimanyu: push to 2 devices.');

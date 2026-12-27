@@ -11,6 +11,7 @@ import * as __asyncCollections from '../util/async-collections.js';
 import { CEO_KEY, RETIRE_NEEDS_PERSON, RETIRE_NOT_CANCEL, RETIRE_TARGET, retireLabel } from '../domain/coordinator.js';
 import { cleanedReviewFiles } from '../domain/changed-files.js';
 import { withSpendResolutions } from './spend-review.js';
+import { formMediaOf } from '../store/form-media.js';
 import { holdAskArtifacts, isWebTarget, readArtifactChanges, releaseReviewArtifacts, snapshotReviewArtifact, withReviewArtifacts } from '../store/review-artifacts.js';
 import { ReviewInfoRejected, validateReviewActions } from '../agent/review-info.js';
 import { worldHandleForView } from '../world/resolve.js';
@@ -75,7 +76,7 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
+import { ANSWER_REF, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
@@ -2196,7 +2197,8 @@ export class KarmaxApi {
       if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
         || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
         || !/^[a-z0-9][a-z0-9!#$&^_.+\-]*\/[a-z0-9][a-z0-9!#$&^_.+\-]*$/.test(file.mediaType)
-        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES)
+        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES
+        || (file.answer !== undefined && (typeof file.answer !== 'string' || !ANSWER_REF.test(file.answer))))
         throw new Error('invalid file attachment reference');
       if (!(await this.deps.store.attachmentAllowed(file.id, projectId)))
         throw new Error(`file attachment is not available in this project: ${file.name}`);
@@ -7058,11 +7060,22 @@ export class KarmaxApi {
   async statusAttachment(token: string, taskId: string, itemId: string, pick: { index?: unknown; target?: unknown }): Promise<{ task: TaskRecord; attachment: StatusAttachment }> {
     const { task, caller } = await this.todoTask(token, taskId, false);
     const ask = /^(?:form|question):/.test(itemId);
-    const attachments = ask ? (await this.askMessage(taskId, itemId))?.attachments ?? []
+    const message = ask ? await this.askMessage(taskId, itemId) : undefined;
+    const attachments = ask ? message?.attachments ?? []
       : (await this.todos.item(taskId, itemId, caller)).attachments ?? [];
-    const attachment = typeof pick.target === 'string'
+    let attachment = typeof pick.target === 'string'
       ? attachments.find((candidate) => candidate.kind === 'open' && candidate.target === pick.target)
       : attachments[Number(pick.index)];
+    // A picture or clip its form shows, saved when it was asked (wiki features/form-media § Media).
+    if (!attachment && message && typeof pick.target === 'string') {
+      const copy = (await formMediaOf(this.deps.store, taskId, message.text)).find((saved) => saved.ref === pick.target);
+      if (copy) attachment = { kind: 'open', label: copy.ref.split(/[\\/]/).pop() || copy.ref, target: copy.ref, artifact: copy.artifact };
+      // Without an object store (a bare self-host) nothing was saved: it opens from the world, as a Review's file does.
+      else if (!this.deps.objects && formFences(message.text).some((fence) => {
+        const parsed = parseForm(fence.source);
+        return parsed.error === undefined && formMediaRefs(parsed.form).includes(pick.target as string);
+      })) attachment = { kind: 'open', label: pick.target.split(/[\\/]/).pop() || pick.target, target: pick.target };
+    }
     if (!attachment) throw new NotFoundError('This attachment is no longer on the item');
     return { task, attachment };
   }
@@ -16710,7 +16723,7 @@ function taskLink(task: TaskRecord): TaskLink {
 function uniqueFileRefs(files: FileRef[]): FileRef[] {
   const seen = new Set<string>();
   return files.filter((file) => {
-    const key = `${file?.id ?? ''}\0${file?.name ?? ''}`;
+    const key = `${file?.id ?? ''}\0${file?.name ?? ''}\0${file?.answer ?? ''}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

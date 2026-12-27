@@ -15,6 +15,9 @@ export interface DeliveryEnvelope {
   alert?: AlertText;
   /** When this delivery was queued (the outbox row's createdAt). */
   queuedAt?: number;
+  /** The first picture of the question it asks (wiki features/form-media § Notifications): an absolute URL on the
+   *  user-content origin, signed for ASK_IMAGE_URL_TTL_MS; a push shows it where the device can, an email embeds it. */
+  image?: { url: string; mediaType: string };
 }
 
 export interface DeliveryAdapter {
@@ -84,6 +87,8 @@ export class WebhookDeliveryAdapter implements DeliveryAdapter {
 /** Durable at-least-once delivery worker. Inbox rows are the truth; adapters are
  * retryable projections and can never create or suppress responsibility. */
 export class DeliveryDispatcher {
+  /** The picture of the question an ask is about, if it has one (set by main: it signs a URL). */
+  askImage?: (inbox: InboxItem) => Promise<DeliveryEnvelope['image'] | undefined>;
   private timer?: NodeJS.Timeout;
   private active?: Promise<number>;
   private lastSweep = 0;
@@ -142,7 +147,10 @@ export class DeliveryDispatcher {
           ...(task.status ? { status: task.status } : {}) } : undefined;
         const organization = await this.store.getOrganization(claim.inbox.organizationId);
         const project = task ? await this.store.getProject(task.projectId) : undefined;
-        await adapter.deliver({ inbox: claim.inbox, ...(ask ? { ask } : {}), ...(alert ? { alert } : {}), queuedAt: claim.queuedAt, task: header,
+        // A person's question shows its picture in a push or an email (never Slack's webhook: a channel others read).
+        const image = claim.inbox.kind === 'escalated' && (claim.channel === 'push' || claim.channel === 'email')
+          ? await this.askImage?.(claim.inbox).catch(() => undefined) : undefined;
+        await adapter.deliver({ inbox: claim.inbox, ...(ask ? { ask } : {}), ...(alert ? { alert } : {}), ...(image ? { image } : {}), queuedAt: claim.queuedAt, task: header,
           url: consoleOrigin() + inboxItemPath(claim.inbox, header, organization, project),
           user: (await this.user?.(claim.inbox.userId)) });
         (await this.store.completeDelivery(claim.id));
