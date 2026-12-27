@@ -387,7 +387,9 @@ binaries. Ran every `-c` key tavya sends through both binaries.
   - Typecheck (every chunk).
   - The agent suites, plus `harness-compatibility`, the real-binary Codex suites (lineage, lineage-e2e, imported ids, foreign provider, native MCP, models, usage), `limits`, `gateway` and the watcher's tests: 598 passed, 3 skipped.
   - The override test, failing as it should for a dead key (`include_apply_patch_tool`) on both `features list` and `app-server`.
-  - Live, on 0.180.0 and on master with 0.177.3: LIVE_RESULTS_PLACEHOLDER
+  - `live-providers`, `live-agent` and `claude-permission` gave the same results on 0.180.0 as on master with 0.177.3: 9 passed, 2 skipped, and the native-fork test failing the way it does whenever `ANTHROPIC_API_KEY` is set. Without that key (the ambient login): 8 passed, 3 skipped, on both. The Codex tests among them were the Responses API turn, a whole `live-agent` task, the app-server turns on GPT-5.5 and GPT-6.3 Astra, and `turn/steer`.
+  - panagent's tests, with its native Codex tests on 0.180.0 (pinned and current: each reads and resumes a generated rollout).
+  - The watcher's `--dry-run`, which now says "Codex 0.180.0: current".
 
 ## December 22, 2026 Claude Code upgrade audit
 
