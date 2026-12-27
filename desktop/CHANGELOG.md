@@ -4,6 +4,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 ## 1.4.0
 
+**Let agents use this screen (Linux, early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this computer, as you would: a click, typing, a key. A thin amber frame and a pill at the top show when one is at work and what it does; move your mouse or press a key and it waits for you; **Esc** (or **Stop** on the pill) stops it until you resume. Browsers are hidden from agents (they use your browser through tavya instead), tavya’s own windows, password prompts and password fields are never touched, and an app with your accounts in it (mail, messages, password managers, banking) asks you once before agents use it. Linux first: on X11, and on GNOME with Wayland (Ubuntu 24.04 and other GNOME 45+ desktops; sign out and in once after ticking it). Other Wayland desktops, the Mac and Windows follow.
+
 **Agents can choose files for you in tavya’s browser.** A site’s “Select file” or “Browse” button (whose real file field is often hidden), a drop zone, or a page that asks through its own file picker now gets the file an agent gives it, without a file dialog on your screen. Your Autonomy settings decide uploads as before.
 
 **Pop-ups no longer stop agents.** An “Are you sure?” box, an alert or a “Leave site?” question used to freeze the page for agents; they now see it and answer it, and an OK that deletes or pays asks you first. Agents can also open menus that show on hover, drag cards and sliders, fill date and time pickers, and bring back a file a page downloads (where you let agents download there).
