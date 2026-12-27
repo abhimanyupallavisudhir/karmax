@@ -10912,6 +10912,13 @@ export class Store {
     return Number((await this.db.prepare('DELETE FROM change_notices WHERE at < ?').run(before)).changes ?? 0);
   }
 
+  /** The newest event of one task (0 when it has none): a cursor after which
+   * anything recorded for it is new. */
+  async latestTaskEventSeq(taskId: string): Promise<number> {
+    return Number(((await this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE taskId = ?').get(taskId)) as
+      { seq?: number | string } | undefined)?.seq ?? 0);
+  }
+
   /** Current durable event cursor without materializing or parsing the event
    * log: the newest final event, so a reader starting here misses nothing. */
   async latestEventSeq(): Promise<number> {

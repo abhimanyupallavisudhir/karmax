@@ -2288,8 +2288,7 @@ export class KarmaxApi {
     catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
     const config = computer ? applyComputer(await this.deps.store.effectiveProjectConfig(project), computer)
       : await this.deps.store.effectiveTaskConfig(project, taskId);
-    const world = await this.deps.store.currentWorld(taskId);
-    return computerRoute(this.routeDeps(), project, config, { taskId, ...(world ? { worldKind: world.kind } : {}) });
+    return computerRoute(this.routeDeps(), project, config, { taskId });
   }
 
   /**
