@@ -1989,8 +1989,11 @@ export class Gateway {
   async askImageUrl(taskId: string, artifactId: string): Promise<{ url: string; mediaType: string } | undefined> {
     const saved = await this.deps.store.getPromotedArtifact(artifactId);
     if (!saved || saved.taskId !== taskId || !saved.mediaType.startsWith('image/')) return undefined;
+    // A console with no public address is reached where it listens, as its own links are (start()).
+    const origin = consoleOrigin() || this.loopbackUrl;
+    if (!origin) return undefined;
     const answer = await this.openActionAnswer(taskId, saved.name, saved, ASK_IMAGE_URL_TTL_MS);
-    return { url: new URL(answer.url, consoleOrigin()).toString(), mediaType: saved.mediaType };
+    return { url: new URL(answer.url, origin).toString(), mediaType: saved.mediaType };
   }
 
   private async openActionAnswer(taskId: string, target: string, saved: PromotedArtifact | undefined, ttlMs = ArtifactUrls.TTL_MS) {

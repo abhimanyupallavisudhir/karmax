@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { WorldRegistry } from '../src/world/registry.js';
@@ -204,6 +204,10 @@ describe('what a file is, by its bytes', () => {
 
 describe('a question\'s picture in its notifications', () => {
   it('is the first picture of the latest question, asked shortly before the notification; a question without one clears it', async () => {
+    // A console without a public address (CI, a laptop) still gives an absolute URL: where it listens.
+    vi.stubEnv('KARMAX_PUBLIC_URL', '');
+    vi.stubEnv('KARMAX_GATEWAY_URL', '');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     const f = await fixture();
     const text = fence({ label: 'Which logo?', options: [{ label: 'Note', media: 'draft.md' }, { label: 'Bold', media: 'logos/a.png' }, { label: 'Calm', media: 'logos/b.jpg' }] });
     await f.ask(text);
