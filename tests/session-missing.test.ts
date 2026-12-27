@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigHomeManager } from '../src/autonomy/config-homes.js';
 import { claudeHomeHoldsSession } from '../src/agent/remote-process.js';
+import { claudeCwdSlug } from '../src/agent/fork.js';
+import { recordMeter } from '../src/activities/long-running.js';
 
 /**
  * A Claude Code session is a transcript in the home of the login that made it
@@ -35,7 +37,7 @@ describe('a Claude session on another login', () => {
   });
   afterEach(() => { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
 
-  async function activities(fail: () => Error | undefined) {
+  async function activities(fail: () => Error | undefined, agentFor?: (store: any, projectId: string) => Promise<Record<string, unknown>>) {
     const { makeCoreActivities } = await import('../src/activities/core.js');
     const { ProfileResolver } = await import('../src/agent/profiles.js');
     const { Store } = await import('../src/store/db.js');
@@ -45,6 +47,7 @@ describe('a Claude session on another login', () => {
     const stored = await store.createTask({ projectId: project.id, title: 'Film', workflow: 'software-dev',
       workflowVersion: '1.0.0', params: { prompt: 'make the film' } as any });
     const taskId = stored.id;
+    const agent = agentFor ? await agentFor(store, project.id) : {};
     const worldRoot = path.join(root, 'world');
     fs.mkdirSync(worldRoot, { recursive: true });
     const handle = { version: 2, kind: 'worktree', id: taskId, root: worldRoot, branch: `tavya/${taskId}`, base: 'main' };
@@ -54,12 +57,15 @@ describe('a Claude session on another login', () => {
     };
     const worlds = new WorldRegistry();
     worlds.register({ kind: 'worktree', async create() { throw new Error('unused'); }, async open() { return world; }, async destroy() {} } as any);
-    const heard: { home: string; session?: string; held?: string; texts: string[] }[] = [];
+    const heard: { home: string; session?: string; held?: string; fork?: boolean; briefing?: string; texts: string[] }[] = [];
     // Claude Code as far as sessions go: a transcript in the leased login's home.
     const adapters = new Map([['claude', { provider: 'claude', runTurn: async (input: any, ctx: any) => {
       const home = input.resolvedAuth.configHome;
-      const held = input.session && fs.existsSync(transcript(home, input.session)) ? fs.readFileSync(transcript(home, input.session), 'utf8') : undefined;
-      heard.push({ home, ...(input.session ? { session: input.session } : {}), ...(held !== undefined ? { held } : {}),
+      // A fork's source is copied to where Claude Code looks for this world's sessions.
+      const file = input.session && (input.fork ? path.join(home, 'projects', claudeCwdSlug(worldRoot), `${input.session}.jsonl`) : transcript(home, input.session));
+      const held = file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
+      heard.push({ home, ...(input.session ? { session: input.session } : {}), ...(held !== undefined ? { held } : {}), ...(input.fork ? { fork: true } : {}),
+        ...(input.briefing !== undefined ? { briefing: input.briefing } : {}),
         texts: input.messages.slice(input.deliveredMessages ?? 0).map((m: any) => m.text) });
       if (input.session && held === undefined)
         throw new Error(`Claude Agent SDK turn failed (error_during_execution): No conversation found with session ID: ${input.session}`);
@@ -73,7 +79,7 @@ describe('a Claude session on another login', () => {
     } }]]) as any;
     const core = makeCoreActivities({ store, worlds, adapters, configHomes: homes, profiles: new ProfileResolver(store, 'claude') });
     const task = { taskId, projectId: project.id, title: 'Film', prompt: 'make the film', project: {}, workflow: 'software-dev',
-      agents: { do: { provider: 'claude', model: 'claude-opus-5-5' } } };
+      agents: { do: { provider: 'claude', model: 'claude-opus-5-5', ...agent } } };
     const turn = (extra: Record<string, unknown>) => core.runAgentTurn({ taskId, role: 'do', worldHandle: handle, task, ...extra } as any);
     return { store, taskId, heard, turn, close: async () => { await new Promise((r) => setTimeout(r, 100)); await store.close(); } };
   }
@@ -123,6 +129,60 @@ describe('a Claude session on another login', () => {
         .toEqual([expect.objectContaining({ session: lost, role: 'do' })]);
       expect((await store.eventsOfType(taskId, 'agent.activity')).map((e: any) => e.payload))
         .toContainEqual(expect.objectContaining({ id: 'session-missing', kind: 'status' }));
+    } finally { await close(); }
+  });
+
+  it('forks the session its source last finished when the one it is in has not reached this host', async () => {
+    // tavya-error e3bd1d135d18dce3, 2026-12-27: the CEO (long-running) renewed
+    // its session at 08:35 and was still in that turn when a task's Responder
+    // forked it at 08:37. The new session was only in the CEO's computer, so the
+    // fork replayed the CEO's 2199 messages as text: "Prompt is too long".
+    const current = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const finished = 'bbbbbbbb-2222-4222-8222-222222222222';
+    let source = '';
+    const { store, taskId, heard, turn, close } = await activities(() => undefined, async (store, projectId) => {
+      source = (await store.createTask({ projectId, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.0.0',
+        params: { prompt: 'run the firm', longRunning: true } as any })).id;
+      await store.kvSet(`session:${source}:do`, current);
+      await store.kvSet(`sessionmeta:${source}:do`, JSON.stringify({ home: a, provider: 'claude', model: 'claude-opus-5-5' }));
+      await recordMeter(store, { taskId: source, speaker: 'do', session: finished, turnStartedAt: 1, now: 2 });
+      fs.mkdirSync(path.dirname(transcript(a, finished)), { recursive: true });
+      fs.writeFileSync(transcript(a, finished), '{"ceo":"turn 337"}\n');
+      return { resumeFrom: { taskId: source, role: 'do' } };
+    });
+    try {
+      const result = await turn({ messages: [{ id: 'm0', role: 'user', text: 'approve the design?', ts: 0 }], accountConfigHome: b });
+      expect(result.output).toBe('done');
+      expect(heard[0]).toMatchObject({ home: b, session: finished, fork: true, held: '{"ceo":"turn 337"}\n' });
+      expect(heard[0]!.texts).toEqual([expect.stringMatching(/^approve the design\?\n\n\(You are now task #\d+, a fork of task #\d+/)]);
+      expect((await store.eventsOfType(taskId, 'session.forked')).map((e: any) => e.payload))
+        .toEqual([expect.objectContaining({ session: finished, native: true, finished: true })]);
+    } finally { await close(); }
+  });
+
+  it('briefs the fork instead when the session its source last finished is one its own next turn would replace', async () => {
+    // A long-running agent renews because its session grew too large: that
+    // session is no more fit to fork whole than to continue (#1802).
+    const current = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const finished = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const { store, taskId, heard, turn, close } = await activities(() => undefined, async (store, projectId) => {
+      const source = (await store.createTask({ projectId, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.0.0',
+        params: { prompt: 'run the firm', longRunning: true } as any })).id;
+      await store.kvSet(`session:${source}:do`, current);
+      await store.kvSet(`sessionmeta:${source}:do`, JSON.stringify({ home: a, provider: 'claude', model: 'claude-opus-5-5' }));
+      await recordMeter(store, { taskId: source, speaker: 'do', session: finished, context: { tokens: 150_000 } as any, turnStartedAt: 1, now: Date.now() });
+      fs.mkdirSync(path.dirname(transcript(a, finished)), { recursive: true });
+      fs.writeFileSync(transcript(a, finished), '{"ceo":"turn 337"}\n');
+      return { resumeFrom: { taskId: source, role: 'do' } };
+    });
+    try {
+      const result = await turn({ messages: [{ id: 'm0', role: 'user', text: 'approve the design?', ts: 0 }], accountConfigHome: b });
+      expect(result.output).toBe('done');
+      expect(heard[0]!.session).toBeUndefined();
+      expect(heard[0]!.fork).toBeUndefined();
+      expect(heard[0]!.briefing).toContain('run the firm');
+      expect((await store.eventsOfType(taskId, 'session.forked')).map((e: any) => e.payload))
+        .toEqual([expect.objectContaining({ native: false, briefed: 'size', finished: true, sourceTokens: 150_000 })]);
     } finally { await close(); }
   });
 
