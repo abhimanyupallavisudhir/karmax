@@ -1598,7 +1598,8 @@ export class Gateway {
       closed: (c, close) => screenRoutes!.hubEvents(() => this.personScreen).closed(c, close) });
     this.personDevices.setPresence('screen', (user) => this.screenHub.online(user, 'screen').filter((c) => c.helloAt !== undefined)
       .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}) })));
-    this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity(),
+    this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity({ store: deps.store,
+        ...(deps.api && 'routeCredentialRequest' in deps.api ? { route: (token: string, raised: CredentialAccessRequest) => deps.api.routeCredentialRequest(token, raised) } : {}) }),
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
     this.personScreenRoutes = screenRoutes = new PersonScreenRoutes({ grants: this.appGrants, hub: this.screenHub, service: this.personScreen, store: deps.store });
     if (deps.identity) {
@@ -3971,7 +3972,7 @@ export class Gateway {
       if (await this.accessRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
-      if (await this.personScreenRoutes.handleApi(req, res, url, { record: authRecord, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
+      if (await this.personScreenRoutes.handleApi(req, res, url, { record: authRecord, token, json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r) })) return;
       // Who may browse without access (wiki features/public-projects): the organization's switch and each project's.
       const publicAccess = p.match(/^\/api\/(organizations|projects)\/([^/]+)\/public-access$/);
       if (publicAccess) {
@@ -16032,13 +16033,15 @@ export class Gateway {
    * this organization waiting for the same site, is told and resumed; their browsers get the new policy. */
   private async applySiteDecision(vault: VaultItems, resolved: CredentialAccessRequest, action: 'once' | 'task' | 'always' | 'deny') {
     const owner = resolved.ownerUserId!;
-    const { site } = resolved.site!;
+    const { site, reason, from } = resolved.site!;
     const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'The person';
     const decidedBy = await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-    const what = site === '*' ? 'their Chrome' : site;
+    // An app on their computer (the desktop tool's screen "person"), else a site of their Chrome.
+    const app = reason === 'app' ? from ?? site.replace(/^app:/, '') : undefined;
+    const what = site === '*' ? 'their Chrome' : app ?? site;
     const brand = await this.siteName;
-    const text = (approved: boolean) => `[${brand} browser decision]\n\n` + (approved
-      ? `${ownerName} lent ${what} to agents acting for your person.${decidedBy} Repeat your last person_browser call.`
+    const text = (approved: boolean) => `[${brand} ${app ? 'screen' : 'browser'} decision]\n\n` + (approved
+      ? `${ownerName} lent ${what} to agents acting for your person.${decidedBy} Repeat your last ${app ? 'desktop' : 'person_browser'} call.`
       : `${ownerName} did not lend ${what} to agents.${decidedBy} Don’t ask again in this task; continue without it.`);
     const settled = action === 'deny' ? [] : await vault.settleLentSite(owner, site, resolved.resolution?.by ?? `user:${owner}`);
     let resume = { resumed: false } as Awaited<ReturnType<KarmaxApi['resumeAfterCredentialDecision']>>;
@@ -16048,7 +16051,7 @@ export class Gateway {
       await this.emitTaskEvent({ taskId: request.taskId, type: 'credential.approval-resolved', ts: Date.now(),
         payload: { requestId: request.id, site, action, resumed: resumed.resumed } });
     }
-    if (action !== 'deny') await this.personBrowser.pushPolicies(owner);
+    if (action !== 'deny' && !app) await this.personBrowser.pushPolicies(owner);
     return { resolved, resume };
   }
 
