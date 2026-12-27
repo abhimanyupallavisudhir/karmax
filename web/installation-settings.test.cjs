@@ -23,7 +23,7 @@ const project = slice('function settingsView(proj)', 'function paneError(');
 
 for (const marker of [
   'installation-appearance', 'installation-health', 'installation-capacity', 'installation-github',
-  'installation-paid-launch', 'installation-stripe', 'installation-email', 'installation-access',
+  'installation-paid-launch', 'installation-stripe', 'installation-email', 'installation-announcements', 'installation-access',
 ]) ok(installation.includes(`id="${marker}"`), `Installation includes #${marker}`);
 
 ok(!installation.includes('installation-recovery') && !src.includes('hydrateResilienceCard'), 'Installation omits the inert safe-mode control');
@@ -37,7 +37,7 @@ ok(src.includes('SaaS subscription billing, separate from Stripe Connect'), 'Pai
 ok(src.includes('stripe.apiVersion'), 'Paid launch shows the supported Stripe API version');
 ok(src.includes('stripe.webhookEvents'), 'Paid launch shows the exact Stripe webhook events');
 
-for (const marker of ['appearance-card', 'resilience-card', 'outbound-email-card', 'phone-access-card'])
+for (const marker of ['appearance-card', 'resilience-card', 'outbound-email-card', 'announcements-card', 'phone-access-card'])
   ok(!organization.includes(`id="${marker}"`), `Organization omits #${marker}`);
 ok(!organization.includes('pay-stripe-platform'), 'Organization omits shared Stripe platform setup');
 ok(!project.includes('project-setup-github'), 'Project settings never bootstrap the shared GitHub App');

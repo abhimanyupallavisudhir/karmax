@@ -9,7 +9,7 @@ import { COMPUTE_PACK, COMPUTE_PRICE_MULTIPLIER, COMPUTE_TERMS, COMPUTE_TRIAL, H
   PROVIDER_PURCHASE_FEE, STORAGE_PACK } from '../domain/entitlements.js';
 import { DEFAULT_SITE_NAME } from '../domain/brand.js';
 
-export const POLICY_VERSION = '2026-12-27.1';
+export const POLICY_VERSION = '2026-12-27.2';
 export const POLICY_EFFECTIVE_DATE = 'December 27, 2026';
 export const POLICY_DRAFT_NOTICE = 'Launch draft: these terms take effect when the operator opens paid checkout. Not legal advice or a statement of completed legal review.';
 
@@ -95,6 +95,7 @@ const docs: Record<PolicySlug, Omit<PolicyDocument, 'version' | 'effectiveDate'>
       { heading: 'Lawful bases and required information', paragraphs: [
         'Where the operator acts as controller under UK data protection law, account administration and providing a service you request rely on performance of a contract or steps you ask us to take before a contract. Tax, accounting and responses to binding legal requirements rely on compliance with legal obligations.',
         'Security, fraud prevention, service reliability and administration of business-customer contacts rely on legitimate interests in protecting the service and communicating with customers, balanced against individuals’ rights. Where an activity instead requires consent, we must ask separately before starting it; accepting these Terms or this Privacy Policy is not blanket consent to optional tracking or marketing.',
+        'Service announcements: rarely, the operator may email people who have a tavya account about tavya itself, such as an invitation to test a new app, and show the same message as a banner in the console. This relies on legitimate interests in telling existing users about the service they use (for email, the rule that lets a service write to its existing customers about its own similar services). Every such email has a one-click unsubscribe link, and Profile → Notifications → Product news turns them off; turning it off stops both the emails and the banners. A regular newsletter, or anyone else’s marketing, is not sent on this basis: it would need your separate consent.',
         'Authentication and necessary account or billing information are required to provide the corresponding service. If you do not provide them, we may be unable to create your account, supply a paid subscription or resolve a support request. Optional integrations and their credentials are not required unless you choose to use those integrations.',
       ] },
       { heading: 'Sources of information', paragraphs: [

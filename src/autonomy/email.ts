@@ -62,6 +62,37 @@ export interface EmailMessage {
   subject: string;
   text: string;
   html?: string;
+  /** Extra headers, e.g. List-Unsubscribe (announcements, wiki features/announcements). */
+  headers?: Record<string, string>;
+  replyTo?: string;
+}
+
+/** A provider refused or could not take a message. `status` is the HTTP status
+ * (Resend) or the SMTP reply code; `code` the provider's error name
+ * (`rate_limit_exceeded`, `daily_quota_exceeded`); `retryAfterMs` what it asked
+ * to wait. Undefined status: the provider was not reached. */
+export class EmailSendError extends Error {
+  readonly status?: number;
+  readonly code?: string;
+  readonly retryAfterMs?: number;
+  constructor(message: string, status?: number, detail: { code?: string; retryAfterMs?: number } = {}) {
+    super(message);
+    this.name = 'EmailSendError';
+    this.status = status;
+    this.code = detail.code;
+    this.retryAfterMs = detail.retryAfterMs;
+  }
+}
+
+/** Header names and values a caller may add: no line breaks (header injection). */
+function safeHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!/^[A-Za-z0-9-]+$/.test(name) || /[\r\n]/.test(value)) throw new Error(`invalid email header ${name}`);
+    out[name] = value;
+  }
+  return out;
 }
 
 const EMAIL_RE = /^[^@\s]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
@@ -183,6 +214,11 @@ export class EmailService {
     return false;
   }
 
+  /** The connected provider, for pacing bulk sends to its rate (undefined when none). */
+  async provider(): Promise<'resend' | 'smtp' | undefined> {
+    return (await this.configured()) ? (await this.readConfig()).provider : undefined;
+  }
+
   async send(msg: EmailMessage): Promise<void> {
     const c = (await this.readConfig());
     if (!(await this.configured())) throw new Error('outbound email is not configured');
@@ -196,11 +232,16 @@ export class EmailService {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ from: c.from, to: [msg.to], subject: msg.subject, text: msg.text, ...(msg.html ? { html: msg.html } : {}) }),
-    });
+      body: JSON.stringify({ from: c.from, to: [msg.to], subject: msg.subject, text: msg.text, ...(msg.html ? { html: msg.html } : {}),
+        ...(msg.headers ? { headers: safeHeaders(msg.headers) } : {}), ...(msg.replyTo ? { reply_to: msg.replyTo } : {}) }),
+    }).catch((error: unknown) => { throw new EmailSendError(`Resend could not be reached: ${error instanceof Error ? error.message : String(error)}`); });
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Resend rejected the message (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+      let code: string | undefined;
+      try { code = String(JSON.parse(detail)?.name ?? '') || undefined; } catch { /* not JSON */ }
+      const retryAfter = Number(res.headers.get('retry-after'));
+      throw new EmailSendError(`Resend rejected the message (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ''}`, res.status,
+        { code, ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfterMs: retryAfter * 1000 } : {}) });
     }
     // Resend reports the plan quota already used (the daily one on Free only).
     const quota = (name: string) => {
@@ -214,7 +255,13 @@ export class EmailService {
     // Imported lazily so installs that never send email don't load nodemailer.
     const nodemailer = (await import('nodemailer')).default;
     const transport = nodemailer.createTransport(smtpTransportOptions(c, password));
-    await transport.sendMail({ from: c.from, to: msg.to, subject: msg.subject, text: msg.text, ...(msg.html ? { html: msg.html } : {}) });
+    try {
+      await transport.sendMail({ from: c.from, to: msg.to, subject: msg.subject, text: msg.text, ...(msg.html ? { html: msg.html } : {}),
+        ...(msg.headers ? { headers: safeHeaders(msg.headers) } : {}), ...(msg.replyTo ? { replyTo: msg.replyTo } : {}) });
+    } catch (error) {
+      const code = (error as { responseCode?: number }).responseCode;
+      throw new EmailSendError(error instanceof Error ? error.message : String(error), typeof code === 'number' ? code : undefined);
+    }
     return { provider: 'smtp' };
   }
 }

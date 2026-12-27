@@ -49,6 +49,7 @@ import { SwrCache } from '../util/swr-cache.js';
 import { MAX_REVIEW_ARTIFACT_BYTES, artifactShownByTask, releaseReviewArtifacts, savedReviewArtifact } from '../store/review-artifacts.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { ArtifactUrls, artifactEdge } from './artifact-urls.js';
+import { AnnouncementError, AnnouncementService } from '../platform/announcements.js';
 import { signArtifactEdgeToken } from '../edge/artifact-edge-token.js';
 import { bufferSource, sendArtifact, type ArtifactSource } from './artifact-response.js';
 import { requestedRange } from '../edge/byte-range.js';
@@ -481,6 +482,10 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
   if (p === '/api/message-forms/save' && !read) return 'none';
+  // Announcements (wiki features/announcements): the email's unsubscribe link carries its own signed
+  // token (no sign-in); Product news and the banner are each person's own.
+  if (p === '/api/announcements/unsubscribe') return 'none';
+  if (p === '/api/user/product-news' || p === '/api/user/announcement') return 'none';
   if (p === '/api/user/export' || p === '/api/user/default-organization' || p === '/api/user/preferences' || p === '/api/user/paid-subscriptions' || p === '/api/user/plans'
     || p === '/api/user/onboarding' || p === '/api/user/onboarding/reset' || p === '/api/user/account-deletion-request') return 'none';
   // A person's own automation tips; each link's gate is asked as its own request (Gateway.automationTip).
@@ -1297,6 +1302,14 @@ export class Gateway {
   private sitePaths = new Map<string, { page: string | null; until: number }>();
   private artifactUrlSigner?: ArtifactUrls;
   private get artifactUrls(): ArtifactUrls { return this.artifactUrlSigner ??= new ArtifactUrls(this.deps.broker); }
+  private announcementService?: AnnouncementService;
+  /** Announcements to everyone on the installation (wiki features/announcements). */
+  private get announcements(): AnnouncementService {
+    return this.announcementService ??= new AnnouncementService({ store: this.deps.store,
+      listUsers: async () => (await this.deps.identity?.listUsers()) ?? [],
+      accountClosed: async (id) => Boolean(await this.deps.store.kvGet(`account-closed:${id}`)),
+      email: this.deps.email, seal: (purpose, message) => this.artifactUrls.seal(purpose, message), siteName: () => this.siteName });
+  }
   /** Failed sign-ins per client address and per account. Better Auth's own
    *  limiter only sees `auth.handler` traffic; `/api/login` calls the API
    *  directly, so without this a password could be guessed online. */
@@ -3235,6 +3248,7 @@ export class Gateway {
           const gitOnboarding = (await this.deps.store.kvGet(onboardingKey)) === 'pending';
           if (gitOnboarding) (await this.deps.store.kvSet(onboardingKey, 'seen'));
           const missedAlert = await this.missedAlertView(current.user.id);
+          const announcement = await this.announcementBanner(current.user.id);
           // Stop all is on: the console shows one banner on every page (wiki features/autonomy § Stop all).
           const autonomyStopped = (await this.autonomy.deps.tables.get({ kind: 'user', id: current.user.id }).catch(() => undefined))?.stopped;
           return this.json(res, 200, { authRequired: true, authenticated: true, user: current.user, gitOnboarding,
@@ -3242,6 +3256,8 @@ export class Gateway {
           preferences: (await this.deps.store.userPreferences(current.user.id)),
           // An urgent ask nothing could ring (GET /api/inbox/unalerted), here so boot asks for nothing more.
           ...(missedAlert ? { missedAlert } : {}),
+          // The latest announcement's banner (wiki features/announcements).
+          ...(announcement ? { announcement } : {}),
           // Accounts linked for alerts (Profile → Notifications), so the console reads their urgent asks.
           linkedAccounts: (await this.deps.store.linkedAccounts(current.user.id)).length,
           emailDelivery: (await this.deps.identity.canSendEmail?.()) ?? false,
@@ -3458,6 +3474,21 @@ export class Gateway {
     if (p === GATEWAY_PROXY_PATH || p.startsWith(`${GATEWAY_PROXY_PATH}/`)) {
       try { return await proxyModelGateway({ store: this.deps.store, broker: this.deps.broker }, req, res, (req.url ?? p).slice(GATEWAY_PROXY_PATH.length)); }
       catch (error) { return this.fail(res, error, req); }
+    }
+    // An announcement email's unsubscribe (wiki features/announcements): its signed token is the
+    // credential. GET (the visible link) asks first, since mail scanners follow links; POST (the button,
+    // or RFC 8058 one-click from the mail client, body List-Unsubscribe=One-Click) turns Product news off.
+    if (p === '/api/announcements/unsubscribe' && (method === 'GET' || method === 'POST')) {
+      const token = url.searchParams.get('t') ?? '';
+      const userId = await this.announcements.verifyUnsubscribe(token);
+      if (method === 'POST') {
+        await this.rawBody(req, 4096).catch(() => undefined);
+        if (!userId) return this.unsubscribePage(res, 400, 'This unsubscribe link is not valid.');
+        await this.announcements.unsubscribe(token);
+        return this.unsubscribePage(res, 200, 'You are unsubscribed from product news. Turn it back on in Profile → Notifications.');
+      }
+      if (!userId) return this.unsubscribePage(res, 400, 'This unsubscribe link is not valid.');
+      return this.unsubscribePage(res, 200, 'Stop product news emails and banners?', `?t=${encodeURIComponent(token)}`);
     }
     // Agent mailbox inbound webhook (wiki plans/PLAN-passwords §8): authenticated by a
     // configured shared secret, not a karmax session — so it sits with the other
@@ -4386,6 +4417,20 @@ export class Gateway {
         res.writeHead(204, { 'clear-site-data': '"cache"', 'cache-control': 'no-store' });
         return void res.end();
       }
+      // Profile → Notifications → Product news (wiki features/announcements): the
+      // one opt-out every announcement honours; the email's unsubscribe flips it too.
+      if (p === '/api/user/product-news' && (method === 'GET' || method === 'PUT')) {
+        const subject = requireHumanSubject(callerIdentity);
+        if (method === 'GET') return this.json(res, 200, { subscribed: await this.announcements.productNews(subject.userId) });
+        const b = await this.body(req);
+        if (typeof b.subscribed !== 'boolean') return this.json(res, 400, { error: 'subscribed must be true or false' });
+        return this.json(res, 200, { subscribed: await this.announcements.setProductNews(subject.userId, b.subscribed) });
+      }
+      // The console's announcement banner: the latest one, unless dismissed (preferences) or opted out.
+      if (p === '/api/user/announcement' && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        return this.json(res, 200, { announcement: (await this.announcementBanner(subject.userId)) ?? null });
+      }
       // A person's console preferences, the same on every device they sign in on.
       if (p === '/api/user/preferences' && (method === 'GET' || method === 'PATCH')) {
         const subject = requireHumanSubject(callerIdentity);
@@ -4655,6 +4700,32 @@ export class Gateway {
           }
         } catch (error) { return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) }); }
         return this.json(res, 405, { error: 'method not allowed' });
+      }
+      // Announcements (wiki features/announcements): GET the sends so far; POST
+      // {subject, markdown, audience, id?, link?, replyTo?, dryRun?} — a dry run
+      // counts and renders, a send mails each person once (idempotent per id).
+      if (p === '/api/settings/announcements') {
+        if (method === 'GET') return this.json(res, 200, { announcements: await this.announcements.list(),
+          configured: (await this.deps.email?.configured()) ?? false });
+        if (method !== 'POST') return this.json(res, 405, { error: 'method not allowed' });
+        const b = await this.body(req);
+        try {
+          const input = this.announcements.parse(b);
+          const origin = this.publicUrl(req);
+          const viewer = callerIdentity.humanSubject?.userId ?? (callerIdentity.actor.kind === 'interactive-human' ? callerIdentity.actor.userId : 'preview');
+          if (b.dryRun === true) return this.json(res, 200, { dryRun: true, ...(await this.announcements.preview(input, { id: viewer }, origin)) });
+          const principal = actorPrincipal(callerIdentity.actor);
+          const userId = callerIdentity.humanSubject?.userId ?? (principal.startsWith('user:') ? principal.slice(5) : principal);
+          const name = callerIdentity.humanSubject ? (await this.deps.identity?.userById(callerIdentity.humanSubject.userId))?.name : undefined;
+          const result = await this.announcements.send(input, { userId, ...(name ? { name } : {}),
+            ...(callerIdentity.actor.kind === 'task-agent' ? { taskId: callerIdentity.actor.taskId } : {}) }, origin);
+          if (!result.duplicate) await this.deps.authorization?.audit(actorPrincipal(callerIdentity.actor), 'announcement.send', `installation:announcement:${input.id}`,
+            { subject: input.subject, ...identityAuditDetail(callerIdentity) });
+          return this.json(res, result.duplicate ? 200 : 202, result);
+        } catch (error) {
+          if (error instanceof AnnouncementError) return this.json(res, error.status, { error: error.message });
+          throw error;
+        }
       }
       // Verified links for the phone apps (src/platform/app-links.ts): GET the
       // signing details the .well-known files name, PUT replaces them.
@@ -18366,6 +18437,14 @@ export class Gateway {
    * user identifier; the server consumes its hashed one-time record here. */
   /** The first urgent ask that could not alert this person, as the console shows it
    * (wiki features/push-and-voice § Who an ask can alert): in one organization, or any. */
+  /** The announcement banner a person sees (wiki features/announcements), if any: dismissing it is a preferences key. */
+  private async announcementBanner(userId: string) {
+    const current = await this.announcements.current(userId).catch(() => undefined);
+    if (!current) return undefined;
+    const { dismissed } = await this.deps.store.userPreferences(userId);
+    return dismissed.includes(`announcement:${current.id}`) ? undefined : current;
+  }
+
   private async missedAlertView(userId: string, organizationId?: string) {
     const store = this.deps.store;
     const missed = organizationId ? await store.missedAlert(userId, organizationId) : await store.missedAlertAnywhere(userId);
@@ -19073,6 +19152,16 @@ export class Gateway {
       'content-length': String(Buffer.byteLength(body)),
       'x-karmax-cell': this.deps.cellId ?? 'local',
     });
+    res.end(body);
+  }
+  /** The unsubscribe link's page: a question with one button, or what happened. */
+  private async unsubscribePage(res: http.ServerResponse, status: number, message: string, confirm?: string) {
+    const name = escapeHtml((await this.siteName));
+    const button = confirm ? `<form method="post" action="/api/announcements/unsubscribe${escapeHtml(confirm)}"><button type="submit" style="font:inherit;padding:8px 18px;border-radius:6px;border:1px solid #888;background:#1a1a1a;color:#fff;cursor:pointer">Unsubscribe</button></form>` : '';
+    const body = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${name} · Unsubscribe</title><main style="font:16px system-ui;max-width:32rem;margin:12vh auto;padding:2rem"><h1 style="font-size:20px">${name}</h1><p>${escapeHtml(message)}</p>${button}</main>`;
+    res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(Buffer.byteLength(body)), 'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex', 'content-security-policy': SERVER_PAGE_CSP.replace("form-action 'none'", "form-action 'self'"),
+      'x-karmax-cell': this.deps.cellId ?? 'local' });
     res.end(body);
   }
   private async githubCallbackPage(res: http.ServerResponse, status: number, message: string) {
