@@ -258,7 +258,7 @@ it('shoots the store screenshots', async () => {
   await page.locator(`#task-status .todo-item[data-todo-id="credential:${ask.id}"] [data-todo-action]`).first().click();
   await expect.poll(async () => (await api('GET', '/api/user/lent')).sites?.map((s: any) => s.site), { timeout: 10_000 }).toContain(SHOP);
   await page.close();
-  await expect.poll(async () => (await replies()).some((text) => text.includes('Shall I place the order?')), { timeout: 90_000 }).toBe(true);
+  await expect.poll(async () => (await replies()).some((text: string) => text.includes('Shall I place the order?')), { timeout: 90_000 }).toBe(true);
   let seen = (await replies()).length;
   const message = async (text: string) => h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(), text });
 

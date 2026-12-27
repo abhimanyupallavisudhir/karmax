@@ -3,6 +3,13 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.12.0
+
+**Agents act freely in tavya’s browser.** Nothing an agent does in tavya’s
+browser on your computer asks you any more: no question before a purchase, a
+download or a click. What is signed in there is what you or the vault put there
+for agents.
+
 ## 1.11.0
 
 **Show tab.** When a task waits on you while its page is open in tavya’s

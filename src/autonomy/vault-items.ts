@@ -1867,7 +1867,7 @@ export class VaultItems {
         ...(req.ownerUserId ? { ownerUserId: req.ownerUserId } : {}),
         requestId: req.id, status: 'approval-needed', mode: req.mode, kind: req.kind ?? 'access',
         ...(req.itemId ? { itemId: req.itemId } : {}), ...(item?.type ? { itemType: item.type } : {}), ...(req.domain ? { domain: req.domain } : {}),
-        ...(req.name ? { name: req.name } : {}),
+        ...(req.name ? { name: req.name } : {}), ...(req.site ? { site: req.site.site } : {}),
         ...(req.why ? { why: req.why } : {}), ...(req.asksAgain ? { asksAgain: req.asksAgain } : {}), ...(urgency ? { urgency } : {}),
         ...(req.audience ? { audience: req.audience } : {}), ...(req.via ? { via: req.via } : {}),
       } }));
