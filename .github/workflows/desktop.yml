@@ -476,7 +476,7 @@ jobs:
           # tavya in Finder, when embedded: a universal extension the system can read, and the app's native module.
           appex="$app/Contents/PlugIns/TavyaFinder.appex"
           if [ -d "$appex" ]; then
-            echo "::notice title=tavya in Finder::embedded ($(codesign -dv "$appex" 2>&1 | grep -m1 '^Authority=' || echo 'ad-hoc'))"
+            echo "::notice title=tavya in Finder::embedded ($(codesign -dvv "$appex" 2>&1 | grep -m1 '^Authority=' || echo 'ad-hoc'))"
             lipo -archs "$appex/Contents/MacOS/TavyaFinder"
             plutil -extract NSExtension.NSExtensionPointIdentifier raw "$appex/Contents/Info.plist"
             codesign --display --entitlements - "$appex"
