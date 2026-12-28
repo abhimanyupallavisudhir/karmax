@@ -484,10 +484,10 @@ describe('a task without a computer, in the console', () => {
     await reopen();
     expect(await box.inputValue()).toBe('Half a thought\nand a second line about billing');
 
-    // Once an Ask goes through, the draft is gone.
+    // Once an Ask goes through, the draft is gone. Part of it was dictated (kept through the reloads): its agent reads it marked as said.
     await page.unroute('**/api/organizations/*/ask');
     await box.press('ControlOrMeta+Enter');
-    await expect.poll(async () => (await allTasks()).some((task) => task.params?.prompt === 'Half a thought\nand a second line about billing'),
+    await expect.poll(async () => (await allTasks()).some((task) => task.params?.prompt === '[narrated:] Half a thought\nand a second line about billing'),
       { timeout: 15_000 }).toBe(true);
     await expect.poll(() => dialog.count(), { timeout: 10_000 }).toBe(0);
     await shot();

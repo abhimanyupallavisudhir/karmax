@@ -24,9 +24,10 @@ describe('settings, one row per setting', () => {
     expect(await choice('System').getAttribute('aria-pressed')).toBe('false');
     await choice('System').click();
     expect(await ui.run('document.documentElement.hasAttribute("data-theme")')).toBe(false);
-    // Markdown, math and (where the browser can speak) reading replies aloud are toggles in the same card.
-    expect(await ui.page.locator('#profile-preferences input.toggle').count()).toBe(3);
+    // Markdown, math, (where the browser can speak) reading replies aloud and marking dictation are toggles in the same card.
+    expect(await ui.page.locator('#profile-preferences input.toggle').count()).toBe(4);
     expect(await ui.page.locator('#profile-preferences #profile-read-aloud').count()).toBe(1);
+    expect(await ui.page.locator('#profile-preferences #profile-mark-dictated').isChecked()).toBe(true);
     await ui.close();
   });
 

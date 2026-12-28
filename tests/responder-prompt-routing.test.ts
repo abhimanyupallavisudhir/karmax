@@ -32,6 +32,12 @@ describe('Do-agent input routing instructions', () => {
     expect(GLOBAL_INSTRUCTIONS).toContain('use escalate_to_human, naming who to ask, only for what only a person can give');
   });
 
+  // The owner dictates: transcription hears sound-alikes. Every agent is told what the console's mark means.
+  it('tells every agent that [narrated:] text was dictated, to be read by its meaning', () => {
+    expect(GLOBAL_INSTRUCTIONS).toContain('Text starting with [narrated:] (a message, the words after its `> Re:` quote, or one answer in a form) was dictated by voice');
+    expect(GLOBAL_INSTRUCTIONS).toContain('read likely mis-transcriptions (sound-alike words, odd capitals, missing punctuation) by their meaning, and ask only when the meaning is truly unclear');
+  });
+
   it('tells agents to notify a person only when they need them to do something', () => {
     const prompt = assemblePrompt({ profile, role: 'do', task: task({ kind: 'human', audience: ['@creator'] }), world });
     expect(prompt).toContain('Notify a person only when you need them to do something; never for updates on your work.');
