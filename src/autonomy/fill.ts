@@ -1,6 +1,7 @@
 import { openPage } from './cdp.js';
 import { registerBrowserSecrets } from './browser-secrets.mjs';
 import { KEEP_MASKED } from '../../browser-extension/lib/keep-masked.js';
+import type { DropdownOption } from './card-option.mjs';
 
 /**
  * Broker-side browser fill (wiki plans/PLAN-passwords §5B): the gateway — not the
@@ -55,8 +56,11 @@ export interface CdpFillArgs {
   advanceWaitMs?: number;
 }
 
-/** The field a fill writes, as the page declares it: what it accepts (maxlength, placeholder, autocomplete…). */
-export interface FillField { attributes: Record<string, string> }
+/**
+ * The field a fill writes, as the page declares it: what it accepts (maxlength, placeholder, autocomplete…), and for
+ * a dropdown (<select>) its options, of which the value written must be one (card-option.mjs picks it).
+ */
+export interface FillField { attributes: Record<string, string>; options?: DropdownOption[] }
 
 /**
  * The element holding keyboard focus, through open shadow roots; a frame's
@@ -117,6 +121,18 @@ export const WRITE_IN_PAGE = `(selector, domains, value) => {
   while (selector === '@focused' && target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
   if (!target || (selector === '@focused' && target === document.body)) return { error: 'no element matches selector ' + selector };
   if (target.tagName === 'IFRAME' || target.tagName === 'FRAME') return { error: 'refusing: the field is in another frame' };
+  if (target instanceof HTMLSelectElement) {
+    if (target.disabled) return { error: 'refusing: ' + selector + ' is disabled' };
+    const options = Array.from(target.options).slice(0, 1000);
+    if (value === null) return { origin: location.origin, options: options.map((o) => ({ value: o.value, text: (o.label || o.text).trim(), ...(o.disabled ? { disabled: true } : {}) })) };
+    const option = options.find((o) => o.value === value && !o.disabled);
+    if (!option) return { error: 'refusing: ' + selector + ' has no option with that value' };
+    target.focus();
+    option.selected = true;
+    target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    return { origin: location.origin };
+  }
   const input = target instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(target.type);
   if (!input && !(target instanceof HTMLTextAreaElement) && !target.isContentEditable)
     return { error: 'refusing: ' + selector + ' is not a text field' };
@@ -129,7 +145,7 @@ export const WRITE_IN_PAGE = `(selector, domains, value) => {
   return { origin: location.origin };
 }`;
 
-type InPage = { origin: string } | { error: string };
+type InPage = { origin: string; options?: DropdownOption[] } | { error: string };
 
 export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; field?: number; masked?: boolean }> {
   if (!args.expectDomains?.length) throw new Error('browser fill requires credential domains');
@@ -143,7 +159,7 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; f
     const frameId = (await session.call('Page.getFrameTree'))?.frameTree?.frame?.id;
     const contextId = (await session.call('Page.createIsolatedWorld', { frameId, worldName: 'karmax-fill' }))?.executionContextId;
     if (!frameId || !contextId) throw new Error('could not open an isolated world in the page');
-    const inPage = async (selector: string | null, value: string | null): Promise<{ origin: string }> => {
+    const inPage = async (selector: string | null, value: string | null): Promise<{ origin: string; options?: DropdownOption[] }> => {
       const result = await session.call('Runtime.evaluate', { returnByValue: true, contextId,
         expression: `(${WRITE_IN_PAGE})(${JSON.stringify(selector)}, ${JSON.stringify(domains)}, ${JSON.stringify(value)})` });
       const outcome = result?.result?.value as InPage | undefined;
@@ -165,14 +181,16 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; f
     const selector = args.selector === '@tab' ? '@focused' : args.selector;
     // Verify the field before resolving the secret, so a refused target never
     // even reads (or audits) the vault value; the write checks again.
-    await inPage(selector, null);
+    const { options } = await inPage(selector, null);
     const field = args.describe || args.mask || args.secret ? await element(selector) : undefined;
-    const text = (await args.resolveText?.({ attributes: field?.attributes ?? {} })) ?? args.text;
+    const text = (await args.resolveText?.({ attributes: field?.attributes ?? {}, ...(options ? { options } : {}) })) ?? args.text;
     if (text === undefined) throw new Error('credential fill has no value resolver');
     if (args.secret || args.mask) await registerBrowserSecrets(new URL(args.cdpUrl).port, [text]);
     const { origin } = await inPage(selector, text);
     let masked: boolean | undefined;
-    if (args.mask) {
+    // A dropdown shows its choice, not typed text: nothing to mask (a card's number and CVC are never one).
+    if (options) masked = undefined;
+    else if (args.mask) {
       masked = !!field && await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: MASK_FIELD })
         .then(() => true, () => false);
     } else if (args.secret && field) {

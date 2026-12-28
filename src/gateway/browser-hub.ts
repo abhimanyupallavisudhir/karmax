@@ -52,6 +52,9 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** tavya's browser on a computer that receives large files first and gives them to a page from disk
    *  (`capabilities: {transfers: 1}`, #1815: CLI 1.13.0, app 1.5.0; the receive_files command). */
   transfers?: boolean;
+  /** fill_credential writes a dropdown too: its check answers a <select>'s options, its write chooses one (`capabilities:
+   *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.7.0). */
+  selects?: boolean;
   /** The policy last sent (its sites lent to agents): its version and JSON. */
   policy: { version: number; json: string };
   /** Tasks attached to it (they hold pages or sent it a command). */
@@ -115,6 +118,7 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.ordinary = Number(message.capabilities?.ordinary) >= 1;
         connection.files = Number(message.capabilities?.files) >= 1;
         connection.transfers = Number(message.capabilities?.transfers) >= 1;
+        connection.selects = Number(message.capabilities?.selects) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);

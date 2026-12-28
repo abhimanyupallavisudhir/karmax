@@ -482,13 +482,14 @@ export function agentCommands(host) {
         const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
+        if (written?.error === 'no_option') throw refuse('That dropdown has no option with the value tavya sent.', { code: 'bad_request' });
         if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin });
         if (written?.error || !written?.origin) {
           throw refuse(`Refused: the field is on ${written?.origin ?? 'another page'}, which is not one of the credential's sites (${domains.join(', ')}).`,
             { code: 'origin_mismatch', origin: written?.origin ?? '' });
         }
-        if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin };
-        if (args.secret === true) await cdp.remember(tabId, target, value);
+        if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin, ...(written.options ? { options: written.options } : {}) };
+        if (args.secret === true && !written.chosen) await cdp.remember(tabId, target, value);
         await logged(site);
         return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}) };
       }

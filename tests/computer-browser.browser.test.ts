@@ -164,6 +164,13 @@ const SECURE: Record<string, string> = {
     <label>Card number <input id="num" autocomplete="cc-number"></label> <input id="mm" maxlength="2" placeholder="MM" aria-label="MM">
     <input id="yy" maxlength="2" placeholder="YY" aria-label="YY"> <label>CVC <input id="cvc"></label><p id="state"></p>
     <script>for (const box of [num, mm, yy, cvc]) box.addEventListener('input', () => { state.textContent = 'month ' + mm.value + ' year ' + yy.value; });</script>`,
+  // Tello's checkout (tavya-error 94a3a037240a7e17): the expiry is two native dropdowns, Month 01…12 and Year 2026…2046.
+  'checkout.shop.example/selects': `<!doctype html><title>Checkout</title><p>Order total: $6.85</p>
+    <label>Card number <input id="num" autocomplete="cc-number"></label>
+    <select id="mm" aria-label="Month"><option value="">Month</option>${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}">${String(i + 1).padStart(2, '0')}</option>`).join('')}</select>
+    <select id="yy" aria-label="Year"><option value="">Year</option>${Array.from({ length: 21 }, (_, i) => `<option>${2026 + i}</option>`).join('')}</select>
+    <label>CVC <input id="cvc"></label><p id="state"></p>
+    <script>for (const box of [mm, yy]) box.addEventListener('change', () => { state.textContent = 'chose month ' + mm.value + ' year ' + yy.value; });</script>`,
   'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
     <form><label>Email <input id="email" autocomplete="username"></label>
     <label>Password <input id="pw" type="password" autocomplete="current-password"></label></form>
@@ -784,6 +791,21 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: pageId, fields: uidsOf(before.snapshot) }) });
       expect(response.status).toBe(409);
       expect(await response.text()).toMatch(/attempt limit/);
+
+      // Tello's Month and Year dropdowns get the card's 12 and 2031, chosen as a person would (the page hears the change).
+      const again = await new BudgetService(store, payments).request({ projectId: shop.id, taskId: own.id, organizationId: org, capabilities: ['use-card:*'] },
+        { amount: 1_000, cardId: card.id, merchant: 'checkout.shop.example', why: 'Tello SIM top-up' });
+      expect(again.requestId).not.toBe(spend.requestId);
+      const tello = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/selects` });
+      const telloPage = tello.data?.page_id ?? tello.page_id;
+      const form = (await personBrowser(token, { action: 'take_snapshot', page_id: telloPage })).snapshot;
+      const chosen = await fetch(`${server.url}/api/payments/requests/${again.requestId}/fill`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: telloPage,
+          fields: { number: uidOf(form, /textbox "Card number"/), expMonth: uidOf(form, /combobox "Month"/), expYear: uidOf(form, /combobox "Year"/), cvc: uidOf(form, /textbox "CVC"/) } }) });
+      const selected = await chosen.json();
+      expect(selected, JSON.stringify(selected)).toMatchObject({ status: 'done', fields: ['number', 'exp_month', 'exp_year', 'cvc'] });
+      expect((await personBrowser(token, { action: 'take_snapshot', page_id: telloPage })).snapshot).toContain('chose month 12 year 2031');
+      shot('computer-browser-card-dropdowns', (await personBrowser(token, { action: 'take_screenshot', page_id: telloPage })).png);
     } finally {
       await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'viewer' });
     }
