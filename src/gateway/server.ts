@@ -12893,6 +12893,7 @@ export class Gateway {
         const b = await this.body(req);
         try {
           await provider.fund(fundMatch[1]!, Number(b.amount ?? 0));
+          await this.cardRoomGrew(fundMatch[1]!);
           return this.json(res, 200, (await store.getCard(fundMatch[1]!)) ?? null);
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });
@@ -15319,12 +15320,11 @@ export class Gateway {
     // same; the people who may raise it are asked, once.
     if (decision === 'approve' && result.status === 'needs_funding' && card) {
       const fresh = await store.getPaymentSpendRequest(request.id);
-      const words = await this.deps.api!.spendShortfallWords(fresh ?? request);
-      if (words) {
-        result = { ...result, reason: words };
-        // tavya tells it: the decider need not be able to message the task.
-        resumed = (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, `Payment request ${request.id}: ${words}`)).resumed;
-      }
+      const words = await this.deps.api!.spendShortfallWords(fresh ?? request, 'decider');
+      const told = await this.deps.api!.spendShortfallWords(fresh ?? request, 'agent');
+      if (words) result = { ...result, reason: words };
+      // tavya tells it: the decider need not be able to message the task.
+      if (told) resumed = (await this.deps.api!.resumeAfterCredentialDecision(request.taskId, told)).resumed;
       await this.deps.api!.askToRaiseCardLimit(fresh ?? request, card).catch((error: unknown) =>
         console.warn(`[payments] could not ask to raise ${card.id}’s limit for ${request.id}:`, error instanceof Error ? error.message : error));
     }
@@ -15454,6 +15454,7 @@ export class Gateway {
       const result = await budget.reportFailedPayment(request.id, { taskId: caller.taskId!, participant: caller.participant, by: actorPrincipal(identity.actor) }, text);
       if (result.status === 'released') {
         await this.releaseFitting(token, request.taskId);
+        await this.cardRoomGrew(request.cardId);
         return { status: 200, body: { ...result } };
       }
       if (!result.reported) return { status: 409, body: { ...result, error: result.reason } };
@@ -15486,9 +15487,10 @@ export class Gateway {
     try {
       const released = await budget.release(request.id, { by, reason: text, byRequester });
       if (released.status !== 'reversed') return { status: 409, body: { requestId: released.id, status: released.status, error: `the payment is ${released.status}` } };
-      // What waited on the budget may fit now (as a budget raise does).
+      // What waited on the budget may fit now (as a budget raise does), and what waited on the card.
       await this.releaseFitting(token, request.taskId);
       await settled('released');
+      await this.cardRoomGrew(request.cardId);
       return { status: 200, body: { requestId: released.id, status: released.status, reason: released.reason } };
     } catch (error) {
       if (!(error instanceof CapabilityError) && !(error instanceof ValidationError)) throw error;
@@ -15539,22 +15541,69 @@ export class Gateway {
     return released;
   }
 
+  /**
+   * A card has room again (wiki features/payments § A card's limit too low): what waited only for it is
+   * granted (BudgetService.grantHeld, oldest first, never past its limit), each asking task resumed with the
+   * same words an approval sends and its ask closed; one whose approval no longer stands asks again. Called
+   * wherever a card whose funds tavya keeps gains room: a payment on it released, its limit raised (Settings'
+   * fund, a person's card in Profile), and the asking agent's own request_spend.
+   */
+  private async cardRoomGrew(cardId: string | null | undefined, opts: { quiet?: string } = {}): Promise<string[]> {
+    const rails = this.deps.paymentRegistry ?? this.deps.payments;
+    if (!rails || !cardId) return [];
+    const { BudgetService } = await import('../autonomy/payments.js');
+    const store = this.deps.store;
+    const { granted, reasked } = await new BudgetService(store, rails).grantHeld(cardId);
+    for (const result of granted) {
+      // The agent that asked is told as an approval tells it, unless it is the one asking right now.
+      if (result.requestId !== opts.quiet) {
+        const text = `Payment request ${result.requestId} is approved and ready: its card has room now.${await this.avatarDecisionLine(result.taskId, result.requestId)} `
+          + 'Continue the purchase using the same request: it is reserved for 30 minutes from now.';
+        await this.deps.api.resumeAfterCredentialDecision(result.taskId, text).catch(() => undefined);
+      }
+      await this.emitTaskEvent({ taskId: result.taskId, type: 'spend.approval-resolved', ts: Date.now(),
+        payload: { requestId: result.requestId, status: 'granted', by: 'system:card-room', ...(result.approvedBy ? { approvedBy: result.approvedBy } : {}) } });
+      await this.emitTaskEvent({ taskId: result.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId: result.requestId } });
+    }
+    for (const requestId of reasked) {
+      const request = await store.getPaymentSpendRequest(requestId);
+      const card = request ? (await store.getCard(cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
+      if (!request || !card) continue;
+      await store.kvDelete(`spend-routed:${requestId}`);
+      await this.routeWaitingSpend(request, card).catch((error: unknown) =>
+        console.warn(`[payments] could not ask again for ${requestId}:`, error instanceof Error ? error.message : error));
+      await this.emitTaskEvent({ taskId: request.taskId, type: 'review.updated', ts: Date.now(), payload: { requestId } });
+    }
+    return granted.map((result) => result.requestId);
+  }
+
   private async routeSpend(caller: ScopedToken, request: any): Promise<{ status: number; body: Record<string, unknown> }> {
     const store = this.deps.store;
     if (caller.taskId !== request.taskId) return { status: 403, body: { error: 'only the asking task routes its spend request' } };
     const card = request.cardId ? (await store.getCard(request.cardId)) as import('../autonomy/payments.js').Card | undefined : undefined;
     // Within its budget but its card is short (wiki features/payments § A card's limit too low): whoever may raise
     // the card's limit is asked, and the agent is told which card, by how much and who.
-    if (card && card.scope !== 'user' && request.status === 'needs_funding') {
-      const audience = await this.deps.api!.askToRaiseCardLimit(request, card);
-      return { status: 200, body: { routed: audience.length > 0, audience, reason: await this.deps.api!.spendShortfallWords(request) } };
+    if (card && request.status === 'needs_funding') {
+      // Its card may have room by now (a room event tavya did not see): granted here, the asking agent told in this answer.
+      if ((await this.cardRoomGrew(card.id, { quiet: request.id })).includes(request.id))
+        return { status: 200, body: { routed: false, status: 'granted', reason: `Payment request ${request.id} is approved and ready: its card has room now. Continue the purchase using it: it is reserved for 30 minutes from now.` } };
+      const now = await store.getPaymentSpendRequest(request.id);
+      if (now?.status !== 'needs_funding') return { status: 200, body: { routed: false, status: now?.status } };
+      const audience = card.scope !== 'user' ? await this.deps.api!.askToRaiseCardLimit(request, card) : [];
+      return { status: 200, body: { routed: audience.length > 0, audience, reason: await this.deps.api!.spendShortfallWords(request, 'agent') } };
     }
     if (!card || request.status !== 'pending_approval') return { status: 200, body: { routed: false } };
+    return { status: 200, body: await this.routeWaitingSpend(request, card) };
+  }
+
+  /** A spend waiting for approval goes to whoever decides it, once (`spend-routed:`): routeSpend's, and one asked again (cardRoomGrew). */
+  private async routeWaitingSpend(request: any, card: import('../autonomy/payments.js').Card): Promise<Record<string, unknown>> {
+    const store = this.deps.store;
     // An organization's or project's card: to the task's Authorizers who may approve it
     // (wiki features/task-authorizer), once; none can, it waits on the task's card as before.
     if (card.scope !== 'user') {
       const key = `spend-routed:${request.id}`;
-      if (await store.kvGet(key)) return { status: 200, body: { routed: true, again: true } };
+      if (await store.kvGet(key)) return { routed: true, again: true };
       await store.kvSet(key, String(Date.now()));
       const { BudgetService } = await import('../autonomy/payments.js');
       const cardAsk = this.deps.paymentRegistry || this.deps.payments
@@ -15564,18 +15613,18 @@ export class Gateway {
       if (!routed) {
         const audience = await this.deps.api!.announceSpend(request, card, undefined, await this.deps.api!.spendDeciders(request, card), [],
           cardAsk ? { cardAsk: cardAsk.why } : {});
-        return { status: 200, body: { routed: audience.length > 0, audience } };
+        return { routed: audience.length > 0, audience };
       }
-      return { status: 200, body: { routed: !!routed?.audience.length, ...routed } };
+      return { routed: !!routed?.audience.length, ...routed };
     }
-    if (!card.scopeId) return { status: 200, body: { routed: false } };
-    if (!this.deps.paymentRegistry && !this.deps.payments) return { status: 503, body: { error: 'payments are unavailable' } };
+    if (!card.scopeId) return { routed: false };
+    if (!this.deps.paymentRegistry && !this.deps.payments) return { routed: false };
     const { BudgetService } = await import('../autonomy/payments.js');
     // Its owner gone (or the card no longer shared): nobody can approve it.
     const gone = await new BudgetService(store, this.deps.paymentRegistry ?? this.deps.payments!).retireUnreachable(request, card);
-    if (gone) return { status: 200, body: { routed: false, status: gone.status, reason: gone.reason } };
+    if (gone) return { routed: false, status: gone.status, reason: gone.reason };
     const routed = await this.routeToOwner(request, card);
-    return { status: 200, body: routed ? { routed: true, ...routed } : { routed: true, again: true } };
+    return routed ? { routed: true, ...routed } : { routed: true, again: true };
   }
 
   /** Ask a person's card's owner (their inbox; their Authorizer when the card says so), once per request. */
@@ -15808,6 +15857,7 @@ export class Gateway {
         // One write: a limit or sharing refused below saves no note either.
         const saved = await cards.update(userId, id, { label: b.label, cap: b.cap, sharing: b.sharing, rules: rules.patch });
         await audit('payment.personal-card.updated', { cardId: id, label: saved.label, ...(rules.changed.length ? { changed: rules.changed } : {}) });
+        if (b.cap !== undefined) await this.cardRoomGrew(id);
         return this.json(res, 200, saved);
       } catch (error) { return failed(error); }
     }

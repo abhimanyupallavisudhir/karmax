@@ -45,7 +45,7 @@ export interface ShortfallInput {
   approvedBy?: string;
 }
 
-/** What the Status item says: its title (the question) and one line under it (approved or not; what is left). */
+/** What the Status item says: its title (the question) and one line under it (who approved it; what it waits on). */
 export function shortfallAsk(input: ShortfallInput): { title: string; line: string } {
   const { card, currency } = input;
   const m = (minor: number) => shortfallMoney(minor, currency);
@@ -53,12 +53,14 @@ export function shortfallAsk(input: ShortfallInput): { title: string; line: stri
   const rail = fundingRail(card.provider);
   const name = cardShortName(card);
   const approved = input.approvedBy ? `Approved by ${input.approvedBy}` : 'Within budget';
-  // Covered since (its limit was raised elsewhere): only the payment is left to make.
+  const left = m(Math.max(0, card.available));
+  // Covered since: on a card whose funds tavya keeps it is granted by itself (BudgetService.grantHeld) and is no
+  // longer asked; on an issuing rail only a person's Pay notices the balance grew.
   if (input.shortfall <= 0) return { title: `Pay ${pay}`, line: `${approved} · ${name} covers it now` };
   const short = m(input.shortfall);
-  if (rail === 'limit') return { title: `Raise ${name}’s limit by ${short} to pay ${pay}`, line: `${approved} · ${m(Math.max(0, card.available))} left of ${m(card.cap)}` };
-  if (rail === 'test') return { title: `Add ${short} of test funds to ${name} to pay ${pay}`, line: `${approved} · ${m(Math.max(0, card.available))} left` };
-  return { title: `Add ${short} in Stripe to pay ${pay} with ${name}`, line: `${approved} · ${m(Math.max(0, card.available))} in the Stripe balance` };
+  if (rail === 'limit') return { title: `Raise ${name}’s limit by ${short} to pay ${pay}`, line: `${approved} · waiting for ${name}’s limit (${left} left)` };
+  if (rail === 'test') return { title: `Add ${short} of test funds to ${name} to pay ${pay}`, line: `${approved} · waiting for test funds on ${name} (${left} left)` };
+  return { title: `Add ${short} in Stripe to pay ${pay} with ${name}`, line: `${approved} · ${left} in the Stripe balance` };
 }
 
 /** The tip on "Raise limit and pay": what changes, in figures. */
@@ -71,18 +73,39 @@ export function raiseTip(input: Pick<ShortfallInput, 'card' | 'currency' | 'shor
 }
 
 /**
- * What the agent that asked (or the decider whose approval left it short) is
- * told: which card, by how much, who may raise it, and what happens next.
+ * What the decider whose approval left it short is told: which card, by how much, who may raise it, and that it
+ * pays by itself once the card has room.
  */
-export function shortfallForAgent(input: ShortfallInput & { cardId: string; requestId: string; raisers?: string }): string {
+export function shortfallForDecider(input: ShortfallInput & { cardId: string; requestId: string; raisers?: string }): string {
   const m = (minor: number) => shortfallMoney(minor, input.currency);
   const name = `“${input.card.label}”${input.card.last4 ? ` (••${input.card.last4})` : ''}`;
   const approved = input.approvedBy ? `It is approved (by ${input.approvedBy}), but ` : '';
   const who = input.raisers ? `${input.raisers} may` : 'Whoever manages payments here (payment:write) may';
-  const next = 'It stays open: don’t request it again; you are told once it is paid.';
-  if (input.shortfall <= 0) return `${approved}${name} covers it now: POST /api/payments/requests/${input.requestId}/approve pays it. ${next}`;
+  if (input.shortfall <= 0) return `${approved}${name} covers it now: POST /api/payments/requests/${input.requestId}/approve pays it.`;
   const short = m(input.shortfall);
   if (fundingRail(input.card.provider) === 'balance')
-    return `${approved}the Stripe Issuing balance behind ${name} is ${short} short of ${m(input.amount)}. ${who} add funds in Stripe, then approve it. ${next}`;
-  return `${approved}${name} is ${short} short: tavya’s limit for it has ${m(Math.max(0, input.card.available))} left of ${m(input.card.cap)}, and nothing failed. ${who} raise the limit and pay in one step: “Raise limit and pay” on the task’s Status card, or POST /api/payments/requests/${input.requestId}/approve {"raiseLimit": true} (it raises the limit by exactly ${short}). ${next}`;
+    return `${approved}the Stripe Issuing balance behind ${name} is ${short} short of ${m(input.amount)}. ${who} add funds in Stripe, then approve it. It stays open.`;
+  return `${approved}${name} is ${short} short: tavya’s limit for it has ${m(Math.max(0, input.card.available))} left of ${m(input.card.cap)}, and nothing failed. `
+    + `It is paid by itself as soon as the card has room (a payment on it released, or its limit raised). ${who} raise the limit and pay in one step now: `
+    + `“Raise limit and pay” on the task’s Status card, or POST /api/payments/requests/${input.requestId}/approve {"raiseLimit": true} (it raises the limit by exactly ${short}).`;
+}
+
+/**
+ * What the asking agent is told of a payment that waits only for its card (request_spend, fill_payment_card, the
+ * message when an approval leaves it short): it is approved (or within budget), it activates by itself, and nobody
+ * is to be asked again. Whoever may raise the limit was asked once already (KarmaxApi.askToRaiseCardLimit).
+ */
+export function shortfallForAgent(input: ShortfallInput & { requestId: string; raisers?: string }): string {
+  const m = (minor: number) => shortfallMoney(minor, input.currency);
+  const name = `“${input.card.label}”${input.card.last4 ? ` (••${input.card.last4})` : ''}`;
+  const approved = input.approvedBy ? `is approved (by ${input.approvedBy})` : 'is within the task’s budget';
+  const short = m(Math.max(0, input.shortfall));
+  if (fundingRail(input.card.provider) === 'balance')
+    return `Payment request ${input.requestId} ${approved}, but the Stripe Issuing balance behind ${name} is ${short} short of ${m(input.amount)}. `
+      + `${input.raisers ? `${input.raisers} may` : 'Whoever manages payments here may'} add funds in Stripe and pay it. It stays open: don’t request it again; you are told once it is paid.`;
+  const what = fundingRail(input.card.provider) === 'test' ? `test funds on ${name}` : `${name}’s limit`;
+  return `Payment request ${input.requestId} ${approved} and waits only for ${what}: ${m(Math.max(0, input.card.available))} left, ${m(input.amount)} needed (${short} short); nothing failed. `
+    + `It activates by itself as soon as the card has room (a payment on it released, or its limit raised), and you are resumed then`
+    + `${input.raisers ? `; ${input.raisers} ${input.raisers.includes(' or ') ? 'were' : 'was'} asked to raise it` : ''}. `
+    + 'Don’t ask anyone to approve, pay or raise it, and don’t request it again.';
 }
