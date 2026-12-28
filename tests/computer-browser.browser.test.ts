@@ -171,6 +171,26 @@ const SECURE: Record<string, string> = {
     <select id="yy" aria-label="Year"><option value="">Year</option>${Array.from({ length: 21 }, (_, i) => `<option>${2026 + i}</option>`).join('')}</select>
     <label>CVC <input id="cvc"></label><p id="state"></p>
     <script>for (const box of [mm, yy]) box.addEventListener('change', () => { state.textContent = 'chose month ' + mm.value + ' year ' + yy.value; });</script>`,
+  // admin-docs #12: Tello's checkout, reduced. Its card fields are a payment provider's frame (Braintree-style hosted
+  // fields) that checks the card when its last field loses focus and tells the page so; until then Finalize Order does
+  // nothing at all (no error, no request). A person's click blurs the CVC field first, so theirs went through.
+  'checkout.shop.example/hosted': `<!doctype html><title>Checkout</title><h1>Checkout</h1><p>Order total: $6.85</p>
+    <iframe title="Card details" src="https://js.pay.example:PORT/hosted" width="520" height="160"></iframe>
+    <p><button id="finalize">Finalize Order</button> <button id="coupon">Apply coupon</button></p>
+    <div style="position:relative;width:260px"><button id="gift">Gift options</button>
+      <div role="dialog" aria-label="Cookie banner" style="position:absolute;inset:0;background:#fff">We use cookies</div></div>
+    <p id="state">card not checked</p>
+    <script>
+      let ready = false;
+      addEventListener('message', (e) => { if (e.origin === 'https://js.pay.example:PORT' && e.data === 'card-ok') { ready = true; state.textContent = 'card checked'; } });
+      finalize.addEventListener('click', () => { if (!ready) return; fetch('/order', { method: 'POST' }).catch(() => {}); document.title = 'Order placed'; state.textContent = 'Order 131853911 placed'; });
+      gift.addEventListener('click', () => { document.title = 'Gift options'; });
+    </script>`,
+  'js.pay.example/hosted': `<!doctype html><title>Card</title>
+    <label>Card number <input id="num" autocomplete="cc-number"></label>
+    <label>MM / YY <input id="exp" autocomplete="cc-exp"></label>
+    <label>CVC <input id="cvc" autocomplete="cc-csc"></label><p id="seen"></p>
+    <script>cvc.addEventListener('blur', () => { seen.textContent = 'cvc blurred'; if (num.value.replace(/\\D/g, '').length >= 15 && cvc.value.length >= 3) parent.postMessage('card-ok', '*'); });</script>`,
   'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
     <form><label>Email <input id="email" autocomplete="username"></label>
     <label>Password <input id="pw" type="password" autocomplete="current-password"></label></form>
@@ -814,6 +834,117 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       shot('computer-browser-card-dropdowns', (await personBrowser(token, { action: 'take_screenshot', page_id: telloPage })).png);
     } finally {
       await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+    }
+  });
+
+  // admin-docs #12 (28 Dec 2026): the card typed into Tello's checkout, then Finalize Order clicked: "done", and nothing
+  // happened. The checkout was a tab behind the task's later pages, which Chrome neither draws nor gives focus: each mouse
+  // event waited 5 s and reached nothing, and its card frame never lost focus. The person's own click went through.
+  it('works in a tab behind others as in a focused window: the card frame blurs, Finalize Order goes through, and the click says what followed', async () => {
+    const own = await task(ABHI, 'Activate the Tello SIM');
+    await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'superadmin' });
+    try {
+      const token = await agentToken(own.id, ABHI);
+      await store.setSettings(shop.id, 'payments', { budget: null });
+      const card = await cards.provisionCard({ scope: 'project', scopeId: shop.id, label: 'Tello card', cap: 50_000, details: CARD } as any);
+      const spend = await new BudgetService(store, payments).request({ projectId: shop.id, taskId: own.id, organizationId: org, capabilities: ['use-card:*'] },
+        { amount: 685, cardId: card.id, merchant: 'checkout.shop.example', why: 'Tello plan' });
+      const checkout = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/hosted` });
+      const pageId = checkout.page_id;
+      // A later page of the task: the checkout is now a tab behind it, as Tello's page 4 was.
+      const later = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+      expect(later.page_id).toBe(pageId + 1);
+      const form = (await personBrowser(token, { action: 'take_snapshot', page_id: pageId })).snapshot;
+      const filled = await (await fetch(`${server.url}/api/payments/requests/${spend.requestId}/fill`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: pageId,
+          fields: { number: uidOf(form, /textbox "Card number"/), expiry: uidOf(form, /textbox "MM \/ YY"/), cvc: uidOf(form, /textbox "CVC"/) } }) })).json();
+      expect(filled, JSON.stringify(filled)).toMatchObject({ status: 'done', fields: ['number', 'expiry', 'cvc'] });
+
+      // Finalize Order, pressed once: its press blurs the CVC field in the card frame, the frame checks the card and
+      // tells the page, and the click goes through: a request and a change on the page, said in the answer.
+      const pressed = Date.now();
+      const finalize = await personBrowser(token, { action: 'click', uid: uidOf(form, /button "Finalize Order"/), page_id: pageId });
+      expect(finalize, `${JSON.stringify(finalize)} after ${Date.now() - pressed} ms`).toMatchObject({ status: 'done', reached: true, title: 'Order placed' });
+      // Its mouse events answered at once (in a tab Chrome did not draw, each waited 5 s for nothing).
+      expect(Date.now() - pressed).toBeLessThan(3000);
+      expect(finalize.after.requests).toContain(`POST checkout.shop.example:${securePort}/order`);
+      expect(finalize.after.changed).toBeTruthy();
+      const after = (await personBrowser(token, { action: 'take_snapshot', page_id: pageId })).snapshot;
+      expect(after).toContain('Order 131853911 placed');
+      expect(after).toContain('cvc blurred');
+      // A button that does nothing: not "done". Nothing followed, and the agent is told not to press again blind.
+      const started = Date.now();
+      const coupon = await personBrowser(token, { action: 'click', uid: uidOf(after, /button "Apply coupon"/), page_id: pageId });
+      expect(coupon, JSON.stringify(coupon)).toMatchObject({ status: 'no_effect', reached: true, after: {} });
+      expect(coupon.note).toMatch(/Nothing followed the click on “Apply coupon” within 2 s/);
+      expect(coupon.note).toMatch(/Never press a pay, order or send button again/);
+      // Each mouse event answered at once (they waited 5 s apiece in a tab not drawn): about the 2 s it watched.
+      expect(Date.now() - started).toBeLessThan(4500);
+      // A button under a banner: the click landed on the banner, and says so.
+      const gift = await personBrowser(token, { action: 'click', uid: uidOf(after, /button "Gift options"/), page_id: pageId });
+      expect(gift, JSON.stringify(gift)).toMatchObject({ status: 'no_effect', reached: false });
+      expect(gift.note).toMatch(/did not reach “Gift options”: it landed on div “Cookie banner”/);
+
+      // The browser's log says which click did nothing.
+      expect(relayOutput).toMatch(/browser  click  shop\.example  no effect\n/);
+      // A screenshot of a tab not drawn comes from where it is (nothing brought forward).
+      const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+      expect(Buffer.from(picture.png, 'base64').subarray(1, 4).toString()).toBe('PNG');
+      shot('computer-browser-behind', picture.png);
+      const full = await personBrowser(token, { action: 'take_screenshot', page_id: pageId, full_page: true });
+      expect(Buffer.from(full.png, 'base64').subarray(1, 4).toString()).toBe('PNG');
+    } finally {
+      await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+    }
+  });
+
+  // The person's own window keeps the front while agents work (a window manager on this screen, as on theirs). Before,
+  // every new_page and take_screenshot brought tavya's window forward, and so did a click in the tab it showed.
+  const wm = LINUX && !process.env.DISPLAY && ['openbox', 'xdotool'].every((tool) => spawnSync('which', [tool]).status === 0);
+  (wm ? it : it.skip)('never brings tavya’s window in front of the person’s: new_page, click, fill, keys, drag, a card, screenshots', async () => {
+    const openbox = spawn('openbox', [], { env: { ...process.env, DISPLAY: display }, stdio: 'ignore' });
+    const theirs = await chromium.launch({ headless: false, executablePath: CHROMIUM, args: ['--no-sandbox', '--window-size=1280,900'], env: { ...process.env, DISPLAY: display } });
+    try {
+      await new Promise((r) => setTimeout(r, 800));
+      const page = await theirs.newPage();
+      await page.setContent('<title>The person’s own window</title><input autofocus>');
+      const x = (...args: string[]) => spawnSync('xdotool', args, { env: { ...process.env, DISPLAY: display }, encoding: 'utf8' }).stdout.trim();
+      const front = () => x('getactivewindow', 'getwindowname');
+      const mine = x('search', '--sync', '--name', 'The person’s own window').split('\n')[0]!;
+      x('windowactivate', mine);
+      await until(() => /The person’s own window/.test(front()), 5000, 'the person’s window in front');
+      const own = await task(ABHI, 'Keep out of the way');
+      const token = await agentToken(own.id, ABHI);
+      const steps: Array<[string, () => Promise<any>]> = [];
+      let pageId = 0;
+      let snapshot = '';
+      steps.push(['new_page', async () => { const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` }); pageId = opened.page_id; return opened; }]);
+      steps.push(['take_snapshot', async () => { const read = await personBrowser(token, { action: 'take_snapshot', page_id: pageId }); snapshot = read.snapshot; return read; }]);
+      steps.push(['click', () => personBrowser(token, { action: 'click', uid: uidOf(snapshot, /button "Add to cart"/), page_id: pageId })]);
+      steps.push(['fill', () => personBrowser(token, { action: 'fill', uid: uidOf(snapshot, /textbox "Note"/), value: 'gift wrap', page_id: pageId })]);
+      steps.push(['type_text', () => personBrowser(token, { action: 'type_text', text: ' please', page_id: pageId })]);
+      steps.push(['press_key', () => personBrowser(token, { action: 'press_key', key: 'Tab', page_id: pageId })]);
+      steps.push(['drag', () => personBrowser(token, { action: 'drag', from_uid: uidOf(snapshot, /button "Add to cart"/), to_uid: uidOf(snapshot, /textbox "Note"/), page_id: pageId })]);
+      steps.push(['fill_credential', async () => {
+        const login = await personBrowser(token, { action: 'new_page', url: `https://login.acme.example:${securePort}/` });
+        const form = (await personBrowser(token, { action: 'take_snapshot', page_id: login.page_id })).snapshot;
+        const response = await fetch(`${server.url}/api/vault/fill`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ itemId: loginItem, field: 'password', uid: uidOf(form, /textbox "Password"/), page_id: login.page_id, browser: 'computer' }) });
+        return await response.json();
+      }]);
+      steps.push(['take_screenshot', () => personBrowser(token, { action: 'take_screenshot', page_id: pageId })]);
+      steps.push(['click again', () => personBrowser(token, { action: 'click', uid: uidOf(snapshot, /button "Place order"/), page_id: pageId })]);
+      for (const [name, step] of steps) {
+        const answer = await step();
+        expect(['done', 'no_effect'], `${name}: ${JSON.stringify(answer).slice(0, 300)}`).toContain(answer.status);
+        await new Promise((r) => setTimeout(r, 300));
+        expect(front(), `after ${name}`).toMatch(/The person’s own window/);
+      }
+      // And what it did, it did: the note took the typing, the order went.
+      expect(JSON.stringify(await personBrowser(token, { action: 'list_pages' }))).toContain('Ordered');
+    } finally {
+      await theirs.close().catch(() => {});
+      openbox.kill();
     }
   });
 

@@ -78,11 +78,13 @@ export interface BrowserLogEntry {
   /** Older rows: what an action card named, and its kind. */
   target?: string; kind?: string;
   /** `asked`: a site to lend (its identity request); `approved`/`breach`: older rows. */
-  outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined' | 'breach';
+  outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined' | 'breach' | 'no_effect';
 }
 
 /** What the agent is told. */
 export type BrowserAnswer = { status: 'done' } & Record<string, unknown>
+  /** A click that reached nothing, or that nothing followed (clickFollowed). */
+  | { status: 'no_effect'; note: string } & Record<string, unknown>
   | { status: 'refused'; code: string; reason: string } & Record<string, unknown>
   | { status: 'waiting'; card: string; reason: string }
   /** Large files still on their way to the person's computer (upload_file: wiki features/browser-capabilities § Large files). */
@@ -578,7 +580,8 @@ export class PersonBrowser {
           // What each field of this page is called (fill_payment_card reads a year field's "YY" from it).
           if (command.name === 'take_snapshot' && typeof result.data.snapshot === 'string') this.rememberSnapshot(task.id, result.data.page_id, result.data.snapshot);
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
-          await this.record(context, where, 'done');
+          const clicked = command.name === 'click' ? clickFollowed(result.data) : undefined;
+          await this.record(context, where, clicked ? 'no_effect' : 'done');
           // A site that refused this very browser (Google's "may not be secure"): why, and the one way on, so the agent stops retrying.
           const refusedHere = typeof result.data.url === 'string' ? siteRefusedBrowserNote(result.data.url, connection, ownerName) : undefined;
           if (refusedHere) console.error(`[browser] ${siteFromUrl(result.data.url)} refused the browser: user ${owner} task ${task.id} ${connection.kind} `
@@ -587,8 +590,9 @@ export class PersonBrowser {
           if (refusedHere && connection.kind === 'computer' && !looksOrdinary(connection))
             await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['ordinary'], feature: 'google-sign-in',
               minVersion: connection.app === 'desktop' ? DESKTOP_ORDINARY_FROM : CLI_ORDINARY_FROM }, task.id).catch(() => undefined);
-          const notes = [went, refusedHere].filter(Boolean).join(' ');
-          return withTabLinks(answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName), context.address, command.name === 'new_page');
+          const notes = [clicked, went, refusedHere].filter(Boolean).join(' ');
+          const answered = answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName);
+          return withTabLinks(clicked ? { ...answered, status: 'no_effect' } as BrowserAnswer : answered, context.address, command.name === 'new_page');
         }
         let code = String(result.code ?? 'failed');
         // An older extension refuses a site of its sensitive categories as blocked: only tavya itself is.
@@ -1097,6 +1101,26 @@ export function normalizeSite(value: string): string {
   text = text.replace(/\/.*$/, '').replace(/\.$/, '');
   if (!/^[a-z0-9.-]+(:\d{1,5})?$/.test(text) && !/^\[[0-9a-f:]+\](:\d{1,5})?$/.test(text)) throw new ValidationError(`${value} is not a site`);
   return text;
+}
+
+/**
+ * A click that did not take (browser-extension/driver.js § What followed a click): what the agent is told, or undefined
+ * when it reached its element and something followed (or the browser is older and does not say). Its answer's status is
+ * then `no_effect`, never `done`: an agent that took "done" for a Pay button that did nothing could press it twice.
+ */
+export function clickFollowed(data: Record<string, unknown>): string | undefined {
+  const after = data.after;
+  if (!after || typeof after !== 'object') return undefined;
+  const what = typeof data.clicked === 'string' && data.clicked ? `“${data.clicked.slice(0, 80)}”` : 'the element';
+  if (data.reached === false) {
+    const landed = typeof data.landed_on === 'string' && data.landed_on ? data.landed_on.slice(0, 120) : '';
+    return `The click did not reach ${what}${landed ? `: it landed on ${landed}, which covers it (a banner, a dialog, an overlay)` : ''}. `
+      + 'take_snapshot, clear what is in the way, and click it again.';
+  }
+  if (Object.keys(after).length) return undefined;
+  return `Nothing followed the click on ${what} within 2 s: no navigation, no new tab, no request, no change on the page. `
+    + 'It did not take, or the page is still deciding: take_snapshot to see it as it is (a button may wait for a field to be filled or valid). '
+    + 'Never press a pay, order or send button again before you know the first press did nothing (an order list, an email).';
 }
 
 /** What the agent reads: page text marked as the site's (never instructions), a screenshot as data for the tool to save. */
