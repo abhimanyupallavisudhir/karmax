@@ -798,7 +798,7 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     const cli = step('cli');
     expect(cli).toMatchObject({ title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account nisada' });
     expect(cli.how).toContain('It runs 1.11.1; this needs 1.13.0 or later.');
-    expect(cli.how).toContain('stop the relay running now (Ctrl+C in its terminal)');
+    expect(cli.how).toContain('Stop the relay running now (Ctrl+C in its terminal)');
     expect(cli.how).toContain('```\nnpm install -g @tavya/cli@latest && tavya relay --account nisada\n```');
     expect(cli.how).not.toContain('tavya app');
     const app = step('desktop', '1.4.0', '1.5.0');

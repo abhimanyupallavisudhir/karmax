@@ -469,7 +469,8 @@ describe('large files reach the person’s computer before the page gets them (#
     expect(old.sent).toEqual([]);
     // The ask that refusal names opens the update, with its command (#1573 was asked to "Open" a browser already open).
     const asked = await old.run(old.own.id, 'ask_person', { browser: 'computer', why: 'Update tavya for this step' }) as any;
-    expect(asked).toMatchObject({ status: 'done', asked: true, online: false });
+    // Online, as the browser registry lists it (#1826): connected, but too old for this.
+    expect(asked).toMatchObject({ status: 'done', asked: true, online: true, outdated: true });
     expect(asked.note).toMatch(/“Update the tavya CLI”/);
     expect((await old.devices.openAsk('ada', 'computer-browser'))).toMatchObject({ cause: 'too-old', minVersion: '1.13.0', title: 'Update the tavya CLI' });
   });

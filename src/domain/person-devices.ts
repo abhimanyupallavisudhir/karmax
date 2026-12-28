@@ -322,17 +322,6 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
     const update = args.appVersion !== undefined && !versionAtLeast(args.appVersion, DESKTOP_BROWSER_FROM)
       ? 'update it first (its menu → **Check for updates…**), then ' : '';
     const inApp = `In the tavya app, signed in as ${who}, ${update}tick **${DESKTOP_BROWSER_ITEM}** in its menu (the tavya icon in the menu bar or system tray).`;
-    // Online but older than the feature needs (#1819: a CLI 1.11.1 relay asked for large uploads was told "Open", and
-    // its person never learnt to update): the step is the update itself, and a running relay restarted on it.
-    if (args.cause === 'too-old') {
-      const needs = `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ?? 'a newer one'} or later.`;
-      const appUpdate = `In the tavya app, signed in as ${who}: its menu → **Check for updates…**, then tick **${DESKTOP_BROWSER_ITEM}** again.`;
-      const command = `${CLI_UPDATE} && tavya relay --account ${args.selector}`;
-      const terminal = `stop the relay running now (Ctrl+C in its terminal), then in a terminal:\n\n\`\`\`\n${command}\n\`\`\`\n\nFrom then on it keeps itself up to date.`;
-      if (args.app === 'desktop') return { title: 'Update the tavya app', how: `${needs} ${appUpdate}` };
-      if (args.app === 'cli') return { title: 'Update the tavya CLI', command, how: `${needs} Signed in as ${who}, ${terminal}` };
-      return { title: 'Update tavya on your computer', command, how: `${needs} ${appUpdate} Or, with the tavya CLI, ${terminal}` };
-    }
     if (args.app === 'desktop') return { title, how: `${inApp}\n\n${what}` };
     const command = relayCommand({ selector: args.selector, from: COMPUTER_BROWSER_FROM, ...(args.cliVersion ? { cliVersion: args.cliVersion } : {}) });
     const terminal = `\`\`\`\n${command}\n\`\`\``;
