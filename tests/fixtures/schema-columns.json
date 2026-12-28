@@ -1823,7 +1823,8 @@
     "startedAt": {"notnull":false,"default":false,"type":"INTEGER"},
     "endedAt": {"notnull":false,"default":false,"type":"INTEGER"},
     "interruptions": {"notnull":true,"default":true,"type":"INTEGER"},
-    "outcome": {"notnull":false,"default":false,"type":"TEXT"}
+    "outcome": {"notnull":false,"default":false,"type":"TEXT"},
+    "attempt": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(repository)"],
    "checks": []
@@ -4558,7 +4559,8 @@
     "startedAt": {"notnull":false,"default":false,"type":"BIGINT"},
     "endedAt": {"notnull":false,"default":false,"type":"BIGINT"},
     "interruptions": {"notnull":true,"default":true,"type":"BIGINT"},
-    "outcome": {"notnull":false,"default":false,"type":"TEXT"}
+    "outcome": {"notnull":false,"default":false,"type":"TEXT"},
+    "attempt": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(repository)"],
    "checks": [],

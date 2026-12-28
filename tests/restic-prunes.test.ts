@@ -8,7 +8,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Pool } from 'pg';
+import { KarmaxBus } from '../src/contrib/bus.js';
+import { ContributionRegistry } from '../src/contrib/registry.js';
+import { Gateway, routeCapability } from '../src/gateway/server.js';
+import { PLATFORM_API_CATALOG } from '../src/platform/catalog.js';
+import { TokenAuthority } from '../src/platform/tokens.js';
 import { Store } from '../src/store/db.js';
+import { Overlays } from '../src/store/overlays.js';
+import { findFreePortFrom } from '../src/util/ports.js';
 import { LocalObjectStore } from '../src/store/objects.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
@@ -18,7 +25,7 @@ import { repositoryName, repositoryObjectKey, STALE_LOCK_MS } from '../src/world
 import { RepositoryWriter } from '../src/world/restic-native/writer.js';
 import { runHostRestic } from '../src/world/restic.js';
 import { PRUNE_POLICY, pruneDecision, worthBytes } from '../src/world/restic-prune-policy.js';
-import type { RepositoryPruneState } from '../src/store/repository-prunes.js';
+import { PRUNE_RECORD_ACTION, type RepositoryPruneState } from '../src/store/repository-prunes.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -51,6 +58,9 @@ async function openStore(location: string): Promise<Store> {
   return store;
 }
 
+/** Why a prune in the state's tests runs. */
+const why = { rule: 'threshold', thresholdBytes: 2 * 2 ** 30, bytesBefore: 9 } as const;
+
 const state = (fields: Partial<RepositoryPruneState>): RepositoryPruneState =>
   ({ repository: 'r', estimateBytes: 0, unestimated: 0, interruptions: 0, ...fields });
 
@@ -67,9 +77,9 @@ describe('pruneDecision', () => {
     // 2% of 100 GiB is 2 GiB: more than the 1 GiB floor.
     expect(worthBytes(stored)).toBe(Math.ceil(0.02 * stored));
     expect(worthBytes(5 * GIB)).toBe(GIB);
-    expect(pruneDecision(state({ markedAt: now - HOUR, estimateBytes: 3 * GIB }), now, stored)).toEqual({ due: true, reason: 'garbage' });
+    expect(pruneDecision(state({ markedAt: now - HOUR, estimateBytes: 3 * GIB }), now, stored)).toEqual({ due: true, reason: 'threshold' });
     expect(pruneDecision(state({ markedAt: now - HOUR, estimateBytes: 1.5 * GIB }), now, stored)).toEqual({ due: false, waiting: 'small' });
-    expect(pruneDecision(state({ markedAt: now - HOUR, estimateBytes: 1.5 * GIB }), now, 5 * GIB)).toEqual({ due: true, reason: 'garbage' });
+    expect(pruneDecision(state({ markedAt: now - HOUR, estimateBytes: 1.5 * GIB }), now, 5 * GIB)).toEqual({ due: true, reason: 'threshold' });
     // A snapshot without a summary adds no bytes, but its mark is pruned within the week.
     expect(pruneDecision(state({ markedAt: now - 6 * DAY, unestimated: 4 }), now, stored)).toEqual({ due: false, waiting: 'small' });
     expect(pruneDecision(state({ markedAt: now - PRUNE_POLICY.oldestMs, unestimated: 4 }), now, stored)).toEqual({ due: true, reason: 'week' });
@@ -78,7 +88,7 @@ describe('pruneDecision', () => {
   it('waits a day after the last prune that finished', () => {
     const big = { markedAt: now - 2 * HOUR, estimateBytes: 10 * GIB };
     expect(pruneDecision(state({ ...big, startedAt: now - 24 * HOUR, endedAt: now - 23 * HOUR }), now, stored)).toEqual({ due: false, waiting: 'floor' });
-    expect(pruneDecision(state({ ...big, startedAt: now - 26 * HOUR, endedAt: now - 25 * HOUR }), now, stored)).toEqual({ due: true, reason: 'garbage' });
+    expect(pruneDecision(state({ ...big, startedAt: now - 26 * HOUR, endedAt: now - 25 * HOUR }), now, stored)).toEqual({ due: true, reason: 'threshold' });
     // A week old, but the floor holds too.
     expect(pruneDecision(state({ markedAt: now - 8 * DAY, endedAt: now - HOUR }), now, stored)).toEqual({ due: false, waiting: 'floor' });
   });
@@ -101,11 +111,11 @@ describe('pruneDecision', () => {
     // A deploy stopped it a few minutes in: the next boot does not start it again…
     expect(pruneDecision(state({ ...killed, startedAt: now - 10 * 60_000 }), now, stored)).toEqual({ due: false, waiting: 'retry' });
     // …the upkeep an hour after it started does; it does not wait a week.
-    expect(pruneDecision(state({ ...killed, startedAt: now - HOUR }), now, stored)).toEqual({ due: true, reason: 'garbage' });
-    expect(pruneDecision(state({ ...killed, startedAt: now - 2 * HOUR, interruptions: 1 }), now, stored)).toEqual({ due: true, reason: 'garbage' });
+    expect(pruneDecision(state({ ...killed, startedAt: now - HOUR }), now, stored)).toEqual({ due: true, reason: 'threshold' });
+    expect(pruneDecision(state({ ...killed, startedAt: now - 2 * HOUR, interruptions: 1 }), now, stored)).toEqual({ due: true, reason: 'threshold' });
     // The third in a row: a day after the last start.
     expect(pruneDecision(state({ ...killed, startedAt: now - 2 * HOUR, interruptions: 2 }), now, stored)).toEqual({ due: false, waiting: 'retry' });
-    expect(pruneDecision(state({ ...killed, startedAt: now - DAY, interruptions: 2 }), now, stored)).toEqual({ due: true, reason: 'garbage' });
+    expect(pruneDecision(state({ ...killed, startedAt: now - DAY, interruptions: 2 }), now, stored)).toEqual({ due: true, reason: 'threshold' });
   });
 });
 
@@ -141,7 +151,7 @@ describe.each(databases)('prune state ($name)', ({ url }) => {
     const store = await openStore(await database(url, dir));
     await store.markRepositoryGarbage('r@default', { bytes: 5 * GIB, unestimated: 1 }, at);
     await store.requestRepositoryPrune('r@default', at);
-    const attempt = await store.startRepositoryPrune('r@default', at + 60_000);
+    const attempt = await store.startRepositoryPrune('r@default', why, at + 60_000);
     expect(attempt).toMatchObject({ startedAt: at + 60_000, estimateBytes: 5 * GIB, unestimated: 1, previous: { interruptions: 0 } });
     // A forget meanwhile: its garbage is not what this prune saw.
     await store.markRepositoryGarbage('r@default', { bytes: 700 }, at + 120_000);
@@ -150,7 +160,7 @@ describe.each(databases)('prune state ($name)', ({ url }) => {
       estimateBytes: 700, unestimated: 0, startedAt: at + 60_000, endedAt: at + 180_000, interruptions: 0,
       outcome: { bytesBefore: 100, bytesAfter: 40, durationMs: 1_000 } });
     // Nothing marked meanwhile: nothing left.
-    const next = await store.startRepositoryPrune('r@default', at + 2 * DAY);
+    const next = await store.startRepositoryPrune('r@default', why, at + 2 * DAY);
     await store.finishRepositoryPrune(next, { bytesBefore: 40, bytesAfter: 39, durationMs: 1 }, at + 2 * DAY + 1);
     const [done] = await store.repositoryPruneStates(['r@default']);
     expect(done).toMatchObject({ estimateBytes: 0, unestimated: 0, interruptions: 0, endedAt: at + 2 * DAY + 1 });
@@ -164,25 +174,93 @@ describe.each(databases)('prune state ($name)', ({ url }) => {
     const location = await database(url, dir);
     const store = await openStore(location);
     await store.markRepositoryGarbage('r@default', { bytes: 5 * GIB }, at);
-    const finished = await store.startRepositoryPrune('r@default', at);
+    const finished = await store.startRepositoryPrune('r@default', why, at);
     await store.finishRepositoryPrune(finished, { bytesBefore: 9, bytesAfter: 9, durationMs: 1 }, at + 1);
     await store.markRepositoryGarbage('r@default', { bytes: 5 * GIB }, at + 2 * DAY);
     // Killed by a deploy (no finish), twice.
-    await store.startRepositoryPrune('r@default', at + 3 * DAY);
-    const second = await store.startRepositoryPrune('r@default', at + 3 * DAY + HOUR);
+    await store.startRepositoryPrune('r@default', why, at + 3 * DAY);
+    const second = await store.startRepositoryPrune('r@default', why, at + 3 * DAY + HOUR);
     expect(second.previous).toEqual({ startedAt: at + 3 * DAY, interruptions: 0 });
     const restarted = await openStore(location);
     const [killed] = await restarted.repositoryPruneStates(['r@default']);
     expect(killed).toMatchObject({ startedAt: at + 3 * DAY + HOUR, endedAt: at + 1, interruptions: 1, estimateBytes: 5 * GIB });
     // A third that found the repository locked never ran: as if not started.
-    const locked = await restarted.startRepositoryPrune('r@default', at + 3 * DAY + 2 * HOUR);
+    const locked = await restarted.startRepositoryPrune('r@default', why, at + 3 * DAY + 2 * HOUR);
     expect((await restarted.repositoryPruneStates(['r@default']))[0]!.interruptions).toBe(2);
     await restarted.abandonRepositoryPrune(locked);
     expect((await restarted.repositoryPruneStates(['r@default']))[0]).toMatchObject({ startedAt: at + 3 * DAY + HOUR, interruptions: 1 });
     // One that finishes clears the count.
-    const last = await restarted.startRepositoryPrune('r@default', at + 4 * DAY);
+    const last = await restarted.startRepositoryPrune('r@default', why, at + 4 * DAY);
     await restarted.finishRepositoryPrune(last, { bytesBefore: 9, bytesAfter: 1, durationMs: 1 }, at + 4 * DAY + 1);
     expect((await restarted.repositoryPruneStates(['r@default']))[0]).toMatchObject({ interruptions: 0, estimateBytes: 0 });
+  });
+
+  // Task #1845: the row keeps only the last prune; each one also leaves a record.
+  it('records each prune once: finished, stopped or failed, and one a deploy killed when the next starts; none for one that never ran', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-prunes-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const location = await database(url, dir);
+    const store = await openStore(location);
+    const records = (repository?: string) => store.repositoryPruneRecords({ since: 0, ...(repository ? { repository } : {}) });
+    await store.markRepositoryGarbage('r@default', { bytes: 3 * GIB, unestimated: 2 }, at);
+    // Finished: the estimate it started from, the rule, the threshold, before → after.
+    const done = await store.startRepositoryPrune('r@default', { rule: 'threshold', thresholdBytes: 2 * GIB, bytesBefore: 100 * GIB }, at + HOUR);
+    await store.markRepositoryGarbage('r@default', { bytes: 700 }, at + HOUR + 60_000);
+    await store.finishRepositoryPrune(done, { bytesBefore: 100 * GIB, bytesAfter: 96 * GIB, durationMs: 90_000 }, at + HOUR + 90_000);
+    expect(await records()).toEqual([{ at: at + HOUR + 90_000, repository: 'r@default', resourceId: 'r', rule: 'threshold',
+      startedAt: at + HOUR, endedAt: at + HOUR + 90_000, durationMs: 90_000, estimateBytes: 3 * GIB, unestimated: 2,
+      thresholdBytes: 2 * GIB, markedAt: at, bytesBefore: 100 * GIB, bytesAfter: 96 * GIB, freedBytes: 4 * GIB, interrupted: false }]);
+
+    // Stopped by a shutdown: recorded as it stops; the retry is a prune of its own.
+    const stopped = await store.startRepositoryPrune('r@default', { rule: 'week', thresholdBytes: 2 * GIB, bytesBefore: 96 * GIB }, at + 9 * DAY);
+    await store.interruptRepositoryPrune(stopped, { cause: 'stopped', error: 'restic was stopped' }, at + 9 * DAY + 60_000);
+    expect((await records())[0]).toMatchObject({ rule: 'week', startedAt: at + 9 * DAY, endedAt: at + 9 * DAY + 60_000, durationMs: 60_000,
+      estimateBytes: 700, unestimated: 0, markedAt: at + HOUR + 60_000, bytesBefore: 96 * GIB, interrupted: true, cause: 'stopped', error: 'restic was stopped' });
+    expect((await records())[0]!.bytesAfter).toBeUndefined();
+    // Still unfinished for the policy (its backoff), but not recorded a second time.
+    expect((await store.repositoryPruneStates(['r@default']))[0]).toMatchObject({ startedAt: at + 9 * DAY, endedAt: at + HOUR + 90_000 });
+    const failed = await store.startRepositoryPrune('r@default', { rule: 'week', thresholdBytes: 2 * GIB, bytesBefore: 96 * GIB }, at + 9 * DAY + HOUR);
+    await store.interruptRepositoryPrune(failed, { cause: 'failed', error: 'x'.repeat(2_000) }, at + 9 * DAY + HOUR + 1_000);
+    expect(await records()).toHaveLength(3);
+    expect((await records())[0]).toMatchObject({ startedAt: at + 9 * DAY + HOUR, interrupted: true, cause: 'failed' });
+    expect((await records())[0]!.error).toHaveLength(500);
+
+    // Killed outright (a deploy's SIGKILL): nothing runs to record it; the next start does, from what it started with.
+    await store.requestRepositoryPrune('r@default', at + 10 * DAY);
+    await store.startRepositoryPrune('r@default', { rule: 'requested', thresholdBytes: 2 * GIB, bytesBefore: 96 * GIB }, at + 10 * DAY);
+    expect(await records()).toHaveLength(3);
+    const restarted = await openStore(location);
+    // That next one found the lock held: it never ran, so no record of its own; the killed one's is written once.
+    const locked = await restarted.startRepositoryPrune('r@default', { rule: 'requested', thresholdBytes: 2 * GIB, bytesBefore: 96 * GIB }, at + 10 * DAY + HOUR);
+    await restarted.abandonRepositoryPrune(locked);
+    const last = await restarted.startRepositoryPrune('r@default', { rule: 'requested', thresholdBytes: 2 * GIB, bytesBefore: 95 * GIB }, at + 10 * DAY + 2 * HOUR);
+    await restarted.finishRepositoryPrune(last, { bytesBefore: 95 * GIB, bytesAfter: 95 * GIB, durationMs: 5 }, at + 10 * DAY + 2 * HOUR + 5);
+    const all = await records();
+    expect(all.map((record) => [record.startedAt, record.rule, record.interrupted, record.cause ?? null])).toEqual([
+      [at + 10 * DAY + 2 * HOUR, 'requested', false, null],
+      [at + 10 * DAY, 'requested', true, 'lost'],
+      [at + 9 * DAY + HOUR, 'week', true, 'failed'],
+      [at + 9 * DAY, 'week', true, 'stopped'],
+      [at + HOUR, 'threshold', false, null],
+    ]);
+    // The lost one: written when the next start found it, its end unknown.
+    expect(all[1]).toMatchObject({ at: at + 10 * DAY + HOUR, estimateBytes: 700, bytesBefore: 96 * GIB });
+    expect(all[1]!.endedAt).toBeUndefined();
+    expect(all[1]!.durationMs).toBeUndefined();
+
+    // Filters: one repository, a time range, a limit; and the records outlive the repository's row.
+    await restarted.markRepositoryGarbage('s@default', { bytes: 1 }, at);
+    await restarted.finishRepositoryPrune(await restarted.startRepositoryPrune('s@default', why, at + 11 * DAY), { bytesBefore: 9, bytesAfter: 8, durationMs: 1 }, at + 11 * DAY + 1);
+    expect((await restarted.repositoryPruneRecords({ since: 0 })).map((record) => record.repository)[0]).toBe('s@default');
+    expect(await restarted.repositoryPruneRecords({ since: 0, repository: 'r@default' })).toHaveLength(5);
+    expect((await restarted.repositoryPruneRecords({ since: at + 9 * DAY, until: at + 10 * DAY })).map((record) => record.cause)).toEqual(['failed', 'stopped']);
+    expect(await restarted.repositoryPruneRecords({ since: 0, limit: 2 })).toHaveLength(2);
+    await restarted.deleteRepositoryPruneState('r@default');
+    expect(await restarted.repositoryPruneRecords({ since: 0, repository: 'r@default' })).toHaveLength(5);
+    // Bounded: kept as the audit log is, 365 days.
+    expect((await restarted.auditRecentByActionPrefix(PRUNE_RECORD_ACTION, 100)).every((row: { principalId: string }) => row.principalId === 'system:upkeep')).toBe(true);
+    await restarted.retentionSweep(at + 10 * DAY + 2 * HOUR + 10 + 365 * DAY);
+    expect((await restarted.repositoryPruneRecords({ since: 0 })).map((record) => record.repository)).toEqual(['s@default']);
   });
 });
 
@@ -262,6 +340,11 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(await f.resources.pruneRepositories({ now: Date.now() + 6 * DAY })).toBe(0);
     expect(await f.resources.pruneRepositories({ now: Date.now() + 7 * DAY + HOUR })).toBe(1);
     expect((await f.prunes())!.markedAt).toBeUndefined();
+    // Small garbage a week old: the week's rule fired, with the estimate under its threshold.
+    const [record] = await f.store.repositoryPruneRecords({ since: 0, repository: f.name });
+    expect(record).toMatchObject({ rule: 'week', estimateBytes: before.estimateBytes, unestimated: before.unestimated + 1,
+      markedAt: first.markedAt, interrupted: false });
+    expect(record!.estimateBytes).toBeLessThan(record!.thresholdBytes);
   }, 120_000);
 
   it('prunes large garbage at most daily, and a restart does not prune again', async () => {
@@ -279,6 +362,12 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(pruned.markedAt).toBeUndefined();
     expect(pruned.outcome!.bytesBefore - pruned.outcome!.bytesAfter).toBeGreaterThan(350_000);
     expect(pruned.outcome!.durationMs).toBeGreaterThan(0);
+    // Its record: the rule that fired, the estimate against its threshold, what it freed.
+    const [record] = await f.store.repositoryPruneRecords({ since: 0, repository: f.name });
+    expect(record!.estimateBytes).toBeGreaterThanOrEqual(record!.thresholdBytes);
+    expect(record).toMatchObject({ rule: 'threshold', thresholdBytes: worthBytes(pruned.outcome!.bytesBefore), unestimated: 0,
+      bytesBefore: pruned.outcome!.bytesBefore, bytesAfter: pruned.outcome!.bytesAfter, durationMs: pruned.outcome!.durationMs,
+      freedBytes: pruned.outcome!.bytesBefore - pruned.outcome!.bytesAfter, interrupted: false, endedAt: pruned.endedAt, startedAt: pruned.startedAt });
 
     // A restart: a new service on the same database finds nothing to do.
     const restarted = f.service();
@@ -307,6 +396,7 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(await f.resources.pruneResources([f.attachment.id])).toBe(1);
     expect(await f.packBytes()).toBeLessThan(before - 250_000);
     expect((await f.prunes())!.requestedAt).toBeUndefined();
+    expect((await f.store.repositoryPruneRecords({ since: 0, repository: f.name })).map((record) => record.rule)).toEqual(['requested', 'threshold']);
   }, 120_000);
 
   it('a prune stopped by a shutdown removes its lock, so saves go on; it runs again an hour after it started, not at boot', async () => {
@@ -343,6 +433,8 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(killed.startedAt).toBeGreaterThanOrEqual(started);
     expect(killed.endedAt).toBeUndefined();
     expect(killed.estimateBytes).toBeGreaterThan(GIB);
+    expect(await f.store.repositoryPruneRecords({ since: 0, repository: f.name })).toEqual([expect.objectContaining({ rule: 'threshold',
+      startedAt: killed.startedAt, estimateBytes: killed.estimateBytes, interrupted: true, cause: 'stopped' })]);
     // A save goes on at once.
     const save = Date.now();
     await f.resources.importFiles(f.attachment.id, [{ path: 'b.bin', data: crypto.randomBytes(50_000) }]);
@@ -352,6 +444,9 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(await restarted.pruneRepositories({ now: killed.startedAt! + 10 * 60_000 })).toBe(0);
     expect(await restarted.pruneRepositories({ now: killed.startedAt! + HOUR })).toBe(1);
     expect((await f.prunes())!).toMatchObject({ interruptions: 0, estimateBytes: 0 });
+    // Two records, one per prune: the retry's own, finished; the stopped one not again as lost.
+    expect((await f.store.repositoryPruneRecords({ since: 0, repository: f.name })).map((record) => [record.interrupted, record.cause ?? null]))
+      .toEqual([[false, null], [true, 'stopped']]);
   }, 180_000);
 
   it('a lock left by a killed prune (SIGKILL) stops no save once stale', async () => {
@@ -414,14 +509,18 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(await f.resources.pruneResources([f.attachment.id])).toBe(0);
     expect((await f.prunes())!.startedAt).toBe(failed.startedAt);
     expect(await f.resources.prunesPending([f.attachment.id])).toBe(true);
+    expect(await f.store.repositoryPruneRecords({ since: 0, repository: f.name })).toEqual([expect.objectContaining({ rule: 'requested',
+      startedAt: failed.startedAt, interrupted: true, cause: 'failed', error: expect.stringContaining('500 Internal Server Error') })]);
     // A lock another process holds (exit 11): as if never started, tried at the next run.
     vi.restoreAllMocks();
     await f.store.db.prepare('UPDATE resource_repository_prunes SET startedAt=?, endedAt=NULL WHERE repository=?').run(now - 2 * HOUR, f.name);
     refuse(11, 'unable to create lock in backend: repository is already locked exclusively by PID 7');
     expect(await f.resources.pruneResources([f.attachment.id])).toBe(0);
     expect((await f.prunes())!.startedAt).toBe(now - 2 * HOUR);
+    expect(await f.store.repositoryPruneRecords({ since: 0, repository: f.name })).toHaveLength(1);
     vi.restoreAllMocks();
     expect(await f.resources.pruneResources([f.attachment.id])).toBe(1);
+    expect((await f.store.repositoryPruneRecords({ since: 0, repository: f.name })).map((record) => record.interrupted)).toEqual([false, true]);
     expect(await f.resources.prunesPending([f.attachment.id])).toBe(false);
   }, 120_000);
 
@@ -456,6 +555,59 @@ describe.each(databases)('restic prunes ($name)', ({ url }) => {
     expect(saved.snapshot).toBe('f'.repeat(64));
     for (const [, snapshots] of discard.mock.calls) expect(snapshots).not.toContain(kept.rootDigest);
   }, 120_000);
+});
+
+describe('prune records for an operator', () => {
+  it('GET /api/diagnostics/prunes: installation-wide, so an unscoped diagnostic:read only', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-prune-records-'));
+    cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }));
+    fs.copyFileSync(new URL('../web/index.html', import.meta.url), path.join(home, 'index.html'));
+    const store = await openStore(':memory:');
+    const at = Date.now() - DAY;
+    await store.markRepositoryGarbage('resource_a@default', { bytes: 5 * GIB }, at - DAY);
+    const attempt = await store.startRepositoryPrune('resource_a@default', { rule: 'threshold', thresholdBytes: 2 * GIB, bytesBefore: 50 * GIB }, at);
+    await store.finishRepositoryPrune(attempt, { bytesBefore: 50 * GIB, bytesAfter: 44 * GIB, durationMs: 60_000 }, at + 60_000);
+    const tokens = new TokenAuthority();
+    const api = new Proxy({ engine: undefined }, { get: (target, key) => key in target ? (target as any)[key] : async () => ({}) });
+    const running = await (await Gateway.create({ store, bus: new KarmaxBus(), tokens, contributions: new ContributionRegistry(), overlays: new Overlays(),
+      client: {} as any, api, taskQueue: 'test', staticDir: home, agentInfo: { provider: 'mock', reason: 'prune records test' },
+      worlds: new WorldRegistry() } as any)).listen(await findFreePortFrom(48_760));
+    cleanups.push(() => running.close());
+    const call = async (caps: string[], route: string, projectId?: string) => fetch(`${running.url}${route}`,
+      { headers: { authorization: `Bearer ${(await tokens.mintPrincipal('user:someone', caps as any, projectId)).token}` } });
+    expect(routeCapability('GET', '/api/diagnostics/prunes')).toBe('diagnostic:read');
+    expect(PLATFORM_API_CATALOG.operations.some((entry: string) => entry.startsWith('GET /api/diagnostics/prunes'))).toBe(true);
+
+    const read = await call(['diagnostic:read'], '/api/diagnostics/prunes');
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ prunes: [{ repository: 'resource_a@default', resourceId: 'resource_a', rule: 'threshold',
+      estimateBytes: 5 * GIB, thresholdBytes: 2 * GIB, bytesBefore: 50 * GIB, bytesAfter: 44 * GIB, freedBytes: 6 * GIB, durationMs: 60_000,
+      startedAt: at, endedAt: at + 60_000, interrupted: false }] });
+    expect(((await (await call(['diagnostic:read'], `/api/diagnostics/prunes?since=${new Date(at + HOUR).toISOString()}`)).json()) as { prunes: unknown[] }).prunes).toEqual([]);
+    expect(((await (await call(['diagnostic:read'], '/api/diagnostics/prunes?repository=other@default')).json()) as { prunes: unknown[] }).prunes).toEqual([]);
+    expect((await call(['diagnostic:read'], '/api/diagnostics/prunes?limit=0')).status).toBe(400);
+    expect((await call(['diagnostic:read'], '/api/diagnostics/prunes?since=soon')).status).toBe(400);
+    // Another organization's repositories: not for a project's diagnostic:read, nor without it.
+    expect((await call(['diagnostic:read'], '/api/diagnostics/prunes', 'proj_x')).status).toBe(403);
+    expect((await call(['settings:read'], '/api/diagnostics/prunes')).status).toBe(403);
+  });
+
+  it('adds the attempt column to a table made before it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-prunes-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'karmax.db');
+    const { DatabaseSync } = await import('node:sqlite');
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE resource_repository_prunes (repository TEXT PRIMARY KEY, markedAt INTEGER, lastMarkedAt INTEGER,
+      estimateBytes INTEGER NOT NULL DEFAULT 0, unestimated INTEGER NOT NULL DEFAULT 0, requestedAt INTEGER, startedAt INTEGER, endedAt INTEGER,
+      interruptions INTEGER NOT NULL DEFAULT 0, outcome TEXT);
+      INSERT INTO resource_repository_prunes (repository, markedAt, estimateBytes, startedAt) VALUES ('r@default', 1, 7, 5);`);
+    old.close();
+    const store = await openStore(file);
+    // A prune the release before this one left unfinished: counted, but with no start of its own to record.
+    await store.finishRepositoryPrune(await store.startRepositoryPrune('r@default', why, 10), { bytesBefore: 9, bytesAfter: 2, durationMs: 1 }, 11);
+    expect((await store.repositoryPruneRecords({ since: 0 })).map((record) => [record.startedAt, record.estimateBytes, record.interrupted])).toEqual([[10, 7, false]]);
+  });
 });
 
 describe('runHostRestic', () => {
