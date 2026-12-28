@@ -334,6 +334,18 @@ export function devicePutAsideText(args: { kind: DeviceKind; ownerName?: string;
     + 'tavya will not ask them again about it for a day, so do not ask (nor in a message). This task is still woken if it comes back.';
 }
 
+/**
+ * The words of a task's Do wait on a person's step (`waitingFor.detail`, and
+ * the task's Needs-you item `question:wait`): one builder, so the wait the
+ * person put aside (its signature, src/domain/task-asks.ts waitSignature) is
+ * recognised as the same wait when it would hold the task again.
+ */
+export function deviceWaitDetail(args: { kind: DeviceKind; ownerName?: string; title: string }): string {
+  const back = args.kind === 'browser' ? 'their browser' : args.kind === 'computer-browser' ? 'tavya’s browser on their computer'
+    : args.kind === 'screen' ? 'their screen' : 'their computer';
+  return `${args.ownerName ? `Waiting for ${args.ownerName}: ` : ''}${args.title}. This task resumes by itself once ${back} is back.`;
+}
+
 /** Said to a task that is refused (or asks) within DEVICE_ASIDE_MS of "Not now". */
 export function deviceAsideText(args: { kind: DeviceKind; ownerName?: string; title: string; at: number }): string {
   const hhmm = (at: number) => new Date(at).toISOString().slice(11, 16);

@@ -209,12 +209,11 @@ export interface CredentialAccessRequest {
   via?: Via;
   /** A person's item: its owner, who alone (or their Authorizer) decides it. */
   ownerUserId?: string;
-  /** Not an item: a site in its owner's own Chrome (`ownerUserId`) that the extension found signed in, or a sign-in
-   *  into it through another (`sso`: `from` is the identity provider). A yes lends it to every task acting for them
-   *  until they revoke it (src/platform/lent.ts, wiki features/simple-permissions). */
   /** A person's identity in a browser or app of theirs (wiki features/simple-permissions): a site of their Chrome (`signed-in`), a sign-in
-   * into a site through another (`sso`, `from` the account's site), or an app on their computer (`app`: site `app:<app id>`, `from` its name). */
-  site?: { site: string; reason: 'signed-in' | 'sso' | 'app'; from?: string };
+   * into a site through another (`sso`, `from` the account's site), or an app on their computer (`app`: site `app:<app id>`, `from` its name).
+   * A yes lends it to every task acting for them until they revoke it (src/platform/lent.ts). `personOnly`: only its owner lends it, in their
+   * browser — never their Authorizer (the Terminal, wiki features/person-computer-use); `note` is tavya's line on the ask saying why. */
+  site?: { site: string; reason: 'signed-in' | 'sso' | 'app'; from?: string; personOnly?: true; note?: string };
   /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
   authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute;
   /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:

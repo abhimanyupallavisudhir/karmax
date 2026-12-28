@@ -291,6 +291,8 @@ export class PersonDevices {
     let asks: NodeJS.Timeout | undefined;
     const first = setTimeout(() => {
       run(); runAsks();
+      void this.nudgeListed().then((nudged) => { if (nudged) console.log(`[devices] boot: ${nudged} task(s) on a step looked again`); },
+        (error) => console.warn('[devices] boot nudge failed:', error?.message ?? error));
       every = setInterval(run, opts.everyMs ?? 5 * 60_000); every.unref?.();
       // A step waiting to be shown (a drop past DEVICE_STEP_AFTER_MS) is seen within a minute of its time.
       asks = setInterval(runAsks, opts.asksEveryMs ?? 60_000); asks.unref?.();
@@ -367,6 +369,45 @@ export class PersonDevices {
       if (!waiting) await this.unlist(user, kind as DeviceKind, taskId);
     }
     return out;
+  }
+
+  /**
+   * The steps that hold a task, read only (a view, get_task): what `asksFor`
+   * answers, without tidying the stale rows it would drop.
+   */
+  async heldBy(taskId: string): Promise<Array<{ user: string; kind: DeviceKind; ask: DeviceAsk }>> {
+    const { store } = this.deps;
+    const out: Array<{ user: string; kind: DeviceKind; ask: DeviceAsk }> = [];
+    for (const { key, value } of await store.kvEntries(`${ASKED}${taskId}:`)) {
+      const [user, kind] = key.slice(`${ASKED}${taskId}:`.length).split(':');
+      if (!user || !DEVICE_KINDS.includes(kind as DeviceKind)) continue;
+      const raw = await store.kvGet(askKey(user, kind as DeviceKind));
+      const ask = raw ? parseAsk(raw) : undefined;
+      if (ask?.id === value && ask.tasks.some((t) => t.taskId === taskId) && await store.kvGet(waitKey(user, kind as DeviceKind, taskId)) !== undefined)
+        out.push({ user, kind: kind as DeviceKind, ask });
+    }
+    return out;
+  }
+
+  /**
+   * Every live task listed on a step looks again at what holds it (once after
+   * boot): a Do wait parked under an earlier release re-checks under this one's
+   * rules (a turn that opened its pull request, a wait its person put aside),
+   * so it moves on without anyone touching it. One that still waits parks again.
+   */
+  async nudgeListed(): Promise<number> {
+    const tasks = new Set<string>();
+    for (const { key } of await this.deps.store.kvEntries(ASKED)) {
+      const taskId = key.slice(ASKED.length).split(':')[0];
+      if (taskId) tasks.add(taskId);
+    }
+    let nudged = 0;
+    for (const taskId of tasks) {
+      if (!this.deps.nudge || await this.ended(taskId)) continue;
+      await this.nudge(taskId);
+      nudged++;
+    }
+    return nudged;
   }
 
   /** A person's open step for a kind, if any. */

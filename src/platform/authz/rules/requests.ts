@@ -119,7 +119,11 @@ async function credential(engine: AuthorizationEngine, principal: Principal, act
   const asking = { taskId: request.taskId };
   if (owner) {
     // Their Authorizer decides first, and may decide any of it (wiki features/simple-permissions: one request).
-    const decided = await personal(engine, principal, owner, organizationId, request.site ? request.site.site : itemLabel(ownItem, principal));
+    const decided = await personal(engine, principal, owner, organizationId, request.site ? (request.site.reason === 'app' && request.site.from) || request.site.site : itemLabel(ownItem, principal));
+    // An app only its owner may lend (the Terminal): never their Authorizer, whichever way it answers.
+    if (decided.allow && request.site?.personOnly && principal.id !== `user:${owner}`)
+      return refused([step('site.person-only', false, `only {user:${owner}} can lend ${request.site.from ?? request.site.site}: ${request.site.note ?? 'it is theirs alone to lend'}`)],
+        { text: `only {user:${owner}} can lend it` }, [`user:${owner}`]);
     if (decided.allow) return decided;
     if (verb === 'deny' && await parentOf(engine, principal, request.taskId))
       return allowed(step('request.parent', true, `{task:${principal.taskId}} is the asking task's parent, which may decline it`));

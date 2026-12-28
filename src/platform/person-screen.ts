@@ -30,7 +30,7 @@ export interface ScreenIdentity {
    * Ask to borrow one (Authorizer first, then the person); lent already → granted. `personOnly` (the Terminal): only
    * the person decides, never an Authorizer or an automatic approval; `note` is the ask's line saying why.
    */
-  borrow(args: { taskId: string; projectId: string; owner: string; app: ScreenApp; why?: string; personOnly?: boolean; note?: string }):
+  borrow(args: { token?: string; taskId: string; projectId: string; organizationId: string; owner: string; app: ScreenApp; why?: string; personOnly?: boolean; note?: string }):
     Promise<{ status: 'granted' } | { status: 'denied' } | { status: 'needs_approval'; requestId: string } | { status: 'unavailable'; reason: string }>;
 }
 
@@ -69,7 +69,7 @@ export class PersonScreen {
   private now() { return this.deps.now?.() ?? Date.now(); }
 
   /** One `desktop {screen: "person"}` call of a task's agent. */
-  async run(input: { taskId: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<ScreenAnswer> {
+  async run(input: { taskId: string; token?: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<ScreenAnswer> {
     const { store } = this.deps;
     const refused = (code: string, reason: string, extra: Record<string, unknown> = {}): ScreenAnswer => ({ status: 'refused', code, reason, ...extra });
     const task = await store.getTask(input.taskId);
@@ -123,7 +123,8 @@ export class PersonScreen {
         const name = String(app.name || app.key).slice(0, 80);
         const key = String(app.key);
         const onlyThem = personOnlyApp(key);
-        const asked = await this.deps.identity.borrow({ taskId: task.id, projectId: task.projectId, owner, app: { key, name },
+        const asked = await this.deps.identity.borrow({ ...(input.token ? { token: input.token } : {}), taskId: task.id, projectId: task.projectId,
+          organizationId, owner, app: { key, name },
           ...(typeof why === 'string' && why.trim() ? { why: why.trim().slice(0, 500) } : {}),
           ...(onlyThem ? { personOnly: true, note: TERMINAL_LEND_NOTE } : {}) });
         if (asked.status === 'granted') continue;

@@ -79,7 +79,7 @@ export class PersonScreenRoutes {
     };
   }
 
-  async handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: { record: ScopedToken; json: Json; body: Body }): Promise<boolean> {
+  async handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: { record: ScopedToken; token?: string; json: Json; body: Body }): Promise<boolean> {
     if (url.pathname !== '/api/person-screen') return false;
     const { json } = ctx;
     if ((req.method ?? 'GET') !== 'POST') return json(res, 405, { error: 'POST /api/person-screen {action, …}' }), true;
@@ -88,6 +88,6 @@ export class PersonScreenRoutes {
     const abort = new AbortController();
     res.once('close', () => { if (!res.writableEnded) abort.abort(); });
     const args = (await ctx.body(req)) ?? {};
-    return json(res, 200, await this.deps.service.run({ taskId, args: typeof args === 'object' ? args : {}, signal: abort.signal })), true;
+    return json(res, 200, await this.deps.service.run({ taskId, ...(ctx.token ? { token: ctx.token } : {}), args: typeof args === 'object' ? args : {}, signal: abort.signal })), true;
   }
 }

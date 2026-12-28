@@ -11035,7 +11035,7 @@ function rowRequestsHtml(t) {
       // Not in the vault: filled in on the row itself.
       const fill = !request.itemId && request.fill ? credentialFillHtml(request.fill, request.id, credentialFillPath(request)) : '';
       const asked = request.itemId || request.site ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
-      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"><span class="row-ask-q"${request.why ? ` title="${esc(request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
+      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"><span class="row-ask-q"${request.site?.note || request.why ? ` title="${esc(request.site?.note || request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
         <span class="row-ask-actions">${answers ? answers : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
     }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
@@ -39974,6 +39974,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
           ${requestReasonLine(request, request.why, inTask)}
+          ${request.site?.note ? `<div class="approval-request-warn caution">${esc(request.site.note)}</div>` : ''}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
           ${request.authorizerRoute?.fallback && !request.decider ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
