@@ -16,7 +16,8 @@ import { inResolutionOrder, normalizeSharing, possessive, resolutionTier, sharin
   type OwnerView, type PersonalSharing, type ResolutionTier } from '../domain/personal-items.js';
 import { ownerOnlyText, personalAvatar } from '../platform/personal-owner.js';
 import { CapabilityError, ValidationError } from '../platform/errors.js';
-import { fundingRail, raisesInOneStep } from '../domain/card-shortfall.js';
+import { approverName } from '../platform/decision-maker.js';
+import { fundingRail, raisesInOneStep, shortfallForAgent } from '../domain/card-shortfall.js';
 import { approvalPool, type ApprovalShortfall } from './approval-budgets.js';
 import { merchantAllowed } from '../domain/card-rules.js';
 import { MAX_OPEN_FILL_REPORTS, fillReportKey, fillReportOf, type FillReport } from '../domain/fill-reports.js';
@@ -1464,6 +1465,13 @@ export class BudgetService {
   async claimFill(ctx: SpendCtx, requestId: string): Promise<{ request: any; domain: string }> {
     return this.store.paymentTransaction(async () => {
       const request = await this.store.getPaymentSpendRequest(requestId);
+      // Approved (or within budget) and waiting only for its card: it activates by itself (grantHeld).
+      if (request?.status === 'needs_funding' && request.cardId && request.taskId === ctx.taskId) {
+        const card = (await this.store.getCard(request.cardId)) as Card | undefined;
+        const approvedBy = await approverName(this.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id });
+        if (card) throw new ValidationError(shortfallForAgent({ card, requestId: request.id, amount: request.amount, currency: request.currency,
+          merchant: request.merchant, shortfall: request.amount - card.available, ...(approvedBy ? { approvedBy } : {}) }));
+      }
       if (!request || request.taskId !== ctx.taskId || request.projectId !== ctx.projectId
         || !['authorized', 'settled'].includes(request.status)
         // expiresAt is 30 minutes from when it became usable: its grant, or its
@@ -1504,7 +1512,8 @@ export class BudgetService {
     const status: SpendStatus = ['pending_approval', 'authorizing'].includes(request.status) ? 'needs_approval'
       : ['authorized', 'consumed', 'settled'].includes(request.status) ? 'granted'
         : request.status === 'needs_funding' ? 'needs_funding' : request.status === 'reversed' ? 'released' : 'denied';
-    return { status, reason: request.reason ?? undefined, shortfall: request.shortfall ?? undefined,
+    // What it was short of means something only while it waits: a grant once short kept the old figure (#12's {granted, shortfall: 685}).
+    return { status, reason: request.reason ?? undefined, shortfall: ['needs_funding', 'needs_approval'].includes(status) ? request.shortfall ?? undefined : undefined,
       cardId: request.cardId ?? undefined, requestId: request.id, ...(request.currency ? { currency: String(request.currency).toLowerCase() } : {}),
       transactionId: request.providerAuthorizationId ?? undefined };
   }
@@ -1701,6 +1710,51 @@ export class BudgetService {
       if (result.status !== 'granted') break;
     }
     return results;
+  }
+
+  /**
+   * A card has room again (a payment on it released, its limit raised): every payment held only by it —
+   * approved, or within its task's budget, and short of the card's funds (`needs_funding`) — is granted, oldest
+   * first, each as whoever approved it (or the task's budget), through `approve`, so every rule is judged again
+   * under the payment lock and none goes past the card's limit. One that does not fit waits and does not hold
+   * up a later one that does. One whose approval no longer stands (the approver's own task budget spent
+   * meanwhile, the budget it fitted in used up, the card's owner no longer letting its approver decide) asks
+   * again as a plain approval (`reasked`). Only for cards whose funds tavya keeps (a saved card's limit, test
+   * funds): an issuing rail's balance grows where tavya can't see it.
+   */
+  async grantHeld(cardId: string): Promise<{ granted: Array<SpendResult & { requestId: string; taskId: string; approvedBy?: string }>; reasked: string[] }> {
+    const out: Awaited<ReturnType<BudgetService['grantHeld']>> = { granted: [], reasked: [] };
+    const card = (await this.store.getCard(cardId)) as Card | undefined;
+    if (!card || !raisesInOneStep(fundingRail(card.provider))) return out;
+    const held = (await this.store.listPaymentSpendRequests({ cardId, status: 'needs_funding' })).reverse();
+    for (const request of held) {
+      const now = (await this.store.getCard(cardId)) as Card | undefined;
+      if (!now || now.available < request.amount) continue;
+      const approver = request.resolvedBy && !String(request.resolvedBy).startsWith('system') ? String(request.resolvedBy) : undefined;
+      let result: SpendResult;
+      try {
+        result = approver ? await this.approve(request.id, approver, false, { approver })
+          : await this.approve(request.id, 'system:task-budget', true);
+      } catch (error) {
+        if (!(error instanceof CapabilityError)) throw error;
+        result = { status: 'needs_approval', reason: error.message };
+      }
+      if (result.status === 'granted') { out.granted.push({ ...result, requestId: request.id, taskId: request.taskId, ...(approver ? { approvedBy: approver } : {}) }); continue; }
+      const after = await this.store.getPaymentSpendRequest(request.id);
+      if (after?.status !== 'needs_funding') continue;
+      const covered = ((await this.store.getCard(cardId)) as Card | undefined)?.available ?? 0;
+      if (covered < after.amount) continue;
+      // The card covers it, yet it was not granted: its approval no longer stands. Someone approves it again.
+      const reason = !approver ? 'over the task budget now'
+        : result.approvalShort ? 'its approver’s own task budget no longer covers it'
+        : result.reason && result.reason !== after.reason ? result.reason : 'its approval no longer holds';
+      await this.store.paymentTransaction(async () => {
+        const current = await this.store.getPaymentSpendRequest(request.id);
+        if (current?.status === 'needs_funding') await this.store.updatePaymentSpendRequest(request.id, { status: 'pending_approval', reason, shortfall: 0 });
+      });
+      out.reasked.push(request.id);
+    }
+    return out;
   }
 
   /** The card a waiting request is (or, made before any card, would be) paid with. */
@@ -1904,16 +1958,18 @@ export class BudgetService {
         return (await this.store.updatePaymentSpendRequest(request.id,
           { status: 'denied', reason: personal ? await capReason(this.store, refreshed, left) : 'exceeds the card hard cap', resolvedBy }));
       }
+      // An agent approver's own task budget: checked and drawn here, under the
+      // payment lock, so two approvals at once can't both spend what is left.
+      // Judged before the card's funds: a payment held only by its card is a
+      // whole approval, which grantHeld completes by itself once the card has room.
+      const gate = await this.approvalGate(current, opts.approver ?? resolvedBy);
+      if (gate.short) { short = gate.short; return current; }
       if (refreshed.available < request.amount) {
         return (await this.store.updatePaymentSpendRequest(request.id, {
           status: 'needs_funding', reason: 'insufficient funds on the card',
           shortfall: request.amount - refreshed.available, resolvedBy,
         }));
       }
-      // An agent approver's own task budget: checked and drawn here, under the
-      // payment lock, so two approvals at once can't both spend what is left.
-      const gate = await this.approvalGate(current, opts.approver ?? resolvedBy);
-      if (gate.short) { short = gate.short; return current; }
       (await this.store.setPaymentSpendRequestDraw(request.id, gate.draw?.pool ?? null, gate.draw ? gate.draw.covered : null));
       if (provider.authorizationMode === 'webhook') {
         return (await this.store.updatePaymentSpendRequest(request.id,

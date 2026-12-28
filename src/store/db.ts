@@ -14540,7 +14540,7 @@ export class Store {
   
     });
   }
-  async listPaymentSpendRequests(input: { organizationId?: string; taskId?: string; status?: string } = {}): Promise<any[]> {
+  async listPaymentSpendRequests(input: { organizationId?: string; taskId?: string; status?: string; cardId?: string } = {}): Promise<any[]> {
     return this.db.transaction(async () => {
 
     (await this.expirePaymentSpendRequests());
@@ -14549,6 +14549,7 @@ export class Store {
     if (input.organizationId) { clauses.push('organizationId=?'); values.push(input.organizationId); }
     if (input.taskId) { clauses.push('taskId=?'); values.push(input.taskId); }
     if (input.status) { clauses.push('status=?'); values.push(input.status); }
+    if (input.cardId) { clauses.push('cardId=?'); values.push(input.cardId); }
     return (await this.db.prepare(`SELECT * FROM payment_spend_requests${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}
       ORDER BY createdAt DESC, rowid DESC`).all(...values)) as any[];
   

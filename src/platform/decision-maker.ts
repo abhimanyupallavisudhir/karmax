@@ -81,6 +81,23 @@ export async function decisionMaker(store: MakerStore,
   return { by, label: `${name}'s ${agent}`, taskId, ...(task?.num != null ? { num: task.num } : {}) };
 }
 
+/**
+ * Who approved a spend, as its ask says it ("Approved by Ada"): a person by name, an Authorizer as it is called
+ * ("the Approver", "Authorizer Bob"), a task's agent ("Task #12's agent"); never "someone". An Authorizer's agent
+ * decides in a task of its own (`task-agent:<its task>:…`): with the request's `ref`, that reads as the Authorizer
+ * it was called in for (admin-docs #12's row said "Approved by someone"). None for tavya itself (`system:*`,
+ * within a budget) or nobody yet.
+ */
+export async function approverName(store: MakerStore & Pick<Store, 'kvGet'>, resolvedBy: string | null | undefined,
+  ref?: RequestRef): Promise<string | undefined> {
+  if (!resolvedBy || resolvedBy.startsWith('system')) return undefined;
+  const taskId = principalTaskId(resolvedBy);
+  const call = taskId && ref ? await readAvatarCall(store, ref).catch(() => undefined) : undefined;
+  // A bare id is a person's, as records from before `user:` were made.
+  const by = call?.taskId && call.taskId === taskId ? `avatar:${call.avatarId}` : resolvedBy.includes(':') ? resolvedBy : `user:${resolvedBy}`;
+  return (await decisionMaker(store, by).catch(() => undefined))?.label ?? 'a member';
+}
+
 /** A request's ref: the task that asked (an authorization request's target) and its id. */
 type Asking = { id?: string; taskId?: string; target?: { taskId?: string } };
 export function requestRef(request: Asking): RequestRef | undefined {

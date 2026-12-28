@@ -63,8 +63,8 @@ describe('request_spend through the agent loop (SPEC §7.6)', () => {
     expect(item).toMatchObject({ section: 'you', done: false, mayDecide: true });
     // Which card and by how much (wiki features/payments § A card's limit too low); nothing failed, so no Retry.
     expect(item.title).toBe('Add $1,020.00 of test funds to “Ops” to pay $6,000.00');
-    expect(item.line).toBe('Within budget · $4,980.00 left');
-    expect(item.actions.map((a: any) => a.label)).toEqual(['Add funds and pay', 'Deny']);
+    expect(item.line).toBe('Within budget · waiting for test funds on “Ops” ($4,980.00 left)');
+    expect(item.actions.map((a: any) => a.label)).toEqual(['Add funds and pay']);
     const events = await get(`/api/tasks/${t.id}/events?since=0`);
     expect(events.some((e: any) => e.type === 'spend.requested' && e.payload.status === 'needs_funding')).toBe(true);
     // funds unchanged (no charge on a non-granted spend)
