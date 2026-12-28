@@ -194,6 +194,7 @@ import { filesOnlyRoute } from '../platform/files-only.js';
 import { WebDav } from './webdav.js';
 import { DAV_PREFIX } from '../domain/dav.js';
 import { FILE_SHARE_REACH, fileShareRoots, outsideSharingAllowed, setOutsideSharing, shareReach } from '../platform/authz/rules/file-shares.js';
+import type { AnswerTask } from '../platform/authz/rules/answer-task.js';
 import { OUTSIDE_SHARE, coveringRoots, shareReads, shareReadsData, shareWrites, type ShareRoot } from '../domain/file-shares.js';
 import { acknowledgePreviewShare, blockedPreviewPath, createReviewShare, currentReviewShare, fileShareKey, leaseShareId, LinkRateLimiter,
   PREVIEW_SHARE_DAYS, previewAction, previewShareAcknowledged, previewShareKey, previewTarget, publicReviewShare, revokeReviewShare,
@@ -1202,7 +1203,9 @@ type RouteDecision =
   | { required: string; allowed: boolean; scope: { projectId?: string; taskId?: string; organizationId?: string };
     checked: Awaited<ReturnType<TokenAuthority['check']>>;
     /** Allowed by a file share, not the capability (wiki features/project-files § Sharing). */
-    shared?: boolean };
+    shared?: boolean;
+    /** Allowed as an answer to a task that wrote to the caller's task (`answer-task`), not the capability. */
+    answered?: boolean };
 
 /** What a task agent would ask for with `request_permission` to get past a
  * refusal: the missing capability, or the project its scope lacks. People
@@ -4020,6 +4023,12 @@ export class Gateway {
         // A share is read anew (its expiry or revocation may have come meanwhile).
         if (decision.required && decision.shared) {
           if (!(await this.filesAccess(token, requestedScope.projectId!)).read) throw new CapabilityError('Access changed. Reload and retry.');
+          return;
+        }
+        // So is an answer's right (the API judges it once more as it sends).
+        if (decision.required && decision.answered && requestedScope.taskId) {
+          if (!(await this.authz.authorize(token, { kind: 'answer-task', taskId: requestedScope.taskId } as AnswerTask)).allow)
+            throw new CapabilityError('Access changed. Reload and retry.');
           return;
         }
         await this.authz.requireCapability(token, required, requestedScope);
@@ -18467,7 +18476,9 @@ export class Gateway {
       const projectId = url.searchParams.get('projectId') ?? undefined;
       // `?attempt=<n>` names one of its attempts, as in the console's own addresses.
       const attempt = queryNumber(url.searchParams, 'attempt') || undefined;
-      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, { ...(projectId ? { projectId } : {}), ...(attempt ? { attempt } : {}) });
+      // A message may name the task that wrote to the caller's task, which it cannot read (`answer-task`).
+      const answering = req.method === 'POST' && match[2] === '/messages';
+      const task = await this.deps.api.visibleTaskByRef(session!.apiToken, named, { ...(projectId ? { projectId } : {}), ...(attempt ? { attempt } : {}), ...(answering ? { answering } : {}) });
       url.pathname = `/api/tasks/${encodeURIComponent(task.id)}${match[2]}`;
       // A number names the task, not one of its attempts: a Confirm must not guess which (SPEC §13.1).
       if (!attempt && namesNoAttempt(named)) this.attemptUnnamed.add(req);
@@ -18762,7 +18773,14 @@ export class Gateway {
     const sharedAllowed = sharedRoute && (checked.missing === 'repository:read'
       ? (await this.filesAccess(token, scope.projectId!, decisionRequest)).read
       : !checked.missing && await this.attachedShares(token, scope.projectId!));
-    return { required, scope, checked, allowed: checked.ok || collectionAllowed || organizationCollectionAllowed || sharedAllowed, ...(sharedAllowed ? { shared: true } : {}) };
+    // A task's agent answering a task that wrote to its task, of another project of its organization (wiki
+    // features/collaboration-model § Answering a task that wrote to you): the permission engine's `answer-task` rule,
+    // asked only after the capability failed. The API judges it again (`KarmaxApi.requireMessage`).
+    const answerAllowed = !checked.ok && required === 'task:conversation:message' && method === 'POST' && !!scope.taskId
+      && /^\/api\/tasks\/[^/]+\/messages$/.test(p) && authRecord.kind === 'agent'
+      && (await this.authz.authorize(token, { kind: 'answer-task', taskId: scope.taskId } as AnswerTask)).allow;
+    return { required, scope, checked, allowed: checked.ok || collectionAllowed || organizationCollectionAllowed || sharedAllowed || answerAllowed,
+      ...(sharedAllowed ? { shared: true } : {}), ...(answerAllowed ? { answered: true } : {}) };
   }
 
   /** The 403 message for a refused `routeDecision`. */

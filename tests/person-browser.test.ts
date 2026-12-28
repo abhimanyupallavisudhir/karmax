@@ -852,6 +852,31 @@ describe('tavya’s browser on the person’s computer', () => {
     expect(f.woke[0]!.text).toMatch(/tavya browser/);
   });
 
+  // admin-docs #12 (#1839): CLI 1.16.0 said "done" for a Finalize Order click that reached nothing (a tab behind others).
+  // A browser older than `focused` cannot say what followed a click: the agent is told to look before pressing again, and how to update.
+  it('a click in a browser too old to say what followed it: look before pressing again; an update is the person’s one step', async () => {
+    const f = await fixture({ kind: 'computer' });
+    const own = await f.task('ada');
+    f.respondWith(() => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/checkout', title: 'Checkout', site: 'example.com' } }));
+    Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.16.0' }, ordinary: true, focused: undefined });
+    const answer = await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any;
+    expect(answer.status).toBe('done');
+    expect(answer.note).toBe('Ada’s tavya browser (1.16.0) does not say what followed a click, and a click in a tab behind others may do nothing there: '
+      + 'take_snapshot to see whether it took before you press it again, above all a pay, order or send button '
+      + '(the tavya CLI 1.19.0 does: person_browser {action: "ask_person", browser: "computer", why: "Update tavya"} asks them to update).');
+    expect(await f.devices.waitingFor(own.id)).toEqual([expect.objectContaining({ kind: 'computer-browser', capabilities: ['focused'], minVersion: '1.19.0' })]);
+    const asked = await f.run(own.id, 'ask_person', { browser: 'computer', why: 'Update tavya' }) as any;
+    expect(asked).toMatchObject({ asked: true, outdated: true, version: '1.16.0' });
+    expect(await f.devices.openAsk('ada', 'computer-browser')).toMatchObject({ cause: 'too-old', title: 'Update the tavya CLI', capabilities: ['focused'] });
+    // Other commands say nothing of it; a current one says what followed instead (clickFollowed).
+    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toBeUndefined();
+    Object.assign(f.browser, { device: { ...f.browser.device, version: '1.19.0' }, focused: true });
+    f.respondWith(() => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/done', title: 'Done', site: 'example.com', clicked: 'Pay', reached: true,
+      after: { navigated: 'https://shop.example.com/done' } } }));
+    expect(await f.run(own.id, 'click', { uid: '429', page_id: 1 })).toMatchObject({ status: 'done' });
+    expect(((await f.run(own.id, 'click', { uid: '429', page_id: 1 })) as any).note).toBeUndefined();
+  });
+
   // tavya-error 4bfde3fb1a535f1c (#1519, 2026-12-26): Google refused the browser itself after the address, whoever typed.
   // The agent is told why and the one way on, so it neither retries nor fills a password Google will never take.
   it('Google refuses the browser itself: an older one is to be updated; a current one, the person signs in by hand', async () => {

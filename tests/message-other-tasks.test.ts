@@ -116,3 +116,68 @@ it('a task number with no project to read it in says how to name one (tests/task
   }
   await expect(api.messageAgent('token', 'task_gone', 'hi')).rejects.toThrow(/^There is no task task_gone\.$/);
 });
+
+// tavya-error 98e52be33b8bfc42 (2026-12-28): ceo#2 (project CEO) asked #1795 (project tavya) for status updates, and
+// #1795 could not answer: by id "token is scoped to selected projects …", as `ceo#2` "There is no task #2 in project
+// ceo". A task's agent may answer a task that wrote to it, of any project of its organization: only messages, only that
+// task (the `answer-task` rule, src/platform/authz/rules/answer-task.ts).
+it('a task answers a task of another project that wrote to it — only that task, only messages, only in its organization', async () => {
+  const store = await Store.create(':memory:');
+  onTestFinished(async () => store.close());
+  const authz = await AuthorizationService.create(store);
+  const ceo = await store.createProject('CEO', {}, 'org_personal', { coordinator: true });
+  const work = await store.createProject('Work');
+  for (const project of [ceo, work]) await authz.grant('root', { principalId: 'user:owner', scopeKey: projectScope(project.id), profileId: 'developer' });
+  const create = (projectId: string, title: string) => store.createTask({ projectId, title,
+    workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: title } as any });
+  const sender = await create(ceo.id, 'CEO');
+  const stranger = await create(ceo.id, 'Another task of the CEO project');
+  const mine = await create(work.id, 'Mine');
+  const view = { title: 'x', workflow: 'software-dev', stage: 'do', status: 'active', messages: [], actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }], state: {}, updatedAt: 1 };
+  for (const task of [sender, stranger, mine]) await store.saveView(task.id, { ...view, taskId: task.id } as any);
+  const tokens = new TokenAuthority(store);
+  const agent = async (taskId: string, projectIds: string[]) => (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal: 'user:owner',
+    ...(projectIds.length === 1 ? { projectId: projectIds[0] } : { projectIds }), ceiling: ['task:*', 'project:*'],
+    grantorCaps: await authz.capabilities('user:owner', projectIds[0]!) })).token;
+  const signal = vi.fn(async () => undefined);
+  const api = new KarmaxApi({ store, client: { workflow: { getHandle: () => ({ signal }) } } as any, taskQueue: 'test', tokens });
+  const ceoAgent = await agent(sender.id, [ceo.id, work.id]);
+  const myAgent = await agent(mine.id, [work.id]);
+
+  // Nothing said to it yet: its project fence holds.
+  await expect(api.messageAgent(myAgent, sender.id, 'hello')).rejects.toThrow(/scoped to project/);
+  const asked = (await api.messageAgent(ceoAgent, mine.id, 'Status updates, please')).message!;
+  expect(asked).toMatchObject({ author: `task:${sender.id}`, authorLabel: `Task ceo#${sender.num}` });
+
+  // Now it answers: by id, and by the label it read.
+  for (const ref of [sender.id, `ceo#${sender.num}`]) {
+    const { message } = await api.messageAgent(myAgent, ref, `Done (${ref})`);
+    expect(message).toMatchObject({ text: `Done (${ref})`, author: `task:${mine.id}`, authorLabel: `Task work#${mine.num}` });
+  }
+  // Through the route the agent's tool calls too (POST /api/tasks/:id/messages with `to`).
+  expect((await api.postTaskMessage(myAgent, sender.id, { text: 'And to its agent', to: ['agent:do'] })).message).toMatchObject({ author: `task:${mine.id}` });
+  // Only that task: another of its project is still out of reach, and named by number, still not there.
+  await expect(api.messageAgent(myAgent, stranger.id, 'hi')).rejects.toThrow(/scoped to project/);
+  await expect(api.messageAgent(myAgent, `ceo#${stranger.num}`, 'hi')).rejects.toThrow(/There is no task/);
+  // Only messages: it still cannot read or steer the task that wrote to it.
+  for (const capability of ['task:read', 'task:signal', 'task:edit'])
+    expect((await tokens.check(myAgent, capability, { projectId: ceo.id, taskId: sender.id })).ok).toBe(false);
+  // The engine says why (my_authorization's explain).
+  const decision = await (api as any).authz.authorize(myAgent, { kind: 'answer-task', taskId: sender.id });
+  expect(decision.allow).toBe(true);
+  expect(JSON.stringify(decision.reasons)).toMatch(/wrote to/);
+  expect((await (api as any).authz.authorize(myAgent, { kind: 'answer-task', taskId: stranger.id })).allow).toBe(false);
+
+  // Never out of its organization, whoever wrote.
+  const away = await store.createOrganization({ name: 'Away', ownerUserId: 'owner' });
+  const outside = await create((await store.createProject('Outside', {}, away.id)).id, 'Outside');
+  await store.saveView(outside.id, { ...view, taskId: outside.id } as any);
+  const { noteTaskWrote } = await import('../src/platform/task-answers.js');
+  await noteTaskWrote(store, mine.id, outside.id);
+  await expect(api.messageAgent(myAgent, outside.id, 'hi')).rejects.toThrow();
+  // A viewer's agent, which may not message even its own task, answers nobody.
+  await authz.grant('root', { principalId: 'user:viewer', scopeKey: projectScope(work.id), profileId: 'viewer' });
+  const viewerAgent = (await tokens.mint({ taskId: mine.id, profileId: 'do', role: 'do', principal: 'user:viewer', projectId: work.id,
+    ceiling: ['task:*', 'project:*'], grantorCaps: await authz.capabilities('user:viewer', work.id) })).token;
+  await expect(api.messageAgent(viewerAgent, sender.id, 'hi')).rejects.toThrow();
+});
