@@ -40512,7 +40512,7 @@ function onPhone() {
 function showTabPageName(page) { return page.title || page.site || `Page ${page.page}`; }
 function showTabTip(page) {
   const what = [page.title, page.site].filter(Boolean).join(' · ') || 'This task’s page';
-  return `${what} — in ${page.browser}${page.online ? '' : ' (offline)'}`;
+  return `${what} — in ${tabViewPlace(page)}${page.online ? '' : ' (offline)'}`;
 }
 /** Show tab for a task's pages in the reader's browser ('' without any). */
 function showTabHtml(taskId) {
@@ -40579,49 +40579,134 @@ async function showTab(taskId, page) {
     }
   } catch (error) { toast(plainError(error), true); }
 }
-/** How often the live view asks its browser for a new picture while it is open and seen. */
+/** How often the live view asks its browser for a new picture while it is open and seen (one with none to give: TAB_VIEW_IDLE_MS). */
 const TAB_VIEW_MS = 2500;
-/** A task's page, live: its picture as its browser paints it, refreshed while the viewer is open and the console seen. */
+const TAB_VIEW_IDLE_MS = 5000;
+/** What an answer says of where its page is (the rest is the picture or why there is none). */
+const TAB_VIEW_WHERE = ['page', 'browser', 'kind', 'computer', 'title', 'site', 'online', 'seenAt'];
+/** No picture by then: the viewer says so, and what it may mean, while it still waits. */
+const TAB_VIEW_SLOW_MS = 2000;
+/** Where a page's browser is, as its person says it: "tavya’s browser on manyu-ThinkPad-T480", "Chrome on macOS". */
+function tabViewPlace(where) {
+  if (where.kind !== 'computer') return where.browser || 'your browser';
+  return `tavya’s browser on ${where.computer || 'your computer'}`;
+}
+/** The computer itself, for what only it explains (asleep, locked). */
+function tabViewComputer(where) {
+  return where.computer || (where.kind === 'computer' ? 'your computer' : where.browser || 'your browser');
+}
+/** The line under the title: its site, and which browser on which computer. */
+function tabViewWhere(where) {
+  return [where.site, tabViewPlace(where)].filter(Boolean).join(' · ');
+}
+/**
+ * Why there is no picture, without repeating the line above it: an offline browser says since when; a reason naming
+ * the browser says "this browser".
+ */
+function tabViewReason(where, code, reason) {
+  if (code === 'offline') return `Offline${where.seenAt ? `: last seen ${fmtAgo(where.seenAt)}` : ''}.`;
+  const short = String(reason || '').split(tabViewPlace(where)).join('this browser');
+  return short.replace(/^(?!tavya)./, (c) => c.toUpperCase());
+}
+/**
+ * A task's page, live, on any device (wiki features/browser-extension § Show tab): from the first moment it says where
+ * the page is (its title, site, which browser on which computer, offline since when); it paints the last picture tavya
+ * has of it at once (`last=1`), then the live one, refreshed while the viewer is open and the console seen. No picture
+ * within TAB_VIEW_SLOW_MS, or none at all: one short line why and what fixes it (the exact command to copy), the
+ * last picture dimmed with its age; never a bare "Loading…".
+ */
 function openTabView(taskId, page, known = {}) {
   document.querySelector('dialog.tab-view')?.close();
   const dialog = document.createElement('dialog');
   dialog.className = 'mcp-dialog tab-view';
   dialog.setAttribute('aria-label', 'Tab');
-  const where = known?.browser ? `in ${known.browser}` : 'in your browser';
-  dialog.innerHTML = `<div class="mcp-dialog-header"><h2 class="tab-view-title">${ICON.tab}<span>${esc(showTabPageName({ page, ...known }))}</span></h2>
-      <span class="tab-view-where" title="${esc(`Live from ${where} on your computer`)}">${esc(where)}</span>
+  let where = { page, ...known };
+  dialog.innerHTML = `<div class="mcp-dialog-header"><h2 class="tab-view-title">${ICON.tab}<span></span></h2>
       <button type="button" class="btn sm tab-view-close" aria-label="Close">✕</button></div>
-    <div class="tab-view-body"><img class="tab-view-image" alt="" hidden><p class="tab-view-message" role="status">Loading…</p></div>`;
+    <p class="tab-view-where"></p>
+    <div class="tab-view-body"><figure class="tab-view-figure" hidden><img class="tab-view-image" alt=""><figcaption class="tab-view-age"></figcaption></figure>
+      <div class="tab-view-said"><p class="tab-view-message" role="status"></p><span class="device-cmd tab-view-fix" hidden><span class="tab-view-fix-title"></span><code></code><button type="button" class="btn sm" aria-label="Copy command" title="Copy">${ICON.copy}</button></span></div></div>`;
   document.body.appendChild(dialog);
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   dialog.querySelector('.tab-view-close').onclick = () => dialog.close();
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
   let timer = 0;
+  let slow = 0;
   let open = true;
-  dialog.addEventListener('close', () => { open = false; clearTimeout(timer); dialog.remove(); }, { once: true });
+  let live = false;
+  let shownAt = 0;
+  let answered = false;
+  dialog.addEventListener('close', () => { open = false; clearTimeout(timer); clearTimeout(slow); dialog.remove(); }, { once: true });
+  const figure = dialog.querySelector('.tab-view-figure');
   const image = dialog.querySelector('.tab-view-image');
+  const age = dialog.querySelector('.tab-view-age');
   const message = dialog.querySelector('.tab-view-message');
+  const fix = dialog.querySelector('.tab-view-fix');
+  fix.querySelector('button').onclick = () => copyToClipboard(fix.querySelector('code').textContent).then(() => toast('Copied'), () => {});
+  const paintWhere = (more = {}) => {
+    const said = Object.entries(more || {}).filter(([key, value]) => TAB_VIEW_WHERE.includes(key) && value !== undefined && value !== '');
+    where = { ...where, ...Object.fromEntries(said) };
+    dialog.querySelector('.tab-view-title span').textContent = showTabPageName(where);
+    const line = dialog.querySelector('.tab-view-where');
+    line.textContent = tabViewWhere(where);
+    line.title = [where.browser, where.title].filter(Boolean).join(' — ');
+  };
+  /** One line: why there is no (new) picture, and the fix to copy. `tip`: the detail, for whoever wants it. */
+  const say = (text, { fix: step, tip } = {}) => {
+    message.textContent = text ? `${text}${step?.title && !step.command ? ` ${step.title.replace(/[^.]$/, '$&.')}` : ''}` : '';
+    message.title = tip || '';
+    fix.hidden = !step?.command;
+    if (step?.command) { fix.querySelector('code').textContent = step.command; fix.querySelector('.tab-view-fix-title').textContent = step.title ? `${step.title}:` : ''; }
+  };
+  /** A picture: live (`at` now), or the last one tavya has, dimmed with its age. */
+  const paint = (picture, isLive) => {
+    image.src = picture.image;
+    figure.hidden = false;
+    figure.classList.toggle('stale', !isLive);
+    age.textContent = isLive ? '' : `As of ${fmtAgo(picture.at)}`;
+    age.hidden = isLive;
+    live = isLive;
+    shownAt = picture.at || Date.now();
+  };
+  const query = `/api/user/browser/pages/view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}`;
+  const waiting = () => (where.online === false ? tabViewReason(where, 'offline') : `Asking ${tabViewComputer(where)} for the page…`);
   const refresh = async () => {
     if (!open) return;
     if (document.visibilityState === 'hidden') { timer = setTimeout(refresh, TAB_VIEW_MS); return; }
+    let next = TAB_VIEW_MS;
     try {
-      const view = await api(`/api/user/browser/pages/view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}`);
+      const view = await api(query);
       if (!open) return;
+      answered = true;
+      clearTimeout(slow);
+      paintWhere(view);
       if (view?.shown) {
-        image.src = view.image;
-        image.hidden = false;
-        message.textContent = '';
-        dialog.querySelector('.tab-view-title span').textContent = showTabPageName({ page, ...known, ...view });
-        if (view.browser) dialog.querySelector('.tab-view-where').textContent = `in ${view.browser}`;
+        paint(view, true);
+        say('');
       } else {
-        message.textContent = view?.reason || 'That tab can’t be shown now.';
-        // A closed tab or an offline browser does not come back by asking again.
-        if (['closed', 'not_found', 'offline'].includes(view?.code)) { image.hidden = true; return; }
+        if (view?.last && !live) paint(view.last, false);
+        // The live picture it showed stays, dimmed, saying how old it is.
+        if (live) { figure.classList.add('stale'); age.hidden = false; age.textContent = `As of ${fmtAgo(shownAt)}`; live = false; }
+        say(tabViewReason(where, view?.code, view?.reason) || 'That tab can’t be shown now.', { fix: view?.fix, tip: view?.detail });
+        // A closed tab does not come back by asking again; an offline or outdated browser may, so it is asked less often.
+        if (['closed', 'not_found'].includes(view?.code)) { if (view.code === 'closed') figure.hidden = true; return; }
+        next = TAB_VIEW_IDLE_MS;
       }
-    } catch (error) { if (open) message.textContent = plainError(error); }
-    if (open) timer = setTimeout(refresh, TAB_VIEW_MS);
+    } catch (error) { if (open) { answered = true; say(plainError(error)); next = TAB_VIEW_IDLE_MS; } }
+    if (open) timer = setTimeout(refresh, next);
   };
+  paintWhere();
+  say(waiting());
   dialog.showModal();
+  // First paint: where it is (above), and the last picture tavya has, before the browser is asked.
+  void api(`${query}&last=1`).then((view) => {
+    if (!open || answered) return;
+    paintWhere(view);
+    if (view?.last && !live) paint(view.last, false);
+    if (view?.code === 'offline' || view?.code === 'closed') say(tabViewReason(where, view.code, view.reason), { fix: view.fix, tip: view.detail });
+  }, () => {});
+  // Nothing yet: say what it may mean, still waiting.
+  slow = setTimeout(() => { if (open && !answered) say(`No picture yet: ${tabViewComputer(where)} may be asleep or locked.`); }, TAB_VIEW_SLOW_MS);
   void refresh();
   return dialog;
 }

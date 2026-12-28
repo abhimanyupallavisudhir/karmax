@@ -1531,7 +1531,8 @@ export class Gateway {
     this.browserHub = new BrowserHub({ hello: (c) => routes!.hubEvents().hello(c),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
       request: (c, m) => routes!.hubEvents().request(c, m), closed: (c, close) => routes!.hubEvents().closed(c, close),
-      pagesChanged: (c, taskId) => routes!.hubEvents().pagesChanged(c, taskId) });
+      pagesChanged: (c, taskId) => routes!.hubEvents().pagesChanged(c, taskId),
+      pictured: (c, taskId, pageId, png) => routes!.hubEvents().pictured(c, taskId, pageId, png) });
     const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
     // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
     this.personDevices = new PersonDevices({ store: deps.store,
@@ -1580,11 +1581,30 @@ export class Gateway {
     // Show tab: a task's pages in its person's own browser, brought to the front from its ask or Status card.
     const browserPages = new BrowserPages({ store: deps.store, hub: this.browserHub, reveal: (c, taskId, pageId, ms) => this.browserHub.reveal(c, taskId, pageId, ms),
       // The live view's picture: that page's screenshot, marked as the person's look (not logged as an agent's action by browsers that read `view`).
-      capture: (c, task, page, ms) => {
+      capture: async (c, task, page, ms) => {
         this.personBrowser.viewed(task.id);
-        return this.browserHub.commandOn(c, { taskId: task.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task }, ms);
+        const picture = () => this.browserHub.commandOn(c, { taskId: task.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task }, ms);
+        const first = await picture();
+        // An older tavya browser refuses its own sensitive sites unless its policy names them: named as for an agent's
+        // command (#1831's PersonBrowser.nameRefused, one code path), then asked once more. Absent before #1831 lands.
+        const nameRefused = (this.personBrowser as { nameRefused?: (connection: typeof c, site: string) => Promise<boolean> }).nameRefused;
+        if (!first.ok && first.code === 'needs_site' && typeof first.site === 'string' && first.site && nameRefused
+          && await nameRefused.call(this.personBrowser, c, first.site).catch(() => false)) return picture();
+        return first;
       },
-      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId) });
+      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId),
+      // Where a page is when its person looks from another device: the computer's name (its relay's), when its browser was last connected.
+      device: async (userId, kind) => {
+        const seen = await this.personDevices.lastSeen(userId, kind === 'extension' ? 'browser' : 'computer-browser');
+        const relay = kind === 'computer' ? await this.personDevices.lastSeen(userId, 'computer') : undefined;
+        return { ...(relay?.label ? { computer: relay.label } : {}), ...(seen?.at ? { seenAt: seen.at } : {}) };
+      },
+      // The person's own step: open that browser again, or update it (the exact command for their account, as every device step says).
+      step: async (userId, kind, cause, minVersion) => {
+        const step = await this.personDevices.stepText(userId, kind === 'extension' ? 'browser' : 'computer-browser',
+          { cause: cause === 'too-old' ? 'too-old' : 'away', ...(minVersion ? { minVersion } : {}) });
+        return { title: step.title, ...(step.command ? { command: step.command } : {}) };
+      } });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}), pages: browserPages,
       mayReadTask: async (token, taskId) => {

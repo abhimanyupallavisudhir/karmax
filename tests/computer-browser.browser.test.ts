@@ -240,6 +240,12 @@ async function personBrowser(token: string, args: Record<string, unknown>) {
   return await response.json() as any;
 }
 const elicitations = () => (gateway as any).elicitations();
+/**
+ * Show tab for Abhimanyu, as the gateway serves it (its BrowserPages, wired to this hub and its person devices). Not
+ * through the route: this harness's sessions read no task through the engine; the route is tests/browser-pages.test.ts's.
+ */
+const showTab = () => (gateway as any).personBrowserRoutes.deps.pages;
+const view = (taskId: string, page: number, last = false) => showTab().view(ABHI, taskId, page, { last });
 const uidOf = (snapshot: string, name: RegExp) => snapshot.split('\n').find((line) => name.test(line))?.match(/uid=(\S+)/)?.[1];
 const shot = (name: string, png: string) => {
   if (!SHOTS) return;
@@ -864,6 +870,34 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(computers(ABHI)).toHaveLength(1);
   });
 
+  // #1833: the owner looked from his phone at a tab in tavya's browser on his ThinkPad and saw only "Loading…".
+  it('Show tab’s live view from another device: the page as its window shows it, where it is, and the last picture at once', async () => {
+    const own = await task(ABHI, 'Clear BILL’s incomplete transactions');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+    const pageId = opened.data?.page_id ?? opened.page_id;
+    // Before any picture: where it is, and nothing to paint yet (never a bare "Loading…").
+    const first = await view(own.id, pageId, true);
+    expect(first).toMatchObject({ shown: false, code: 'pending', kind: 'computer', online: true, page: pageId, site: 'shop.example', title: 'Shop',
+      computer: os.hostname(),
+      browser: computers(ABHI)[0].device.browser, reason: expect.stringMatching(/^Asking .+ for the page…$/) });
+    expect(first).not.toHaveProperty('last');
+    // An agent's screenshot is the last picture; the live one is the page as its window paints it now.
+    const agents = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+    expect((await view(own.id, pageId, true)).last).toEqual({ image: `data:image/png;base64,${agents.png}`, at: expect.any(Number) });
+    const logged = relayOutput.length;
+    const live = await view(own.id, pageId);
+    expect(live).toMatchObject({ shown: true, page: pageId, kind: 'computer', online: true, title: 'Shop', site: 'shop.example' });
+    const png = Buffer.from(String(live.image).replace(/^data:image\/png;base64,/, ''), 'base64');
+    expect(png.subarray(1, 4).toString()).toBe('PNG');
+    shot('show-tab-live-view', png.toString('base64'));
+    // The person's look is not an agent's action: the relay logs nothing for it.
+    expect(relayOutput.slice(logged)).not.toMatch(/take_screenshot/);
+    // Its Chrome paints a window behind others (Show tab's live view, from a phone).
+    const chrome = descendants(relayChild!.pid!).find((pid) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('--remote-debugging-pipe'); } catch { return false; } })!;
+    expect(fs.readFileSync(`/proc/${chrome}/cmdline`, 'utf8').split('\0')).toContain('--disable-backgrounding-occluded-windows');
+  });
+
   it('a drop (sleep, a network change) heals by itself: a command sent meanwhile runs once it is back', async () => {
     const own = await task(ABHI);
     const token = await agentToken(own.id, ABHI);
@@ -895,6 +929,12 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(answer.reason).toContain('person_browser {action: "ask_person", browser: "computer"');
     // The relay itself keeps running (browsing through this computer goes on).
     expect(relayChild!.exitCode).toBeNull();
+    // Show tab's live view from his phone says so in one line, how to open it again (the exact command), and shows the last picture.
+    const pages = await showTab().forPerson(ABHI) as Record<string, Array<{ page: number; online: boolean }>>;
+    const [viewed, [kept]] = Object.entries(pages).find(([, list]) => list.some((p) => !p.online))!;
+    const away = await view(viewed!, kept!.page);
+    expect(away).toMatchObject({ shown: false, code: 'offline', online: false, seenAt: expect.any(Number), reason: expect.stringMatching(/^tavya’s browser on .+ is offline\.$/),
+      fix: { title: 'Open tavya’s browser on your computer', command: 'tavya relay --account abhi@example.test' } });
     // Started again, it is back, and the task waiting on it is woken by the one mechanism.
     await stopRelay();
     startRelay();

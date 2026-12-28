@@ -76,6 +76,8 @@ export interface HubEvents<K extends string = BrowserKind> {
   request?(connection: BrowserConnection<K>, message: Record<string, unknown>): Promise<unknown>;
   /** What a browser holds of a task changed (a page opened, closed or went elsewhere): its person's Show tab keeps it (BrowserPages). */
   pagesChanged?(connection: BrowserConnection<K>, taskId: string): Promise<void>;
+  /** A picture of a task's page as its window shows it (an agent's screenshot, or Show tab's live view): its person's live view keeps the last. */
+  pictured?(connection: BrowserConnection<K>, taskId: string, pageId: number, png: string): void;
   /** It ran a command for a task (answered ok): that task is working in the person's browser now (its turns are a live flow). */
   used?(connection: BrowserConnection<K>, taskId: string): Promise<void>;
   /** A connection that had said hello closed: its code, its words, and tavya's own reason when tavya ended it (the history). */
@@ -293,6 +295,10 @@ export class BrowserHub<K extends string = BrowserKind> {
         ...(typeof page.url === 'string' ? { url: page.url } : before?.url ? { url: before.url } : {}), at: Date.now() });
     };
     if (data) seen(data);
+    if (data && command.name === 'take_screenshot' && typeof data.png === 'string' && typeof data.page_id === 'number'
+      && (command.args as { full_page?: unknown } | undefined)?.full_page !== true) {
+      try { this.events.pictured?.(connection, command.taskId, data.page_id, data.png); } catch (error) { console.warn('[browser] picture not kept:', (error as Error)?.message ?? error); }
+    }
     if (data && typeof data.closed === 'number') this.forgetPage(connection, command.taskId, data.closed);
     if (data && Array.isArray(data.pages)) {
       for (const page of connection.pages) if (page.startsWith(`${command.taskId}:`)) connection.pages.delete(page);

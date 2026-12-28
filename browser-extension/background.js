@@ -418,6 +418,12 @@ const commands = agentCommands({
     },
     // Activated in the agents' window (the person's own window keeps its focus).
     show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
+    // Its person looks at it from tavya (Show tab's live view): a minimised window is restored (Chrome paints nothing there).
+    async unhide(tabId) {
+      const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+      const window = tab ? await chrome.windows.get(tab.windowId).catch(() => undefined) : undefined;
+      if (window?.state === 'minimized') await chrome.windows.update(window.id, { state: 'normal' }).catch(() => {});
+    },
   },
   taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
 });

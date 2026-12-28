@@ -20,6 +20,7 @@ import { featureEnabled } from './early-access.js';
 import { PERSON_BROWSER_FLAG, siteFromUrl, taskOwnerKey } from './person-browser.js';
 import { consoleOrigin, tabAnchor, taskPath } from '../domain/console-links.js';
 import { resolveTabLinks, tabLabel, type KnownTab } from '../domain/tab-links.js';
+import { versionAtLeast } from '../domain/person-devices.js';
 
 /** The versions that bring a tab to the front (`capabilities: {reveal: 1}`): older ones are asked to update. */
 export const REVEAL_VERSIONS = { extension: '1.4.0', cli: '1.11.0', desktop: '1.3.0' } as const;
@@ -42,16 +43,40 @@ export interface ShownPage {
   online: boolean;
   /** When an agent last used it. */
   at: number;
+  /** The computer it runs on, by its own name ("manyu-ThinkPad-T480"), when tavya knows it (tavya's browser: its relay says). */
+  computer?: string;
+  /** Not connected: when its browser was last connected (the person's "seen 2 h ago"). */
+  seenAt?: number;
 }
 
 /** Why a page could not be shown, in one line for the person; `code` for the console. */
 export type ShowAnswer = { shown: true; page: number; browser: string }
   | { shown: false; code: 'not_found' | 'closed' | 'offline' | 'update' | 'no_answer' | 'unavailable'; reason: string; page?: number; browser?: string };
-/** A live look at a page (Show tab's viewer): its picture now, or why there is none. */
-export type ViewAnswer = { shown: true; page: number; browser: string; image: string; title?: string; site?: string; at: number }
-  | Extract<ShowAnswer, { shown: false }>;
+/**
+ * A live look at a page (Show tab's viewer, on any device): its picture now, or why there is none — always with where
+ * the page is (which browser on which computer, its title and site, whether that browser is connected and when it last
+ * was), so the person is never left with a bare "Loading…". `last`: the last picture tavya has of it (its own live view's,
+ * or an agent's screenshot), shown while no live one comes.
+ */
+export type ViewAnswer = ViewWhere & ({ shown: true; image: string; at: number }
+  | { shown: false; code: ViewCode; reason: string; fix?: ViewFix; detail?: string; last?: Picture });
+export type ViewCode = Extract<ShowAnswer, { shown: false }>['code'] | 'blocked' | 'pending';
+/** Where a page is, as its person reads it. */
+export interface ViewWhere { page?: number; browser?: string; kind?: BrowserKind; computer?: string; title?: string; site?: string; online?: boolean; seenAt?: number }
+/** What the person does about it: one short line, and the exact command when there is one (their own account's). */
+export interface ViewFix { title: string; command?: string }
+export interface Picture { image: string; at: number }
 /** How long a browser has to send a picture (a screenshot of one tab). */
 const CAPTURE_MS = 10_000;
+/**
+ * The first releases whose agents open every site tavya opens (simple permissions, #1796): an older one still refuses its
+ * own sensitive categories (a bank, a sign-in page) unless its policy names the site, so it refuses to picture such a page.
+ */
+export const FREE_VERSIONS = { cli: '1.12.0', desktop: '1.4.0' } as const;
+/** Last pictures kept (memory only, per gateway): a few per person's open pages, each under PICTURE_MAX characters. */
+const PICTURES_KEPT = 24;
+const PICTURE_MAX = 3_000_000;
+const PICTURE_MS = 6 * 3_600_000;
 
 interface Kept { kind: BrowserKind; device: string; browser: string; page: number; title?: string; site?: string; at: number }
 const keptKey = (userId: string, taskId: string) => `person-browser:pages:${userId}:${taskId}`;
@@ -64,12 +89,38 @@ export interface BrowserPagesDeps {
   /** A picture of a task's page as its browser shows it now (take_screenshot of that page, for its person to look at). */
   capture?(connection: BrowserConnection, task: { id: string; num?: number; title?: string }, page: number, ms: number): Promise<BrowserResult>;
   organizationEnabled(organizationId: string): Promise<boolean>;
+  /** The computer a browser of this kind runs on (its relay's name) and when it was last connected (person devices). */
+  device?(userId: string, kind: BrowserKind): Promise<{ computer?: string; seenAt?: number }>;
+  /** The person's own step for that browser (its exact command for their account): opening it, or updating it. */
+  step?(userId: string, kind: BrowserKind, cause: 'offline' | 'too-old', minVersion?: string): Promise<ViewFix | undefined>;
 }
 
 export class BrowserPages {
   /** What was last written per key, so a command that changed nothing writes nothing. */
   private written = new Map<string, string>();
+  /** The last picture of each page (`<user>:<task>:<page>`), newest last: what the live view shows while no live one comes. */
+  private pictures = new Map<string, Picture>();
   constructor(private deps: BrowserPagesDeps) {}
+
+  /**
+   * A picture of a task's page came from its person's browser (an agent's screenshot, or the live view's own): kept, so
+   * the live view on another device paints at once and still shows the page, saying how old, when its computer is
+   * asleep, locked or too old to answer. A whole-page picture is not what the window shows: not kept.
+   */
+  pictured(userId: string, taskId: string, page: number, png: string): void {
+    if (!png || png.length > PICTURE_MAX || taskId.startsWith('tavya-')) return;
+    const key = `${userId}:${taskId}:${page}`;
+    this.pictures.delete(key);
+    this.pictures.set(key, { image: `data:image/png;base64,${png}`, at: Date.now() });
+    while (this.pictures.size > PICTURES_KEPT) this.pictures.delete(this.pictures.keys().next().value!);
+  }
+
+  private picture(userId: string, taskId: string, page: number): Picture | undefined {
+    const key = `${userId}:${taskId}:${page}`;
+    const kept = this.pictures.get(key);
+    if (kept && Date.now() - kept.at > PICTURE_MS) { this.pictures.delete(key); return undefined; }
+    return kept;
+  }
 
   /**
    * A command's answer, a closed tab or a hello changed what a browser holds of a task: kept for when it is not
@@ -115,9 +166,10 @@ export class BrowserPages {
       kept.set(taskId, parse(value));
       taskIds.add(taskId);
     }
+    const devices = this.devices(userId);
     for (const taskId of taskIds) {
       if (taskId.startsWith('tavya-') || !(await this.actsFor(userId, taskId))) continue;
-      const pages = this.pagesOf(online, kept.get(taskId) ?? [], taskId);
+      const pages = await this.placed(this.pagesOf(online, kept.get(taskId) ?? [], taskId), devices);
       if (pages.length) out[taskId] = pages;
     }
     return out;
@@ -126,7 +178,24 @@ export class BrowserPages {
   /** One task's pages in the person's browsers (empty when it does not act for them). */
   async ofTask(userId: string, taskId: string): Promise<ShownPage[]> {
     if (!(await this.actsFor(userId, taskId))) return [];
-    return this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId);
+    return this.placed(this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
+  }
+
+  /** Each browser kind's computer and last connection, read once per call (person devices' last seen). */
+  private devices(userId: string): (kind: BrowserKind) => Promise<{ computer?: string; seenAt?: number }> {
+    const read = new Map<BrowserKind, Promise<{ computer?: string; seenAt?: number }>>();
+    return (kind) => {
+      if (!read.has(kind)) read.set(kind, this.deps.device?.(userId, kind).catch(() => ({})) ?? Promise.resolve({}));
+      return read.get(kind)!;
+    };
+  }
+
+  /** Pages with the computer they are on, and, for a browser not connected, when it last was. */
+  private async placed(pages: ShownPage[], devices: (kind: BrowserKind) => Promise<{ computer?: string; seenAt?: number }>): Promise<ShownPage[]> {
+    return Promise.all(pages.map(async (page) => {
+      const { computer, seenAt } = await devices(page.kind);
+      return { ...page, ...(computer ? { computer } : {}), ...(!page.online && seenAt ? { seenAt } : {}) };
+    }));
   }
 
   /**
@@ -156,28 +225,61 @@ export class BrowserPages {
   /**
    * Show tab's live view: the page as its browser paints it now, for its person to look at in tavya (on a phone, or
    * when their computer's window stayed behind others: Linux and Wayland let no program raise its own window). The
-   * same who and which page as `show`; read with the browser's own screenshot, so every version can.
+   * same who and which page as `show`; read with the browser's own screenshot, so every version can. Every answer says
+   * where the page is; one without a live picture says why in one line, what fixes it (`fix`, with the exact command
+   * for the person's own account) and carries the last picture tavya has of it (`last`). `last: true`: only that, at
+   * once, without asking the browser (the viewer's first paint, while the live picture is on its way).
    */
-  async view(userId: string, taskId: string, page?: number): Promise<ViewAnswer> {
+  async view(userId: string, taskId: string, page?: number, opts: { last?: boolean } = {}): Promise<ViewAnswer> {
     if (!this.deps.capture || !(await this.actsFor(userId, taskId))) return { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
-    const pages = this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId);
+    const pages = await this.placed(this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
     const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
     if (!wanted) return { shown: false, code: 'closed', reason: 'That tab was closed.' };
-    const said = { page: wanted.page, browser: wanted.browser };
+    const where: ViewWhere = { page: wanted.page, browser: wanted.browser, kind: wanted.kind, online: wanted.online,
+      ...(wanted.computer ? { computer: wanted.computer } : {}), ...(wanted.title ? { title: wanted.title } : {}), ...(wanted.site ? { site: wanted.site } : {}),
+      ...(wanted.seenAt ? { seenAt: wanted.seenAt } : {}) };
+    const last = this.picture(userId, taskId, wanted.page);
+    const without = (code: ViewCode, reason: string, more: { fix?: ViewFix; detail?: string } = {}): ViewAnswer =>
+      ({ ...where, shown: false, code, reason, ...more, ...(last ? { last } : {}) });
+    const place = placeOf(wanted);
     const connection = wanted.online ? this.deps.hub.online(userId, wanted.kind).find((candidate) => candidate.pages.has(`${taskId}:${wanted.page}`)) : undefined;
-    if (!connection) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
+    const offline = async () => {
+      const fix = await this.deps.step?.(userId, wanted.kind, 'offline').catch(() => undefined);
+      return without('offline', `${capital(place)} is offline.`, fix ? { fix } : {});
+    };
+    if (!connection) return offline();
+    if (opts.last) return without('pending', `Asking ${computerOf(wanted)} for the page…`);
     const task = await this.deps.store.getTask(taskId);
     const result = await this.deps.capture(connection, { id: taskId, ...(task?.num != null ? { num: task.num } : {}), ...(task?.title ? { title: task.title } : {}) }, wanted.page, CAPTURE_MS);
+    const version = `${connection.kind === 'extension' ? 'tavya extension' : connection.app === 'desktop' ? 'tavya app' : 'tavya CLI'} ${connection.device.version || '(version unknown)'}`;
     if (!result.ok) {
-      if (result.code === 'no_page') { await this.remember(connection, taskId); return { shown: false, code: 'closed', reason: 'That tab was closed.', ...said }; }
-      if (result.code === 'offline') return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
-      return { shown: false, code: 'no_answer', reason: `${wanted.browser} didn’t answer. Try again.`, ...said };
+      if (result.code === 'no_page') {
+        this.pictures.delete(`${userId}:${taskId}:${wanted.page}`);
+        await this.remember(connection, taskId);
+        return { ...where, shown: false, code: 'closed', reason: 'That tab was closed.' };
+      }
+      if (result.code === 'offline') return offline();
+      const site = typeof result.site === 'string' && result.site ? result.site : wanted.site;
+      if (['needs_site', 'needs_approval', 'blocked'].includes(String(result.code))) {
+        // An older tavya browser keeps agents off its own sensitive sites, and its screenshot is an agent's command there.
+        const free = connection.kind === 'computer' ? FREE_VERSIONS[connection.app === 'desktop' ? 'desktop' : 'cli'] : undefined;
+        if (free && !versionAtLeast(connection.device.version, free)) {
+          const fix = await this.deps.step?.(userId, connection.kind, 'too-old', free).catch(() => undefined);
+          return without('update', `${capital(place)} is too old to show ${site || 'this page'}.`,
+            { ...(fix ? { fix } : {}), detail: `${version} refuses to picture ${site || 'it'}; ${free} or later does.` });
+        }
+        return without('blocked', `${site || 'This page'} is kept from agents in ${place}, so tavya can’t picture it.`, { detail: `${version}: ${String(result.error ?? '').slice(0, 200)}` });
+      }
+      if (result.code === 'stopped') return without('blocked', `Agents are stopped in ${place}, so tavya can’t picture it.`, { fix: { title: 'Let agents back in from tavya’s menu there.' } });
+      // Silent (asleep, its screen locked or off) or failing: never "try again" alone.
+      return without('no_answer', `No picture from ${computerOf(wanted)}: it may be asleep or locked.`,
+        { detail: result.code === 'timeout' ? `${version} sent nothing within ${CAPTURE_MS / 1000} s.` : `${version}: ${String(result.error ?? 'no picture').slice(0, 200)}` });
     }
     const png = typeof result.data.png === 'string' ? result.data.png : '';
-    if (!png) return { shown: false, code: 'no_answer', reason: `${wanted.browser} didn’t answer. Try again.`, ...said };
+    if (!png) return without('no_answer', `No picture from ${computerOf(wanted)}: it may be asleep or locked.`, { detail: `${version} sent an empty picture.` });
     const title = typeof result.data.title === 'string' ? result.data.title.slice(0, 200) : wanted.title;
     const site = typeof result.data.url === 'string' && /^https?:/i.test(result.data.url) ? siteFromUrl(result.data.url) : wanted.site;
-    return { shown: true, ...said, image: `data:image/png;base64,${png}`, at: Date.now(), ...(title ? { title } : {}), ...(site ? { site } : {}) };
+    return { ...where, shown: true, image: `data:image/png;base64,${png}`, at: Date.now(), ...(title ? { title } : {}), ...(site ? { site } : {}) };
   }
 
   /**
@@ -241,6 +343,18 @@ function parse(raw: string | undefined): Kept[] {
 function browserLabel(connection: Pick<BrowserConnection, 'kind' | 'device'>): string {
   return connection.device.browser || (connection.kind === 'computer' ? 'tavya’s browser' : 'Your browser');
 }
+
+/** Where a page's browser is, in a person's words: "tavya’s browser on manyu-ThinkPad-T480", "Chrome on macOS". */
+function placeOf(page: Pick<ShownPage, 'kind' | 'browser' | 'computer'>): string {
+  if (page.kind !== 'computer') return page.browser;
+  return `tavya’s browser on ${page.computer ?? 'your computer'}`;
+}
+/** The computer itself, for what only the computer explains (asleep, locked). */
+function computerOf(page: Pick<ShownPage, 'kind' | 'browser' | 'computer'>): string {
+  return page.computer ?? (page.kind === 'computer' ? 'your computer' : page.browser);
+}
+/** A sentence's first letter capitalised, but never tavya's own name (always lowercase). */
+const capital = (text: string) => text.startsWith('tavya') ? text : text.charAt(0).toUpperCase() + text.slice(1);
 
 /** What to update so a browser can show its tabs: the extension, the CLI or the app that runs it. */
 export function updateText(connection: Pick<BrowserConnection, 'kind' | 'app'>): string {
