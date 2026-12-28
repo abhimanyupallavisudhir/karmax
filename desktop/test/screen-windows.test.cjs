@@ -136,7 +136,9 @@ describe('the app’s side of tavya-screen.exe (a stand-in helper)', () => {
 // ── The real helper, on Windows ────────────────────────────────────────────
 
 const HELPER = helperPath();
-const onWindows = process.platform === 'win32' && fs.existsSync(HELPER);
+// It takes over this screen's mouse and keyboard, so only when asked (desktop.yml runs it in a step of its own: a test
+// file running beside it, such as the app's Chrome, would put its windows over the ones it drives).
+const onWindows = process.platform === 'win32' && fs.existsSync(HELPER) && process.env.TAVYA_SCREEN_REAL === '1';
 const SHOTS = process.env.SCREEN_SHOTS_DIR;
 const powershell = (file) => execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { timeout: 60_000 });
 const startApp = (command, args) => spawn(command, args, { detached: true, stdio: 'ignore' }).unref();
@@ -152,7 +154,7 @@ const visible = (win, windows, scale) => {
   return { x: Math.floor(x * scale), y: Math.floor(y * scale) };
 };
 
-describe('tavya-screen.exe on this Windows', { skip: !onWindows && 'needs Windows with desktop/sync/target/release/tavya-screen.exe (cargo build --release -p tavya-screen)' }, () => {
+describe('tavya-screen.exe on this Windows', { skip: !onWindows && 'needs Windows, desktop/sync/target/release/tavya-screen.exe (cargo build --release -p tavya-screen) and TAVYA_SCREEN_REAL=1' }, () => {
   test('the frame is the screen’s size in pixels, and the pointer lands on the very pixel asked', { timeout: 60_000 }, async () => {
     const screen = await WindowsScreen.open();
     try {

@@ -562,13 +562,19 @@ jobs:
       - name: Install the app
         if: ${{ !cancelled() }}
         run: npm ci --no-audit --no-fund
-      # With tavya-screen.exe built, the unit tests include agents on this screen for real (test/screen-windows.test.cjs:
-      # Notepad, Edge refused and hidden, the Run box and Explorer's address bar, the person's Esc, the frame and pill).
       - name: Unit tests
         if: ${{ !cancelled() }}
-        env:
-          SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
         run: npm test
+      # Agents on this screen for real, with tavya-screen.exe (test/screen-windows.test.cjs: Notepad, Edge refused and
+      # hidden, the Run box and Explorer's address bar, the person's Esc, the frame and pill). A step of its own, after
+      # the unit tests: node --test runs files side by side, and another file's windows (the app's Chrome) would cover
+      # the ones this test drives.
+      - name: The screen on Windows (real helper)
+        if: ${{ !cancelled() }}
+        env:
+          TAVYA_SCREEN_REAL: '1'
+          SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
+        run: node --test test/screen-windows.test.cjs
       - name: What agents saw on this screen
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
