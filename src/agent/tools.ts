@@ -1187,7 +1187,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'message_agent',
-    description: 'Message another task\'s agent — any task you may read: name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
+    description: 'Message another task\'s agent — any task you may read, or one that wrote to yours (to answer it, by the name its message gave): name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
     parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
   },
   {
