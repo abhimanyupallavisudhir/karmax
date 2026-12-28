@@ -8,43 +8,16 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { EventEmitter } = require('node:events');
-const { PassThrough } = require('node:stream');
 const { describe, test } = require('node:test');
 const { MacScreen, Helper, helperPath, ALLOW } = require('../src/screen/mac.cjs');
 const { ScreenController } = require('../src/screen/controller.cjs');
 const { judgeWindow } = require('../src/screen/apps.cjs');
+const { fakeHelper } = require('./fixtures/fake-helper.cjs');
 
 const until = async (check, ms = 10_000, what = 'condition') => {
   for (const end = Date.now() + ms; Date.now() < end;) { const v = await check(); if (v) return v; await new Promise((r) => setTimeout(r, 50)); }
   throw new Error(`timed out waiting for ${what}`);
 };
-
-/** A stand-in tavya-screen: answers each request with `answer(message)`, its output split into awkward chunks. */
-function fakeHelper(answer) {
-  const child = new EventEmitter();
-  child.stdin = new PassThrough();
-  child.stdout = new PassThrough();
-  child.kill = () => { child.killed = true; };
-  child.requests = [];
-  let pending = '';
-  child.stdin.on('data', (chunk) => {
-    pending += chunk;
-    for (let at; (at = pending.indexOf('\n')) >= 0;) {
-      const message = JSON.parse(pending.slice(0, at));
-      pending = pending.slice(at + 1);
-      child.requests.push(message);
-      const reply = answer(message) ?? {};
-      const { bytes, ...rest } = reply;
-      const line = Buffer.from(`${JSON.stringify({ id: message.id, ok: reply.error ? false : true, ...rest, ...(bytes ? { bytes: bytes.length } : {}) })}\n`);
-      const all = bytes ? Buffer.concat([line, bytes]) : line;
-      // In pieces of 7 bytes: a line and its pixels never arrive whole.
-      for (let i = 0; i < all.length; i += 7) child.stdout.write(all.subarray(i, i + 7));
-    }
-  });
-  child.event = (event) => child.stdout.write(`${JSON.stringify({ event })}\n`);
-  return child;
-}
 
 const WINDOWS = {
   front: { pid: 20, bundle: 'com.apple.TextEdit', exe: 'TextEdit', name: 'TextEdit', own: false },
@@ -283,7 +256,7 @@ describe('the person’s own input on this Mac', { skip: !onMac && 'needs a Mac 
 describe('the amber frame and pill on this Mac', { skip: !onMac && 'needs a Mac with desktop/macos/build/tavya-screen' }, () => {
   test('the window server lists them as tavya’s, the overlay claims every one (no window to agents), and agents see them', { timeout: 120_000 }, () => {
     const electron = require('electron');
-    const out = JSON.parse(execFileSync(electron, [path.join(__dirname, 'fixtures', 'overlay-mac.cjs')], { encoding: 'utf8', timeout: 90_000 }).trim().split('\n').at(-1));
+    const out = JSON.parse(execFileSync(electron, [path.join(__dirname, 'fixtures', 'overlay-screen.cjs')], { encoding: 'utf8', timeout: 90_000 }).trim().split('\n').at(-1));
     assert.equal(out.error, undefined, out.error);
     assert.ok(out.claimed >= 5, `four edges and the pill (claimed ${out.claimed} of ${out.own})`);
     assert.deepEqual(out.missed, [], 'every window of tavya’s on screen is the overlay’s');

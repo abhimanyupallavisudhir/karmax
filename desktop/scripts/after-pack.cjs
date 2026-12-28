@@ -1,5 +1,5 @@
-// electron-builder afterPack: each platform's own additions — tavya in Finder and the screen helper on a Mac
-// (scripts/finder.cjs, scripts/screen-helper.cjs), tavya in File Explorer on Windows (scripts/explorer.cjs). Each does
+// electron-builder afterPack: each platform's own additions — tavya in Finder on a Mac (scripts/finder.cjs), tavya in
+// File Explorer on Windows (scripts/explorer.cjs), and the screen helper on both (scripts/screen-helper.cjs). Each does
 // nothing on the other platforms.
 'use strict';
 const finder = require('./finder.cjs');

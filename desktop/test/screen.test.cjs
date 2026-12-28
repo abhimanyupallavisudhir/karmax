@@ -436,12 +436,14 @@ describe('the switch and its socket (plugins/screen.cjs)', () => {
 });
 
 describe('where it runs, and the pill', () => {
-  test('Linux on X11 and on GNOME’s Wayland, the Mac from macOS 14; other Wayland desktops and Windows say why not', () => {
+  test('Linux on X11 and on GNOME’s Wayland, the Mac from macOS 14, Windows with its helper; other Wayland desktops say why not', () => {
     assert.equal(screenUnavailable({ DISPLAY: ':0', XDG_SESSION_TYPE: 'x11' }, 'linux'), undefined);
     assert.equal(screenUnavailable({ DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'wayland', XDG_CURRENT_DESKTOP: 'ubuntu:GNOME' }, 'linux'), undefined);
     assert.equal(screenUnavailable({ WAYLAND_DISPLAY: 'wayland-0', XDG_SESSION_TYPE: 'wayland', XDG_CURRENT_DESKTOP: 'KDE' }, 'linux'), 'on Wayland, GNOME only for now');
     assert.equal(screenUnavailable({}, 'linux'), 'no screen here');
-    assert.equal(screenUnavailable({}, 'win32'), 'not on this system yet');
+    assert.equal(screenUnavailable({}, 'win32', {}, { helper: 'C:\\tavya\\resources\\tavya-screen.exe', exists: () => true }), undefined);
+    assert.equal(screenUnavailable({}, 'win32', {}, { helper: 'C:\\tavya\\resources\\tavya-screen.exe', exists: () => false }), 'not in this build of the app');
+    assert.equal(screenUnavailable({}, 'freebsd'), 'not on this system yet');
     assert.equal(screenUnavailable({}, 'darwin', { release: '23.6.0', helper: '/app/tavya-screen', exists: () => true }), undefined);
     assert.equal(screenUnavailable({}, 'darwin', { release: '22.6.0', helper: '/app/tavya-screen', exists: () => true }), 'needs macOS 14 or later');
     assert.equal(screenUnavailable({}, 'darwin', { release: '24.1.0', helper: '/app/tavya-screen', exists: () => false }), 'not in this build of the app');
