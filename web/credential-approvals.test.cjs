@@ -35,7 +35,7 @@ global.projectBase = () => '/personal/app';
 
 global.taskUrl = (id, record) => `/personal/app/tasks/${record?.num ?? id}`;
 
-for (const name of ['holdUntil', 'requestHeld', 'mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'deciderLineHtml', 'waitingUnlessDecider', 'requestedFromHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'blindUseNote', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
+for (const name of ['vaultItemName', 'unnamedVaultItem', 'vaultItemPhrase', 'holdUntil', 'requestHeld', 'mayApproveRequest', 'mayDenyRequest', 'waitingOnHtml', 'deciderLineHtml', 'waitingUnlessDecider', 'requestedFromHtml', 'policyTip', 'credentialRequestTaskLink', 'decidedByHtml', 'avatarDecisionHtml', 'decisionHtml', 'turnDelivered', 'blindUseNote', 'credentialChoices', 'credentialRequestRows', 'requestReasonLine', 'subTaskAskLine', 'permissionAskHtml', 'permissionRequestRows', 'requestedFromWords', 'authorizerRouteHtml', 'ignoredChip', 'ignoreRequestButton', 'defaultTaskTab']) eval(extractFn(name));
 
 let pass = 0;
 let fail = 0;
@@ -151,6 +151,19 @@ const byPerson = credentialRequestRows([{ ...request, status: 'denied', resoluti
   decidedBy: { by: 'user:ann', label: 'Ann' } }], [{ id: 'vi_1', label: 'Example login' }]);
 ok(byPerson.includes('Denied') && byPerson.includes('by Ann'), 'a credential decision keeps what was allowed and says who');
 ok(!permissionRequestRows([{ ...permission, status: 'denied' }]).includes('by '), 'nothing is guessed when no one is recorded');
+
+// A request carrying only its item id (get_credential / fill on a known item) names the item, never the id (2026-12-28:
+// "Reveal vi_msrxyzgcb6f0946063"): a synced password-store path by its site, an item the reader cannot see by its type.
+const idOnly = { ...request, itemId: 'vi_msrxyzgcb6f0946063', mode: 'reveal' };
+const synced = credentialRequestRows([idOnly], [{ id: idOnly.itemId, label: 'finances/banks/wise.com/alice@example.com', domains: ['wise.com'], type: 'login' }]);
+ok(synced.includes('Show “wise.com” to the agent?'), 'a synced item is named by its site');
+const unseen = credentialRequestRows([idOnly, { ...idOnly, id: 'vreq_2', status: 'granted', resolution: { action: 'once', by: 'user:ann', at: 1 } }], []);
+ok(unseen.includes('Show a saved credential to the agent?'), 'an item the reader cannot see is "a saved credential"');
+ok(!/vi_[a-z0-9]/i.test(unseen.replace(/data-[a-z-]+="[^"]*"/g, '')), 'no vault item id reaches the card or its history');
+ok(!/vi_[a-z0-9]/i.test(credentialRequestRows([{ ...request, itemId: undefined, name: 'vi_gone12345', status: 'denied' }], []).replace(/data-[a-z-]+="[^"]*"/g, '')),
+  'a request for an id no longer in the vault does not show the id either');
+const fromServer = credentialRequestRows([{ ...idOnly, ask: 'Show “Wise” (wise.com) to the agent?' }], []);
+ok(fromServer.includes('Show “Wise” (wise.com) to the agent?'), 'the server\'s question is used as it is');
 
 ok(defaultTaskTab({ approvalRequests: 0, actions: [] }) === 'checkin', 'tasks open on Check-in by default');
 ok(defaultTaskTab({ approvalRequests: 0, actions: [], state: { draft: true } }) === 'parameters', 'drafts open on their parameters');

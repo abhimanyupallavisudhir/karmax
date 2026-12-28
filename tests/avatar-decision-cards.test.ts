@@ -118,7 +118,7 @@ describe('a request an Authorizer decides', () => {
     const [decider] = await deciders();
     expect(decider).toBeDefined();
     await store.numberTask(decider!.id);
-    expect(decider!.title).toBe(`Authorizer: Let Jane’s task #${janes.num} use Abhimanyu’s general/apple_id login?`);
+    expect(decider!.title).toBe(`Authorizer: Let Jane’s task #${janes.num} use Abhimanyu’s apple_id login?`);
     expect(String(decider!.params.prompt)).toMatch(/add "reason": one plain sentence/);
 
     // While it decides: deciding, linked to that task (and still the people's to answer).

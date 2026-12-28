@@ -214,6 +214,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle, siteRequestTitle } from '../platform/task-asks.js';
+import { isVaultItemId, unnamedVaultItem, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { appDisplayName } from '../domain/app-catalogue.js';
 import { slug } from '../cli/ref-syntax.js';
@@ -2272,12 +2273,12 @@ export class Gateway {
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!task || project?.organizationId !== organizationId) return request;
     // A person's item: whose it is, and the ask in words (wiki features/personal-items).
-    const found = request.ownerUserId && request.itemId
+    const found = request.itemId && !request.site
       ? await new VaultItems(this.deps.store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
-    // Only my tasks: nobody but its owner learns even its name.
-    const personal = found && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private'
-      ? { ...found, label: 'a private item', domains: [] } : found;
-    if (personal !== found) request = { ...request, name: undefined, domain: undefined };
+    // Only my tasks: nobody but its owner learns even its name ("a saved login").
+    const hidden = !!found?.ownerUserId && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private';
+    const personal = found?.ownerUserId ? hidden ? { ...found, label: unnamedVaultItem(found.type), domains: [] } : found : undefined;
+    if (hidden) request = { ...request, name: undefined, domain: undefined };
     const taskRef = { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId };
     // A site of a person's own Chrome (wiki features/simple-permissions): lent to every task acting for the asker.
     if (request.site && request.ownerUserId) {
@@ -2292,9 +2293,13 @@ export class Gateway {
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
-      ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, personal.label, personal.type), label: personal.label } : {};
+      ...(request.kind === 'reset' ? {} : { ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, hidden ? personal.label.replace(/^a /, '') : vaultItemName(personal.label), hidden ? undefined : personal.type) }),
+      label: personal.label } : {};
+    // Every other request asks in the Vault page's words, its item by name, never its id (src/domain/vault-ask.ts).
+    const named = 'ask' in owner ? {} : { ask: vaultAskText(request, hidden ? { type: found?.type } : found),
+      ...(found && !hidden ? { label: found.label } : {}) };
     const fill = credentialFill(request);
-    return { ...(await withDecisionMaker(this.deps.store, request)), ...owner, ...(fill ? { fill } : {}), task: taskRef };
+    return { ...(await withDecisionMaker(this.deps.store, request)), ...named, ...owner, ...(fill ? { fill } : {}), task: taskRef };
   }
 
   private async emitTaskEvent(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }): Promise<number> {
@@ -16328,7 +16333,7 @@ export class Gateway {
             await vault.markAuto(raised.id, { userId, at });
             const item = raised.itemId ? await vault.decisionItem(raised.itemId) : undefined;
             await api.noteAutoApproval({ kind: 'credential', requestId: raised.id, taskId: task.id, projectId: task.projectId, organizationId,
-              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item?.label ?? raised.domain ?? 'a credential'}` });
+              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item ? vaultItemPhrase(item) : raised.domain ?? 'a credential'}` });
             approved = true;
           }
         }
@@ -16353,7 +16358,7 @@ export class Gateway {
     }
     if (raised?.via) {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
-      await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
+      await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? (isVaultItemId(raised.name) ? undefined : raised.name) ?? 'credential' });
     }
     // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call
