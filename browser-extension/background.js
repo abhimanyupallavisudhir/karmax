@@ -376,6 +376,12 @@ async function receiptOf(id) {
 // ── sign-in data (whether agents would borrow the person's identity on a site) ──
 /** How long a site's answer is kept. */
 const SIGNED_IN_MS = 60_000;
+/**
+ * How long localStorage is looked at. The tab's renderer answers DOMStorage, and it holds every answer while the page's
+ * navigation waits in Fetch, which waits on this very look (a click on a link to a site not looked at yet): it never
+ * answered, and every later command on the tab waited behind it (found releasing 1.7.0; fixed in 1.7.1). No answer: nothing stored.
+ */
+const LOCAL_STORAGE_MS = 500;
 const signInSeen = new Map();
 
 /**
@@ -400,8 +406,12 @@ async function storedSignIn(url, origin, tabId) {
   if (signInCookies(cookies).length) return true;
   const { usage = 0 } = await cdp.send(tabId, 'Storage.getUsageAndQuota', { origin });
   if (usage > 0) return true;
-  // localStorage is not in the quota's usage. Best effort: a page never opened has none to read.
-  const { entries = [] } = await cdp.send(tabId, 'DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: true } }).catch(() => ({}));
+  // localStorage is not in the quota's usage. Best effort: a page never opened has none to read, and a renderer that
+  // holds its answer (LOCAL_STORAGE_MS) has none to give.
+  const { entries = [] } = await Promise.race([
+    cdp.send(tabId, 'DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: true } }),
+    new Promise((resolve) => setTimeout(() => resolve({}), LOCAL_STORAGE_MS)),
+  ]).catch(() => ({}));
   return entries.some(([key]) => !NOT_SIGN_IN_COOKIES.test(String(key)));
 }
 

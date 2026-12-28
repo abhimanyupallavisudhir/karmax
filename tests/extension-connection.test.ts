@@ -403,7 +403,7 @@ describe('the extension comes back by itself, and nothing is done twice (tavya #
 
 describe('only borrowing an identity asks (1.5.0)', () => {
   /** A task's page 7 (tab 7, on news.example.org), tavya's identity policy, and what the debugger answers. */
-  async function agentTab(cookies: (url: string) => Array<{ name: string }> | Error, usage = 0) {
+  async function agentTab(cookies: (url: string) => Array<{ name: string }> | Error, usage = 0, localStorage: () => Promise<unknown> = async () => ({ entries: [] })) {
     await start();
     const ws = FakeSocket.all[0]!;
     await welcomed(ws);
@@ -420,7 +420,7 @@ describe('only borrowing an identity asks (1.5.0)', () => {
       if (method === 'Page.navigate') { url = params.url; return {}; }
       if (method === 'Network.getCookies') { const answer = cookies(params.urls[0]); if (answer instanceof Error) throw answer; return { cookies: answer }; }
       if (method === 'Storage.getUsageAndQuota') return { usage, quota: 1e9 };
-      if (method === 'DOMStorage.getDOMStorageItems') return { entries: [] };
+      if (method === 'DOMStorage.getDOMStorageItems') return localStorage();
       return {};
     };
     const command = async (id: string, name: string, args: Record<string, unknown>) => {
@@ -450,6 +450,16 @@ describe('only borrowing an identity asks (1.5.0)', () => {
 
   it('stored data (quota usage) counts as signed in', async () => {
     const stored = await agentTab(() => [], 4096);
+    expect(await stored.command('c1', 'navigate_page', { url: 'https://app.example.com/' })).toMatchObject({ ok: false, code: 'needs_site', reason: 'signed-in' });
+  });
+
+  it('localStorage that never answers holds nothing up (its renderer holds DOMStorage while Fetch holds the navigation)', async () => {
+    const held = await agentTab(() => [], 0, () => new Promise(() => {}));
+    expect(await held.command('c1', 'navigate_page', { url: 'https://docs.example.net/' })).toMatchObject({ ok: true, data: { url: 'https://docs.example.net/' } });
+  });
+
+  it('localStorage it reads counts as signed in', async () => {
+    const stored = await agentTab(() => [], 0, async () => ({ entries: [['auth_token', 'x']] }));
     expect(await stored.command('c1', 'navigate_page', { url: 'https://app.example.com/' })).toMatchObject({ ok: false, code: 'needs_site', reason: 'signed-in' });
   });
 
