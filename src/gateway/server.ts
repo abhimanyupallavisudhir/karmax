@@ -1639,7 +1639,8 @@ export class Gateway {
       message: (c, m) => screenRoutes!.hubEvents(() => this.personScreen).message(c, m), grantLive: (id) => screenRoutes!.hubEvents(() => this.personScreen).grantLive(id),
       closed: (c, close) => screenRoutes!.hubEvents(() => this.personScreen).closed(c, close) });
     this.personDevices.setPresence('screen', (user) => this.screenHub.online(user, 'screen').filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}),
+        ...(c.fills ? { capabilities: ['fills'] } : {}) })));
     this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity({ store: deps.store,
         ...(deps.api && 'routeCredentialRequest' in deps.api ? { route: (token: string, raised: CredentialAccessRequest) => deps.api.routeCredentialRequest(token, raised) } : {}) }),
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
@@ -12233,6 +12234,41 @@ export class Gateway {
           if (!fillable.includes(field))
             return this.json(res, 400, { error: `browser fill types ${Object.entries(BROWSER_FILL_FIELDS).map(([type, fields]) => `${type}: ${fields.join(', ')}`).join('; ')} — "${item.label}" is a ${item.type}` });
           if (field !== 'username' && !item.fields.includes(field as VaultFieldName)) return this.json(res, 200, (await missing(b, field as VaultFieldName, item)));
+          // A turn's "once" covers this one call.
+          const fillTurn = authRecord?.executionId;
+          // A desktop app on the person's own screen (wiki features/person-computer-use § Saved logins): the value goes to
+          // their tavya app only, typed into the focused field of an app the login names (or whose sign-in site it is for).
+          if (b.screen === 'person') {
+            if (String(b.selector ?? '').trim() || (b.uid !== undefined && b.uid !== null && String(b.uid).trim()))
+              return this.json(res, 400, { error: 'screen "person" types into the focused field of the person’s screen: give no selector or uid with it' });
+            if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential on a person’s screen is a task agent’s: call it with a task’s token' });
+            await this.authz.requireCapability(token, 'connection:use', requestedScope);
+            if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+            const abort = new AbortController();
+            res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+            const answer = await this.personScreen.fillCredential({ taskId: callerTaskId, token, signal: abort.signal,
+              args: { ...(b.x !== undefined ? { x: b.x } : {}), ...(b.y !== undefined ? { y: b.y } : {}) } }, {
+              itemId: item.id, label: item.label, domains: item.domains ?? [],
+              // A one-time code is spent within the minute (get_credential reads it without a reveal): typed into any field, as a username is.
+              secret: field !== 'username' && field !== 'totp',
+              what: field === 'totp' ? 'one-time code' : field === 'username' || field === 'password' ? field : 'key',
+              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+              access: async () => {
+                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn: fillTurn });
+                if (decision.status === 'granted') return undefined;
+                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+              },
+              resolve: async () => {
+                if (field === 'username') return item.username!;
+                const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn: fillTurn });
+                if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+                return field === 'totp'
+                  ? await vault.totp(item, { taskId: callerTaskId, principal })
+                  : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+              },
+            });
+            return this.json(res, 200, { ...answer, itemId: item.id });
+          }
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
@@ -12247,7 +12283,7 @@ export class Gateway {
           if (uid && String(b.selector ?? '').trim())
             return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
           if (!uid && !String(b.selector ?? '').trim())
-            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser), a uid (a field in a person’s browser, from person_browser take_snapshot) or screen "person" (the focused field of the person’s screen)' });
           if (uid) {
             if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
             await this.authz.requireCapability(token, 'connection:use', requestedScope);

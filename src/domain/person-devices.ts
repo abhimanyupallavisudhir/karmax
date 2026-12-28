@@ -126,6 +126,8 @@ export const CAPABILITY_FROM: Readonly<Record<string, Partial<Record<DeviceProgr
   transfers: { cli: '1.13.0', desktop: '1.5.0' },
   selects: { extension: '1.5.0', cli: '1.15.0', desktop: '1.7.0' },
   focused: { extension: '1.7.1', cli: '1.19.0', desktop: '1.10.0' },
+  // The screen's (wiki features/person-computer-use): a saved login typed into a desktop app.
+  fills: { desktop: '1.11.0' },
 };
 
 /** The version of `program` that has every one of these capabilities (the highest of their firsts), if known. */

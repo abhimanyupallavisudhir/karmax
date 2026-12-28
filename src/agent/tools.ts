@@ -2120,11 +2120,14 @@ export function platformToolHandlers(
       return JSON.stringify(r);
     },
     async fill_credential(args) {
-      if ((args?.uid === undefined || args?.uid === null || args?.uid === '') && isComputerless(world?.handle?.kind))
+      const onScreen = args?.screen === 'person';
+      if (!onScreen && (args?.uid === undefined || args?.uid === null || args?.uid === '') && isComputerless(world?.handle?.kind))
         return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} Give a uid: a field in the person’s browser (person_browser take_snapshot).` });
       return JSON.stringify(await platformRequest('POST', '/api/vault/fill', {
         itemId: args?.item_id, domain: args?.domain, field: args?.field,
-        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser } : { selector: String(args?.selector ?? '') }),
+        ...(onScreen ? { screen: 'person', ...(args?.x !== undefined ? { x: args.x } : {}), ...(args?.y !== undefined ? { y: args.y } : {}),
+          ...(args?.uid !== undefined ? { uid: args.uid } : {}), ...(args?.selector !== undefined ? { selector: args.selector } : {}) }
+          : args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser } : { selector: String(args?.selector ?? '') }),
       }));
     },
     async get_credential(args) {

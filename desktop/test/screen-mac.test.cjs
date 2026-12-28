@@ -96,6 +96,17 @@ describe('the app’s side of tavya-screen (a stand-in helper)', () => {
     assert.equal(await screen.focusedRole(), 'password', 'secure keyboard entry on, and the app tells nothing');
   });
 
+  test('a field for a saved login: secure only when Accessibility says AXSecureTextField (never secure keyboard entry alone), with its frame', async () => {
+    let focus = {};
+    const screen = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'focused' ? focus : {}))));
+    focus = { pid: 20, role: 'AXTextField', subrole: 'AXSecureTextField', elementRect: { x: 10, y: 20, width: 300, height: 24 } };
+    assert.deepEqual(await screen.focusedField(), { role: 'password', secure: true, rect: { x: 10, y: 20, width: 300, height: 24 } });
+    focus = { pid: 20, secure: true };
+    assert.deepEqual(await screen.focusedField(), { secure: false }, 'another app may hold secure keyboard entry');
+    focus = { pid: 20, role: 'AXTextField', subrole: '', elementRect: { x: 1, y: 2, width: 3, height: 4 } };
+    assert.deepEqual(await screen.focusedField(), { secure: false, rect: { x: 1, y: 2, width: 3, height: 4 } });
+  });
+
   test('a double click is one click counted twice (macOS’s click state), and keys and text go as asked', async () => {
     const child = fakeHelper(() => ({}));
     const screen = new MacScreen(new Helper(child));
@@ -223,6 +234,37 @@ describe('tavya-screen on this Mac', { skip: !onMac && 'needs a Mac with desktop
       controller.close();
       for (const app of ['TextEdit', 'Safari']) try { execFileSync('osascript', ['-e', `quit app "${app}"`], { timeout: 10_000 }); } catch {}
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('a saved login on this Mac', { skip: !onMac && 'needs a Mac with desktop/macos/build/tavya-screen' }, () => {
+  test('typed into a real secure text field (a dialog’s hidden answer), into it only, painted over after, copying refused', { timeout: 120_000 }, async () => {
+    const screen = await MacScreen.open({ ask: false });
+    const controller = new ScreenController({ backend: screen });
+    const fill = (phase, extra = {}) => controller.run({ args: { action: 'fill_credential' }, fill: { phase, what: 'password', ...extra } });
+    const { spawn } = require('node:child_process');
+    const dialog = spawn('osascript', ['-e', 'tell me to activate', '-e', 'text returned of (display dialog "Sign in to Example" default answer "" with hidden answer)']);
+    let out = '';
+    dialog.stdout.on('data', (chunk) => { out += chunk; });
+    try {
+      await until(async () => (await screen.focusedField()).secure, 30_000, 'the secure field focused');
+      const checked = await fill('check', { secret: true });
+      assert.equal(checked.field, 'password');
+      const done = await fill('write', { secret: true, nonce: checked.nonce, value: 'S3cret pass!' });
+      assert.match(done.masked, /painted over/);
+      const shot = await controller.run({ args: { action: 'screenshot' } });
+      assert.match(shot.hidden ?? '', /the password field tavya filled/);
+      assert.equal((await controller.run({ args: { action: 'key', key: 'cmd+c' } }).catch((e) => e.extra)).code, 'blocked');
+      await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
+      await until(() => out.trim() === 'S3cret pass!', 15_000, `the dialog answered (it said ${JSON.stringify(out)})`);
+    } catch (error) {
+      console.log('windows:', JSON.stringify((await screen.windows().catch(() => [])).map((w) => [w.name, w.ids[0], w.layer, w.title, w.rect])));
+      console.log('focused:', JSON.stringify(screen.lastFocus), JSON.stringify(await screen.helper.call('focused').catch(() => ({}))));
+      throw error;
+    } finally {
+      controller.close();
+      dialog.kill();
     }
   });
 });
