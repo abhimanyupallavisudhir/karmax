@@ -195,6 +195,9 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
     const old = await f.pay(own.id, await f.spend(own.id), { fields: { number: 'n', expMonth: 'mm', expYear: 'yy', cvc: 'c' } });
     expect(old.body).toMatchObject({ status: 'refused', code: 'update_browser', field: 'exp_month', filled_fields: ['number'] });
     expect(old.body.reason).toMatch(/too old to fill a dropdown.*1\.15\.0/);
+    // The task waits for a browser that writes dropdowns (its hello says `selects`): the person's step is "Update", ticked by that hello only.
+    const waits = await f.store.kvEntries(`person-device:wait:boss:computer-browser:${own.id}`);
+    expect(waits.map((row) => JSON.parse(row.value))).toEqual([expect.objectContaining({ minVersion: '1.15.0', capabilities: ['selects'], feature: 'fill_payment_card' })]);
     expect(f.written).toEqual({ n: CARD.number });
     f.browser('boss');
     for (const key of Object.keys(f.written)) delete f.written[key];

@@ -14,8 +14,8 @@ import { matchAccounts } from '../src/cli/config.js';
 import { relayDevice } from '../src/gateway/relay-hub.js';
 import { storeBackends } from './helpers/store-backends.js';
 import {
-  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_STEP_AFTER_MS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, deviceMeanwhileText, deviceStepShowAt, deviceStepText,
-  endedBlocked, parseRelayVersion, relayCommand, versionAtLeast,
+  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_STEP_AFTER_MS, DEVICE_WAIT_KEPT_MS, accountSelector, capabilityVersion, cliVersionOfRelay, deviceMeanwhileText, deviceStepShowAt, deviceStepText,
+  endedBlocked, parseRelayVersion, relayCommand, satisfies, versionAtLeast,
   type DeviceCause, type DeviceKind, type DeviceSeen,
 } from '../src/domain/person-devices.js';
 
@@ -52,7 +52,7 @@ async function fixture(open?: () => Promise<Store>) {
   const online: Record<string, DeviceSeen[]> = {};
   const devices = (now?: () => number) => {
     const made = new PersonDevices({ store, wake: async (taskId, text) => { woke.push({ taskId, text }); }, ...(now ? { now } : {}) });
-    for (const kind of ['browser', 'computer'] as DeviceKind[]) made.setPresence(kind, (user) => (online[`${user}:${kind}`] ?? []));
+    for (const kind of ['browser', 'computer', 'computer-browser'] as DeviceKind[]) made.setPresence(kind, (user) => (online[`${user}:${kind}`] ?? []));
     return made;
   };
   const connect = (device: DeviceSeen) => { (online[`${device.user}:${device.kind}`] ??= []).push(device); return device; };
@@ -405,6 +405,68 @@ describe.each(storeBackends)('one step per person and device kind, shared by eve
     expect(await devices.openAsk('ada', 'browser')).toBeUndefined();
   });
 
+  it('tavya’s browser too old (#1573): “Update”, never “Open”; what it must say it can ticks it, from either program, and nothing less', async () => {
+    const f = await fixture(open);
+    const devices = f.devices();
+    const cli = (version: string, capabilities: string[]): DeviceSeen => ({ user: 'ada', kind: 'computer-browser', version, app: 'cli', capabilities });
+    f.connect(cli('1.11.1', ['credentials', 'files']));
+    const task = await f.task();
+    const asked = await devices.ask({ user: 'ada', kind: 'computer-browser', minVersion: '1.13.0', capabilities: ['transfers'] }, task.id, { explicit: true });
+    expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'too-old', title: 'Update the tavya CLI', capabilities: ['transfers'] } });
+    expect(asked.text).toMatch(/once the update connects/);
+    expect(asked.text).not.toMatch(/the moment it is back/);
+    // The same old one again ticks nothing; a newer number without the capability neither.
+    await devices.online(cli('1.11.1', ['credentials', 'files']));
+    await devices.online(cli('1.12.0', ['credentials', 'files']));
+    expect(await devices.openAsk('ada', 'computer-browser')).toBeDefined();
+    // The desktop app that takes large files (its own 1.5.0) ticks it: the capability decides, not the CLI's number.
+    expect(await devices.online({ user: 'ada', kind: 'computer-browser', version: '1.5.0', app: 'desktop', capabilities: ['credentials', 'files', 'transfers'] })).toBe(1);
+    expect(await devices.openAsk('ada', 'computer-browser')).toBeUndefined();
+  });
+
+  it('a step an earlier release showed as “Open tavya’s browser” for a browser too old rewords itself in place, unrung, and still ticks only with the update', async () => {
+    const f = await fixture(open);
+    const devices = f.devices();
+    const rings: boolean[] = [];
+    const sync = f.store.syncDeviceInbox.bind(f.store);
+    f.store.syncDeviceInbox = async (...args) => { const fresh = await sync(...args); if (args[2]) rings.push(fresh); return fresh; };
+    f.connect({ user: 'ada', kind: 'computer-browser', version: '1.11.1', app: 'cli', capabilities: ['credentials', 'files'] });
+    await devices.offline({ user: 'ada', kind: 'computer', version: '1.11.1', app: 'cli' });
+    const task = await f.task();
+    // As #1573's ask left it: the waiter by version only, and the step shown with the old words.
+    const waiter = { at: Date.now(), lastAt: Date.now(), minVersion: '1.13.0', feature: 'upload_file', cause: 'too-old' };
+    await f.store.kvSet(`person-device:wait:ada:computer-browser:${task.id}`, JSON.stringify(waiter));
+    await f.store.kvSet(`person-device:task:${task.id}:ada:computer-browser`, '1');
+    const old = { id: 'dev_old', cause: 'too-old', title: 'Open tavya’s browser on your computer', minVersion: '1.13.0', organizationId: 'org_personal',
+      openedAt: 1, showAt: 1, tasks: [{ taskId: task.id, at: 1, why: 'Update tavya for this step' }] };
+    await f.store.kvSet('person-device:ask:ada:computer-browser', JSON.stringify(old));
+    await f.store.kvSet(`person-device:asked:${task.id}:ada:computer-browser`, 'dev_old');
+    await f.store.syncDeviceInbox('ada', 'computer-browser', { organizationId: 'org_personal', askId: 'dev_old', cause: 'too-old', title: old.title,
+      how: 'In a terminal…', tasks: [{ id: task.id, title: 'x' }] }, 1);
+    await f.store.kvSet('person-device:ask:ada:computer-browser', JSON.stringify({ ...old, shownAt: 1 }));
+    rings.length = 0;
+    const rows = async () => (await f.store.listInbox('ada', 'org_personal')).filter((row) => (row.subject as any)?.kind === 'device');
+    const before = await rows();
+    // After the deploy, the next sweep says it in place: the same row, the update's words, nobody rung.
+    await devices.sweepAsks();
+    const after = await rows();
+    expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id));
+    expect(after[0]!.subject).toMatchObject({ title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account ada@example.com' });
+    expect((after[0]!.subject as any).how).toMatch(/^It runs 1\.11\.1; this needs 1\.13\.0 or later\./);
+    expect(rings).toEqual([false]);
+    expect(await devices.openAsk('ada', 'computer-browser')).toMatchObject({ title: 'Update the tavya CLI' });
+    // Said once: the next sweep has nothing new to say.
+    await devices.sweepAsks();
+    expect(rings).toEqual([false]);
+    expect((await devices.asksFor(task.id)).map((held) => held.ask.title)).toEqual(['Update the tavya CLI']);
+    // The old relay again ticks nothing; the updated CLI does, and the task resumes.
+    await devices.online({ user: 'ada', kind: 'computer-browser', version: '1.11.1', app: 'cli', capabilities: ['credentials', 'files'] });
+    expect(await devices.openAsk('ada', 'computer-browser')).toBeDefined();
+    expect(await devices.online({ user: 'ada', kind: 'computer-browser', version: '1.13.0', app: 'cli', capabilities: ['credentials', 'files', 'transfers'] })).toBe(1);
+    expect(await devices.openAsk('ada', 'computer-browser')).toBeUndefined();
+    expect(await rows()).toEqual([]);
+  });
+
   it('“Not now” wakes every waiting task to carry on without it, and sticks for a day: no new step, no ring, the agents told', async () => {
     const f = await fixture(open);
     let now = 5_000_000;
@@ -712,6 +774,9 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
       for (const command of step.how.match(/tavya relay[^`\n]*/g) ?? []) expect(command).toMatch(/--account nisada/);
       if (kind === 'computer') expect(step.command).toMatch(/tavya relay --account nisada$/);
       if (kind === 'browser' && cause !== 'too-old') expect(step.how).toContain('**Niṣāda** (nisada@example.com)');
+      // A device too old is updated, whatever its kind: opening or turning it on again changes nothing (#1573).
+      if (cause === 'too-old') expect(step.title, kind).toMatch(/^Update /);
+      else expect(step.title, `${kind} ${cause}`).not.toMatch(/^Update /);
     }
   });
 
@@ -733,7 +798,7 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     const cli = step('cli');
     expect(cli).toMatchObject({ title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account nisada' });
     expect(cli.how).toContain('It runs 1.11.1; this needs 1.13.0 or later.');
-    expect(cli.how).toContain('stop the relay running now (Ctrl+C in its terminal)');
+    expect(cli.how).toContain('Stop the relay running now (Ctrl+C in its terminal)');
     expect(cli.how).toContain('```\nnpm install -g @tavya/cli@latest && tavya relay --account nisada\n```');
     expect(cli.how).not.toContain('tavya app');
     const app = step('desktop', '1.4.0', '1.5.0');
@@ -779,6 +844,44 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     expect((await devices.stepText('nisada', 'computer-browser', { cause: 'away' })).command).toBe('tavya relay --account nisada@example.com');
   });
 
+  it('tavya’s browser too old: the update itself, as the person runs it (CLI in a terminal, CLI service, the app, either)', () => {
+    const step = (args: { app?: 'cli' | 'desktop'; service?: boolean; version?: string; minVersion?: string } = {}) => deviceStepText({ kind: 'computer-browser',
+      cause: 'too-old', selector: 'nisada@example.com', name: 'Niṣāda', cliVersion: '1.11.1', version: '1.11.1', minVersion: '1.13.0', ...args });
+    const cli = step({ app: 'cli' });
+    expect(cli).toEqual({ title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account nisada@example.com',
+      how: 'It runs 1.11.1; this needs 1.13.0 or later. Stop the relay running now (Ctrl+C in its terminal), then in a terminal, signed in as **Niṣāda**:\n\n'
+        + '```\nnpm install -g @tavya/cli@latest && tavya relay --account nisada@example.com\n```\n\nYour sign-ins in tavya’s browser stay.' });
+    // A relay installed as a service is replaced by the updated CLI's (uninstall stops the old one).
+    const service = step({ app: 'cli', service: true });
+    expect(service.command).toBe('npm install -g @tavya/cli@latest && tavya relay --uninstall && tavya relay --install --account nisada@example.com');
+    expect(service.how).not.toContain('Ctrl+C');
+    const app = step({ app: 'desktop', version: '1.4.2', minVersion: '1.5.0' });
+    expect(app.title).toBe('Update the tavya app');
+    expect(app.command).toBeUndefined();
+    expect(app.how).toBe('It runs 1.4.2; this needs 1.5.0 or later. In the tavya app, signed in as **Niṣāda**: its menu → **Check for updates…**; once it restarts, '
+      + 'tick **Open tavya’s browser** if it is not open. Your sign-ins in tavya’s browser stay.');
+    const either = step({ version: undefined, minVersion: undefined });
+    expect(either.title).toBe('Update tavya on your computer');
+    expect(either.how).toMatch(/^It runs an older version; this needs a newer one\. In the tavya app.*Or, for the tavya CLI: stop the relay running now/s);
+    // Never "Open" for a browser that needs an update: opening it changes nothing.
+    for (const each of [cli, service, app, either]) expect(each.title).not.toMatch(/^Open/);
+  });
+
+  it('what a browser must say it can decides, when a waiter names it; the version each program has it from is what is said', () => {
+    const need = { minVersion: '1.13.0', capabilities: ['transfers'] };
+    expect(satisfies({ version: '1.5.0', capabilities: ['files', 'transfers'] }, need)).toBe(true);
+    expect(satisfies({ version: '1.14.0', capabilities: ['files'] }, need)).toBe(false);
+    expect(satisfies({ version: '1.14.0' }, need)).toBe(false);
+    // A waiter written before capabilities were kept still goes by its version.
+    expect(satisfies({ version: '1.13.0' }, { minVersion: '1.13.0' })).toBe(true);
+    expect(capabilityVersion(['transfers'], 'cli')).toBe('1.13.0');
+    expect(capabilityVersion(['transfers'], 'desktop')).toBe('1.5.0');
+    expect(capabilityVersion(['files', 'transfers'], 'cli')).toBe('1.13.0');
+    expect(capabilityVersion(['credentials'], 'extension')).toBe('1.3.0');
+    expect(capabilityVersion(['transfers'], 'extension')).toBeUndefined();
+    expect(capabilityVersion(['transfers'], undefined)).toBeUndefined();
+  });
+
   it('tavya’s browser: the step names the desktop app for its people (no command), the CLI’s exact command for CLI users, both when not known', () => {
     const step = (args: { app?: 'cli' | 'desktop'; appVersion?: string; cliVersion?: string } = {}) => deviceStepText({ kind: 'computer-browser', cause: 'away',
       selector: 'nisada', name: 'Niṣāda', email: 'nisada@example.com', severalAccounts: true, ...args });
@@ -820,7 +923,8 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
 
   it('reads the relay hello strings the hub stores: CLI service, CLI in the foreground, the desktop app', () => {
     const seen = (version: string) => relayDevice({ userId: 'nisada', version, label: 'Laptop' });
-    expect(seen('cli 1.5.0 service')).toEqual({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli', label: 'Laptop' });
+    expect(seen('cli 1.5.0 service')).toEqual({ user: 'nisada', kind: 'computer', version: '1.5.0', app: 'cli', service: true, label: 'Laptop' });
+    expect(seen('cli 1.5.0')).not.toHaveProperty('service');
     expect(seen('cli 1.5.0')).toMatchObject({ version: '1.5.0', app: 'cli' });
     expect(seen('desktop 1.0.2')).toMatchObject({ version: '1.0.2', app: 'desktop' });
     expect(cliVersionOfRelay(seen('cli 1.5.0 service'))).toBe('1.5.0');

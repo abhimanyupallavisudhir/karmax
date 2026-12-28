@@ -11,7 +11,7 @@ import { PersonBrowserRoutes, browserAdmission, browserKindOf } from '../src/gat
 import { Vault } from '../src/autonomy/vault.js';
 import { CredentialBroker } from '../src/autonomy/broker.js';
 import { VaultItems } from '../src/autonomy/vault-items.js';
-import { CLOSED_BY_PERSON, PersonBrowser, deviceKindOf, normalizeSite, organizationSettingKey, siteRefusedBrowserNote } from '../src/platform/person-browser.js';
+import { CLOSED_BY_PERSON, PersonBrowser, browserCapabilities, deviceKindOf, normalizeSite, organizationSettingKey, siteRefusedBrowserNote } from '../src/platform/person-browser.js';
 import { lendSite, lentSites, revokeSite, siteLent } from '../src/platform/lent.js';
 import type { BrowserKind } from '../src/gateway/browser-hub.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -207,7 +207,9 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; r
   } as any;
   const woke: Array<{ taskId: string; text: string }> = [];
   const devices = new PersonDevices({ store, wake: async (taskId, text) => { woke.push({ taskId, text }); } });
-  devices.setPresence(deviceKindOf(kind), (user) => online.has(user) ? [{ user, kind: deviceKindOf(kind), version: browser.device.version }] : []);
+  // As the gateway says it (src/gateway/server.ts): what each connected browser's hello said, its version and what it can.
+  devices.setPresence(deviceKindOf(kind), (user) => online.has(user) ? [{ user, kind: deviceKindOf(kind), version: browser.device.version,
+    capabilities: browserCapabilities(browser), ...(browser.app ? { app: browser.app } : {}) }] : []);
   /** Identity requests raised, as the gateway raises them (VaultItems.requestSite; the gateway routes them Authorizer first). */
   const raised: string[] = [];
   const service: PersonBrowser = new PersonBrowser({ store, hub, consoleHosts: () => ['tavya.io'], devices,
@@ -467,9 +469,71 @@ describe('large files reach the person’s computer before the page gets them (#
     expect(old.sent).toEqual([]);
     // The ask that refusal names opens the update, with its command (#1573 was asked to "Open" a browser already open).
     const asked = await old.run(old.own.id, 'ask_person', { browser: 'computer', why: 'Update tavya for this step' }) as any;
-    expect(asked).toMatchObject({ status: 'done', asked: true, online: false });
+    // Online, as the browser registry lists it (#1826): connected, but too old for this.
+    expect(asked).toMatchObject({ status: 'done', asked: true, online: true, outdated: true });
     expect(asked.note).toMatch(/“Update the tavya CLI”/);
     expect((await old.devices.openAsk('ada', 'computer-browser'))).toMatchObject({ cause: 'too-old', minVersion: '1.13.0', title: 'Update the tavya CLI' });
+  });
+
+  /** The device step's row, as the person's For you lists it. */
+  const stepRow = async (f: Awaited<ReturnType<typeof setup>>) =>
+    (await f.store.listInbox('ada', f.org)).find((row) => (row.subject as any)?.kind === 'device')?.subject as any;
+
+  it('an older relay (#1573): ask_person opens an “Update” step with the exact command, and says the browser is online but outdated', async () => {
+    const f = await setup('computer', { files: true, transfers: false, app: 'cli' });
+    f.browser.device.version = '1.11.1';
+    f.store.connectUserNames(async () => [{ id: 'ada', name: 'Ada', email: 'ada@example.com' }] as any);
+    expect(await f.upload()).toMatchObject({ status: 'refused', code: 'update_browser' });
+    const asked = await f.run(f.own.id, 'ask_person', { browser: 'computer', why: 'Update tavya for this step' }) as any;
+    // Online, as Profile → Browser & computer lists it: connected, at a version too old for this task.
+    expect(asked).toMatchObject({ status: 'done', asked: true, online: true, outdated: true, version: '1.11.1' });
+    expect(asked.note).toMatch(/^Asked Ada: “Update the tavya CLI”.*resumes by itself once the update connects/);
+    expect(await f.devices.openAsk('ada', 'computer-browser')).toMatchObject({ cause: 'too-old', title: 'Update the tavya CLI', capabilities: ['transfers'] });
+    const step = await stepRow(f);
+    expect(step).toMatchObject({ title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account ada@example.com' });
+    expect(step.how).toMatch(/^It runs 1\.11\.1; this needs 1\.13\.0 or later\. Stop the relay running now \(Ctrl\+C in its terminal\)/);
+    expect(step.how).not.toMatch(/^Open|Open tavya’s browser on your computer/);
+  });
+
+  it('the Update step ticks with the update only: the old relay reconnecting ticks nothing; the one that takes large files ticks it and resumes the task', async () => {
+    const f = await setup('computer', { files: true, transfers: false, app: 'cli', helloAt: Date.now() });
+    f.browser.device.version = '1.11.1';
+    await f.upload();
+    await f.run(f.own.id, 'ask_person', { browser: 'computer', why: 'Update tavya for this step' });
+    // Opened again as it was (or the sweeps look): still 1.11.1, so the step stays, and the task only hears, once, that it is still too old.
+    await f.service.connected(f.browser);
+    await f.service.connected(f.browser);
+    await f.devices.sweepAsks();
+    await f.devices.sweep();
+    expect(await f.devices.openAsk('ada', 'computer-browser')).toBeDefined();
+    expect(f.woke).toEqual([{ taskId: f.own.id, text: 'Ada’s tavya browser is back, but its tavya CLI is 1.11.1; this needs 1.13.0 or later. '
+      + 'This task keeps waiting, and is woken when an updated one connects.' }]);
+    f.woke.length = 0;
+    // “I did it” says what is missing, as the CLI numbers it.
+    expect(await f.devices.check('ada', 'computer-browser')).toEqual({ done: false, text: 'It is connected, but runs 1.11.1: this needs 1.13.0 or later.' });
+    // Updated: its hello says it takes large files. The step ticks, its row goes, and the task resumes once.
+    Object.assign(f.browser, { transfers: true, device: { ...f.browser.device, version: '1.13.0' } });
+    await f.service.connected(f.browser);
+    expect(await f.devices.openAsk('ada', 'computer-browser')).toBeUndefined();
+    expect(await stepRow(f)).toBeUndefined();
+    expect(f.woke.map((w) => w.taskId)).toEqual([f.own.id]);
+  });
+
+  it('the desktop app’s person is asked to update the app, and its own release that takes large files (1.5.0, not the CLI’s 1.13.0) ticks it', async () => {
+    const f = await setup('computer', { files: true, transfers: false, app: 'desktop' });
+    f.browser.device.version = '1.4.2';
+    const older = await f.upload() as any;
+    expect(older.reason).toMatch(/needs the tavya app \(1\.5\.0 or later\)/);
+    const asked = await f.run(f.own.id, 'ask_person', { browser: 'computer', why: 'Update tavya' }) as any;
+    expect(asked).toMatchObject({ online: true, outdated: true, version: '1.4.2' });
+    const step = await stepRow(f);
+    expect(step.title).toBe('Update the tavya app');
+    expect(step.command).toBeUndefined();
+    expect(step.how).toMatch(/^It runs 1\.4\.2; this needs 1\.5\.0 or later\. In the tavya app.*\*\*Check for updates…\*\*/);
+    Object.assign(f.browser, { transfers: true, device: { ...f.browser.device, version: '1.5.0' } });
+    await f.service.connected(f.browser);
+    expect(await f.devices.openAsk('ada', 'computer-browser')).toBeUndefined();
+    expect(f.woke.map((w) => w.taskId)).toEqual([f.own.id]);
   });
 });
 
@@ -743,13 +807,22 @@ describe('tavya’s browser on the person’s computer', () => {
     expect(answer).toMatchObject({ status: 'done', url: rejected });
     expect(answer.note).toMatch(/^Google refused to sign in in this browser \(“This browser or app may not be secure”\): retrying here meets the same answer\. /);
     expect(answer.note).toContain('Ada’s tavya browser (tavya CLI 1.10.0) is an older version that tells sites it is automated');
-    expect(answer.note).toContain('`npm install -g @tavya/cli@latest`, then `tavya relay` again');
-    // The app's own way to update.
+    // The update is Ada's one step, never a message (nor a bare command the agent would pass on): this task waits for it.
+    expect(answer.note).toContain('Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya so Google accepts the sign-in"}');
+    expect(answer.note).not.toMatch(/npm install|tavya relay|Tell Ada/);
+    expect(await f.devices.waitingFor(own.id)).toEqual([expect.objectContaining({ kind: 'computer-browser', capabilities: ['ordinary'], minVersion: '1.10.2' })]);
+    const asked = await f.run(own.id, 'ask_person', { browser: 'computer', why: 'Update tavya so Google accepts the sign-in' }) as any;
+    expect(asked).toMatchObject({ asked: true, online: true, outdated: true, version: '1.10.0' });
+    expect(await f.devices.openAsk('ada', 'computer-browser')).toMatchObject({ cause: 'too-old', title: 'Update the tavya CLI', capabilities: ['ordinary'] });
+    expect((await f.devices.stepText('ada', 'computer-browser', (await f.devices.openAsk('ada', 'computer-browser'))!)).how).toMatch(/^It runs 1\.10\.0; this needs 1\.10\.2 or later\./);
+    await f.devices.withdraw(own.id);
+    // The app's version, as the app numbers it.
     Object.assign(f.browser, { app: 'desktop', device: { ...f.browser.device, version: '1.2.0' } });
     answer = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
     expect(answer.note).toContain('(tavya app 1.2.0)');
-    expect(answer.note).toContain('the tavya app’s menu → Check for updates…');
     expect(answer.note).not.toContain('npm install');
+    expect(await f.devices.waitingFor(own.id)).toEqual([expect.objectContaining({ capabilities: ['ordinary'], minVersion: '1.2.1' })]);
+    await f.devices.withdraw(own.id);
     // App 1.2.1 already hides automation (#1759) though its hello says nothing of it.
     Object.assign(f.browser, { device: { ...f.browser.device, version: '1.2.1' } });
     expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toContain('looks to sites like ordinary Chrome');
@@ -779,9 +852,9 @@ describe('siteRefusedBrowserNote', () => {
     const note = siteRefusedBrowserNote('https://accounts.google.com/signin/rejected', { kind: 'extension', device: { id: 'd', browser: 'Chrome', version: '1.3.2' } } as any, 'Ada');
     expect(note).toMatch(/^Google refused/);
     expect(note).toContain('Ask Ada to sign in by hand in their own Chrome, outside this task\'s tabs');
-    // A computer browser whose program tavya does not know: both ways to update.
+    // A computer browser whose program tavya does not know: the one step, which names the person's own way to update.
     const unknown = siteRefusedBrowserNote('https://accounts.google.com/v3/signin/rejected#x', { kind: 'computer', device: { id: 'd', browser: 'Chrome', version: '' } } as any, 'Ada');
     expect(unknown).toContain('Ada’s tavya browser is an older version');
-    expect(unknown).toContain('Check for updates…, or `npm install -g @tavya/cli@latest` for `tavya relay`');
+    expect(unknown).toContain('person_browser {action: "ask_person", browser: "computer"');
   });
 });
