@@ -27,6 +27,7 @@ export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 /** tavya pings every 20 s: nothing heard for this long and the socket is dead (as the extension). */
 const HEARD_WITHIN_MS = 50_000;
 const OPEN_WITHIN_MS = 15_000;
+const WINDOW_WITHIN_MS = 10_000;
 const CHECK_MS = 10_000;
 const RECEIPTS_KEPT = 50;
 const LOG_KEPT = 300;
@@ -93,16 +94,34 @@ export function profileDir(configDir, server, accountId) {
  * It must look to sites like the ordinary Chrome it is: Google's sign-in answers /v3/signin/rejected ("This browser
  * or app may not be secure") to a browser whose `navigator.webdriver` is true, whoever types, the agent or the
  * person in that window. So no `--enable-automation`, and `--disable-blink-features=AutomationControlled`, because
- * `--remote-debugging-pipe` on its own turns AutomationControlled on (`--remote-debugging-port` does not), and it
- * did: tavya-error 4bfde3fb1a535f1c. Chrome shows no warning bar for it. The person still sees which window is
- * tavya's (its title, its own profile).
+ * `--remote-debugging-pipe` on its own turns AutomationControlled on (`--remote-debugging-port=0` does too), and it
+ * did: tavya-error 4bfde3fb1a535f1c. Nothing else turns it off: `Emulation.setAutomationOverride` can only turn
+ * `navigator.webdriver` on (Blink's Navigator::webdriver), and `--disable-features=AutomationControlled` is not read.
+ *
+ * Chrome warns about that flag ("You are using an unsupported command-line flag … Stability and security will
+ * suffer.") in a bar on the first tab of the window it opens at startup, never on a window opened later. So it
+ * opens no window (`--no-startup-window`; the pipe keeps it running until `Browser.close`), and windowArgs() opens
+ * it. Not `--test-type` here: it would hide the bar, but it also keeps Chrome's Google voices out of
+ * `speechSynthesis.getVoices()` (none instead of 19), which any site can see.
  */
-export function chromeArgs(profile, title) {
+export function chromeArgs(profile) {
   return [`--user-data-dir=${profile}`, '--remote-debugging-pipe', '--disable-blink-features=AutomationControlled',
-    '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen',
+    '--no-startup-window', '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen',
     // A window behind others still paints, so Show tab's live view (on the person's phone) pictures it (Windows and macOS
     // stop painting covered windows otherwise). Pages see nothing of it but a page that stays "visible".
-    '--disable-backgrounding-occluded-windows', `--window-name=${title}`, 'about:blank'];
+    '--disable-backgrounding-occluded-windows'];
+}
+
+/**
+ * Its window, so the person sees which one is tavya's (its title, e.g. "tavya — Abhimanyu"): Chrome started again on
+ * the same profile hands these arguments to the Chrome already running it and exits, as when another app opens a link
+ * in it. That Chrome opens the window as a startup window, the only kind a title can be given (`--window-name`). Its
+ * startup bars (the flag warning above among them) are skipped for a launch that says `--test-type`, read from this
+ * launch's arguments only: the running Chrome itself never has the switch, so nothing else of it changes.
+ * CDP opens a window instead (with no title) if this one does not come.
+ */
+export function windowArgs(profile, title) {
+  return [`--user-data-dir=${profile}`, `--window-name=${title}`, '--test-type', 'about:blank'];
 }
 
 // ── who holds it ────────────────────────────────────────────────────────────
@@ -382,7 +401,7 @@ export class LocalBrowser {
     this.holder = undefined;
     this.deviceId = deviceIdOf(profile);
     this.status('opening');
-    const child = spawn(chrome, chromeArgs(profile, title), { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: false });
+    const child = spawn(chrome, chromeArgs(profile), { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: false });
     this.child = child;
     child.stderr.on('data', () => {});
     child.on('error', () => {});
@@ -395,9 +414,26 @@ export class LocalBrowser {
     this.cdp.listeners.add((message) => this.onCdp(message));
     await this.cdp.send('Target.setDiscoverTargets', { discover: true });
     await this.cdp.send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true }).catch(() => {});
+    await this.openWindow(chrome, profile, title);
     void this.connect();
     this.timer = setInterval(() => this.check(), CHECK_MS);
     this.timer.unref?.();
+  }
+
+  /** Its window (windowArgs): Chrome's own, with its title; one CDP opens if that one has not come within 10 s. */
+  async openWindow(chrome, profile, title) {
+    const launcher = spawn(chrome, windowArgs(profile, title), { stdio: 'ignore', detached: false });
+    const opened = await new Promise((resolve) => {
+      const timer = setTimeout(() => done(false), WINDOW_WITHIN_MS);
+      const listener = (message) => { if (message.method === 'Target.targetCreated' && message.params.targetInfo?.type === 'page') done(true); };
+      const done = (yes) => { clearTimeout(timer); this.cdp.listeners.delete(listener); resolve(yes); };
+      this.cdp.listeners.add(listener);
+      launcher.on('error', () => done(false));
+      launcher.on('exit', (code) => { if (code) done(false); });
+    });
+    if (launcher.exitCode === null) { try { launcher.kill(); } catch {} }
+    this.titled = opened;
+    if (!opened && !this.pageTargets.size) await this.cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true });
   }
 
   alreadyOpenText() {
@@ -551,7 +587,7 @@ export class LocalBrowser {
     if (message.method === 'Target.targetCreated' && message.params.targetInfo?.type === 'page') this.pageTargets.add(message.params.targetInfo.targetId);
     if (message.method === 'Target.targetDestroyed') {
       for (const [tabId, tab] of routes) if (tab.browser === this && tab.targetId === message.params.targetId) this.forget(tabId);
-      // The person closed its last window. Chrome quits then on Windows and Linux, not on macOS: it quits there too.
+      // The person closed its last window: it quits (Chrome started with no window of its own stays up for its pipe).
       if (this.pageTargets.delete(message.params.targetId) && !this.pageTargets.size && !this.ended) void this.cdp.send('Browser.close').catch(() => {});
     } else if (message.method === 'Target.detachedFromTarget') {
       const tabId = this.sessions.get(message.params.sessionId);

@@ -304,7 +304,10 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
           token: async () => 'tva_cli', onEvent: (e) => { if (e.type === 'status') console.log(JSON.stringify(e)); } });
         await b.start();
         process.on('SIGTERM', async () => { await b.stop(); process.exit(0); });
-        setInterval(() => {}, 1000);`], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        // Whether its window came from Chrome's own launch (titled, no warning bar) or CDP's fallback.
+        let said = false;
+        setInterval(() => { if (b.titled !== undefined && !said) { said = true; console.log(JSON.stringify({ titled: b.titled })); } }, 200);`],
+      { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
       relay.stdout.on('data', (chunk) => { relayOutput += chunk; });
       relay.stderr.on('data', (chunk) => { relayOutput += chunk; });
       await until(() => /"status":"elsewhere"/.test(relayOutput), 20_000, `the relay to say the app has it\n${relayOutput}`);
@@ -317,6 +320,9 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
       assert.equal(peer.closed || tavya.sockets.find((p) => p === peer).closed, true);
       await until(() => tavya.sockets.some((p) => p.token === 'tva_cli' && p.messages.some((m) => m.type === 'hello')), 60_000, `the relay to take over\n${relayOutput}`);
       assert.match(relayOutput, /"status":"opening"/);
+      // Its window is Chrome's own (windowArgs: the title, no "unsupported command-line flag" bar), on this platform too.
+      await until(() => /"titled":/.test(relayOutput), 15_000, `its window\n${relayOutput}`);
+      assert.match(relayOutput, /"titled":true/);
       // And now the app is the second one: it says the relay has it.
       await ada.set({ enabled: true });
       await until(() => ada.view().status === 'elsewhere', 20_000, 'the app to say the relay has it');
