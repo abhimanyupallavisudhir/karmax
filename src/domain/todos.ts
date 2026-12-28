@@ -184,6 +184,9 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   /** A request decided right on the item: its answers, each through the
    *  request's own route (a person's relay: Allow, Always, Decline). */
   actions?: TodoAction[];
+  /** Its one-tap answers for this reader (src/domain/ask-answers.ts; GET …/status?answers=1): what a list row and a
+   *  notification offer, each answered by POST /api/tasks/:id/asks/:itemId/answer {answer: id}. */
+  inlineAnswers?: Array<Omit<import('./ask-answers.js').AskAnswer, 'route'>>;
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
   /** For this reader (seen is per person): whether it is new to them. Only

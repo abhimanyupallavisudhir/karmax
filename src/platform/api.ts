@@ -77,7 +77,7 @@ import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSo
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
 import { ANSWER_REF, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { noteTabLinks, resolveTaskTabLinks, tabAttachment } from './browser-pages.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, type InboxItem, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
@@ -229,6 +229,7 @@ import { approverName, money as askMoney, offeredOwners, personalRequestTitle, s
 import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
+import { itemAnswers, type AskAnswer } from '../domain/ask-answers.js';
 import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
@@ -5929,13 +5930,118 @@ export class KarmaxApi {
     return { task, caller: this.todoCaller(record, taskId) };
   }
 
-  /** `GET /api/tasks/:id/todos`: the items — what the task waits on from people among them — and which Reviews of it wait on the caller. */
-  async listTodos(token: string, taskId: string): Promise<TodoList> {
+  /** `GET /api/tasks/:id/todos`: the items — what the task waits on from people among them — and which Reviews of it wait on the caller.
+   *  `answers`: each item's one-tap answers for the caller too (`inlineAnswers`, src/domain/ask-answers.ts): what a list row
+   *  and a notification offer. Off by default: Confirm's one-tap checks read GitHub, and the task page needs none. */
+  async listTodos(token: string, taskId: string, options: { answers?: boolean } = {}): Promise<TodoList> {
     const { task, caller } = await this.todoTask(token, taskId, false);
     const reader = await this.require(token, 'get_task', { projectId: task.projectId, taskId });
     const snapshot = (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined;
     const view = snapshot && await this.withLiveWait(taskId, snapshot).catch(() => snapshot);
-    return this.todos.list(taskId, caller, view, await this.todoAsks(token, reader, task, view));
+    const list = await this.todos.list(taskId, caller, view, await this.todoAsks(token, reader, task, view));
+    if (!options.answers) return list;
+    const answers = await this.askAnswersOf(token, task, view, list);
+    return { ...list, items: list.items.map((item) => {
+      const own = answers.get(item.id);
+      return own?.length ? { ...item, inlineAnswers: own.map(({ route: _route, ...answer }) => answer) } : item;
+    }) };
+  }
+
+  /** Each item's one-tap answers for the reader of `list` (src/domain/ask-answers.ts), with the calls they make. */
+  private async askAnswersOf(token: string, task: TaskRecord, view: TaskView | undefined, list: TodoList): Promise<Map<string, AskAnswer[]>> {
+    const reviewed = list.items.some((item) => (item.kind === 'review' || item.kind === 'review-named') && item.mayDecide === true
+      && item.requestId === task.id && !item.done);
+    const confirm = reviewed ? await this.oneTapConfirm(token, task, view, list).catch(() => undefined) : undefined;
+    const out = new Map<string, AskAnswer[]>();
+    for (const item of list.items) {
+      const answers = itemAnswers(task.id, item, { confirm: !!confirm })
+        .map((answer) => (answer.id === 'confirm' && confirm?.otherAttempts
+          ? { ...answer, route: { ...answer.route, body: { ...answer.route.body, otherAttempts: confirm.otherAttempts } } } : answer));
+      if (answers.length) out.set(item.id, answers);
+    }
+    return out;
+  }
+
+  /**
+   * Whether the reader's Confirm of this task's Review is one tap, as the task page's Confirm would be without a
+   * dialog (web/app.js runTaskAction): in Review, no other branch's pull request waiting with it, no other attempts
+   * to keep or cancel (or a saved choice, which it carries), and not held for someone who may merge. Who may confirm
+   * is the signal route's own check, as on the page.
+   */
+  private async oneTapConfirm(token: string, task: TaskRecord, view: TaskView | undefined, list: TodoList): Promise<{ otherAttempts?: string } | undefined> {
+    if (view?.stage !== 'review' || ['done', 'cancelled', 'failed'].includes(view.status ?? '')) return undefined;
+    if (list.reviewsForYou.some((id) => id !== task.id)) return undefined;
+    if (view.waitingFor?.kind === 'human' && view.waitingFor.reason === 'ci') return undefined;
+    let otherAttempts: string | undefined;
+    const group = await this.deps.store.attemptGroup(task.id).catch(() => undefined);
+    if (group && !group.committedAttemptId && group.attempts.some((attempt) => attempt.id !== task.id
+      && !['done', 'cancelled', 'failed'].includes(attempt.lastView?.status ?? '')) && await this.attemptsReachMerge(task)) {
+      const chosen = await this.deps.store.otherAttemptsDefault(task.id);
+      if (!chosen || chosen === 'ask') return undefined;
+      otherAttempts = chosen;
+    }
+    const open = (view.prs?.length ? view.prs : view.pr ? [view.pr] : []).some((pr) => pr.state === 'open' && !pr.merged);
+    if (open && (await this.mergeEligibility(token, task.id)).blocked) return undefined;
+    return otherAttempts ? { otherAttempts } : {};
+  }
+
+  /**
+   * One inline answer of a task's ask, as the caller may give it now (POST /api/tasks/:id/asks/:item/answer, and from a
+   * notification POST /api/inbox/:id/answer): `open` with the answer and the call it makes; `answered` when the ask no
+   * longer waits on anyone (answered elsewhere, withdrawn, the task moved on); `changed` when it still waits but no
+   * longer offers this answer to the caller. The caller (the gateway) makes the call as them, through the ask's route.
+   */
+  async inlineAnswer(token: string, taskId: string, itemId: string, answerId: string): Promise<
+    { state: 'open'; answer: AskAnswer; item: TodoItemView } | { state: 'answered' } | { state: 'changed'; item: TodoItemView }> {
+    const { task } = await this.todoTask(token, taskId, false);
+    const reader = await this.require(token, 'get_task', { projectId: task.projectId, taskId: task.id });
+    const snapshot = (await this.deps.store.taskSnapshotAsync(task.id)) ?? undefined;
+    const view = snapshot && await this.withLiveWait(task.id, snapshot).catch(() => snapshot);
+    const list = await this.todos.list(task.id, await this.todoTask(token, taskId, false).then((found) => found.caller), view,
+      await this.todoAsks(token, reader, task, view));
+    const item = list.items.find((candidate) => candidate.id === itemId);
+    if (!item || item.done || item.dismissed || item.replaced || item.withdrawn || item.open === false) return { state: 'answered' };
+    if ((item.kind === 'review' || item.kind === 'review-named') && view?.stage !== 'review') return { state: 'answered' };
+    const answer = (await this.askAnswersOf(token, task, view, { ...list, items: [item] })).get(item.id)?.find((candidate) => candidate.id === answerId);
+    return answer ? { state: 'open', answer, item } : { state: 'changed', item };
+  }
+
+  /**
+   * An inbox row's one-tap answers for its person (its notification's buttons, src/domain/ask-answers.ts): their
+   * Status item's, read with a short-lived token of theirs that never leaves the server (as autoApproverToken), so
+   * what it offers is exactly what their row and click would. None for a notice, or an ask with none.
+   */
+  async inboxAnswers(inbox: InboxItem): Promise<NonNullable<TodoItemView['inlineAnswers']> | undefined> {
+    if (inbox.subject || !['approval-requested', 'needs-you', 'escalated', 'review-requested'].includes(inbox.kind)) return undefined;
+    const task = await this.deps.store.getTask(inbox.taskId);
+    if (!task) return undefined;
+    const token = await this.autoApproverToken(inbox.userId, task, inbox.organizationId);
+    if (!token) return undefined;
+    try {
+      const list = await this.listTodos(token, task.id, { answers: true });
+      const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
+      const item = this.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
+      return item?.inlineAnswers?.length ? item.inlineAnswers : undefined;
+    } finally {
+      await this.deps.tokens.revoke(token).catch(() => undefined);
+    }
+  }
+
+  /**
+   * The Status item an inbox row asks about, for its person (a notification's answers are that item's): a request
+   * by its id; a question, the task's newest open question (its wait's first); a Review, the task's own.
+   */
+  inboxAskItem(item: Pick<InboxItem, 'kind' | 'taskId'>, requestId: string | undefined, list: TodoList): TodoItemView | undefined {
+    const open = (candidate: TodoItemView) => !candidate.done && !candidate.dismissed && !candidate.replaced && !candidate.withdrawn && candidate.open !== false;
+    if ((item.kind === 'approval-requested' || item.kind === 'needs-you') && requestId)
+      return list.items.find((candidate) => candidate.kind && candidate.kind !== 'question' && candidate.requestId === requestId && open(candidate));
+    if (item.kind === 'escalated') {
+      const questions = list.items.filter((candidate) => candidate.kind === 'question' && open(candidate) && candidate.mayDecide !== false);
+      return questions.find((candidate) => candidate.wait) ?? questions.sort((a, b) => b.createdAt - a.createdAt)[0];
+    }
+    if (item.kind === 'review-requested')
+      return list.items.find((candidate) => (candidate.kind === 'review' || candidate.kind === 'review-named') && candidate.requestId === item.taskId && open(candidate));
+    return undefined;
   }
 
   /**

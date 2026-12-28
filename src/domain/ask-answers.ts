@@ -1,0 +1,164 @@
+/**
+ * An ask's inline answers (wiki features/push-and-voice § Answers in a
+ * notification; task #1852): the one definition of what a person can answer
+ * in one tap without opening the task — on its task-list row and on every
+ * notification about it (web push, the phone apps, the desktop app). The
+ * server computes them per reader on each Status ask (`TodoItemView.answers`,
+ * KarmaxApi.listTodos) and carries out the one chosen
+ * (`KarmaxApi.answerAsk`, POST /api/tasks/:id/asks/:item/answer, and
+ * POST /api/inbox/:id/answer from a notification), each through the ask's
+ * own route as the caller, so every rule of that route still holds.
+ *
+ * An answer exists only where one tap says everything: a request's own
+ * answers (Allow / Deny, Pay, Give access, Apply…), a quick question's
+ * options (one single-choice field, at most six options, nothing saved), a
+ * Needs-you step's Done and a Review's Confirm. Anything that needs words
+ * (a fill-in card, a code, a reason, a comment) is answered on the task.
+ *
+ * Pure: the API, the push adapter and their tests use it.
+ */
+import { parseForm } from './message-forms.js';
+import type { TodoAction, TodoItemView, TodoRoute } from './todos.js';
+import type { DecisionKind } from './decision-kinds.js';
+import { cleanWords } from './alert-text.js';
+
+export interface AskAnswer {
+  /** Stable within its ask while the ask stands: what an answer call names. */
+  id: string;
+  /** Fixed words ("Allow", "Deny", "Confirm"); a quick question's option is the agent's (`agentWords`). */
+  label: string;
+  primary?: true;
+  /** Says no (Deny, Decline): never grants anything. */
+  negative?: true;
+  /** Grants money, an identity or access, or lands work: given from a notification only on a device the
+   *  platform makes its person unlock first (§ Unlock). */
+  unlock?: true;
+  /** The label is the agent's words, shown on a notification only when clean (notificationAnswers). */
+  agentWords?: true;
+  /** The option it chooses was marked recommended. */
+  recommended?: true;
+  tip?: string;
+  /** Ask why first (a row's box; never on a notification): the words go as the body's `reason`. */
+  reason?: string;
+  reasonInitial?: string;
+  /** The call it makes, as the person, through the ask's own route. */
+  route: TodoRoute;
+}
+
+/** What a notification carries of an answer: its id and words; the call stays on the server. */
+export interface PushAnswer { id: string; label: string; primary?: true; negative?: true; unlock?: true }
+
+/** Kinds whose yes grants money, an identity, access or a change people rely on, or lands work. */
+const UNLOCK_KINDS: ReadonlySet<DecisionKind> = new Set<DecisionKind>(['permission', 'authorization', 'credential', 'connection',
+  'account', 'project-account', 'spend', 'repository-access', 'elicitation', 'relay', 'environment', 'review', 'review-named']);
+/** Answers that refuse, or only record what happened, and so grant nothing. */
+const GRANTS_NOTHING = new Set(['Deny', 'Decline', 'Charged']);
+const NEGATIVE = new Set(['Deny', 'Decline']);
+
+/** The most answers a notification carries; each surface shows what fits (web: Notification.maxActions). */
+export const NOTIFICATION_ANSWERS_MAX = 3;
+/** The longest option label a notification button takes verbatim. */
+export const OPTION_LABEL_MAX = 24;
+
+/** `Allow` → allow, `Raise limit and pay` → raise-limit-and-pay. */
+export function answerId(label: string): string {
+  return label.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'answer';
+}
+
+/** A request's answers (its item's `actions`) as inline answers: a page elsewhere or a disabled one is not one tap. */
+export function actionAnswers(kind: DecisionKind | undefined, actions: readonly TodoAction[]): AskAnswer[] {
+  const seen = new Set<string>();
+  const out: AskAnswer[] = [];
+  for (const action of actions) {
+    if (!action.route || action.href || action.disabled) continue;
+    let id = answerId(action.label);
+    while (seen.has(id)) id = `${id}-`;
+    seen.add(id);
+    out.push({ id, label: action.label, route: action.route,
+      ...(action.primary ? { primary: true as const } : {}),
+      ...(NEGATIVE.has(action.label) ? { negative: true as const } : {}),
+      ...(kind && UNLOCK_KINDS.has(kind) && !GRANTS_NOTHING.has(action.label) ? { unlock: true as const } : {}),
+      ...(action.tip ? { tip: action.tip } : {}),
+      ...(action.reason ? { reason: action.reason, ...(action.reasonInitial ? { reasonInitial: action.reasonInitial } : {}) } : {}) });
+  }
+  return out;
+}
+
+/**
+ * A quick question's options as answers (web/markdown.js and message-forms' `quick`: one single-choice field,
+ * at most six options, nothing saved). Each says the option to the agent that asked, headed by the question it
+ * answers, as a row's click and the Status card's form say it.
+ */
+export function quickAnswers(taskId: string, item: Pick<TodoItemView, 'id' | 'form'>): AskAnswer[] {
+  if (!item.form) return [];
+  const { form } = parseForm(item.form);
+  if (!form?.quick || form.save) return [];
+  return (form.fields[0]!.options ?? []).map((option, index) => {
+    const text = option.label === option.value ? option.value : `${option.label} (${option.value})`;
+    return { id: `o${index}`, label: option.label, agentWords: true as const, ...(option.recommended ? { recommended: true as const } : {}),
+      ...(option.hint ? { tip: option.hint } : {}),
+      route: { method: 'POST' as const, path: `/api/tasks/${encodeURIComponent(taskId)}/messages`,
+        body: { text: `> Re: Question · ${item.id}\n\n${text}` } } };
+  });
+}
+
+/** A Needs-you step's tick: the same call as on the task's card (`PATCH …/status/:id {done: true}`). */
+export function stepAnswers(taskId: string, stepId: string): AskAnswer[] {
+  return [{ id: 'done', label: 'Done', primary: true,
+    route: { method: 'PATCH', path: `/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(stepId)}`, body: { done: true } } }];
+}
+
+/** A Review's Confirm: the task page's own call (`POST /api/tasks/:id/signal {signal: 'confirm'}`). It lands work. */
+export function confirmAnswers(taskId: string): AskAnswer[] {
+  return [{ id: 'confirm', label: 'Confirm', primary: true, unlock: true,
+    route: { method: 'POST', path: `/api/tasks/${encodeURIComponent(taskId)}/signal`, body: { signal: 'confirm' } } }];
+}
+
+/**
+ * The inline answers of one Status item for its reader, or none. `confirm`: whether the reader's Confirm of
+ * this task's Review is one tap now (the API decides: theirs to give, no other attempts to choose about, not
+ * held for merge rights, no other branch waiting with it).
+ */
+export function itemAnswers(taskId: string, item: TodoItemView, context: { confirm?: boolean } = {}): AskAnswer[] {
+  if (item.section === 'artifacts' || item.done || item.dismissed || item.replaced || item.withdrawn) return [];
+  if (item.kind === 'review' || item.kind === 'review-named') {
+    return item.mayDecide === true && context.confirm && item.requestId === taskId ? confirmAnswers(taskId) : [];
+  }
+  if (item.kind) {
+    if (item.open === false || item.mayDecide === false) return [];
+    // A question: its options, then its own actions (a time-limited ask's Resend code, src/domain/resend-ask.ts).
+    const own = item.actions?.length ? actionAnswers(item.kind, item.actions) : [];
+    return item.kind === 'question' ? [...quickAnswers(taskId, item), ...own] : own;
+  }
+  return item.section === 'you' ? stepAnswers(taskId, item.id) : [];
+}
+
+/** Whether an agent's option label may stand on a notification as it is (alert-text's rules for its words). */
+export function cleanOptionLabel(label: string): boolean {
+  const text = label.replace(/\s+/g, ' ').trim();
+  return !!text && [...text].length <= OPTION_LABEL_MAX && cleanWords(text) === text;
+}
+
+/**
+ * What a notification offers of an ask's answers, best first: the primary, then the one that says no, then
+ * the rest, at most NOTIFICATION_ANSWERS_MAX; a surface shows the first that fit. None that ask why. A quick
+ * question's options only all together (`whole`: a surface that cannot show them all shows none), and only if
+ * every label is clean: an agent's words on a notification are scrubbed of codes, amounts and links, and an
+ * option scrubbed would answer something else than it says. `unlock`: some answer grants something (§ Unlock).
+ */
+export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>>): { answers: PushAnswer[]; whole?: true; unlock?: true } {
+  const usable = answers.filter((answer) => !answer.reason);
+  if (!usable.length) return { answers: [] };
+  const push = (answer: Omit<AskAnswer, 'route'>): PushAnswer => ({ id: answer.id, label: answer.label,
+    ...(answer.primary ? { primary: true as const } : {}), ...(answer.negative ? { negative: true as const } : {}),
+    ...(answer.unlock ? { unlock: true as const } : {}) });
+  const options = usable.filter((answer) => answer.agentWords);
+  if (options.length) {
+    if (options.length > NOTIFICATION_ANSWERS_MAX || !options.every((answer) => cleanOptionLabel(answer.label))) return { answers: [] };
+    return { answers: options.map(push), whole: true };
+  }
+  const rank = (answer: Omit<AskAnswer, 'route'>) => (answer.primary ? 0 : answer.negative ? 1 : 2);
+  const chosen = usable.map((answer, index) => ({ answer, index }))
+    .sort((a, b) => rank(a.answer) - rank(b.answer) || a.index - b.index).slice(0, NOTIFICATION_ANSWERS_MAX).map(({ answer }) => push(answer));
+  return { answers: chosen, ...(chosen.some((answer) => answer.unlock) ? { unlock: true as const } : {}) };
+}

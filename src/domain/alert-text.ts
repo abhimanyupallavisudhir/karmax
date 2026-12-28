@@ -68,13 +68,19 @@ const PHONE_RE = /\+?\d[\d\s().-]{5,}\d/g;
  * characters. Empty when little is left: the caller falls back to its template.
  */
 export function scrubHeadline(text: unknown, max = ALERT_HEADLINE_MAX): string {
-  const words = plainLine(text).replace(URL_RE, ' ').replace(EMAIL_RE, ' ').replace(AMOUNT_RE, ' ').replace(PHONE_RE, ' ')
+  const line = cleanWords(plainLine(text));
+  if ((line.match(/\p{L}/gu) ?? []).length < 3) return '';
+  return clip(line, max);
+}
+
+/** One line of words without links, email addresses, amounts, phone numbers or any word holding a digit
+ *  (a quick question's option is shown on a notification only when this leaves it unchanged: ask-answers.ts). */
+export function cleanWords(line: string): string {
+  const words = line.replace(URL_RE, ' ').replace(EMAIL_RE, ' ').replace(AMOUNT_RE, ' ').replace(PHONE_RE, ' ')
     .split(/\s+/)
     // A word with a digit is a code, a number or a reference; one with a dot between letters a domain or a file.
     .filter((word) => word && !/\d/.test(word) && !/[a-z]\.[a-z]/i.test(word) && !/^[$€£¥₹#@]+$/.test(word));
-  const line = words.join(' ').replace(/\s+([,.;:!?])/g, '$1').replace(/^[\s,.;:!?–—-]+|[\s,;:–—-]+$/g, '').trim();
-  if ((line.match(/\p{L}/gu) ?? []).length < 3) return '';
-  return clip(line, max);
+  return words.join(' ').replace(/\s+([,.;:!?])/g, '$1').replace(/^[\s,.;:!?–—-]+|[\s,;:–—-]+$/g, '').trim();
 }
 
 /** A task's own title, as a notification's body: links, email addresses and phone numbers out. */

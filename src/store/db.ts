@@ -7115,6 +7115,12 @@ export class Store {
     return rows.map(rowToInbox);
   }
 
+  /** One of a person's inbox rows by its id (gone once its ask was discharged: undefined). */
+  async inboxItem(userId: string, id: string): Promise<InboxItem | undefined> {
+    const r = (await this.db.prepare('SELECT * FROM inbox WHERE id=? AND userId=?').get(id, userId)) as any;
+    return r ? rowToInbox(r) : undefined;
+  }
+
   async markInbox(userId: string, id: string, unread: boolean): Promise<InboxItem | undefined> {
     return this.db.transaction(async () => {
 
