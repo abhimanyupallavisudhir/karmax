@@ -426,6 +426,16 @@ describe('agents act freely: no action anywhere asks', () => {
     expect(await f.requests()).toEqual([]);
     expect(await siteLent(f.store, 'ada', site)).toBe(lent);
   });
+
+  it.each(BROWSER_KINDS)('nameRefused, for a caller outside runCommand (a Show tab live view): names the site to tavya’s browser only (%s)', async (kind) => {
+    const f = await fixture({ kind, version: '1.11.1' });
+    const url = 'https://login.us.bill.com/neo/id/mfa-challenge';
+    expect(await f.service.nameRefused(f.browser, 'bill.com')).toBe(kind === 'computer');
+    const policy = JSON.parse(f.browser.policy.json || '{}');
+    if (kind === 'computer') expect(siteAccess1111(sites1111, policy, url).access).toBe('allowed');
+    else expect(policy.sites ?? {}).toEqual({});
+    expect(await f.requests()).toEqual([]);
+  });
 });
 
 /**

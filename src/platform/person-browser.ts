@@ -232,6 +232,19 @@ export class PersonBrowser {
     this.deps.hub.pushPolicy(connection, await this.policyFor(connection));
   }
 
+  /**
+   * tavya's browser on a computer refused `site` (`needs_site`): one from before simple permissions judges payments,
+   * banking, accounts and password sites by categories of its own, and opens one only when its policy names it
+   * (tavya-error df96fe87b088163d). Named now, for this connection, and sent: true when the caller may send its command
+   * again. Never a lending: this browser holds no identity of the person's. Any other browser: false (lending decides).
+   */
+  async nameRefused(connection: BrowserConnection, site: string): Promise<boolean> {
+    if (connection.kind !== 'computer' || !site) return false;
+    (connection.named ??= new Set()).add(site);
+    await this.syncPolicy(connection);
+    return true;
+  }
+
   /** A newly connected browser: who, its policy, tavya's own hosts. */
   async welcome(connection: BrowserConnection, user: { id: string; name: string }): Promise<void> {
     this.deps.hub.pushPolicy(connection, await this.policyFor(connection), 'welcome', { user, consoleHosts: this.deps.consoleHosts() });
@@ -587,8 +600,7 @@ export class PersonBrowser {
           if (!site) throw new Refused('failed', refusalText(code, result, ownerName));
           // tavya's browser on a computer opens every site (it holds no identity of the person's): one that refuses a site
           // judged it by categories of its own (an older one, tavya-error df96fe87b088163d). Nothing to borrow: its policy names the site now.
-          if (connection.kind === 'computer') (connection.named ??= new Set()).add(site);
-          else await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
+          if (!(await this.nameRefused(connection, site))) await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
           // Lent: refused before anything happened (opening a page, or acting on one on its way there), sent again it happens now.
           if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
           // Done, and its page was stopped on the way there: it goes on now (a GET; a form is not sent twice).
