@@ -57,8 +57,10 @@ function createSharedScreen({ open, overlay: makeOverlay, locked = () => false, 
           pausedTimer = setTimeout(() => overlay?.paused(false), 5000);
           pausedTimer.unref?.();
         });
+        // The Mac: while secure keyboard entry hides keys from tavya, the pill says Esc is off (Stop still works).
+        const unhidden = backend.escapeHidden?.((on) => overlay?.escapeHidden?.(on));
         const close = controller.close.bind(controller);
-        controller.close = () => { unwatch?.(); clearTimeout(pausedTimer); close(); };
+        controller.close = () => { unwatch?.(); unhidden?.(); clearTimeout(pausedTimer); close(); };
         return controller;
       })().finally(() => { opening = undefined; });
       return opening;
@@ -140,7 +142,12 @@ function createScreen({ origin, settings, version, account, deviceToken, shared,
     const why = unavailable();
     if (why) { changed('unavailable', why); return; }
     if (!deviceToken.has()) { changed('unavailable', deviceToken.secure() ? 'sign in again' : 'needs your system keychain'); return; }
-    try { await shared.controller(); } catch (error) { changed('unavailable', error.message); return; }
+    try { await shared.controller(); } catch (error) {
+      changed('unavailable', error.message);
+      // Waiting on the person (macOS's Screen Recording and Accessibility): looked at again until they allow it.
+      if (error.retryMs) { clearTimeout(retryTimer); retryTimer = setTimeout(() => { retryTimer = undefined; if (!running && enabled()) void start().catch(() => {}); }, error.retryMs); retryTimer.unref?.(); }
+      return;
+    }
     if (!enabled() || running) return;
     running = true;
     shared.listeners.add(listener);
