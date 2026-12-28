@@ -264,6 +264,148 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
   }
 }, 120_000);
 
+// The owner dictates most messages, and transcription hears sound-alikes
+// ("impregnation" for "implementation"). What is sent from a box tavya's
+// dictation wrote into reaches agents headed [narrated:] (wiki
+// features/push-and-voice § Marked for agents); what is typed is not; Profile →
+// Mark dictated messages (on by default, on every device) turns it off. People
+// see a small mic on the message, not the mark.
+it('marks what was dictated [narrated:] for agents, not what was typed, unless the person turns it off', async () => {
+  const { user, organization } = await g.owner({ name: 'Bo', email: 'bo@example.test', password: PASSWORD, organization: 'Narrators' });
+  const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.85', viewport: { width: 1280, height: 860 } });
+  await context.addInitScript(fakeBrowser, { speech: true, push: false });
+  try {
+    await signIn(context, g.url, 'bo@example.test', PASSWORD);
+    const project = await consoleRequest(context, g.url, 'POST', `/api/organizations/${organization.id}/projects`, { name: 'Site' });
+    const task = await g.store.createTask({ projectId: project.id, title: 'Ship the login page', workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: 'Ship the login page' }, createdBy: { kind: 'user', userId: user.id } });
+    await g.store.saveView(task.id, { taskId: task.id, title: task.title, workflow: 'software-dev', stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'human' }, actions: [{ name: 'followUp', label: 'Send', enabled: true }], state: {}, updatedAt: 2,
+      messages: [{ id: 'm0', role: 'user', text: '[narrated:] Ship the log in page', ts: 1 }, { id: 'a1', role: 'agent', text: 'Which provider should sign people in?', ts: 2 }],
+      participants: [{ key: 'do', label: 'Agent', role: 'do', state: 'idle', messages: 1 }] } as any);
+    // There is no workflow behind this gateway: what the box sends is caught here.
+    const sent: string[] = [];
+    await page.route(`**/api/tasks/${task.id}/{signal,messages}`, async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      sent.push(route.request().postDataJSON().text);
+      await route.fulfill({ json: {} });
+    });
+    const box = page.locator('.followup-box[data-role="do"]');
+    const input = box.locator('.followup-input');
+    const mic = box.locator('[data-mic]');
+    const recognizer = 'window.__speech.at(-1)';
+    const send = async () => { const count = sent.length; await box.locator('.followup-send').click(); await expect.poll(() => sent.length).toBe(count + 1); return sent.at(-1); };
+
+    await step('people see a small mic on a dictated message, not its mark', async () => {
+      await page.goto(`${g.url}/narrators/site/tasks/${task.num}`);
+      const said = page.locator('.msg.user').first();
+      await said.locator('.narrated-mark').waitFor();
+      expect(await said.locator('.narrated-mark').getAttribute('title')).toBe('Dictated');
+      expect(await said.locator('.msg-text').innerText()).toBe('Ship the log in page');
+    });
+
+    await step('dictated, then edited by hand: sent marked', async () => {
+      await mic.click();
+      await page.evaluate(`${recognizer}.hear([['use GitHub and keep email', true]])`);
+      await mic.click();
+      await input.press('End');
+      await page.keyboard.type(' as a fallback');
+      expect(await send()).toBe('[narrated:] use GitHub and keep email as a fallback');
+      await shot(page, 'narrated-sent', '.ck-compose');
+    });
+
+    await step('typed: sent as written, though the box was dictated into before', async () => {
+      await input.fill('');
+      await input.click();
+      await page.keyboard.type('Ship it on Friday');
+      expect(await send()).toBe('Ship it on Friday');
+    });
+
+    await step('a draft dictated and kept over a reload is still marked when sent', async () => {
+      await mic.click();
+      await page.evaluate(`${recognizer}.hear([['merge the impregnation', true]])`);
+      await mic.click();
+      await page.reload();
+      await expect.poll(() => input.inputValue()).toBe('merge the impregnation');
+      expect(await send()).toBe('[narrated:] merge the impregnation');
+    });
+
+    await step('Profile: Mark dictated messages, on by default, with what it does on hover', async () => {
+      await page.goto(`${g.url}/profile#preferences`);
+      const toggle = page.locator('#profile-preferences #profile-mark-dictated');
+      await page.locator('label.setting-row[for="profile-mark-dictated"]').waitFor();
+      expect(await toggle.isChecked()).toBe(true);
+      const row = page.locator('label.setting-row[for="profile-mark-dictated"]');
+      expect((await row.locator('.setting-label').innerText()).trim()).toMatch(/^Mark dictated messages/);
+      expect(await row.innerHTML()).toContain('Agents see [narrated:] before messages you dictate, so they read past mis-heard words.');
+      await shot(page, 'narrated-profile-setting', '#profile-preferences');
+      await row.click();
+      await expect.poll(async () => (await g.store.userPreferences(user.id)).dismissed).toContain('mark-dictated:off');
+      expect(await toggle.isChecked()).toBe(false);
+    });
+
+    await step('turned off: a dictated message is sent as said, unmarked', async () => {
+      await page.goto(`${g.url}/narrators/site/tasks/${task.num}`);
+      await mic.click();
+      await page.evaluate(`${recognizer}.hear([['deploy it tonight', true]])`);
+      await mic.click();
+      expect(await send()).toBe('deploy it tonight');
+    });
+
+    await step('turned on again (it follows the person to every device): marked again', async () => {
+      await page.goto(`${g.url}/profile#preferences`);
+      await page.locator('label.setting-row[for="profile-mark-dictated"]').click();
+      await expect.poll(async () => (await g.store.userPreferences(user.id)).dismissed).not.toContain('mark-dictated:off');
+      await page.goto(`${g.url}/narrators/site/tasks/${task.num}`);
+      await mic.click();
+      await page.evaluate(`${recognizer}.hear([['deploy it tonight', true]])`);
+      await mic.click();
+      expect(await send()).toBe('[narrated:] deploy it tonight');
+    });
+    await step('the new-task prompt: dictated and run, its agent reads it marked; its title is what was said', async () => {
+      // No workflow behind this gateway: starting is caught here; the prompt as saved is the server's.
+      await page.route('**/api/tasks/*/queue', (route) => route.fulfill({ json: {} }));
+      await page.goto(`${g.url}/narrators/site`);
+      await page.locator('#expand-task').click();
+      const prompt = page.locator('#tf-body textarea[data-field="prompt"]');
+      await page.locator('#tf-body [data-mic="prompt"]').click();
+      await page.evaluate(`${recognizer}.hear([['fix the log in page', true]])`);
+      await page.locator('#tf-body [data-mic="prompt"]').click();
+      expect(await prompt.inputValue()).toBe('fix the log in page');
+      const draft = async () => (await g.store.listTasks(project.id)).find((entry) => entry.params?.prompt?.includes('fix the log in page'));
+      await expect.poll(async () => (await draft())?.params?.prompt, { timeout: 10_000 }).toBe('fix the log in page'); // a draft is as written
+      await page.locator('#tf-queue').click();
+      await expect.poll(async () => (await draft())?.params?.prompt, { timeout: 10_000 }).toBe('[narrated:] fix the log in page');
+      expect((await draft())?.title).toBe('fix the log in page');
+    });
+
+    await step('Ask: what was dictated is asked marked', async () => {
+      const asked: string[] = [];
+      // Ask starts a task (or tells the CEO): caught here, answered with the task already made.
+      const answer = async (route: any) => {
+        const body = route.request().postDataJSON();
+        if (route.request().method() !== 'POST' || !(route.request().url().endsWith('/ask') || body?.params?.computer?.provider === 'none')) return route.fallback();
+        asked.push(body.prompt ?? body.params.prompt);
+        await route.fulfill({ json: { id: task.id, num: task.num, projectId: project.id } });
+      };
+      await page.route('**/api/organizations/*/ask', answer);
+      await page.route('**/api/projects/*/tasks', answer);
+      await page.goto(`${g.url}/narrators/site`);
+      await page.locator('#rail-ask').click();
+      const dialog = page.locator('dialog.ask-dialog');
+      await dialog.locator('[data-mic="ask"]').click();
+      await page.evaluate(`${recognizer}.hear([['what waits on me', true]])`);
+      await dialog.locator('button[value="submit"]').click();
+      await expect.poll(() => asked.length).toBe(1);
+      expect(asked[0]).toBe('[narrated:] what waits on me');
+    });
+
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+}, 120_000);
+
 // The owner's report (task #1136): dictating on Chrome for Android, the mic
 // went off mid-sentence and said "Dictation needs a connection". Chrome's
 // recognizer is Google's servers: it ends a session at every pause, on silence

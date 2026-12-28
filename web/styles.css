@@ -2124,6 +2124,9 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .msg .role { font-size: var(--fs-12h); font-weight: 600; color: var(--ink-2); }
 /* The speaker's name never breaks; its recipients (.msg-to) shorten first. */
 .msg-meta > .role { flex-shrink: 0; white-space: nowrap; }
+/* A dictated message (marked [narrated:] for agents): a small mic by who said it. */
+.msg-meta > .narrated-mark { display: inline-flex; flex: none; margin-left: -4px; color: var(--ink-3); }
+.msg-meta > .narrated-mark svg { width: 12px; height: 12px; }
 .msg.user .role { color: var(--ink-3); font-weight: 500; }
 /* The conversation pane and the public shared page read at body size. */
 .ck-thread > .thread, .shared-thread { gap: 22px; font-size: 16px; line-height: 1.6; }

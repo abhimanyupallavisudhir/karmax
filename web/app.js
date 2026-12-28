@@ -12383,11 +12383,12 @@ function askTavya({ listen = false, share = null, projectFiles = null } = {}) {
       const projectId = home || where.projectId;
       const created = where.canAsk && (!home || home === where.ceoProjectId)
         ? await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST',
-          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}) }) })
+          body: JSON.stringify({ prompt: dictatedSend('ask', text), ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}) }) })
         : await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
           workflow: NEW_TASK_WORKFLOW, ownAuthority: true, ...(projectFiles ? { projectFiles } : {}),
-          params: { prompt: text, computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
+          params: { prompt: dictatedSend('ask', text), computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
       asked = true;
+      if (draft.text.trim() === text) forgetDictated('ask');
       // Asked: the draft goes (unless more was written meanwhile, which stays for next time).
       if (draft.text.trim() === text) clearMessageDraft(draftKey);
       else { draft.images.length = 0; draft.files.length = 0; draft.projectFiles.length = 0; saveMessageDraft(draftKey); }
@@ -14579,6 +14580,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An attachment still uploading belongs to what is being saved: wait for it.
     if (pendingAttachments(formImages).length) await attachmentsSettled(formImages);
     const st = formState();
+    // Run (or saved to run, armed or a series): a prompt dictated into is marked for its agents; a draft stays as written.
+    const spoken = !draftMode && promptField && typeof st.body[promptField.name] === 'string' ? dictatedSend('prompt', st.body[promptField.name]) : null;
+    if (spoken != null) st.body[promptField.name] = spoken;
     // Drain any in-flight auto-save first: it may still be creating the draft (setting
     // draftId) or PATCHing older text. Waiting lets the branches below see the right
     // draftId and land last, so the explicit save/queue reflects the final form state.
@@ -14675,6 +14679,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         }
       }
       succeeded = true;
+      if (spoken != null) forgetDictated('prompt');
       // Running a repeatable task starts a new task, its run: name it and go
       // there, so it is never mistaken for this one (#616/#617). So does
       // installing a store task that runs when installed.
@@ -21912,7 +21917,14 @@ async function finishTalk(how) {
     reset();
     bar.querySelector('.ask-talk-caption').textContent = '';
     const field = conversationComposer(pageEndHost()) || document.querySelector('.followup-input:not([disabled])');
-    if (field && words) { field.value = joinHeard(field.value, words); field.dispatchEvent(new Event('input', { bubbles: true })); field.focus(); }
+    if (field && words) {
+      const said = dictatedInto(talk.micKey, words);
+      field.value = joinHeard(field.value, words);
+      forgetDictated(talk.micKey);
+      if (said && micKeyOf(field)) noteDictated(micKeyOf(field), field.value); // what was said stays said in the box
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.focus();
+    }
     return;
   }
   // A slip (a tap with nothing said) sends nothing.
@@ -21925,8 +21937,10 @@ async function finishTalk(how) {
     const ext = /ogg/.test(blob.type) ? '.ogg' : /mp4/.test(blob.type) ? '.m4a' : '.webm';
     const ref = await uploadFormFile(v, entry, blob, `voice${ext}`, 'audio');
     const author = bar.closest('[data-form-author]')?.dataset.formAuthor;
-    const text = `> Re: Question · ${askId}\n\n${words || `(a voice answer, ${formatClock(seconds)})`}`;
+    const said = words ? dictatedSend(talk.micKey, words) : `(a voice answer, ${formatClock(seconds)})`;
+    const text = `> Re: Question · ${askId}\n\n${said}`;
     const result = await postReply(v, 'do', { text, to: [author || defaultRecipientFor(v)], files: [{ ...ref, answer: folder }] });
+    forgetDictated(talk.micKey);
     S.answeredForms ||= new Set();
     S.answeredForms.add(key);
     reset();
@@ -22023,7 +22037,7 @@ function messageFormsIn(text) {
 }
 /** Whether a person's reply reads as this form's answer (as messageFormAnswer writes it, or typed alike; a head is skipped). */
 function answersForm(form, text) {
-  const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').trim();
+  const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').replace(/^\[narrated:\] ?/, '').trim();
   if (!reply) return false;
   if (form.quick) {
     const said = reply.toLowerCase();
@@ -22131,8 +22145,9 @@ function messageFormValues(formEl, form, submitter) {
 }
 
 /** What the agent reads: the answer as the person might have typed it, headed by the form it answers
- * (`askId`, its Needs-you id: the server writes the head whole). Secrets are never in it. */
-function messageFormAnswer(form, values, target, askId = form.askId) {
+ * (`askId`, its Needs-you id: the server writes the head whole). Secrets are never in it.
+ * `said`: the fields whose words were dictated (a recording's transcript), each marked [narrated:]. */
+function messageFormAnswer(form, values, target, askId = form.askId, said = new Set()) {
   const optionText = (field, value) => {
     const option = field.options.find((o) => o.value === value);
     return !option ? value : option.label === option.value ? option.label : `${option.label} (${option.value})`;
@@ -22146,7 +22161,7 @@ function messageFormAnswer(form, values, target, askId = form.askId) {
     if (field.type === 'secret') return value ? 'saved' : '';
     // Each file by where the agent finds it in its world.
     if (field.type === 'file') return (value || []).map((ref) => formAnswerPath(folder, ref)).join(', ');
-    if (field.type === 'voice') return !value ? '' : [value.transcript ? `“${value.transcript}”` : '',
+    if (field.type === 'voice') return !value ? '' : [value.transcript ? `${said.has(field.name) ? NARRATED_MARK : ''}“${value.transcript}”` : '',
       value.ref ? `(${formAnswerPath(folder, value.ref)}, ${formatClock(value.seconds || 0)})` : ''].filter(Boolean).join(' ');
     if (field.type === 'spot') return !value?.length ? '' : `${value.map((mark) => `(${percent(mark.x)}, ${percent(mark.y)})`).join(', ')} from the top left of ${field.media}`;
     if (field.type === 'draft') return !value ? '' : value.approved ? 'approved as drafted' : value.edited;
@@ -22238,11 +22253,16 @@ function wireMessageForms(root, v) {
         const author = formEl.closest('[data-form-author]')?.dataset.formAuthor;
         // Asked again or withdrawn since this page read it (an old tab): the answer goes to the current copy if it fits it.
         const askId = await checkFormStillAsked(v, form, messageFormAnswer(form, values, target, ''));
-        const text = messageFormAnswer(form, values, target, askId);
+        // A recording's transcript, as dictation wrote it (or edited since): marked as said.
+        const recordings = form.fields.filter((field) => field.type === 'voice');
+        const said = new Set(recordings.filter((field) => values[field.name]?.transcript && sentAsSaid(`form:${key}:${field.name}`, values[field.name].transcript)).map((field) => field.name));
+        const spoken = recordings.map((field) => `form:${key}:${field.name}`);
+        const text = messageFormAnswer(form, values, target, askId, said);
         const files = formAnswerFiles(form, values, formAnswerFolder(askId, key));
         const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)], ...(files.length ? { files } : {}) });
         ok = true;
         S.answeredForms.add(key);
+        forgetDictated(...spoken);
         forgetFormMedia(key);
         delete S.formDrafts[key];
         delete S.formErrors[key];
@@ -22330,7 +22350,10 @@ function renderConversationEntry(entry, v = S.view) {
     // A person's reply to a Status item, or a form's answer: what it replies to, then what they said.
     const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
     const answered = m.role === 'user' && !replied ? formAnswerRef(m.text) : null;
-    const text = replied ? replied.rest : answered ? answered.rest : m.text;
+    const quoted = replied ? replied.rest : answered ? answered.rest : m.text;
+    // Said aloud (marked [narrated:] for agents): a small mic by who said it, instead of the mark.
+    const spoken = m.role === 'user' && messageOrigin(m) === 'person' && quoted.includes(NARRATED_MARK.trim());
+    const text = spoken ? withoutNarratedMarks(quoted) : quoted;
     // An open question asked with one form is drawn as a decision: its chips and its question first, then what the agent says, then the form.
     const decision = m.role === 'agent' ? askDecision(entry, v) : null;
     const said = m.role === 'agent' ? (decision ? askHeadHtml(decision) : '') + renderAgentMessageBody(m.text, v, math, formContext(entry))
@@ -22349,7 +22372,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${spoken ? NARRATED_ICON : ''}${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -27673,7 +27696,7 @@ function wireFollowupBox(view, box) {
       // prompt names no agent of this one: there it only picks who carries on.
       const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
       const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
-      const message = await composedMessage(sealed ? text : said.text, images, files);
+      const message = await composedMessage(dictatedSend(`followup:${key}`, text, sealed ? text : said.text), images, files);
       if (!text && !images.length && !files.length) return;
       // A shared conversation addresses whoever was mentioned, in order;
       // new agents travel with the message that calls them.
@@ -27684,6 +27707,7 @@ function wireFollowupBox(view, box) {
       const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
         ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
       sent = true;
+      forgetDictated(`followup:${key}`);
       if (shared) {
         countMentions(to);
         delete S.followupMentions[key];
@@ -43167,6 +43191,7 @@ function toggleDictation(key) {
     target.value = state.written = `${before}${lead}${text}${tail}${after}`;
     const caret = before.length + lead.length + text.length;
     target.setSelectionRange?.(caret, caret);
+    if (text) noteDictated(key, target.value); // what is sent from this box is marked as said (dictatedSend)
     target.dispatchEvent(new Event('input', { bubbles: true })); // drafts, sizing, @ and [[ menus
   };
   // The stop phrase said: what came before it stays, and dictation ends.
@@ -43335,6 +43360,94 @@ if (typeof document !== 'undefined') {
   window.addEventListener('online', () => S.dictation?.resume?.());
   window.addEventListener('offline', () => S.dictation?.offline?.());
 }
+
+// ── Dictated messages marked for agents (wiki features/push-and-voice § Marked for agents)
+// Transcription hears sound-alikes ("impregnation" for "implementation", a
+// capital mid-sentence), so what a person sends from a box they dictated into
+// reaches every agent headed `[narrated:] `, which every agent's working
+// instructions explain (GLOBAL_INSTRUCTIONS): read it by its meaning. The mark
+// is in the stored text, so every later reader has it too: any provider, a
+// fork, the history tools. One path for every box with tavya's mic (a task's
+// message box, Ask, the task form's prompt, a form's recording, hold to talk):
+// dictation notes the box it wrote into, by its mic key, with the box's text,
+// kept current as the person edits it (any input in it) and forgotten when it
+// is emptied; the box's send passes its text through dictatedSend and, once
+// sent, forgets the note. A box whose text is no longer the noted one (another
+// draft in the task form) is not marked. Notes are kept per person in this
+// browser, like drafts, so a reload keeps a dictated draft's mark. Typed or
+// pasted text, and words said through a phone keyboard's own mic, are not
+// marked: the page cannot tell those apart. Profile → Mark dictated messages
+// turns it off (a preference on every device: MARK_DICTATED_OFF dismissed).
+const NARRATED_MARK = '[narrated:] ';
+const MARK_DICTATED_OFF = 'mark-dictated:off';
+const DICTATED_STORE = 'tavya.dictated.';
+function markDictatedEnabled() { return !(S.preferences?.dismissed || []).includes(MARK_DICTATED_OFF); }
+function dictatedNotes() {
+  const key = `${DICTATED_STORE}${S.user?.id || 'local'}`;
+  if (S.dictatedNotes?.key !== key) {
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem(key) || 'null'); } catch { /* private mode */ }
+    const fresh = Date.now() - DRAFT_MAX_AGE_MS;
+    S.dictatedNotes = { key, boxes: Object.fromEntries(Object.entries(stored && typeof stored === 'object' ? stored : {})
+      .filter(([, note]) => typeof note?.text === 'string' && Number(note.at) > fresh)) };
+  }
+  return S.dictatedNotes;
+}
+function saveDictatedNotes(notes) {
+  try { if (Object.keys(notes.boxes).length) localStorage.setItem(notes.key, JSON.stringify(notes.boxes)); else localStorage.removeItem(notes.key); } catch { /* kept for this page */ }
+}
+function noteDictated(micKey, text) {
+  const notes = dictatedNotes();
+  notes.boxes[micKey] = { text: String(text), at: Date.now() };
+  saveDictatedNotes(notes);
+}
+function forgetDictated(...micKeys) {
+  const notes = dictatedNotes();
+  if (!micKeys.some((micKey) => notes.boxes[micKey])) return;
+  for (const micKey of micKeys) delete notes.boxes[micKey];
+  saveDictatedNotes(notes);
+}
+/** Whether the box of `micKey`, showing `text`, holds words dictated into it. */
+function dictatedInto(micKey, text) {
+  const noted = dictatedNotes().boxes[micKey]?.text.trim();
+  return !!noted && noted === String(text ?? '').trim();
+}
+// A reply's head that tavya writes (a form's answer: `> Re: Question · …`; a
+// Status item's quote: `> Re: Status · …` and its excerpt line) stays first,
+// where the server and the console read it: the mark heads what the person said.
+const REPLY_HEAD = /^> Re: (?:Question|Status) · [^\n]*(?:\n>[^\n]*)?\n*/;
+/** `text` marked as said aloud (after a reply's head; once). */
+function narrated(text) {
+  const all = String(text ?? '');
+  const head = REPLY_HEAD.exec(all)?.[0] || '';
+  const said = all.slice(head.length);
+  if (!said.trim() || said.startsWith(NARRATED_MARK.trim())) return all;
+  return `${head}${head && !head.endsWith('\n\n') ? (head.endsWith('\n') ? '\n' : '\n\n') : ''}${NARRATED_MARK}${said}`;
+}
+/** A person's message as people read it: without its marks (the conversation shows NARRATED_ICON). */
+function withoutNarratedMarks(text) { return String(text ?? '').replace(/\[narrated:\] ?/g, ''); }
+const NARRATED_ICON = `<span class="narrated-mark" title="Dictated" aria-label="Dictated" role="img">${ICON.mic}</span>`;
+/** Whether what the box of `micKey` shows (`shown`) goes marked: words were
+ *  dictated into it, and the person did not turn marking off. */
+function sentAsSaid(micKey, shown) { return markDictatedEnabled() && dictatedInto(micKey, shown); }
+/** What the box of `micKey` sends: `text` (by default what it shows) marked when sentAsSaid. */
+function dictatedSend(micKey, shown, text = shown) { return sentAsSaid(micKey, shown) ? narrated(text) : text; }
+// The mic key of a box's text field: its mic's, or a message box's own (a
+// hold-to-talk answer moved into it by Edit, where the box shows no mic).
+function micKeyOf(field) {
+  const button = field?.closest?.('.prompt-field, [data-dictation-box]')?.querySelector('[data-mic]');
+  if (button) return micField(button.dataset.mic).field === field ? button.dataset.mic : null;
+  const box = field?.classList?.contains('followup-input') ? field.closest('.followup-box') : null;
+  return box ? `followup:${box.dataset.taskId}/${box.dataset.role}` : null;
+}
+if (typeof document !== 'undefined') document.addEventListener('input', (event) => {
+  const field = event.target;
+  if (field?.tagName !== 'TEXTAREA') return;
+  const micKey = micKeyOf(field);
+  if (!micKey || !dictatedNotes().boxes[micKey]) return;
+  if (field.value.trim()) noteDictated(micKey, field.value);
+  else forgetDictated(micKey);
+}, true);
 
 // Read replies aloud (Profile, this device): each new answer that lands on the
 // open task is spoken. Starting to type, dictate or send stops it.
@@ -45009,6 +45122,11 @@ function profileView() {
           <span class="setting-value"></span>
           <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-read-aloud" ${readAloudEnabled() ? 'checked' : ''} /></span>
         </label>`}
+        ${u ? `<label class="setting-row" for="profile-mark-dictated">
+          <span class="setting-label">Mark dictated messages ${policyTip(`Agents see ${NARRATED_MARK.trim()} before messages you dictate, so they read past mis-heard words.`)}</span>
+          <span class="setting-value"></span>
+          <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-mark-dictated" ${markDictatedEnabled() ? 'checked' : ''} /></span>
+        </label>` : ''}
         ${u ? profileTipsRow() : ''}
         ${profileWalkthroughRow(u?.id)}
       </div>
@@ -45617,6 +45735,15 @@ function wireProfileView() {
   $('#profile-mathjax')?.addEventListener('change', (e) => {
     setMathjaxEnabled(e.target.checked);
     toast(`MathJax ${e.target.checked ? 'on' : 'off'}`);
+  });
+  // Mark dictated messages: a preference on every device (off: MARK_DICTATED_OFF dismissed).
+  $('#profile-mark-dictated')?.addEventListener('change', async (e) => {
+    const box = e.target;
+    box.disabled = true;
+    try {
+      S.preferences = await api('/api/user/preferences', { method: 'PATCH', body: JSON.stringify(box.checked ? { undismiss: [MARK_DICTATED_OFF] } : { dismiss: [MARK_DICTATED_OFF] }) });
+    } catch (error) { box.checked = !box.checked; toast(error.message, true); }
+    finally { box.disabled = false; }
   });
   $('#profile-read-aloud')?.addEventListener('change', (e) => {
     try { localStorage.setItem('karmax-read-aloud', e.target.checked ? '1' : '0'); } catch {}
