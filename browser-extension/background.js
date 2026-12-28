@@ -6,6 +6,7 @@
 // with Google/GitHub… into one) until they lend it to their agents.
 import { refusedSignIn, signInCookies, NOT_SIGN_IN_COOKIES } from './lib/policy.js';
 import { agentCommands, openedNote, refuse } from './lib/commands.js';
+import { liveViews } from './lib/live-view.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
 import { seal } from './lib/seal.js';
@@ -173,6 +174,8 @@ function drop(ws, code, why, again = true) {
   socket = undefined;
   ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
   try { ws.close(code, why); } catch {}
+  // Show tab's live views were tavya's to show: they end with the socket (tavya starts them again on the next).
+  void views.stopAll();
   for (const [id, waiting] of asked) { clearTimeout(waiting.timer); waiting.reject(new Error('Not connected to tavya')); asked.delete(id); }
   void linkState(false, why);
   void badge();
@@ -228,8 +231,9 @@ async function connect(now = false) {
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
         // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
         // `files`: upload_file gives files through any door (a button's chooser, showOpenFilePicker, a drop zone), several at once.
+        // `drive`: Show tab's live view streams a tab and takes its person's clicks and typing there (lib/live-view.js).
         // `focused`: its tabs act as in a focused window, and a click says what followed it (driver.js § A focused window).
-        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, focused: 1 },
+        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, drive: 1, focused: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -301,6 +305,16 @@ async function onMessage(ws, data) {
     }
     return reply(ws, answer);
   }
+  // Show tab's live view (its person's own look and input, never an agent's command: no receipt, nothing the policy judges).
+  if (message.type === 'view-start') {
+    let answer;
+    try { answer = { type: 'result', id: message.id, ok: true, data: await views.start(message) }; }
+    catch (error) { answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra }; }
+    return reply(ws, answer);
+  }
+  if (message.type === 'view-input') return views.input(String(message.view ?? ''), message.events);
+  if (message.type === 'view-ack') return views.ack(String(message.view ?? ''), Number(message.seq));
+  if (message.type === 'view-stop') return views.stop(String(message.view ?? ''));
   if (message.type === 'command') {
     const started = Date.now();
     const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
@@ -421,6 +435,14 @@ const commands = agentCommands({
   taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
 });
 const { access, run } = commands;
+// Show tab's live view (lib/live-view.js): the tab's frames to tavya, its person's input to the tab.
+const views = liveViews({ cdp, pages: { get: page, show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
+  unhide: async (tabId) => {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    const window = tab ? await chrome.windows.get(tab.windowId).catch(() => undefined) : undefined;
+    if (window?.state === 'minimized') await chrome.windows.update(window.id, { state: 'normal' }).catch(() => {});
+  } },
+post: (message) => { if (live()) socket.send(JSON.stringify(message)); } });
 
 // ── tabs, groups and the agents' window ────────────────────────────────────
 async function agentWindow() {
@@ -487,6 +509,7 @@ async function page(task, pageId) {
 }
 
 async function forget(tabId) {
+  views.tabGone(tabId);
   cdp.tabs.delete(tabId);
   const gone = await changeAgents((value) => { const entry = value.tabs[tabId]; delete value.tabs[tabId]; return entry; });
   // tavya stops offering to show it (Show tab).
@@ -513,8 +536,11 @@ async function reveal(taskId, pageId) {
   await chrome.tabs.update(tabId, { active: true });
   const shown = await chrome.windows.get(tab.windowId).catch(() => undefined);
   await chrome.windows.update(tab.windowId, { focused: true, ...(shown?.state === 'minimized' ? { state: 'normal' } : {}) });
+  // Whether the desktop let Chrome take the focus (Wayland and Windows' foreground lock may not): tavya names the group if not.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const raised = !!(await chrome.windows.get(tab.windowId).catch(() => undefined))?.focused;
   await record({ taskId, num: task?.num, action: 'show_tab', outcome: 'done' });
-  return { page_id: found[1].pageId };
+  return { page_id: found[1].pageId, raised, ...(task ? { group: groupTitle(task) } : {}) };
 }
 /** Give a tab back: detach, forget. */
 async function release(tabId) { await cdp.detach(tabId); await forget(tabId); }
@@ -560,7 +586,10 @@ async function badge() {
 
 // ── what happens in the agents' tabs ──────────────────────────────────────
 // `source.sessionId`: one of the tab's other sites' frames (driver.js § Other sites' frames; Chrome 125+).
-chrome.debugger.onEvent.addListener((source, method, params) => commands.onEvent(source.tabId, method, params, source.sessionId));
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  commands.onEvent(source.tabId, method, params, source.sessionId);
+  views.onEvent(source.tabId, method, params, source.sessionId);
+});
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;

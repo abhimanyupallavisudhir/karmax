@@ -11,6 +11,8 @@ export function chromeHolds(profile: string, platform?: NodeJS.Platform): boolea
 export function profileHolder(profile: string, self?: number): ProfileHolder | undefined;
 export function holdProfile(profile: string, app: 'cli' | 'desktop'): { held: ProfileHolder; release?: undefined } | { release: () => void; held?: undefined };
 export function holderName(holder: ProfileHolder | undefined): string;
+/** The title Show tab raises and names tavya's window by: its own when titled, else its active page's (none: undefined). */
+export function windowTitle(options: { titled?: boolean; title?: string; pageTitle?: string }): string | undefined;
 export function chromeArgs(profile: string): string[];
 export function windowArgs(profile: string, title: string): string[];
 export function browserName(file: string): 'Chrome' | 'Chromium' | 'Edge';
@@ -40,6 +42,8 @@ export interface LocalBrowserOptions {
   /** The account's access token; `renew` forces a fresh one. Throws `{refused: true}` when the sign-in is gone. */
   token(options: { renew?: boolean }): Promise<string>;
   onEvent?(event: LocalBrowserEvent): void;
+  /** How Show tab tries to bring the window forward (default raiseWindow of raise-window.mjs). */
+  raise?(options: { title: string; pid?: number }): Promise<{ raised: boolean; how?: string }>;
 }
 
 export class LocalBrowser {

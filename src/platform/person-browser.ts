@@ -1194,7 +1194,7 @@ export function withTabLinks(out: BrowserAnswer, address: string | undefined, op
   if (typeof result.page_id === 'number') {
     result.link = address + tabAnchor(result.page_id);
     result.show_tab = `[${label(result)}](${String(result.link)})`;
-    if (opened) result.link_note = 'To send the person to this tab, paste show_tab in your message, ask or Status; never describe where the tab is.';
+    if (opened) result.link_note = 'To hand the person this tab (live, they click and type on it from any device), paste show_tab in your message, ask or Status; never describe where the tab is.';
   }
   if (Array.isArray(result.pages)) result.pages = (result.pages as Array<Record<string, unknown>>)
     .map((page) => typeof page.page_id === 'number' ? { ...page, link: address + tabAnchor(page.page_id), show_tab: `[${label(page)}](${address + tabAnchor(page.page_id)})` } : page);

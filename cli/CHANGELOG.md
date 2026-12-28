@@ -17,6 +17,15 @@ a change on the page. When nothing followed, or something covered the button,
 the click shows as "no effect" in your browser's log and the agent is told
 not to press a Pay or Order button again blindly.
 
+## 1.18.0
+
+**Use a task's tab from anywhere.** Show tab (and every tab link an agent
+sends you) now opens the page live in tavya, and you can use it there: click,
+scroll, type, paste, enter a code. It works the same from your phone. On the
+computer where tavya's browser runs, its window also comes to the front where
+your desktop allows it (X11, Sway, Hyprland, KDE); elsewhere tavya names the
+window to switch to: *tavya — your account*.
+
 ## 1.17.0
 
 **No more warning bar in tavya’s browser.** Its window no longer opens with
