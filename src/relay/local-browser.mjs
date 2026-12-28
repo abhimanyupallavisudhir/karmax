@@ -99,7 +99,10 @@ export function profileDir(configDir, server, accountId) {
  */
 export function chromeArgs(profile, title) {
   return [`--user-data-dir=${profile}`, '--remote-debugging-pipe', '--disable-blink-features=AutomationControlled',
-    '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen', `--window-name=${title}`, 'about:blank'];
+    '--no-first-run', '--no-default-browser-check', '--disable-search-engine-choice-screen',
+    // A window behind others still paints, so Show tab's live view (on the person's phone) pictures it (Windows and macOS
+    // stop painting covered windows otherwise). Pages see nothing of it but a page that stays "visible".
+    '--disable-backgrounding-occluded-windows', `--window-name=${title}`, 'about:blank'];
 }
 
 // ── who holds it ────────────────────────────────────────────────────────────
@@ -306,6 +309,8 @@ export class LocalBrowser {
           this.forget(tabId);
         },
         show: async (tabId) => { await cdp.send(tabId, 'Page.bringToFront').catch(() => {}); },
+        // Its person looks at it from tavya (Show tab's live view): a minimised window is restored, as Show tab does here.
+        unhide: async (tabId) => { const tab = routes.get(tabId); if (tab) await this.restore(tab.targetId); },
       },
       taskOf: async (tabId) => routes.get(tabId)?.taskId,
       files: { receive: (files, asked) => this.transfers.receive(files, asked), path: (file, asked) => this.transfers.path(file, asked) },
@@ -483,11 +488,16 @@ export class LocalBrowser {
     const found = mine.find(([, tab]) => tab.pageId === Number(wanted)) ?? (pageId === undefined ? mine[0] : undefined);
     if (!found) throw refuse('That tab was closed.', { code: 'no_page' });
     const [, tab] = found;
-    const shown = await this.cdp.send('Browser.getWindowForTarget', { targetId: tab.targetId }).catch(() => undefined);
-    if (shown?.bounds?.windowState === 'minimized') await this.cdp.send('Browser.setWindowBounds', { windowId: shown.windowId, bounds: { windowState: 'normal' } }).catch(() => {});
+    await this.restore(tab.targetId);
     await this.cdp.send('Target.activateTarget', { targetId: tab.targetId });
     this.record({ taskId, num: this.tasks.get(taskId)?.num, action: 'show_tab', outcome: 'done' });
     return { page_id: tab.pageId };
+  }
+
+  /** A target's window un-minimised (Chrome paints nothing in a minimised one). */
+  async restore(targetId) {
+    const shown = await this.cdp.send('Browser.getWindowForTarget', { targetId }).catch(() => undefined);
+    if (shown?.bounds?.windowState === 'minimized') await this.cdp.send('Browser.setWindowBounds', { windowId: shown.windowId, bounds: { windowState: 'normal' } }).catch(() => {});
   }
 
   async openPage(task) {

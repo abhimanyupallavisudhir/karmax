@@ -13,6 +13,14 @@ const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** How long a click upload_file makes waits for the file chooser it should open. */
 const CHOOSER_MS = 3000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** How long Show tab's live view waits for Chrome to paint the page before saying it is not being painted. */
+const VIEW_PAINT_MS = 5000;
+/** `promise`, or `error()` thrown after `ms` (the promise's own late answer or failure is dropped). */
+function within(promise, ms, error) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(error()), ms); })])
+    .finally(() => { clearTimeout(timer); promise.catch(() => {}); });
+}
 /** The largest file a download brings back to the agent (it crosses tavya's socket in one answer). */
 export const DOWNLOAD_MAX_BYTES = 15 * 1024 * 1024;
 
@@ -509,10 +517,16 @@ export function agentCommands(host) {
       case 'take_screenshot': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
+        // `view`: its person asked to see it (Show tab, maybe from their phone): a minimised window is restored, since
+        // Chrome paints nothing there (and its screenshot never answers).
+        if (args.view === true) await host.pages.unhide?.(tabId);
         // Only the active tab of a window is painted: shown in the agents' window (the person's own window keeps its focus).
         await host.pages.show(tabId);
         await new Promise((resolve) => setTimeout(resolve, 150));
-        const png = await cdp.screenshot(tabId, args.full_page === true);
+        // A view answers within VIEW_PAINT_MS: a screen that is locked or off paints nothing, and the person is told so at once.
+        const png = args.view === true ? await within(cdp.screenshot(tabId, false), VIEW_PAINT_MS,
+          () => refuse('The page is not being painted (the screen may be locked or off).', { code: 'timeout' }))
+          : await cdp.screenshot(tabId, args.full_page === true);
         // `view`: its person looking at the page from tavya (Show tab's live view), not an agent's action.
         if (args.view !== true) await logged(site);
         return { ...(await pageInfo(tabId, pageId)), site, png };

@@ -3,6 +3,14 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.16.0
+
+**Show tab works from your phone.** When you open a task's tab from another
+device, tavya's browser now restores its window if it was minimised and keeps
+painting it when other windows cover it, so you see the page instead of
+waiting. When it still can't send a picture, for example because the screen is
+locked, it says so within five seconds.
+
 ## 1.15.0
 
 **Agents can pay at checkouts whose expiry is a dropdown.** When an agent

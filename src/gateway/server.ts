@@ -270,7 +270,8 @@ import { avatarDecision, recordAvatarDecision } from '../platform/avatar-decisio
 import { ELICITATION_POLICY_LABELS, elicitationPolicy, isElicitationPolicy, loosens, setElicitationPolicy } from '../platform/elicitation-policy.js';
 import { defaultAgentProfile, projectReadiness, usableAgentCredentials, type ReadinessDeps } from '../platform/readiness.js';
 import { ComputeQuoteChanged } from '../platform/computer-route.js';
-import { EmptyReportError, errorReporter, reportError, reportFromPerson, reportReceipt, ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
+import { answerReport, EmptyAnswerError, EmptyReportError, errorReporter, reportAnswerNotice, reportError, reportFromPerson, reportReceipt, reportsOfKey,
+  ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
 import { errorReportSettings, reportStatus, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
@@ -470,6 +471,9 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/error-reports' && !read) return 'none';
   // A report's receipt: the handler shows it only to its sender (and its task's other agents) or the reports' project.
   if (/^\/api\/error-reports\/[^/]+$/.test(p) && read) return 'none';
+  // The reports of one bug, and answering one: the handler asks the reports' project and its fixer.
+  if (p === '/api/error-reports' && read) return 'none';
+  if (/^\/api\/error-reports\/[^/]+\/answer$/.test(p) && !read) return 'none';
   // A console page's own health: its stylesheet (counted like a person's report), its cache.
   if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
@@ -1531,7 +1535,8 @@ export class Gateway {
     this.browserHub = new BrowserHub({ hello: (c) => routes!.hubEvents().hello(c),
       message: (c, m) => routes!.hubEvents().message(c, m), grantLive: (id) => routes!.hubEvents().grantLive(id),
       request: (c, m) => routes!.hubEvents().request(c, m), closed: (c, close) => routes!.hubEvents().closed(c, close),
-      pagesChanged: (c, taskId) => routes!.hubEvents().pagesChanged(c, taskId) });
+      pagesChanged: (c, taskId) => routes!.hubEvents().pagesChanged(c, taskId),
+      pictured: (c, taskId, pageId, png) => routes!.hubEvents().pictured(c, taskId, pageId, png) });
     const noticeApi = deps.api && 'relayNotice' in deps.api ? deps.api : undefined;
     // Work waiting on a person's browser or computer is woken when it is back (wiki features/person-devices): one mechanism, durable.
     this.personDevices = new PersonDevices({ store: deps.store,
@@ -1580,11 +1585,30 @@ export class Gateway {
     // Show tab: a task's pages in its person's own browser, brought to the front from its ask or Status card.
     const browserPages = new BrowserPages({ store: deps.store, hub: this.browserHub, reveal: (c, taskId, pageId, ms) => this.browserHub.reveal(c, taskId, pageId, ms),
       // The live view's picture: that page's screenshot, marked as the person's look (not logged as an agent's action by browsers that read `view`).
-      capture: (c, task, page, ms) => {
+      capture: async (c, task, page, ms) => {
         this.personBrowser.viewed(task.id);
-        return this.browserHub.commandOn(c, { taskId: task.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task }, ms);
+        const picture = () => this.browserHub.commandOn(c, { taskId: task.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task }, ms);
+        const first = await picture();
+        // An older tavya browser refuses its own sensitive sites unless its policy names them: named as for an agent's
+        // command (#1831's PersonBrowser.nameRefused, one code path), then asked once more. Absent before #1831 lands.
+        const nameRefused = (this.personBrowser as { nameRefused?: (connection: typeof c, site: string) => Promise<boolean> }).nameRefused;
+        if (!first.ok && first.code === 'needs_site' && typeof first.site === 'string' && first.site && nameRefused
+          && await nameRefused.call(this.personBrowser, c, first.site).catch(() => false)) return picture();
+        return first;
       },
-      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId) });
+      organizationEnabled: (organizationId) => this.personBrowser.organizationEnabled(organizationId),
+      // Where a page is when its person looks from another device: the computer's name (its relay's), when its browser was last connected.
+      device: async (userId, kind) => {
+        const seen = await this.personDevices.lastSeen(userId, kind === 'extension' ? 'browser' : 'computer-browser');
+        const relay = kind === 'computer' ? await this.personDevices.lastSeen(userId, 'computer') : undefined;
+        return { ...(relay?.label ? { computer: relay.label } : {}), ...(seen?.at ? { seenAt: seen.at } : {}) };
+      },
+      // The person's own step: open that browser again, or update it (the exact command for their account, as every device step says).
+      step: async (userId, kind, cause, minVersion) => {
+        const step = await this.personDevices.stepText(userId, kind === 'extension' ? 'browser' : 'computer-browser',
+          { cause: cause === 'too-old' ? 'too-old' : 'away', ...(minVersion ? { minVersion } : {}) });
+        return { title: step.title, ...(step.command ? { command: step.command } : {}) };
+      } });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}), pages: browserPages,
       mayReadTask: async (token, taskId) => {
@@ -4333,6 +4357,48 @@ export class Gateway {
         const caller = actorPrincipal(callerIdentity.actor);
         if (!receipt || !(await this.mayReadReport(token, caller, receipt))) return this.json(res, 404, { error: `no report ${reportMatch[1]}` });
         return this.json(res, 200, await reportStatus(store, receipt));
+      }
+      // Every report counted under one bug's key, for those who read the
+      // reports' project (its fixer): who sent each, so it can answer them.
+      if (p === '/api/error-reports' && method === 'GET') {
+        const key = url.searchParams.get('key') ?? '';
+        if (!/^[0-9a-f]{16}$/.test(key)) return this.json(res, 400, { error: '`key` is a bug\'s fingerprint: 16 hex digits.' });
+        const { projectId } = await errorReportSettings(store);
+        if (!projectId || !(await this.authz.check(token, 'project:read', await this.reportsScope(projectId))).ok)
+          return this.json(res, 404, { error: 'no reports you can read' });
+        const receipts = (await reportsOfKey(store, key)).filter((receipt) => receipt.projectId === projectId);
+        return this.json(res, 200, { reports: await Promise.all(receipts.map(async (receipt) => ({ ...await reportStatus(store, receipt), by: receipt.by }))) });
+      }
+      // Answer a report's sender (tavya-error 337d04d85061eaf3): kept on its
+      // receipt, and told to the task that sent it. It speaks through the
+      // reports' fixer series, so whoever may message that series answers: its
+      // runs and the project's other agents and people, not mere readers.
+      const answerMatch = p.match(/^\/api\/error-reports\/([^/]+)\/answer$/);
+      if (answerMatch && method === 'POST') {
+        const receipt = await reportReceipt(store, answerMatch[1]!);
+        const { fixerTaskId } = receipt ? await errorReportSettings(store) : {};
+        if (!receipt || !(await this.authz.check(token, 'project:read', await this.reportsScope(receipt.projectId))).ok)
+          return this.json(res, 404, { error: `no report ${answerMatch[1]}` });
+        if (!fixerTaskId || !(await this.authz.check(token, 'task:conversation:message', { taskId: fixerTaskId, ...await this.reportsScope(receipt.projectId) })).ok)
+          return this.json(res, 403, { error: 'Only those who may message the series that fixes reports (its runs among them) answer one.' });
+        const b = await this.body(req);
+        let answered: ReportReceipt;
+        try {
+          answered = await answerReport(store, receipt, { text: typeof b.text === 'string' ? b.text : '', by: actorPrincipal(callerIdentity.actor) });
+        } catch (error) {
+          if (error instanceof EmptyAnswerError) return this.json(res, 400, { error: error.message });
+          throw error;
+        }
+        const answer = answered.answers!.at(-1)!;
+        // The sending task hears it as tavya's notice, when it can take a message
+        // (sayToTask queues it; a finished task is not continued for it).
+        const sender = /^task-agent:([^:]+):/.exec(receipt.by)?.[1];
+        let told = false;
+        if (sender && await store.taskMetadata(sender)) {
+          await api.sayToTask(sender, reportAnswerNotice(receipt, answer.text), BRAND, 'system:error-reports');
+          told = true;
+        }
+        return this.json(res, 200, { answered: true, ...(told ? { told: sender } : {}), status: await reportStatus(store, answered) });
       }
       // A console page that ran without its own stylesheet, and what it did
       // about it (web/app.js `// ── One build`, task #1312): counted on one
@@ -19021,6 +19087,11 @@ export class Gateway {
     const build = consoleBuildOf(req.headers[CONSOLE_BUILD_HEADER]);
     const current = consoleBuild(this.deps.staticDir)?.id;
     return build ? { console: { build, outdated: consoleBuildState(build, current) === 'outdated' } } : {};
+  }
+
+  /** The scope of the project reports go to. */
+  private async reportsScope(projectId: string): Promise<{ projectId: string; organizationId?: string }> {
+    return { projectId, organizationId: (await this.deps.store.getProject(projectId))?.organizationId };
   }
 
   private async mayReadReport(token: string, caller: string, receipt: ReportReceipt): Promise<boolean> {
