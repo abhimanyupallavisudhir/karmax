@@ -3,7 +3,8 @@
 #   1. the sync engine (desktop/sync, Rust) for Apple silicon and Intel, as one static library in an xcframework;
 #   2. its Swift bindings (UniFFI);
 #   3. the File Provider extension (SwiftPM) → build/TavyaFinder.appex, universal, ad-hoc signed;
-#   4. the app's native module for domains and the shared keychain → build/tavya-finder.node, universal.
+#   4. the app's native module for domains and the shared keychain → build/tavya-finder.node, universal;
+#   5. tavya-screen, the helper agents use the person's screen through (Screen/build.sh) → build/tavya-screen, universal.
 # desktop/scripts/finder.cjs (electron-builder's afterPack) puts both into the app and signs the extension.
 # `./build.sh test` also runs the extension's XCTest suite (FinderCoreTests).
 set -euo pipefail
@@ -61,4 +62,7 @@ clang++ -std=c++17 -ObjC++ -fobjc-arc -Wall -Werror -bundle -undefined dynamic_l
   -DNODE_GYP_MODULE_NAME=tavya_finder -I"$node_include" Native/finder.mm \
   -framework Foundation -framework FileProvider -framework Security -o build/tavya-finder.node
 lipo -archs build/tavya-finder.node
-echo "built: $appex, build/tavya-finder.node"
+
+echo "── tavya-screen (agents on the person's screen)"
+Screen/build.sh
+echo "built: $appex, build/tavya-finder.node, build/tavya-screen"
