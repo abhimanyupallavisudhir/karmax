@@ -51,7 +51,9 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
   let state = { words: '', task: undefined, paused: false, stopped: false };
   let edge = 'top';
   const common = { frame: false, transparent: false, resizable: false, movable: false, minimizable: false, maximizable: false, focusable: false,
-    skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false, webPreferences: { sandbox: true, contextIsolation: true } };
+    skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false, webPreferences: { sandbox: true, contextIsolation: true },
+    // On a Mac, else macOS moves the frame's edges off the menu bar and the Dock.
+    enableLargerThanScreen: true };
 
   function build() {
     if (pill && !pill.isDestroyed()) return;

@@ -146,25 +146,43 @@ class MacScreen {
   /**
    * Every window shown, bottom to top. The menu bar is drawn by the window server but belongs to the frontmost app
    * (a click in it is a click in that app: a browser's menu is the browser's); the window server's other windows (the
-   * cursor, its own overlays) are no app's.
+   * cursor, its own overlays) are no app's. No window is a `popup` taking keys without the focus (X11's dmenu): on
+   * a Mac the keys go to the focused app, Spotlight's panel included, so its menu bar icon is no launcher.
    */
   async windows() {
-    const { windows = [], front = {} } = await this.helper.call('windows');
+    const [{ windows = [], front = {} }, size] = await Promise.all([this.helper.call('windows'), this.size()]);
     const out = [];
     for (const w of windows) {
       const server = lower(w.owner) === 'window server';
       if (server && lower(w.title) !== 'menubar') continue;
+      // The Dock keeps a window over the whole screen that clicks pass through: it neither takes a click nor hides
+      // what is under it (its bar is found by the hit test, windowAt).
+      if (lower(w.bundle) === 'com.apple.dock' && w.rect.width >= size.width && w.rect.height >= size.height) continue;
       const app = server ? front : w;
       out.push({
         id: w.id, pid: server ? front.pid : w.pid, rect: w.rect, title: server ? '' : w.title ?? '',
-        ids: appIds(app), name: app.name || app.owner || app.exe || '', own: !!app.own, popup: w.layer !== 0, layer: w.layer,
+        ids: appIds(app), name: app.name || app.owner || app.exe || '', own: !!app.own, layer: w.layer,
       });
     }
     return out;
   }
 
+  /**
+   * The window a click at a screen point reaches. macOS says which app's element is there (Accessibility's hit test,
+   * which knows the windows clicks pass through); its topmost window there is the one, else the app itself (the
+   * Dock's bar). Where nothing answers (an app without accessibility), the topmost window shown there.
+   */
   async windowAt(px, py, windows) {
     const list = windows ?? await this.windows();
+    const app = await this.helper.call('at', { x: px, y: py }).catch(() => ({}));
+    const inside = (r) => px >= r.x && py >= r.y && px < r.x + r.width && py < r.y + r.height;
+    if (app.pid) {
+      const hit = list.findLast((w) => w.pid === app.pid && inside(w.rect));
+      if (hit) return hit;
+      // An app none of whose shown windows is there (the Dock's bar; tavya's own frame and pill are left out of the
+      // list, and are tavya): judged as the app.
+      return { id: -app.pid, pid: app.pid, rect: { x: px, y: py, width: 1, height: 1 }, title: '', ids: appIds(app), name: app.name || app.exe || '', own: !!app.own, layer: 0 };
+    }
     for (let i = list.length - 1; i >= 0; i--) {
       const r = list[i].rect;
       if (px >= r.x && py >= r.y && px < r.x + r.width && py < r.y + r.height) return list[i];

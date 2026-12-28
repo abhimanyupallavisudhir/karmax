@@ -5,7 +5,8 @@
 //
 //   pixels   ScreenCaptureKit (macOS 14+), the main display at its size in points, BGRA;
 //   windows  CGWindowList (front to back here, sent bottom to top), each with its app's bundle id;
-//   focus    Accessibility: the focused app, its focused window and element (a secure text field is a password);
+//   focus    Accessibility: the focused app, its focused window and element (a secure text field is a password),
+//            and the app under a point (what a click there reaches);
 //   input    CGEvent posted at the HID level, every event marked (eventSourceUserData) so the tap below knows its own;
 //   person   an event tap on its own thread: any unmarked mouse or key event is the person's (`input`), Esc `escape`.
 //
@@ -155,6 +156,18 @@ func focused() -> [String: Any] {
         out["subrole"] = attribute(element, kAXSubroleAttribute) as? String ?? ""
     }
     return out
+}
+
+/// The app whose element is under a screen point: the one a click there reaches (the window server's own hit test,
+/// through windows that let clicks pass, such as the Dock's full-screen backdrop).
+func appAt(_ point: CGPoint) -> [String: Any] {
+    var element: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success, let element else { return [:] }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { return [:] }
+    var info = appInfo(pid)
+    info["pid"] = pid
+    return info
 }
 
 // ── Pixels (ScreenCaptureKit) ─────────────────────────────────────────────
@@ -431,6 +444,9 @@ func handle(_ message: [String: Any]) {
             ok(["windows": windowList(), "front": frontApp()])
         case "focused":
             ok(focused())
+        case "at":
+            guard let x = number(message["x"]), let y = number(message["y"]) else { throw Failure(description: "at needs x and y") }
+            ok(appAt(CGPoint(x: x, y: y)))
         case "move":
             guard let x = number(message["x"]), let y = number(message["y"]) else { throw Failure(description: "move needs x and y") }
             move(CGPoint(x: x, y: y))

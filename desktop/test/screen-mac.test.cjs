@@ -78,6 +78,7 @@ describe('the app’s side of tavya-screen (a stand-in helper)', () => {
     const screen = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'windows' ? WINDOWS : {}))));
     const windows = await screen.windows();
     assert.deepEqual(windows.map((w) => w.id), [1, 2, 3, 5]);
+    assert.ok(windows.every((w) => !w.popup), 'a menu bar icon (Spotlight’s) is no launcher taking keys');
     const menubar = windows.find((w) => w.id === 3);
     assert.deepEqual([menubar.pid, menubar.name, menubar.ids[0]], [20, 'TextEdit', 'com.apple.textedit']);
     assert.equal(judgeWindow(windows[0]).kind, 'identity', 'Mail holds the person’s identity');
@@ -86,6 +87,24 @@ describe('the app’s side of tavya-screen (a stand-in helper)', () => {
     // A browser frontmost: its menus are the browser's.
     const safari = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'windows' ? { ...WINDOWS, front: { pid: 40, bundle: 'com.apple.Safari', name: 'Safari' } } : {}))));
     assert.equal(judgeWindow((await safari.windows()).find((w) => w.id === 3)).kind, 'browser');
+  });
+
+  test('the window a click reaches is macOS’s hit test (the Dock’s full-screen backdrop lets clicks through); else the topmost', async () => {
+    const dock = { id: 6, pid: 50, layer: 20, rect: { x: 0, y: 0, width: 1440, height: 900 }, title: 'Dock', owner: 'Dock', bundle: 'com.apple.dock', exe: 'Dock', name: 'Dock', own: false };
+    let at = {};
+    const screen = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'windows' ? { ...WINDOWS, windows: [...WINDOWS.windows.slice(0, 2), dock, ...WINDOWS.windows.slice(2)] }
+      : m.op === 'size' ? { width: 1440, height: 900 } : m.op === 'at' ? at : {}))));
+    const windows = await screen.windows();
+    assert.ok(!windows.some((w) => w.id === 6), 'the Dock’s backdrop is no window to agents (it would hide nothing and take every click)');
+    at = { pid: 10, bundle: 'com.apple.mail', name: 'Mail' };
+    assert.equal((await screen.windowAt(50, 300, windows)).id, 1, 'where macOS says Mail, Mail’s window');
+    at = { pid: 20, bundle: 'com.apple.TextEdit', name: 'TextEdit' };
+    assert.equal((await screen.windowAt(200, 200, windows)).id, 2);
+    at = { pid: 50, bundle: 'com.apple.dock', exe: 'Dock', name: 'Dock' };
+    const bar = await screen.windowAt(700, 880, windows);
+    assert.deepEqual([bar.name, bar.ids[0], judgeWindow(bar).kind], ['Dock', 'com.apple.dock', 'ordinary'], 'the Dock’s bar is the Dock');
+    at = {};
+    assert.equal((await screen.windowAt(200, 200, windows)).id, 2, 'no answer: the topmost window there');
   });
 
   test('focus: the focused app’s window by its frame, else its topmost; none for an app without windows', async () => {
@@ -209,10 +228,29 @@ describe('tavya-screen on this Mac', { skip: !onMac && 'needs a Mac with desktop
       assert.deepEqual(states.at(-1), { stopped: true, by: 'escape' });
       const stopped = await controller.run({ args: { action: 'screenshot' } }).catch((e) => e.extra);
       assert.equal(stopped.code, 'stopped');
+    } catch (error) {
+      const windows = await screen.windows().catch(() => []);
+      console.log('windows:', JSON.stringify(windows.map((w) => [w.name, w.ids[0], w.layer, w.title, w.rect])));
+      console.log('focused:', JSON.stringify(screen.lastFocus));
+      throw error;
     } finally {
       controller.close();
       for (const app of ['TextEdit', 'Safari']) try { execFileSync('osascript', ['-e', `quit app "${app}"`], { timeout: 10_000 }); } catch {}
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('the amber frame and pill on this Mac', { skip: !onMac && 'needs a Mac with desktop/macos/build/tavya-screen' }, () => {
+  test('the window server lists them as tavya’s, the overlay claims every one (no window to agents), and agents see them', { timeout: 120_000 }, () => {
+    const electron = require('electron');
+    const out = JSON.parse(execFileSync(electron, [path.join(__dirname, 'fixtures', 'overlay-mac.cjs')], { encoding: 'utf8', timeout: 90_000 }).trim().split('\n').at(-1));
+    assert.equal(out.error, undefined, out.error);
+    assert.ok(out.claimed >= 5, `four edges and the pill (claimed ${out.claimed} of ${out.own})`);
+    assert.deepEqual(out.missed, [], 'every window of tavya’s on screen is the overlay’s');
+    assert.doesNotMatch(out.hidden, /tavya/, 'the frame and pill are no window to hide: agents see them');
+    const d = out.display;
+    assert.ok(out.edges.some((e) => e.y === d.y), `the top edge on the screen’s top, over the menu bar (${JSON.stringify(out.edges)})`);
+    assert.ok(out.edges.some((e) => e.y + e.height === d.y + d.height), 'the bottom edge on the screen’s bottom, over the Dock');
   });
 });

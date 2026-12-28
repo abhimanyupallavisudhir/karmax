@@ -37,52 +37,7 @@ on:
         description: Console URL the app opens (TAVYA_URL)
         type: string
         default: https://tavya.io
-      # Agents on a person's screen on a Mac: the real helper (desktop/macos/Screen) under the app's real rules, in TextEdit
-  # (typing with é, a chord, saving), Safari refused and hidden, and the person's own Esc stopping agents. Only the
-  # helper is built (no Finder engine, no app), so it is quick; its screenshots are an artifact.
-  mac-screen:
-    name: mac (the screen, real helper)
-    needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.screen_mac == 'true') }}
-    runs-on: macos-15
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: desktop
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      - name: Build tavya-screen (universal)
-        run: macos/Screen/build.sh
-      - name: What macOS allows here (Screen Recording, Accessibility)
-        run: |
-          node -e '
-            const { MacScreen } = require("./src/screen/mac.cjs");
-            MacScreen.open({ ask: false }).then((s) => { console.log("allowed: Screen Recording and Accessibility"); s.close(); },
-              (e) => { console.log("not allowed:", e.message); });
-          '
-      - name: The screen on a Mac (TextEdit, Safari, Esc)
-        env:
-          SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
-        run: |
-          # TextEdit would correct the typed words; the test reads back exactly what it typed.
-          defaults write -g NSAutomaticSpellingCorrectionEnabled -bool false
-          defaults write -g NSAutomaticCapitalizationEnabled -bool false
-          defaults write -g NSAutomaticPeriodSubstitutionEnabled -bool false
-          defaults write com.apple.TextEdit RichText -int 0
-          node --test test/screen-mac.test.cjs
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() }}
-        with:
-          name: tavya-desktop-mac-screen-shots
-          path: ${{ runner.temp }}/screen-shots
-          if-no-files-found: ignore
-
-  mac:
+      mac:
         description: Build the Mac app too (always when releasing)
         type: boolean
         default: true
@@ -172,6 +127,7 @@ jobs:
               - 'desktop/src/screen/**'
               - 'desktop/test/screen-mac.test.cjs'
               - 'desktop/test/fixtures/press-escape.swift'
+              - 'desktop/test/fixtures/overlay-mac.cjs'
               - '.github/workflows/desktop.yml'
 
   # Agents on a person's screen under GNOME on Wayland: the app's GNOME Shell extension in a real, headless GNOME Shell
@@ -309,6 +265,49 @@ jobs:
             desktop/dist/latest-linux*.yml
           if-no-files-found: error
           retention-days: 14
+
+  # Agents on a person's screen on a Mac: the real helper (desktop/macos/Screen) under the app's real rules, in TextEdit
+  # (typing with é, a chord, saving), Safari refused and hidden, the person's Esc stopping agents, and the amber frame
+  # and pill (Electron) left out of what agents are told. Only the helper is built (no Finder engine, no app
+  # package), so it is quick; its screenshots are an artifact.
+  mac-screen:
+    name: mac (the screen, real helper)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.screen_mac == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # Electron, for the frame and pill (test/fixtures/overlay-mac.cjs).
+      - run: npm ci --no-audit --no-fund
+      - name: Build tavya-screen (universal)
+        run: macos/Screen/build.sh
+      - name: The screen on a Mac (TextEdit, Safari, Esc, the frame and pill)
+        env:
+          SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
+        run: |
+          # TextEdit would correct the typed words; the test reads back exactly what it typed.
+          defaults write -g NSAutomaticSpellingCorrectionEnabled -bool false
+          defaults write -g NSAutomaticCapitalizationEnabled -bool false
+          defaults write -g NSAutomaticPeriodSubstitutionEnabled -bool false
+          defaults write com.apple.TextEdit RichText -int 0
+          node --test test/screen-mac.test.cjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: tavya-desktop-mac-screen-shots
+          path: ${{ runner.temp }}/screen-shots
+          if-no-files-found: ignore
 
   mac:
     name: mac (universal DMG)
