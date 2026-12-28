@@ -29,6 +29,12 @@ export interface DeviceNeed {
   kind: DeviceKind;
   /** The feature needs at least this version of it (blind fill: an extension of 1.3.0). */
   minVersion?: string;
+  /**
+   * What the device must say it can in its hello (`capabilities: {transfers: 1}`): when given, this decides, and
+   * `minVersion` is only said. tavya's browser on a computer comes from two programs whose versions do not compare
+   * (CLI 1.13.0 and app 1.5.0 both take large files), so a version alone would keep an updated app waiting.
+   */
+  capabilities?: string[];
   /** What needed it, in a few words ("person_browser", "model-login renewal"): for the log and the wake text. */
   feature?: string;
 }
@@ -37,6 +43,7 @@ export interface DeviceNeed {
 export interface DeviceWaiter {
   at: number;
   minVersion?: string;
+  capabilities?: string[];
   feature?: string;
   /** Why the device was not there when it was refused (absent on rows written before it was kept). */
   cause?: DeviceCause;
@@ -54,6 +61,10 @@ export interface DeviceSeen {
   label?: string;
   /** A computer's relay, or tavya's browser on it: the tavya CLI's or the desktop app's (their versions do not compare). */
   app?: RelayApp;
+  /** What a browser said it can in its hello (`credentials`, `files`, `transfers`…); absent for devices that say none. */
+  capabilities?: string[];
+  /** A CLI relay running as a service (`tavya relay --install`; its hello says `cli 1.5.0 service`). */
+  service?: boolean;
 }
 
 /** Which program a computer's relay is. */
@@ -64,11 +75,11 @@ export type RelayApp = 'cli' | 'desktop';
  * (an installed service), `desktop 1.0.2`. Also a version already stripped of
  * its word by an earlier release (`1.5.0 service`, `1.5.0`): no program then.
  */
-export function parseRelayVersion(raw: string | undefined): { app?: RelayApp; version: string } {
+export function parseRelayVersion(raw: string | undefined): { app?: RelayApp; version: string; service?: true } {
   const text = (raw ?? '').trim();
   const word = /^([a-z]+)\s/i.exec(text)?.[1]?.toLowerCase();
   const version = /(\d+\.\d+\.\d+)/.exec(text)?.[1] ?? '';
-  return { ...(word === 'cli' || word === 'desktop' ? { app: word } : {}), version };
+  return { ...(word === 'cli' || word === 'desktop' ? { app: word } : {}), version, ...(word === 'cli' && /\sservice\b/.test(text) ? { service: true as const } : {}) };
 }
 
 /**
@@ -92,9 +103,35 @@ export function versionAtLeast(version: string | undefined, min: string | undefi
   return true;
 }
 
-/** Whether this device satisfies a waiter: same account and kind (the key says so), version high enough. */
-export const satisfies = (device: Pick<DeviceSeen, 'version'>, waiter: Pick<DeviceWaiter, 'minVersion'>): boolean =>
-  versionAtLeast(device.version, waiter.minVersion);
+/**
+ * Whether this device satisfies a waiter: same account and kind (the key says so), and what it needs — the
+ * capabilities its hello says, when the waiter names any (they decide), else a version high enough.
+ */
+export const satisfies = (device: Pick<DeviceSeen, 'version' | 'capabilities'>, waiter: Pick<DeviceWaiter, 'minVersion' | 'capabilities'>): boolean =>
+  waiter.capabilities?.length ? waiter.capabilities.every((capability) => device.capabilities?.includes(capability) === true)
+    : versionAtLeast(device.version, waiter.minVersion);
+
+/** Which program a browser capability is first in, per program (the extension, the tavya CLI, the desktop app). */
+export type DeviceProgram = 'extension' | RelayApp;
+/**
+ * The first release of each program whose hello says it can: `credentials` (types vault values), `files` (#1786:
+ * files through any door, dialogs, hover, drag), `transfers` (#1815: files over 10 MB to the computer; never the
+ * extension), `ordinary` (tavya's browser hides automation from sites, #1759; its hello says so from #1761, and every
+ * release a person updates to now does). Said to the person and the agent; the hello's own word is what a step waits for.
+ */
+export const CAPABILITY_FROM: Readonly<Record<string, Partial<Record<DeviceProgram, string>>>> = {
+  credentials: { extension: '1.3.0', cli: '1.9.0', desktop: '1.2.0' },
+  ordinary: { cli: '1.10.2', desktop: '1.2.1' },
+  files: { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' },
+  transfers: { cli: '1.13.0', desktop: '1.5.0' },
+};
+
+/** The version of `program` that has every one of these capabilities (the highest of their firsts), if known. */
+export function capabilityVersion(capabilities: readonly string[] | undefined, program: DeviceProgram | undefined): string | undefined {
+  if (!program || !capabilities?.length) return undefined;
+  const firsts = capabilities.map((capability) => CAPABILITY_FROM[capability]?.[program]).filter((v): v is string => !!v);
+  return firsts.reduce<string | undefined>((max, v) => !max || versionAtLeast(v, max) ? v : max, undefined);
+}
 
 const NOUN: Record<DeviceKind, string> = { browser: 'browser', computer: 'computer', 'computer-browser': 'tavya browser', screen: 'screen' };
 /** What an agent waiting on it carries on without. */
@@ -125,8 +162,8 @@ export function deviceBackText(args: { kind: DeviceKind; ownerName?: string; lab
 }
 
 /** A device came back, but older than the feature needs: the task keeps waiting, and hears why once. */
-export function deviceTooOldText(args: { kind: DeviceKind; ownerName?: string; version: string; minVersion: string }): string {
-  const what = args.kind === 'browser' ? 'tavya extension' : args.kind === 'computer' ? 'tavya relay' : args.kind === 'screen' ? 'tavya app' : 'tavya CLI';
+export function deviceTooOldText(args: { kind: DeviceKind; ownerName?: string; version: string; minVersion: string; app?: RelayApp }): string {
+  const what = args.kind === 'browser' ? 'tavya extension' : args.kind === 'computer' ? 'tavya relay' : args.kind === 'screen' || args.app === 'desktop' ? 'tavya app' : 'tavya CLI';
   return `${deviceName(args.kind, args.ownerName)} is back, but its ${what} is ${args.version || 'of an unknown version'}; this needs ${args.minVersion} or later. `
     + 'This task keeps waiting, and is woken when an updated one connects.';
 }
@@ -163,8 +200,9 @@ export const DEVICE_STEP_AFTER_MS = 5 * 60_000;
 export const selfHealing = (cause: DeviceCause): boolean => cause === 'dropped' || cause === 'away';
 
 /** The cause, from what tavya knows of the person's devices of this kind. */
-export function deviceCause(args: { lastSeen?: { at: number }; online?: Pick<DeviceSeen, 'version'>; minVersion?: string; now: number }): DeviceCause {
-  if (args.online && !versionAtLeast(args.online.version, args.minVersion)) return 'too-old';
+export function deviceCause(args: { lastSeen?: { at: number }; online?: Pick<DeviceSeen, 'version' | 'capabilities'>; minVersion?: string; capabilities?: string[];
+  now: number }): DeviceCause {
+  if (args.online && !satisfies(args.online, args)) return 'too-old';
   if (!args.lastSeen) return 'never';
   return args.now - args.lastSeen.at <= DEVICE_DROP_RECENT_MS ? 'dropped' : 'away';
 }
@@ -248,7 +286,9 @@ export interface DeviceStepText {
 export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; name?: string; email?: string; selector: string;
   cliVersion?: string; version?: string; minVersion?: string; severalAccounts?: boolean;
   /** tavya's browser: the program the person opens it with (unknown: either is offered); the desktop app's version. */
-  app?: RelayApp; appVersion?: string }): DeviceStepText {
+  app?: RelayApp; appVersion?: string;
+  /** Their CLI relay runs as a service (`tavya relay --install`): an update restarts the service, not a terminal's relay. */
+  service?: boolean }): DeviceStepText {
   const who = args.name ? `**${args.name}**${args.severalAccounts && args.email ? ` (${args.email})` : ''}` : 'your tavya account';
   if (args.kind === 'browser') {
     if (args.cause === 'never') return { title: 'Install the tavya extension',
@@ -275,6 +315,7 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
     // `tavya relay` or the desktop app opens it (a Chrome window of its own for agents): the step names the one the person
     // uses, either when that is not known yet. A CLI older than COMPUTER_BROWSER_FROM (an app older than
     // DESKTOP_BROWSER_FROM) is updated first.
+    if (args.cause === 'too-old') return computerBrowserUpdate(args, who);
     const title = 'Open tavya’s browser on your computer';
     const what = 'It opens a Chrome window of its own for your agents (sign in to sites there as you would). Closing it stops it.';
     const update = args.appVersion !== undefined && !versionAtLeast(args.appVersion, DESKTOP_BROWSER_FROM)
@@ -300,6 +341,25 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
 }
 
 /**
+ * tavya's browser on their computer is connected but too old for what an agent needs (an `update_browser` refusal):
+ * the step is the update itself, with the exact command for their own account, and it ticks itself only once the
+ * updated browser says it can (PersonDevices.settle). Opening it again would change nothing.
+ */
+function computerBrowserUpdate(args: { selector: string; version?: string; minVersion?: string; app?: RelayApp; service?: boolean }, who: string): DeviceStepText {
+  const runs = `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ? `${args.minVersion} or later` : 'a newer one'}.`;
+  const kept = 'Your sign-ins in tavya’s browser stay.';
+  const inApp = `In the tavya app, signed in as ${who}: its menu → **Check for updates…**; once it restarts, tick **${DESKTOP_BROWSER_ITEM}** if it is not open.`;
+  if (args.app === 'desktop') return { title: 'Update the tavya app', how: `${runs} ${inApp} ${kept}` };
+  // A relay in a terminal is stopped there first; a service is replaced by the updated CLI's (uninstall stops it).
+  const relay = args.service ? `tavya relay --uninstall && tavya relay --install --account ${args.selector}` : `tavya relay --account ${args.selector}`;
+  const command = `${CLI_UPDATE} && ${relay}`;
+  const stop = args.service ? 'In a terminal on your computer' : 'Stop the relay running now (Ctrl+C in its terminal), then in a terminal';
+  const terminal = `${stop}, signed in as ${who}:\n\n\`\`\`\n${command}\n\`\`\``;
+  if (args.app === 'cli') return { title: 'Update the tavya CLI', command, how: `${runs} ${terminal}\n\n${kept}` };
+  return { title: 'Update tavya on your computer', command, how: `${runs} ${inApp} Or, for the tavya CLI: ${terminal.charAt(0).toLowerCase()}${terminal.slice(1)}\n\n${kept}` };
+}
+
+/**
  * The one call that asks the person for this device kind, said at the end of
  * every refusal (CEO: agents ask proactively; never in a message).
  */
@@ -309,13 +369,15 @@ export const deviceAskCall = (kind: DeviceKind): string =>
       : kind === 'screen' ? 'desktop {screen: "person", action: "ask_person", why: "…"}' : 'use_person_computer {ask: "person"}';
 
 /** What an agent hears when it asks: the step is open (or will be shown), and it is resumed by itself. */
-export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; title: string; showAt: number; now: number; joined: boolean }): string {
+export function deviceAskedText(args: { kind: DeviceKind; ownerName?: string; title: string; showAt: number; now: number; joined: boolean;
+  /** Why it is asked: a device that is connected but too old resumes the task once it is updated, not "back". */
+  cause?: DeviceCause }): string {
   const whose = args.ownerName ?? 'The person';
   const when = args.showAt > args.now
     ? ` It may come back by itself first: ${whose} is shown it only if it is still offline at ${new Date(args.showAt).toISOString().slice(11, 16)} UTC.`
     : '';
   return `${args.joined ? `${whose} already has` : `Asked ${whose}:`} “${args.title}” — one step for every task waiting on ${THEIR[args.kind]}.${when} `
-    + 'It ticks itself, and this task resumes by itself the moment it is back. End your turn now (or pause with minutes to give up after a while); '
+    + `It ticks itself, and this task resumes by itself ${args.cause === 'too-old' ? 'once the update connects' : 'the moment it is back'}. End your turn now (or pause with minutes to give up after a while); `
     + 'do not ask again, and do not tell them in a message: copy the exact command tavya gave if you must mention it. '
     + `No longer needed: withdraw_ask("device:${args.kind}").`;
 }
