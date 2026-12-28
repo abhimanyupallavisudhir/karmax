@@ -151,7 +151,9 @@ export async function attach(tabId) {
   await send(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true });
   await send(tabId, 'Runtime.enable');
   await send(tabId, 'DOM.enable');
-  // § A focused window: the page (its other sites' frames too) works as in the window a person is using.
+  // § A focused window: the page (its other sites' frames too) is drawn and works as in the window a person is using,
+  // behind another tab or in a minimised window too, without switching tabs or raising the window (tavya-error
+  // 6d3025f74d9cbea9, #1839: Tello's Finalize Order did nothing). document.hasFocus() is true there.
   await send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   // A file input opens no dialog on the person's screen: upload_file sets files instead.
   await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });

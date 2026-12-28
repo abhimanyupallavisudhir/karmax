@@ -5,13 +5,11 @@ Patch releases without a section carry fixes only.
 
 ## 1.19.0
 
-**Agents' clicks work in tabs you are not looking at.** tavya's browser now
-treats every agent tab as if its window were in front, so a checkout that waits
-for its card fields to be left (as many payment forms do) is ready when the
-agent presses Pay, and a click in a tab behind others lands at once instead of
-doing nothing after five seconds. New agent tabs open behind the one you are
-looking at, and tavya's window no longer jumps in front of your own windows
-when an agent opens a page.
+**tavya's browser stays behind your windows.** New agent pages open in a tab
+behind the one you are looking at, and tavya's window no longer jumps in front
+of your own windows when an agent opens a page. Checkouts whose card fields
+check themselves when you leave them (as many payment forms do) are ready
+when the agent presses Pay, even while you work in another window.
 
 **A click says what happened.** After an agent clicks, tavya tells it what
 followed within two seconds: a new page, a new tab, a download, a request, or
