@@ -35,10 +35,14 @@ import { loginCliPackages } from './remote-process.js';
  * parks.
  */
 
-/** Providers a login sandbox runs on, fastest first: machines that start in
- * seconds and bill by the second or minute — E2B and Daytona sandboxes, and the
- * VMs that stop and start in seconds (Agent37, Fly.io). Hetzner (whole hours,
- * ~35 s to wake), AWS and Google Cloud (30–50 s) never are.
+/** Providers a login sandbox can run on: machines that start in seconds and
+ * bill by the second or minute — E2B and Daytona sandboxes, and the VMs that
+ * stop and start in seconds (Agent37, Fly.io). Hetzner (whole hours, ~35 s to
+ * wake), AWS and Google Cloud (30–50 s) never are. A filter, not an order:
+ * which of them a turn tries first is the one ranking every computer has
+ * (compute-router.ts `rankComputeOptions`, #1778: an own account set to
+ * "Always use first", then the cheapest to the organization), never a list
+ * of its own (CEO, 2026-12-28, #1825).
  *
  * Measured 2026-11-19 (tests/login-sandbox-live.test.ts, wiki
  * features/computerless-tasks § Start latency), first token of a first
@@ -48,17 +52,10 @@ import { loginCliPackages } from './remote-process.js';
  * and Agent37 cost a quarter and a ninth of E2B an hour, Daytona as much. */
 export const LOGIN_SANDBOX_PROVIDERS: readonly string[] = ['e2b', 'fly', 'agent37', 'daytona'];
 
-/** The order a turn tries an organization's candidates in: its own accounts
- * before managed compute (a conversation takes no credit there), then the
- * fastest (`LOGIN_SANDBOX_PROVIDERS`) — a login sandbox is waited on by a
- * person, and a conversation costs cents anywhere, so unlike a task's
- * computer (compute-router.ts) it is not ranked by price. */
-export function orderLoginSandboxCandidates<T extends LoginSandboxCandidate>(candidates: readonly T[]): T[] {
-  const rank = (candidate: T): [number, number] => [candidate.funding === 'managed' ? 1 : 0, LOGIN_SANDBOX_PROVIDERS.indexOf(candidate.provider)];
-  return candidates.map((candidate, index) => ({ candidate, index }))
-    .sort((a, b) => { const [fa, pa] = rank(a.candidate), [fb, pb] = rank(b.candidate); return fa - fb || pa - pb || a.index - b.index; })
-    .map(({ candidate }) => candidate);
-}
+/** The computer a login sandbox is routed as: the default machine (no size of
+ * its own: no template to build), any internet (the CLI reaches only its
+ * model's API and tavya). */
+export const LOGIN_SANDBOX_COMPUTER = { network: { unrestricted: true, basic: true } } as const;
 /** Providers whose parked sandbox comes back quickly (E2B resumes in 0.1–0.4 s;
  * an Agent37 or Fly machine starts in seconds, its disk alone billed while
  * stopped), so it is parked and pooled. An idle sandbox elsewhere is deleted
@@ -176,6 +173,20 @@ export interface LoginSandboxQueued { inUse: number; cap: number; ahead: number 
 
 export const NO_LOGIN_SANDBOX = 'this organization has no cloud computer to run it in';
 
+/** Failures of the sandbox itself, not of the turn: it could not install the
+ * CLI's Node runtime or the CLI (remote-process.ts). Matched by name along the
+ * cause chain, as the turn's failure arrives classified. */
+const SANDBOX_FAULTS = new Set(['RemoteRuntimeUnavailable', 'RemoteAgentCliUnavailable']);
+
+/** Whether a turn failed because its login sandbox cannot run the CLI, so the
+ * sandbox is replaced rather than kept for the retry (a login sandbox holds
+ * nothing the host does not: its CLI's transcript is seeded from the login's home). */
+export function sandboxAtFault(failure: unknown): boolean {
+  for (let cause = failure, depth = 0; cause && typeof cause === 'object' && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++)
+    if (SANDBOX_FAULTS.has(String((cause as { name?: unknown }).name))) return true;
+  return false;
+}
+
 export class LoginSandboxes {
   constructor(private deps: LoginSandboxDeps) {}
 
@@ -192,17 +203,16 @@ export class LoginSandboxes {
     return Math.max(1, Math.floor(policy?.maxLoginSandboxes ?? defaultLoginSandboxes()));
   }
 
-  /** Where this organization's login sandboxes run, cheapest first. */
+  /** Where this organization's login sandboxes run, in the order every computer is ranked (#1778). */
   async route(organizationId: string): Promise<LoginSandboxRoute> {
     if (this.deps.route) return this.deps.route(organizationId);
     if (!this.deps.connections) return { candidates: [], reason: NO_LOGIN_SANDBOX };
-    // The default sandbox (no size of its own: no template to build), any
-    // internet: the CLI reaches only its model's API and tavya.
     const route = await new ComputeRouter(this.deps.store, this.deps.connections)
-      .route(organizationId, { network: { unrestricted: true, basic: true } as never });
+      .route(organizationId, LOGIN_SANDBOX_COMPUTER as never);
     const fits = (provider: string) => LOGIN_SANDBOX_PROVIDERS.includes(provider);
-    const candidates = orderLoginSandboxCandidates(route.candidates.filter((candidate) => fits(candidate.provider))
-      .map((candidate) => ({ provider: candidate.provider, funding: candidate.funding })));
+    // The router's order as it is: only providers a login sandbox cannot run on are left out.
+    const candidates = route.candidates.filter((candidate) => fits(candidate.provider))
+      .map((candidate) => ({ provider: candidate.provider, funding: candidate.funding }));
     const rejected = route.rejected.filter((option) => fits(option.provider));
     const busy = rejected.find((option) => option.busy && !option.outOfCredit);
     const spent = rejected.find((option) => option.outOfCredit)?.outOfCredit;
@@ -267,7 +277,10 @@ export class LoginSandboxes {
           // still opens from a connection this process keeps (E2B's), so every
           // later turn would fail in it for ever (tavya-error 392322d5fc85238d:
           // 15 attempts, then a person). Only the control plane proves it gone.
-          if (failure !== undefined && await this.gone(entry.handle)) {
+          // One that cannot run the CLI at all (its runtime or CLI would not install: #1825, a
+          // Daytona sandbox whose network never reached the registry, failed 12 attempts in a row
+          // over an hour) is no use to the retry either: it gets a new one.
+          if (failure !== undefined && (sandboxAtFault(failure) || await this.gone(entry.handle))) {
             await this.retire(taskId, 'destroy').catch(() => undefined);
             return;
           }
@@ -484,13 +497,15 @@ export class LoginSandboxes {
     const now = this.now();
     const parks = how === 'park' && !!provider.park && LOGIN_SANDBOX_PARKS.includes(entry.provider);
     if (parks) await provider.park!(entry.handle);
-    else await this.destroyHandle(entry.handle);
-    if (entry.state === 'running') await this.book(taskId, entry, now).catch(() => undefined);
-    if (parks) await this.save(taskId, { ...entry, state: 'parked', busyUntil: undefined });
     else {
+      // Forgotten before it goes, so a retry starting meanwhile makes another
+      // instead of reopening this one (a failed turn settles in the background).
       await this.deps.store.kvDelete(entryKey(taskId));
       if (entry.handle.id !== taskId) await this.deps.store.kvDelete(ownerKey(entry.handle.id)).catch(() => undefined);
+      await this.destroyHandle(entry.handle);
     }
+    if (entry.state === 'running') await this.book(taskId, entry, now).catch(() => undefined);
+    if (parks) await this.save(taskId, { ...entry, state: 'parked', busyUntil: undefined });
     if (!options.keepSlot) await this.releaseSlot(entry.organizationId, taskId);
   }
 

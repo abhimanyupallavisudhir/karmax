@@ -9,11 +9,15 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { makeCoreActivities } from '../src/activities/core.js';
-import { LoginSandboxes, orderLoginSandboxCandidates, type LoginSandboxRoute } from '../src/agent/login-sandbox.js';
+import { LOGIN_SANDBOX_COMPUTER, LOGIN_SANDBOX_PROVIDERS, LoginSandboxes, type LoginSandboxRoute } from '../src/agent/login-sandbox.js';
+import { ComputeRouter, type RouterConnections } from '../src/world/compute-router.js';
+import { providerFeatures } from '../src/domain/computer-limits.js';
 import { computerlessModelNeed } from '../src/agent/computerless.js';
 import { claudeToolSurface } from '../src/agent/claude.js';
 import { codexToolSurface } from '../src/agent/codex.js';
 import { runTurn } from '../src/agent/runtime.js';
+import { ensureRemoteNode } from '../src/agent/remote-process.js';
+import { failureKind } from '../src/activities/attempt-process.js';
 import { COMPUTERLESS_TOOL_SCHEMAS } from '../src/agent/tools.js';
 import { projectReadiness } from '../src/platform/readiness.js';
 import { credPolicyKey } from '../src/platform/credential-sources.js';
@@ -31,20 +35,30 @@ class FakeSandboxes implements WorldProvider {
   gate?: Promise<void>;
   /** Tests: a create returns only after this (the provider has made the sandbox, and it is listed, before it answers). */
   createGate?: Promise<void>;
-  /** `killed`: killed in the provider by another process, while this one still holds its connection (E2B's open answers from that). */
-  state = new Map<string, 'running' | 'parked' | 'gone' | 'killed'>();
+  /** `killed`: killed in the provider by another process, while this one still holds its connection (E2B's open answers from that).
+   * `offline`: runs, but its network never reaches the registry (#1825: a Daytona sandbox whose runtime download timed out). */
+  state = new Map<string, 'running' | 'parked' | 'gone' | 'killed' | 'offline'>();
+  /** Tests: the next sandbox made is `offline`. */
+  offlineNext = false;
+  /** Tests: a destroy returns only after this (the provider takes its time). */
+  destroyGate?: Promise<void>;
   constructor(readonly kind: string, private dir: string) {}
   private world(handle: WorldHandle): World {
     const id = String(handle.meta?.sandboxId);
     return { handle, exec: async (_cmd: string, args: string[]) => {
       if (this.state.get(id) === 'killed') throw Object.assign(new Error('Sandbox is probably not running anymore'), { name: 'SandboxNotFoundError' });
-      this.execs.push(args.join(' ')); await this.gate; return { code: 0, stdout: '', stderr: '' }; },
+      this.execs.push(args.join(' ')); await this.gate;
+      // The bootstrap's exit status for "no Node 22.12+ and its download failed", with what production's said.
+      if (this.state.get(id) === 'offline') return { code: 64, stdout: '', stderr: 'curl: (28) Connection timed out after 30000 milliseconds\n'
+        + 'could not download https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-22.16.0.tgz\n' };
+      return { code: 0, stdout: '', stderr: '' }; },
       destroy: async () => { await this.destroy(handle); } } as unknown as World;
   }
   async create(spec: WorldSpec): Promise<World> {
     this.created.push(spec);
     const id = `${this.kind}-sbx-${this.created.length}`;
-    this.state.set(id, 'running');
+    this.state.set(id, this.offlineNext ? 'offline' : 'running');
+    this.offlineNext = false;
     await this.createGate;
     return this.world({ kind: this.kind, id: spec.taskId, root: path.join(this.dir, id), branch: 'b', base: spec.base,
       meta: { sandboxId: id }, repos: [] } as WorldHandle);
@@ -53,16 +67,19 @@ class FakeSandboxes implements WorldProvider {
     const id = String(handle.meta?.sandboxId);
     if (this.state.get(id) === 'gone') throw new Error('sandbox not found');
     this.opened++;
-    if (this.state.get(id) !== 'killed') this.state.set(id, 'running');
+    if (this.state.get(id) === 'parked') this.state.set(id, 'running');
     return this.world(handle);
   }
   /** The control plane's answer, as E2BWorldProvider.probe gives it. */
   async probe(handle: WorldHandle): Promise<'ready' | 'parked' | 'missing'> {
     const state = this.state.get(String(handle.meta?.sandboxId));
-    return state === 'running' ? 'ready' : state === 'parked' ? 'parked' : 'missing';
+    return state === 'running' || state === 'offline' ? 'ready' : state === 'parked' ? 'parked' : 'missing';
   }
   async park(handle: WorldHandle): Promise<WorldHandle> { this.parked.push(String(handle.meta?.sandboxId)); this.state.set(String(handle.meta?.sandboxId), 'parked'); return handle; }
-  async destroy(handle: WorldHandle): Promise<void> { this.destroyed.push(String(handle.meta?.sandboxId)); this.state.set(String(handle.meta?.sandboxId), 'gone'); }
+  async destroy(handle: WorldHandle): Promise<void> {
+    await this.destroyGate;
+    this.destroyed.push(String(handle.meta?.sandboxId)); this.state.set(String(handle.meta?.sandboxId), 'gone');
+  }
   async status(): Promise<'ready'> { return 'ready'; }
 }
 
@@ -322,15 +339,39 @@ describe('login sandboxes', () => {
     delete process.env.KARMAX_LOGIN_SANDBOXES_PER_ORG;
   });
 
-  it('tries the fastest first (measured 2026-11-19: E2B, Fly.io, Agent37, then Daytona), the organization\'s own accounts before managed ones', () => {
-    // As the compute router ranks them: own first, then by price.
-    expect(orderLoginSandboxCandidates([
-      { provider: 'daytona', funding: 'own' }, { provider: 'e2b', funding: 'own' },
-      { provider: 'agent37', funding: 'managed' }, { provider: 'fly', funding: 'managed' }, { provider: 'e2b', funding: 'managed' },
-    ])).toEqual([
-      { provider: 'e2b', funding: 'own' }, { provider: 'daytona', funding: 'own' },
-      { provider: 'e2b', funding: 'managed' }, { provider: 'fly', funding: 'managed' }, { provider: 'agent37', funding: 'managed' },
-    ]);
+  // The owner's rule (#1778, form a1990): one ranking for every computer — an own account set to
+  // "Always use first", then the cheapest to the organization. A login sandbox had its own list
+  // (own accounts first, then the fastest), so with its own E2B turned off an organization's
+  // conversations went to its own Daytona, dearer than tavya's Agent37 (CEO, 2026-12-28, #1825).
+  it('ranks its candidates as every computer is ranked: "Always use first", then the cheapest; never a list of its own', async () => {
+    const hosted = await Store.create(':memory:', { hosted: true });
+    try {
+      const organization = await hosted.createOrganization({ name: 'One rule', ownerUserId: 'owner' });
+      await hosted.setOrganizationPlan(organization.id, 'team');
+      const view = (provider: string, funding: 'own' | 'managed', alwaysFirst = false) => ({ provider, enabled: true, credentialConfigured: true,
+        status: 'ready', ...(funding === 'managed' ? { managed: true } : { alwaysFirst }),
+        limits: { cpu: 16, memoryMb: 65_536, diskGb: 200 }, features: providerFeatures(provider), config: {} });
+      const order = (route: { candidates: Array<{ provider: string; funding?: string }> }) =>
+        route.candidates.filter((c) => LOGIN_SANDBOX_PROVIDERS.includes(c.provider)).map((c) => `${c.provider}:${c.funding}`);
+      const both = async (connections: RouterConnections) => {
+        const login = await new LoginSandboxes({ store: hosted, connections }).route(organization.id);
+        const world = await new ComputeRouter(hosted, connections).route(organization.id, { worldProvider: 'any', ...LOGIN_SANDBOX_COMPUTER } as never);
+        return { login: order(login), world: order(world) };
+      };
+      const accounts = (daytonaFirst: boolean): RouterConnections => ({ managedConnections: async () => [],
+        list: async () => [view('daytona', 'own', daytonaFirst), view('e2b', 'own'), view('agent37', 'managed'), view('fly', 'managed'), view('hetzner', 'managed')] });
+
+      // An own account set to "Always use first" leads, for a conversation as for a task.
+      const first = await both(accounts(true));
+      expect(first.login).toEqual(first.world);
+      expect(first.login[0]).toBe('daytona:own');
+      expect(first.login).toHaveLength(4);
+      // Without it the cheapest leads, whoever pays: tavya's Agent37 before the organization's own E2B and Daytona.
+      const cheapest = await both(accounts(false));
+      expect(cheapest.login).toEqual(cheapest.world);
+      expect(cheapest.login[0]).toBe('agent37:managed');
+      expect(cheapest.login.indexOf('agent37:managed')).toBeLessThan(cheapest.login.indexOf('e2b:own'));
+    } finally { await hosted.close(); }
   });
 
   it('on a VM that stops in seconds (Agent37, Fly.io) it parks and pools as on E2B; on Daytona an idle one is deleted', async () => {
@@ -436,6 +477,27 @@ describe('login sandboxes', () => {
     expect(await pool.entry(task.id)).toBeDefined();
   });
 
+  it('one forgotten for a failed turn is forgotten before it goes: a retry meanwhile gets a new one, never the one being destroyed', async () => {
+    const org = await store.createOrganization({ name: 'Slow destroy' });
+    const task = await taskIn(org.id);
+    const pool = sandboxes();
+    e2b.offlineNext = true;
+    const first = await pool.open({ organizationId: org.id, taskId: task.id });
+    const failure = await ensureRemoteNode(first.world).catch((error: unknown) => error);
+    let destroyed!: () => void;
+    e2b.destroyGate = new Promise<void>((resolve) => { destroyed = resolve; });
+    // A failed turn settles in the background (core.ts turnHolds); Temporal's retry may start before the provider answers.
+    const settling = first.settle(failure);
+    await expect.poll(async () => pool.entry(task.id)).toBeUndefined();
+    const retry = await pool.open({ organizationId: org.id, taskId: task.id });
+    expect(retry.reused).toBe(false);
+    expect(retry.world.handle.meta?.sandboxId).toBe('e2b-sbx-2');
+    destroyed();
+    await settling;
+    expect(e2b.destroyed).toEqual(['e2b-sbx-1']);
+    expect((await pool.entry(task.id))?.handle.meta?.sandboxId).toBe('e2b-sbx-2');
+  });
+
   it('the orphan reaper spares a live task\'s login sandbox, and only that one', async () => {
     const org = await store.createOrganization({ name: 'Reaper' });
     const task = await taskIn(org.id);
@@ -462,8 +524,8 @@ describe('a turn of a task without a computer on a subscription login', () => {
       provider: 'claude',
       async runTurn(input: TurnInput) {
         captured.push(input);
-        // As the CLI's start does (seedRemoteAgentHome's bootstrap): a dead sandbox fails it.
-        if (input.harnessWorld && input.harnessWorld !== input.world) await input.harnessWorld.exec('true', []);
+        // As the CLI's start does (seedRemoteAgentHome's bootstrap): a dead sandbox fails it, and so does one that cannot install its runtime.
+        if (input.harnessWorld && input.harnessWorld !== input.world) await ensureRemoteNode(input.harnessWorld);
         return { termination: { kind: 'success', status: 'end_turn' }, output: 'done' }; },
       async runComputerlessTurn() { throw new Error('a login never runs host-side'); },
     }]]);
@@ -512,6 +574,27 @@ describe('a turn of a task without a computer on a subscription login', () => {
     await expect.poll(async () => (await pool.entry(task.id))?.handle.meta?.sandboxId).not.toBe('e2b-sbx-1');
     await turn(2);
     expect(captured.at(-1)!.harnessWorld?.handle.meta?.sandboxId).toBe('e2b-sbx-2');
+    expect(e2b.created).toHaveLength(2);
+    await none.destroy();
+  });
+
+  // #1825 (CEO #229, 2026-12-28 00:14–01:11 UTC): a login sandbox on the organization's own Daytona whose
+  // network never reached the registry. Every attempt reopened it and failed the same way, 12 attempts in four
+  // turns, each counted as a restart of kind "other".
+  it('hosted: a login sandbox that cannot install the CLI\'s runtime is replaced; the retry runs, and the restart counts as the sandbox\'s', async () => {
+    const { captured, none, pool, task, turn } = await setup(true, routeTo([{ provider: 'e2b', funding: 'managed' }]));
+    e2b.offlineNext = true;
+    const failure = await turn(1).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toMatch(/needs Node 22\.12\+ and automatic runtime installation failed: curl: \(28\)/);
+    expect(failureKind(failure)).toBe('sandbox');
+    await expect.poll(async () => (await pool.entry(task.id))?.handle.meta?.sandboxId).toBeUndefined();
+    expect(e2b.destroyed).toEqual(['e2b-sbx-1']);
+    // The activity's retry gets a sandbox that works.
+    await turn(1);
+    expect(captured.at(-1)!.harnessWorld?.handle.meta?.sandboxId).toBe('e2b-sbx-2');
+    // That one is kept for the task's next turn.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await pool.entry(task.id))?.handle.meta?.sandboxId).toBe('e2b-sbx-2');
     expect(e2b.created).toHaveLength(2);
     await none.destroy();
   });
