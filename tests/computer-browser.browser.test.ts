@@ -194,7 +194,7 @@ const SECURE: Record<string, string> = {
     <script>
       let ready = false;
       addEventListener('message', (e) => { if (e.origin === 'https://js.pay.example:PORT' && e.data === 'card-ok') { ready = true; state.textContent = 'card checked'; } });
-      finalize.addEventListener('click', () => { if (!ready) return; fetch('/order', { method: 'POST' }).catch(() => {}); document.title = 'Order placed'; state.textContent = 'Order 131853911 placed'; });
+      finalize.addEventListener('click', () => { if (!ready) return; fetch('/order', { method: 'POST' }).catch(() => {}); document.title = 'Order placed'; state.textContent = 'Order 100042 placed'; });
       gift.addEventListener('click', () => { document.title = 'Gift options'; });
     </script>`,
   'js.pay.example/hosted': `<!doctype html><title>Card</title>
@@ -922,7 +922,7 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       expect(finalize.after.requests).toContain(`POST checkout.shop.example:${securePort}/order`);
       expect(finalize.after.changed).toBeTruthy();
       const after = (await personBrowser(token, { action: 'take_snapshot', page_id: pageId })).snapshot;
-      expect(after).toContain('Order 131853911 placed');
+      expect(after).toContain('Order 100042 placed');
       expect(after).toContain('cvc blurred');
       // A button that does nothing: not "done". Nothing followed, and the agent is told not to press again blind.
       const started = Date.now();
