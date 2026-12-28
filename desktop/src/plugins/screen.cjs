@@ -140,7 +140,12 @@ function createScreen({ origin, settings, version, account, deviceToken, shared,
     const why = unavailable();
     if (why) { changed('unavailable', why); return; }
     if (!deviceToken.has()) { changed('unavailable', deviceToken.secure() ? 'sign in again' : 'needs your system keychain'); return; }
-    try { await shared.controller(); } catch (error) { changed('unavailable', error.message); return; }
+    try { await shared.controller(); } catch (error) {
+      changed('unavailable', error.message);
+      // Waiting on the person (macOS's Screen Recording and Accessibility): looked at again until they allow it.
+      if (error.retryMs) { clearTimeout(retryTimer); retryTimer = setTimeout(() => { retryTimer = undefined; if (!running && enabled()) void start().catch(() => {}); }, error.retryMs); retryTimer.unref?.(); }
+      return;
+    }
     if (!enabled() || running) return;
     running = true;
     shared.listeners.add(listener);

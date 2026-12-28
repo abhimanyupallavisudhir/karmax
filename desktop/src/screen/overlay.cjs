@@ -9,6 +9,8 @@
 const EDGE = 4;
 const PILL = { width: 460, height: 40 };
 const AMBER = '#f5a524';
+/** On every Space and over full-screen apps; on a Mac without hiding the app's Dock icon to get there. */
+const ALL_SPACES = { visibleOnFullScreen: true, skipTransformProcessType: true };
 
 const pillHtml = () => `<!doctype html><meta charset="utf-8"><style>
   html,body{margin:0;height:100%;background:transparent;font:13px system-ui,sans-serif;overflow:hidden;user-select:none}
@@ -61,13 +63,13 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
         const edge = new BrowserWindow({ ...common, ...r, backgroundColor: AMBER });
         edge.setIgnoreMouseEvents(true);
         edge.setAlwaysOnTop(true, 'screen-saver');
-        edge.setVisibleOnAllWorkspaces?.(true);
+        edge.setVisibleOnAllWorkspaces?.(true, ALL_SPACES);
         frame.push(edge);
       }
     }
     pill = new BrowserWindow({ ...common, transparent: true, backgroundColor: '#00000000', ...PILL, ...pillAt('top') });
     pill.setAlwaysOnTop(true, 'screen-saver');
-    pill.setVisibleOnAllWorkspaces?.(true);
+    pill.setVisibleOnAllWorkspaces?.(true, ALL_SPACES);
     // The pill's button says what it was pressed for in the page's title (no preload, no IPC to the page).
     pill.webContents.on('page-title-updated', (event, title) => {
       event.preventDefault();
@@ -102,11 +104,13 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
     hideTimer.unref?.();
   }
 
-  /** The X window ids of the frame and the pill (not windows to agents). */
+  /** The window ids (X11's, or the Mac window server's) of the frame and the pill (not windows to agents). */
   function frameIds() {
     const ids = new Set();
     for (const w of [...frame, ...(pill ? [pill] : [])]) {
       if (w.isDestroyed()) continue;
+      // A Mac's native handle is a view, not the window server's number: the media source id ("window:<n>:0") names it.
+      if (process.platform === 'darwin') { const n = Number(/^window:(\d+):/.exec(w.getMediaSourceId?.() ?? '')?.[1]); if (n) ids.add(n); continue; }
       const handle = w.getNativeWindowHandle();
       ids.add(handle.length >= 8 ? Number(handle.readBigUInt64LE(0)) : handle.readUInt32LE(0));
     }

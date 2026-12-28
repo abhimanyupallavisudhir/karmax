@@ -1,0 +1,218 @@
+// The Mac's screen for agents (src/screen/mac.cjs + desktop/macos/Screen/main.swift, wiki features/person-computer-use
+// § Mac). On every OS: the app's side against a stand-in helper (the pipe's protocol, windows, focus, clicks, the
+// person's input, macOS's permissions). On a Mac with the helper built (desktop.yml's mac-screen job): the real helper
+// under the real rules (controller.cjs) in TextEdit, Safari refused and hidden, and the person's Esc stopping agents.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { describe, test } = require('node:test');
+const { MacScreen, Helper, helperPath, ALLOW } = require('../src/screen/mac.cjs');
+const { ScreenController } = require('../src/screen/controller.cjs');
+const { judgeWindow } = require('../src/screen/apps.cjs');
+
+const until = async (check, ms = 10_000, what = 'condition') => {
+  for (const end = Date.now() + ms; Date.now() < end;) { const v = await check(); if (v) return v; await new Promise((r) => setTimeout(r, 50)); }
+  throw new Error(`timed out waiting for ${what}`);
+};
+
+/** A stand-in tavya-screen: answers each request with `answer(message)`, its output split into awkward chunks. */
+function fakeHelper(answer) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.kill = () => { child.killed = true; };
+  child.requests = [];
+  let pending = '';
+  child.stdin.on('data', (chunk) => {
+    pending += chunk;
+    for (let at; (at = pending.indexOf('\n')) >= 0;) {
+      const message = JSON.parse(pending.slice(0, at));
+      pending = pending.slice(at + 1);
+      child.requests.push(message);
+      const reply = answer(message) ?? {};
+      const { bytes, ...rest } = reply;
+      const line = Buffer.from(`${JSON.stringify({ id: message.id, ok: reply.error ? false : true, ...rest, ...(bytes ? { bytes: bytes.length } : {}) })}\n`);
+      const all = bytes ? Buffer.concat([line, bytes]) : line;
+      // In pieces of 7 bytes: a line and its pixels never arrive whole.
+      for (let i = 0; i < all.length; i += 7) child.stdout.write(all.subarray(i, i + 7));
+    }
+  });
+  child.event = (event) => child.stdout.write(`${JSON.stringify({ event })}\n`);
+  return child;
+}
+
+const WINDOWS = {
+  front: { pid: 20, bundle: 'com.apple.TextEdit', exe: 'TextEdit', name: 'TextEdit', own: false },
+  windows: [
+    { id: 1, pid: 10, layer: 0, rect: { x: 0, y: 25, width: 800, height: 600 }, title: 'Inbox', owner: 'Mail', bundle: 'com.apple.mail', exe: 'Mail', name: 'Mail', own: false },
+    { id: 2, pid: 20, layer: 0, rect: { x: 100, y: 100, width: 600, height: 400 }, title: 'notes.txt', owner: 'TextEdit', bundle: 'com.apple.TextEdit', exe: 'TextEdit', name: 'TextEdit', own: false },
+    { id: 3, pid: 1, layer: 25, rect: { x: 0, y: 0, width: 1440, height: 25 }, title: 'Menubar', owner: 'Window Server', bundle: '', exe: '', name: '', own: false },
+    { id: 4, pid: 1, layer: 1000, rect: { x: 10, y: 10, width: 20, height: 20 }, title: 'Cursor', owner: 'Window Server', bundle: '', exe: '', name: '', own: false },
+    { id: 5, pid: 30, layer: 25, rect: { x: 1300, y: 0, width: 30, height: 25 }, title: '', owner: 'tavya', bundle: 'io.tavya.app', exe: 'tavya', name: 'tavya', own: true },
+  ],
+};
+
+describe('the app’s side of tavya-screen (a stand-in helper)', () => {
+  test('lines, a frame’s pixels after its line, and events, however the pipe cuts them', async () => {
+    const pixels = Buffer.from(Array.from({ length: 2 * 3 * 4 }, (_, i) => i));
+    const child = fakeHelper((m) => (m.op === 'frame' ? { width: 2, height: 3, bytes: pixels } : m.op === 'size' ? { width: 1440, height: 900 } : {}));
+    const helper = new Helper(child);
+    const events = [];
+    helper.listeners.add((e) => events.push(e));
+    const screen = new MacScreen(helper);
+    const [frame, size] = await Promise.all([screen.frame(), screen.size()]);
+    assert.deepEqual(size, { width: 1440, height: 900 });
+    assert.deepEqual([frame.width, frame.height], [2, 3]);
+    assert.deepEqual(frame.bgrx, pixels);
+    child.event('input'); child.event('escape');
+    await until(() => events.length === 2, 2000, 'events');
+    assert.deepEqual(events, ['input', 'escape']);
+  });
+
+  test('windows: bottom to top, ids from the bundle, the menu bar is the frontmost app’s, the window server’s own left out', async () => {
+    const screen = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'windows' ? WINDOWS : {}))));
+    const windows = await screen.windows();
+    assert.deepEqual(windows.map((w) => w.id), [1, 2, 3, 5]);
+    const menubar = windows.find((w) => w.id === 3);
+    assert.deepEqual([menubar.pid, menubar.name, menubar.ids[0]], [20, 'TextEdit', 'com.apple.textedit']);
+    assert.equal(judgeWindow(windows[0]).kind, 'identity', 'Mail holds the person’s identity');
+    assert.equal(judgeWindow(windows[1]).kind, 'ordinary');
+    assert.equal(judgeWindow(windows.find((w) => w.id === 5)).kind, 'blocked', 'tavya’s own menu bar item');
+    // A browser frontmost: its menus are the browser's.
+    const safari = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'windows' ? { ...WINDOWS, front: { pid: 40, bundle: 'com.apple.Safari', name: 'Safari' } } : {}))));
+    assert.equal(judgeWindow((await safari.windows()).find((w) => w.id === 3)).kind, 'browser');
+  });
+
+  test('focus: the focused app’s window by its frame, else its topmost; none for an app without windows', async () => {
+    let focus = { pid: 20, rect: { x: 100, y: 100, width: 600, height: 400 } };
+    const screen = new MacScreen(new Helper(fakeHelper((m) => (m.op === 'windows' ? WINDOWS : m.op === 'focused' ? focus : {}))));
+    assert.equal((await screen.focused()).id, 2);
+    focus = { pid: 20 };
+    assert.equal((await screen.focused()).id, 2);
+    focus = { pid: 99 };
+    assert.equal(await screen.focused(), undefined);
+    focus = { pid: 20, role: 'AXTextField', subrole: 'AXSecureTextField' };
+    assert.equal(await screen.focusedRole(), 'password');
+    focus = { pid: 20, role: 'AXTextArea', secure: false };
+    assert.equal(await screen.focusedRole(), undefined);
+    focus = { pid: 20, secure: true };
+    assert.equal(await screen.focusedRole(), 'password', 'secure keyboard entry on, and the app tells nothing');
+  });
+
+  test('a double click is one click counted twice (macOS’s click state), and keys and text go as asked', async () => {
+    const child = fakeHelper(() => ({}));
+    const screen = new MacScreen(new Helper(child));
+    await screen.move(50, 60);
+    for (let i = 0; i < 2; i++) { await screen.button('left', true); await screen.button('left', false); }
+    await screen.chord([0xffeb, 0x73]);
+    const between = [];
+    await screen.type('é\n', async (ch) => { between.push(ch); });
+    const sent = child.requests.map(({ id, ...rest }) => rest);
+    assert.deepEqual(sent, [
+      { op: 'move', x: 50, y: 60 },
+      { op: 'button', button: 'left', down: true, clicks: 1 }, { op: 'button', button: 'left', down: false, clicks: 1 },
+      { op: 'button', button: 'left', down: true, clicks: 2 }, { op: 'button', button: 'left', down: false, clicks: 2 },
+      { op: 'chord', keysyms: [0xffeb, 0x73] },
+      { op: 'type', text: 'é' }, { op: 'type', text: '\n' },
+    ]);
+    assert.deepEqual(between, ['é', '\n']);
+  });
+
+  test('macOS’s prompts once per run when the person turns it on; until both are allowed, unavailable and looked at again', async () => {
+    MacScreen.asked = false;
+    let granted = { screen: false, accessibility: true };
+    const children = [];
+    const spawnFake = () => { const c = fakeHelper((m) => (m.op === 'hello' || m.op === 'request' ? granted : {})); children.push(c); return c; };
+    const first = await MacScreen.open({ helper: '/x', spawn: spawnFake }).catch((e) => e);
+    assert.equal(first.message, ALLOW);
+    assert.equal(first.unavailable, true);
+    assert.ok(first.retryMs > 0);
+    assert.deepEqual(children[0].requests.map((r) => r.op), ['hello', 'request']);
+    assert.ok(children[0].killed, 'the helper is stopped');
+    await MacScreen.open({ helper: '/x', spawn: spawnFake }).catch((e) => e);
+    assert.deepEqual(children[1].requests.map((r) => r.op), ['hello'], 'no second prompt');
+    granted = { screen: true, accessibility: true };
+    const screen = await MacScreen.open({ helper: '/x', spawn: spawnFake });
+    assert.equal(screen.kind, 'mac');
+    screen.close();
+  });
+
+  test('a helper that dies fails what waits on it, at once', async () => {
+    const child = fakeHelper(() => undefined);
+    child.stdin.removeAllListeners('data');
+    const helper = new Helper(child);
+    const waiting = helper.call('size');
+    child.emit('exit', null, 'SIGKILL');
+    await assert.rejects(waiting, /stopped \(SIGKILL\)/);
+    await assert.rejects(helper.call('size'), /stopped/);
+  });
+});
+
+// ── The real helper, on a Mac ──────────────────────────────────────────────
+
+const HELPER = helperPath();
+const onMac = process.platform === 'darwin' && fs.existsSync(HELPER);
+const SHOTS = process.env.SCREEN_SHOTS_DIR;
+
+describe('tavya-screen on this Mac', { skip: !onMac && 'needs a Mac with desktop/macos/build/tavya-screen (macos/Screen/build.sh)' }, () => {
+  test('TextEdit through the real rules: windows, focus, typing with é, a chord; Safari refused and hidden; the person’s Esc stops agents', { timeout: 180_000 }, async () => {
+    const screen = await MacScreen.open({ ask: false });
+    const states = [];
+    const controller = new ScreenController({ backend: screen, onState: (s) => states.push(s) });
+    let shot = 0;
+    const keep = (result, name) => { if (SHOTS && result.image) { fs.mkdirSync(SHOTS, { recursive: true }); fs.writeFileSync(path.join(SHOTS, `${String(++shot).padStart(2, '0')}-${name}.png`), Buffer.from(result.image, 'base64')); } };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-screen-'));
+    const file = path.join(dir, 'notes.txt');
+    fs.writeFileSync(file, '');
+    try {
+      const size = await screen.size();
+      assert.ok(size.width > 0 && size.height > 0);
+      const frame = await screen.frame();
+      assert.deepEqual([frame.width, frame.height], [size.width, size.height], 'pixels in points');
+
+      execFileSync('open', ['-a', 'TextEdit', file]);
+      const textedit = await until(async () => (await screen.windows()).find((w) => w.ids.includes('com.apple.textedit') && w.layer === 0 && /notes/.test(w.title)), 30_000, 'TextEdit’s window');
+      assert.equal(judgeWindow(textedit).kind, 'ordinary');
+      const first = await controller.run({ args: { action: 'screenshot' } });
+      keep(first, 'textedit');
+      const scale = first.screenshot.width / size.width;
+      const r = textedit.rect;
+      const clicked = await controller.run({ args: { action: 'click', x: Math.floor((r.x + r.width / 2) * scale), y: Math.floor((r.y + r.height / 2) * scale) } });
+      keep(clicked, 'clicked');
+      assert.match(clicked.window?.app ?? '', /TextEdit/);
+      const typed = await controller.run({ args: { action: 'type', text: 'Héllo from tavya\nline 2' } });
+      keep(typed, 'typed');
+      assert.equal(typed.done, 'typed 23 characters');
+      await controller.run({ args: { action: 'key', key: 'cmd+s', screenshot: false } });
+      await until(() => fs.readFileSync(file, 'utf8') === 'Héllo from tavya\nline 2', 15_000, `the file saved (it holds ${JSON.stringify(fs.readFileSync(file, 'utf8'))})`);
+
+      // Safari: a browser, refused and painted over.
+      execFileSync('open', ['-a', 'Safari', 'about:blank']);
+      const safari = await until(async () => (await screen.windows()).find((w) => w.ids.includes('com.apple.safari') && w.layer === 0 && w.rect.width > 200), 30_000, 'Safari’s window');
+      const s = safari.rect;
+      const refused = await controller.run({ args: { action: 'click', x: Math.floor((s.x + s.width / 2) * scale), y: Math.floor((s.y + s.height / 2) * scale) } }).catch((e) => e.extra);
+      assert.equal(refused.code, 'browser');
+      const hidden = await controller.run({ args: { action: 'screenshot' } });
+      keep(hidden, 'safari-hidden');
+      assert.match(hidden.hidden ?? '', /Safari/);
+
+      // The person presses Esc (an event no helper posted): agents stop until they resume.
+      await until(() => controller.backend.watching, 2000, 'the event tap');
+      await controller.backend.watching;
+      execFileSync('swift', [path.join(__dirname, 'fixtures', 'press-escape.swift')], { timeout: 120_000 });
+      await until(() => controller.stopped, 10_000, 'agents stopped by the person’s Esc');
+      assert.deepEqual(states.at(-1), { stopped: true, by: 'escape' });
+      const stopped = await controller.run({ args: { action: 'screenshot' } }).catch((e) => e.extra);
+      assert.equal(stopped.code, 'stopped');
+    } finally {
+      controller.close();
+      for (const app of ['TextEdit', 'Safari']) try { execFileSync('osascript', ['-e', `quit app "${app}"`], { timeout: 10_000 }); } catch {}
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
