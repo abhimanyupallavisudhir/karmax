@@ -2,6 +2,12 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.10.0
+
+**Agents' clicks work in tabs you are not looking at.** The app's browser now treats every agent tab as if its window were in front, so a checkout that waits for its card fields to be left (as many payment forms do) is ready when the agent presses Pay, and a click in a tab behind others lands at once instead of doing nothing after five seconds. New agent tabs open behind the one you are looking at, and the app's browser window no longer jumps in front of your own windows when an agent opens a page.
+
+**A click says what happened.** After an agent clicks, tavya tells it what followed within two seconds: a new page, a new tab, a download, a request, or a change on the page. When nothing followed, or something covered the button, the click shows as "no effect" in the browser log and the agent is told not to press a Pay or Order button again blindly.
+
 ## 1.8.1
 
 **No more warning bar in tavya’s browser.** Its window no longer opens with Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still see the ordinary Chrome it is, so Google’s sign-in still works there, and the window still has its “tavya — <account>” title.

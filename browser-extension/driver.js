@@ -20,7 +20,7 @@ export const send = (tabId, method, params = {}, session) => debuggerOf().sendCo
 export const tabs = new Map();
 export function state(tabId) {
   let entry = tabs.get(tabId);
-  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [], choosers: [], dialog: undefined, downloads: [], capturing: 0, frameWaiters: [], casting: 0, watch: undefined });
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [], choosers: [], dialog: undefined, downloads: [], capturing: 0, frameWaiters: [], casting: 0, viewers: 0, watch: undefined });
   return entry;
 }
 
@@ -758,6 +758,13 @@ const PAINT_MS = 15_000;
  */
 export async function screenshot(tabId, fullPage) {
   const entry = state(tabId);
+  // Shown to its person live (viewing): the tab is its window's own then, so Chrome's picture of it comes, and the
+  // live view's screencast stays theirs.
+  if (entry.viewers) {
+    const shot = await Promise.race([send(tabId, 'Page.captureScreenshot', { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('The page is not being painted (the screen may be locked or off).')), PAINT_MS))]);
+    return shot.data;
+  }
   let tall = 0;
   if (fullPage) {
     const metrics = await send(tabId, 'Page.getLayoutMetrics');
@@ -768,8 +775,9 @@ export async function screenshot(tabId, fullPage) {
   let waiter;
   try {
     const painted = new Promise((resolve, reject) => {
-      // A full page: the first frame laid out at its full height (one painted before the resize is passed over).
-      waiter = (frame) => { if (!tall || (frame.metadata?.deviceHeight ?? tall) >= tall - 1) resolve(frame.data); };
+      // A full page: the first frame painted at its full height. One painted before the resize is passed over, also
+      // when its metadata already gives the new size: the picture's own height (its PNG header) says.
+      waiter = (frame) => { if (!tall || pngHeight(frame.data) >= tall - 1) resolve(frame.data); };
       entry.frameWaiters.push(waiter);
       setTimeout(() => reject(new Error('The page is not being painted (the screen may be locked or off).')), PAINT_MS);
     });
@@ -782,9 +790,26 @@ export async function screenshot(tabId, fullPage) {
   }
 }
 
-/** A screencast frame of the tab (Page.screencastFrame): to the screenshots waiting for one, and acknowledged. */
+/** Its person is watching the tab live (Show tab's live view, which streams it with a screencast of its own and shows
+ *  the tab in its window): `on` when a view starts, off when it ends. */
+export function viewing(tabId, on) {
+  const entry = state(tabId);
+  entry.viewers = Math.max(0, entry.viewers + (on ? 1 : -1));
+}
+
+/** The height of a base64 PNG, from its IHDR (bytes 20-23); 0 if it is none. */
+function pngHeight(data) {
+  try {
+    const head = atob(String(data).slice(0, 44));
+    return head.slice(1, 4) === 'PNG' ? ((head.charCodeAt(20) << 24) | (head.charCodeAt(21) << 16) | (head.charCodeAt(22) << 8) | head.charCodeAt(23)) >>> 0 : 0;
+  } catch { return 0; }
+}
+
+/** A screencast frame of the tab (Page.screencastFrame): to the screenshots waiting for one, and acknowledged (only
+ *  a screenshot's own: a live view's frames are paced by the live view). */
 export function screencastFrame(tabId, params) {
   const entry = state(tabId);
+  if (!entry.casting) return;
   void send(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
   for (const waiter of entry.frameWaiters) waiter(params);
 }

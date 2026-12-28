@@ -118,3 +118,35 @@ it('fills a select and a checkbox in such a form', async () => {
   expect(await page.inputValue('[name=plan]')).toBe('b');
   expect(await page.isChecked('[name=terms]')).toBe(true);
 });
+
+// A screenshot is a screencast frame (it comes for a tab behind others too: driver.js § A focused window), unless its
+// person is watching the tab live (Show tab): the tab is shown then, and the live view's own screencast stays theirs.
+it('takes a screenshot from a screencast frame, and from Chrome’s picture while its person watches the tab live', async () => {
+  await load('<body style="margin:0;background:#3a6"><h1>Shot</h1><div style="height:3000px"></div></body>');
+  const frames = (params: any) => driver.screencastFrame(TAB, params);
+  cdp.on('Page.screencastFrame', frames);
+  await cdp.send('Page.enable');
+  const png = (data: string) => Buffer.from(data, 'base64').subarray(1, 4).toString();
+  const size = (data: string) => { const bytes = Buffer.from(data, 'base64'); return { w: bytes.readUInt32BE(16), h: bytes.readUInt32BE(20) }; };
+  try {
+    const cast = await driver.screenshot(TAB, false);
+    expect(png(cast)).toBe('PNG');
+    const whole = await driver.screenshot(TAB, true);
+    expect(size(whole).h).toBeGreaterThan(size(cast).h);
+    expect(driver.state(TAB).casting).toBe(0);
+    driver.viewing(TAB, true);
+    // A frame of the live view's screencast is the live view's to acknowledge, never the driver's.
+    const sent: string[] = [];
+    (globalThis as any).chrome.debugger.sendCommand = (_target: unknown, method: string, params: object) => { sent.push(method); return cdp.send(method as any, params); };
+    driver.screencastFrame(TAB, { sessionId: 1, data: '' });
+    expect(sent).not.toContain('Page.screencastFrameAck');
+    const viewed = await driver.screenshot(TAB, false);
+    expect(png(viewed)).toBe('PNG');
+    expect(sent).toContain('Page.captureScreenshot');
+    expect(sent).not.toContain('Page.startScreencast');
+  } finally {
+    driver.viewing(TAB, false);
+    cdp.off('Page.screencastFrame', frames);
+    (globalThis as any).chrome.debugger.sendCommand = (_target: unknown, method: string, params: object) => cdp.send(method as any, params);
+  }
+});

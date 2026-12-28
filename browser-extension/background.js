@@ -228,7 +228,8 @@ async function connect(now = false) {
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
         // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
         // `files`: upload_file gives files through any door (a button's chooser, showOpenFilePicker, a drop zone), several at once.
-        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1 },
+        // `focused`: its tabs act as in a focused window, and a click says what followed it (driver.js § A focused window).
+        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, focused: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {

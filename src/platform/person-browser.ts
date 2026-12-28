@@ -607,6 +607,12 @@ export class PersonBrowser {
           if (command.name === 'take_snapshot' && typeof result.data.snapshot === 'string') this.rememberSnapshot(task.id, result.data.page_id, result.data.snapshot);
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
           const clicked = command.name === 'click' ? clickFollowed(result.data) : undefined;
+          // An older browser says "done" for any click, also one into a tab behind others that reached nothing (admin-docs #12).
+          const unsure = command.name === 'click' && !connection.focused ? olderClickText(connection, ownerName) : undefined;
+          // Its ask_person is then "Update", and the update wakes this task (never in place of a refusal's own wait).
+          if (unsure && connection.kind === 'computer' && !(await this.deps.devices.waitingFor(task.id)).some((row) => row.user === owner && row.kind === deviceKindOf('computer')))
+            await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['focused'], feature: 'click',
+              minVersion: connection.app === 'desktop' ? BROWSER_VERSIONS.focused.desktop : BROWSER_VERSIONS.focused.cli }, task.id).catch(() => undefined);
           await this.record(context, where, clicked ? 'no_effect' : 'done');
           // A site that refused this very browser (Google's "may not be secure"): why, and the one way on, so the agent stops retrying.
           const refusedHere = typeof result.data.url === 'string' ? siteRefusedBrowserNote(result.data.url, connection, ownerName) : undefined;
@@ -616,7 +622,7 @@ export class PersonBrowser {
           if (refusedHere && connection.kind === 'computer' && !looksOrdinary(connection))
             await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['ordinary'], feature: 'google-sign-in',
               minVersion: connection.app === 'desktop' ? DESKTOP_ORDINARY_FROM : CLI_ORDINARY_FROM }, task.id).catch(() => undefined);
-          const notes = [clicked, went, refusedHere].filter(Boolean).join(' ');
+          const notes = [clicked, went, refusedHere, unsure].filter(Boolean).join(' ');
           const answered = answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName);
           return withTabLinks(clicked ? { ...answered, status: 'no_effect' } as BrowserAnswer : answered, context.address, command.name === 'new_page');
         }
@@ -939,16 +945,18 @@ export class PersonBrowser {
 
 type BrowserVersions = { extension: string; cli: string; desktop: string };
 /** What an older browser lacks: `files` (#1786: files through any door, dialogs, hover, drag), `transfers` (#1815: large files) or
- *  `selects` (fill_credential writes a dropdown, tavya-error 94a3a037240a7e17). */
-type BrowserCapability = 'files' | 'transfers' | 'selects';
+ *  `selects` (fill_credential writes a dropdown, tavya-error 94a3a037240a7e17) or `focused` (its tabs act as in a focused
+ *  window, and a click says what followed: #1839). */
+type BrowserCapability = 'files' | 'transfers' | 'selects' | 'focused';
 const versionsOf = (capability: BrowserCapability): BrowserVersions =>
   ({ extension: CAPABILITY_FROM[capability]?.extension ?? '', cli: CAPABILITY_FROM[capability]!.cli!, desktop: CAPABILITY_FROM[capability]!.desktop! });
 /** The first versions of each program with each capability (src/domain/person-devices.ts CAPABILITY_FROM); the extension never takes large files. */
-const BROWSER_VERSIONS: Record<BrowserCapability, BrowserVersions> = { files: versionsOf('files'), transfers: versionsOf('transfers'), selects: versionsOf('selects') };
+const BROWSER_VERSIONS: Record<BrowserCapability, BrowserVersions> = { files: versionsOf('files'), transfers: versionsOf('transfers'), selects: versionsOf('selects'),
+  focused: versionsOf('focused') };
 
 /** What a browser's hello said it can, by the capability names it uses (what a person-device waiter waits for). */
-export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects'>): string[] {
-  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers', 'selects'] as const).filter((name) => connection[name] === true);
+export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects' | 'focused'>): string[] {
+  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers', 'selects', 'focused'] as const).filter((name) => connection[name] === true);
 }
 
 /** Why the extension takes no large file, and the way that does. */
@@ -983,6 +991,17 @@ function olderBrowserText(context: Context, connection: BrowserConnection, what:
   const program = connection.app === 'desktop' ? `the tavya app (${versions.desktop} or later)` : `the tavya CLI (${versions.cli} or later)`;
   return `${possessive(owner)} tavya browser${version} is too old to ${what}. It needs ${program}. `
     + 'Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya for this step"}: they get one step to update it, and this task resumes by itself.';
+}
+
+/** A click in a browser older than `focused`: it cannot say whether the click took. */
+export function olderClickText(connection: Pick<BrowserConnection, 'kind' | 'app' | 'device'>, ownerName: string): string {
+  const versions = BROWSER_VERSIONS.focused;
+  const version = connection.device.version ? ` (${connection.device.version})` : '';
+  const update = connection.kind === 'extension' ? `version ${versions.extension} does, and Chrome updates it by itself`
+    : `${connection.app === 'desktop' ? `the tavya app ${versions.desktop}` : `the tavya CLI ${versions.cli}`} does: person_browser {action: "ask_person", browser: "computer", why: "Update tavya"} asks them to update`;
+  return `${possessive(ownerName)} ${connection.kind === 'extension' ? 'tavya extension' : 'tavya browser'}${version} does not say what followed a click, `
+    + 'and a click in a tab behind others may do nothing there: take_snapshot to see whether it took before you press it again, '
+    + `above all a pay, order or send button (${update}).`;
 }
 
 /** What an agent may name as `browser`: their own (the extension), or tavya's browser on their computer. */
