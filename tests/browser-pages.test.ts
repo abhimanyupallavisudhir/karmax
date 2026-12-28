@@ -32,9 +32,15 @@ class FakeSocket extends EventEmitter {
       const answer = this.reveal(message);
       if (answer) queueMicrotask(() => this.from({ type: 'result', id: message.id, ...answer }));
     }
-    if (message.type === 'command') queueMicrotask(() => this.from({ type: 'result', id: message.id, ...this.command(message) }));
+    if (message.type === 'command') {
+      const answer = this.command(message);
+      if (answer) queueMicrotask(() => this.from({ type: 'result', id: message.id, ...answer }));
+    }
   }
-  command(message: Record<string, any>): Record<string, unknown> {
+  /** How it answers a screenshot (undefined: it stays silent, as an asleep or locked computer does). */
+  screenshot?: (message: Record<string, any>) => Record<string, unknown> | undefined;
+  command(message: Record<string, any>): Record<string, unknown> | undefined {
+    if (message.name === 'take_screenshot') return this.screenshot ? this.screenshot(message) : undefined;
     if (message.name === 'new_page') return { ok: true, data: { page_id: 2, url: 'https://trello.com/signup?code=secret', title: 'Create your Trello account' } };
     return { ok: true, data: {} };
   }
@@ -58,15 +64,25 @@ async function fixture({ flag = true } = {}) {
   let pages!: BrowserPages;
   const hellos: BrowserConnection[] = [];
   const hub = new BrowserHub({ hello: async (c) => { hellos.push(c); await pages.reconcile(c); }, message: async () => {}, grantLive: async () => true,
-    pagesChanged: (c, taskId) => pages.remember(c, taskId) });
+    pagesChanged: (c, taskId) => pages.remember(c, taskId), pictured: (c, taskId, pageId, png) => pages.pictured(c.userId, taskId, pageId, png) });
   const enabled = { value: true };
-  pages = new BrowserPages({ store, hub, reveal: (c, taskId, pageId, ms) => hub.reveal(c, taskId, pageId, ms), organizationEnabled: async () => enabled.value });
+  /** What person devices know (the computer's name, when the browser was last connected) and the steps they give. */
+  const devices = { computer: 'manyu-ThinkPad-T480' as string | undefined, seenAt: 0, steps: [] as Array<{ kind: BrowserKind; cause: string; minVersion?: string }> };
+  pages = new BrowserPages({ store, hub, reveal: (c, taskId, pageId, ms) => hub.reveal(c, taskId, pageId, ms), organizationEnabled: async () => enabled.value,
+    capture: (c, t, page, ms) => hub.commandOn(c, { taskId: t.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task: t }, ms),
+    device: async (_user, kind) => ({ ...(kind === 'computer' && devices.computer ? { computer: devices.computer } : {}), ...(devices.seenAt ? { seenAt: devices.seenAt } : {}) }),
+    step: async (_user, kind, cause, minVersion) => {
+      devices.steps.push({ kind, cause, ...(minVersion ? { minVersion } : {}) });
+      return cause === 'too-old' ? { title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account ada@example.com' }
+        : { title: 'Open tavya’s browser on your computer', command: 'tavya relay --account ada@example.com' };
+    } });
   /** One of Ada's browsers connects (its hello says what it can do, and the pages it holds). */
-  const connect = async (opts: { kind?: BrowserKind; app?: 'cli' | 'desktop'; reveal?: boolean; device?: string; holds?: Array<{ taskId: string; pageId: number }>; user?: string } = {}) => {
+  const connect = async (opts: { kind?: BrowserKind; app?: 'cli' | 'desktop'; reveal?: boolean; device?: string; holds?: Array<{ taskId: string; pageId: number }>; user?: string;
+    version?: string } = {}) => {
     const ws = new FakeSocket();
     const before = hellos.length;
     hub.accept(ws as never, { id: `grant_${opts.device ?? 'd1'}`, userId: opts.user ?? 'ada', kind: opts.kind ?? 'extension', ...(opts.app ? { app: opts.app } : {}) });
-    ws.from({ type: 'hello', device: { id: opts.device ?? 'd1', browser: opts.kind === 'computer' ? 'Chrome 131 on Linux' : 'Chrome on macOS', version: '1.4.0' },
+    ws.from({ type: 'hello', device: { id: opts.device ?? 'd1', browser: opts.kind === 'computer' ? 'Chrome 131 on Linux' : 'Chrome on macOS', version: opts.version ?? '1.4.0' },
       policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, ...(opts.reveal === false ? {} : { reveal: 1 }) }, pages: opts.holds ?? [] });
     await vi.waitFor(() => expect(hellos.length).toBe(before + 1));
     return { ws, connection: hellos.at(-1)! };
@@ -76,7 +92,7 @@ async function fixture({ flag = true } = {}) {
     await hub.commandOn(connection, { taskId: task.id, name: 'new_page', args: { url: 'https://trello.com/signup' }, task: { id: task.id } }, 1000);
     await vi.waitFor(async () => expect(Object.keys(await pages.forPerson('ada'))).toEqual([task.id]));
   };
-  return { store, org, project, task, hub, pages, connect, opened, enabled };
+  return { store, org, project, task, hub, pages, connect, opened, enabled, devices };
 }
 
 describe('Show tab: the reveal command', () => {
@@ -196,6 +212,114 @@ describe('Show tab: why a tab cannot be shown, in one line', () => {
   });
 });
 
+/**
+ * Show tab on another device (#1833): the owner pressed Show tab on his phone for admin-docs #15's BILL tab, open in
+ * tavya's browser on his ThinkPad (CLI 1.11.1), and the viewer sat on "Loading…". That browser refused to picture
+ * bill.com (its own sensitive sites, before simple permissions) and tavya called it "didn't answer". Now every answer
+ * says where the page is, and one without a live picture says why in one line, the fix to copy, and the last picture.
+ */
+describe('Show tab’s live view: the page, or where it is and why not', () => {
+  const PNG = 'iVBORw0KGgo=';
+  const computer = async (f: Awaited<ReturnType<typeof fixture>>, version = '1.15.0') => {
+    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', version });
+    await f.opened(connection);
+    return { ws, connection };
+  };
+
+  it('a picture: the page as its window shows it, with where it is; kept, so the next viewer paints it at once', async () => {
+    const f = await fixture();
+    const { ws } = await computer(f);
+    ws.screenshot = (m) => ({ ok: true, data: { page_id: m.args.page_id, png: PNG, url: 'https://app.bill.com/login', title: 'Sign in or create an account | BILL' } });
+    expect(await f.pages.view('ada', f.task.id, 2)).toMatchObject({ shown: true, image: `data:image/png;base64,${PNG}`, page: 2, kind: 'computer',
+      browser: 'Chrome 131 on Linux', computer: 'manyu-ThinkPad-T480', online: true, title: 'Sign in or create an account | BILL', site: 'bill.com' });
+    expect(ws.sent.filter((m) => m.name === 'take_screenshot').map((m) => m.args)).toEqual([{ page_id: 2, view: true }]);
+    // The first paint asks nothing of the browser: where, and the last picture.
+    const first = await f.pages.view('ada', f.task.id, 2, { last: true });
+    expect(first).toMatchObject({ shown: false, code: 'pending', reason: 'Asking manyu-ThinkPad-T480 for the page…', computer: 'manyu-ThinkPad-T480',
+      last: { image: `data:image/png;base64,${PNG}` } });
+    expect(ws.sent.filter((m) => m.name === 'take_screenshot')).toHaveLength(1);
+    // The list says which computer too.
+    expect((await f.pages.forPerson('ada'))[f.task.id]).toEqual([expect.objectContaining({ computer: 'manyu-ThinkPad-T480', online: true })]);
+  });
+
+  it('an agent’s own screenshot is the last picture; a whole-page one is not (the window does not show that)', async () => {
+    const f = await fixture();
+    const { ws, connection } = await computer(f);
+    ws.screenshot = (m) => ({ ok: true, data: { page_id: 2, png: m.args.full_page ? 'WHOLE' : 'AGENTS' } });
+    await f.hub.commandOn(connection, { taskId: f.task.id, name: 'take_screenshot', args: { page_id: 2, full_page: true }, task: { id: f.task.id } }, 1000);
+    expect(await f.pages.view('ada', f.task.id, 2, { last: true })).not.toHaveProperty('last');
+    await f.hub.commandOn(connection, { taskId: f.task.id, name: 'take_screenshot', args: { page_id: 2 }, task: { id: f.task.id } }, 1000);
+    expect(await f.pages.view('ada', f.task.id, 2, { last: true })).toMatchObject({ last: { image: 'data:image/png;base64,AGENTS' } });
+    // Nobody else's: Jane has no last picture of Ada's page.
+    expect(await f.pages.view('jane', f.task.id, 2, { last: true })).toEqual({ shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' });
+  });
+
+  it('too old (CLI 1.11.1 refusing bill.com): “too old to show bill.com”, the exact update command, and the last picture', async () => {
+    const f = await fixture();
+    const { ws, connection } = await computer(f, '1.11.1');
+    ws.screenshot = () => ({ ok: true, data: { page_id: 2, png: 'EARLIER' } });
+    await f.hub.commandOn(connection, { taskId: f.task.id, name: 'take_screenshot', args: { page_id: 2 }, task: { id: f.task.id } }, 1000);
+    ws.screenshot = () => ({ ok: false, error: 'bill.com isn’t allowed yet.', code: 'needs_site', site: 'bill.com' });
+    const answer = await f.pages.view('ada', f.task.id, 2);
+    expect(answer).toMatchObject({ shown: false, code: 'update', reason: 'tavya’s browser on manyu-ThinkPad-T480 is too old to show bill.com.',
+      fix: { title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account ada@example.com' },
+      detail: 'tavya CLI 1.11.1 refuses to picture bill.com; 1.12.0 or later does.', last: { image: 'data:image/png;base64,EARLIER' } });
+    expect(f.devices.steps).toEqual([{ kind: 'computer', cause: 'too-old', minVersion: '1.12.0' }]);
+  });
+
+  it('a newer browser that keeps the site from agents: said, never “update”', async () => {
+    const f = await fixture();
+    const { ws } = await computer(f, '1.15.0');
+    ws.screenshot = () => ({ ok: false, error: 'tavya’s own pages are not for agents.', code: 'blocked', site: 'tavya.io' });
+    expect(await f.pages.view('ada', f.task.id, 2)).toMatchObject({ shown: false, code: 'blocked',
+      reason: 'tavya.io is kept from agents in tavya’s browser on manyu-ThinkPad-T480, so tavya can’t picture it.' });
+  });
+
+  it('no answer (asleep, locked): “No picture from <computer>: it may be asleep or locked”, within the capture time', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const f = await fixture();
+    await computer(f);
+    const viewed = f.pages.view('ada', f.task.id, 2);
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(await viewed).toMatchObject({ shown: false, code: 'no_answer', reason: 'No picture from manyu-ThinkPad-T480: it may be asleep or locked.',
+      detail: 'tavya CLI 1.15.0 sent nothing within 10 s.' });
+    // The relay's own "not painted" (a screen locked or off, CLI with this release) says the same, at once.
+    vi.useRealTimers();
+    const g = await fixture();
+    const { ws } = await computer(g);
+    ws.screenshot = () => ({ ok: false, error: 'The page is not being painted (the screen may be locked or off).', code: 'timeout' });
+    expect(await g.pages.view('ada', g.task.id, 2)).toMatchObject({ code: 'no_answer', reason: 'No picture from manyu-ThinkPad-T480: it may be asleep or locked.' });
+  });
+
+  it('offline: where it is, since when, how to open it again (its exact command), and the last picture; nothing is sent', async () => {
+    const f = await fixture();
+    const { ws, connection } = await computer(f);
+    ws.screenshot = () => ({ ok: true, data: { page_id: 2, png: 'BEFORE' } });
+    await f.hub.commandOn(connection, { taskId: f.task.id, name: 'take_screenshot', args: { page_id: 2 }, task: { id: f.task.id } }, 1000);
+    ws.close();
+    f.devices.seenAt = Date.now() - 3 * 3_600_000;
+    const answer = await f.pages.view('ada', f.task.id, 2);
+    expect(answer).toMatchObject({ shown: false, code: 'offline', reason: 'tavya’s browser on manyu-ThinkPad-T480 is offline.', online: false,
+      seenAt: f.devices.seenAt, title: 'Create your Trello account', site: 'trello.com',
+      fix: { title: 'Open tavya’s browser on your computer', command: 'tavya relay --account ada@example.com' }, last: { image: 'data:image/png;base64,BEFORE' } });
+    expect((await f.pages.forPerson('ada'))[f.task.id]).toEqual([expect.objectContaining({ online: false, seenAt: f.devices.seenAt })]);
+    // Without its computer's name: "your computer"; the extension: its own label.
+    f.devices.computer = undefined;
+    expect(await f.pages.view('ada', f.task.id, 2)).toMatchObject({ reason: 'tavya’s browser on your computer is offline.' });
+  });
+
+  it('closed meanwhile: said, and its last picture is forgotten', async () => {
+    const f = await fixture();
+    const { ws } = await computer(f);
+    ws.screenshot = () => ({ ok: true, data: { page_id: 2, png: PNG } });
+    await f.pages.view('ada', f.task.id, 2);
+    ws.screenshot = () => ({ ok: false, error: 'That tab was closed.', code: 'no_page' });
+    const answer = await f.pages.view('ada', f.task.id, 2);
+    expect(answer).toMatchObject({ shown: false, code: 'closed', reason: 'That tab was closed.' });
+    expect(answer).not.toHaveProperty('last');
+  });
+});
+
 describe('Show tab: the routes', () => {
   const call = async (routes: PersonBrowserRoutes, method: string, path: string, body: unknown, actor: Record<string, unknown>) => {
     let answer: { status: number; body: any } | undefined;
@@ -227,6 +351,25 @@ describe('Show tab: the routes', () => {
     expect(await call(routes, 'POST', '/api/user/browser/pages/show', { task: f.task.id }, me)).toMatchObject({ body: { shown: false, code: 'not_found' } });
     expect(await call(routes, 'POST', '/api/user/browser/pages/show', { task: f.task.id, page: 'x' }, me)).toMatchObject({ status: 400 });
     expect(ws.sent.filter((m) => m.type === 'reveal')).toHaveLength(1);
+  });
+
+  it('the live view: the person themself; `last=1` answers at once without asking the browser', async () => {
+    const f = await fixture();
+    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', version: '1.15.0' });
+    await f.opened(connection);
+    ws.screenshot = () => ({ ok: true, data: { page_id: 2, png: 'LIVE' } });
+    const routes = new PersonBrowserRoutes({ store: f.store, grants: {} as never, service: {} as never, hub: f.hub, consoleHosts: () => [], pages: f.pages,
+      mayReadTask: async () => true });
+    const me = { kind: 'interactive-human', userId: 'ada' };
+    expect(await call(routes, 'GET', `/api/user/browser/pages/view?task=${f.task.id}&page=2&last=1`, undefined, me))
+      .toMatchObject({ status: 200, body: { shown: false, code: 'pending', computer: 'manyu-ThinkPad-T480' } });
+    expect(ws.sent.filter((m) => m.name === 'take_screenshot')).toHaveLength(0);
+    expect(await call(routes, 'GET', `/api/user/browser/pages/view?task=${f.task.id}&page=2`, undefined, me))
+      .toMatchObject({ status: 200, body: { shown: true, image: 'data:image/png;base64,LIVE' } });
+    expect(await call(routes, 'GET', `/api/user/browser/pages/view?task=${f.task.id}&page=2&last=1`, undefined, me))
+      .toMatchObject({ body: { last: { image: 'data:image/png;base64,LIVE' } } });
+    expect(await call(routes, 'GET', `/api/user/browser/pages/view?task=${f.task.id}&page=2`, undefined, { kind: 'task-agent', taskId: 'other', role: 'do' }))
+      .toMatchObject({ status: 403 });
   });
 });
 

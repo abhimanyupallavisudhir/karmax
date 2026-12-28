@@ -23,6 +23,11 @@ const LINKED = 'I filled in everything I could on Trello’s sign-up. Please fin
 const TRELLO = { page: 2, kind: 'extension', browser: 'Chrome on macOS', title: 'Create your Trello account', site: 'trello.com', online: true, at: T0 + 2000 };
 const ATLASSIAN = { page: 3, kind: 'extension', browser: 'Chrome on macOS', title: 'Atlassian account', site: 'atlassian.com', online: true, at: T0 + 1000 };
 const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+// #1833: admin-docs #15's BILL tab, in tavya's browser on the owner's ThinkPad (CLI 1.11.1), looked at from his phone.
+const BILL = { page: 1, kind: 'computer', browser: 'Chrome 150 on Linux', computer: 'manyu-ThinkPad-T480', title: 'Sign in or create an account | BILL', site: 'bill.com',
+  online: true, at: T0 + 2000 };
+const ANDROID = 'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36';
+const UPDATE = 'npm install -g @tavya/cli@latest && tavya relay --account abhimanyu@example.com';
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 
 (async () => {
@@ -43,7 +48,9 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
     const project = { id: 'p', organizationId: 'o', name: 'Workspace', config: {} };
     const waiting = { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', summary: 'Finish signup in the Trello tab' } };
     const task = { id: 't', projectId: 'p', num: 1, title: 'Sign up for Trello', workflow: 'software-dev', params: {}, tags: [], lastView: waiting };
-    const open = async ({ pages = [TRELLO], shown = () => ({ shown: true, page: 2, browser: 'Chrome on macOS' }), path = '/org/workspace/tasks/1', phone = false, text = ASK, attachments } = {}) => {
+    const open = async ({ pages = [TRELLO], shown = () => ({ shown: true, page: 2, browser: 'Chrome on macOS' }), path = '/org/workspace/tasks/1', phone = false, text = ASK, attachments,
+      viewOf = (query) => ({ shown: true, page: Number(query.get('page')), browser: 'tavya’s browser on ThinkPad', image: picture, title: 'Create your Trello account', site: 'trello.com', at: Date.now() }),
+      userAgent = IPHONE } = {}) => {
       const messages = [
         { id: 'm0', role: 'user', text: 'Sign me up for Trello', ts: T0, author: 'user:u' },
         { id: 'm1', role: 'agent', text, ts: T0 + 3000, asks: true },
@@ -54,7 +61,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       const view = { taskId: 't', stage: 'do', status: 'waiting', waitingFor: waiting.waitingFor, workflow: 'software-dev', messages,
         todos: { items: todos, reviewsForYou: [] }, actions: [{ name: 'followUp', label: 'Send', enabled: true }] };
       const context = await browser.newContext({ serviceWorkers: 'block', viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 900 },
-        ...(phone ? { userAgent: IPHONE, isMobile: true, hasTouch: true } : {}) });
+        ...(phone ? { userAgent, isMobile: true, hasTouch: true } : {}) });
       const sent = [];
       const viewed = [];
       const state = { pages };
@@ -62,8 +69,8 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
         if (p === '/api/user/browser/pages') return { tasks: state.pages.length ? { t: state.pages } : {}, paths: state.pages.length ? { t: '/org/workspace/tasks/1' } : {} };
         if (p.startsWith('/api/user/browser/pages/view')) {
           const query = new URL(request.url()).searchParams;
-          viewed.push({ task: query.get('task'), page: Number(query.get('page')) });
-          return { shown: true, page: Number(query.get('page')), browser: 'tavya’s browser on ThinkPad', image: picture, title: 'Create your Trello account', site: 'trello.com', at: Date.now() };
+          viewed.push({ task: query.get('task'), page: Number(query.get('page')), last: query.get('last') === '1' });
+          return viewOf(query);
         }
         if (p === '/api/user/browser/pages/show') {
           const body = request.postDataJSON();
@@ -272,6 +279,117 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       assert.equal(await page.locator('.show-tab').count(), 0);
       assert.deepEqual(errors, []);
       await context.close();
+    }
+    // ── #1833: on a phone, for a tab on another computer: where it is from the first moment, then the page or why not ──
+    {
+      const STALE = { image: picture, at: Date.now() - 4 * 60_000 };
+      /** Show tab on admin-docs #15's ask, at phone width, with this browser behind the live view. */
+      const phoneView = async (pages, view) => {
+        const opened = await open({ phone: true, userAgent: ANDROID, pages, viewOf: view, text: 'Please type the code BILL texted you into the open BILL tab.' });
+        await opened.page.locator('#ck-thread .msg-show-tab .show-tab').click();
+        const dialog = opened.page.locator('dialog.tab-view');
+        await dialog.waitFor();
+        return { ...opened, dialog };
+      };
+      const said = (dialog) => dialog.locator('.tab-view-message').innerText();
+      const visible = async (dialog, selector) => dialog.locator(selector).evaluate((el) => el.offsetParent !== null && getComputedStyle(el).display !== 'none' && !el.closest('[hidden]'));
+      const fits = async (page) => page.evaluate(() => {
+        const box = document.querySelector('dialog.tab-view').getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth;
+      });
+
+      // A picture: the last one paints at once (dimmed, with its age), then the live one; where it is shows all along.
+      {
+        let release;
+        const live = new Promise((resolve) => { release = resolve; });
+        const { context, page, errors, dialog, viewed } = await phoneView([BILL], async (query) => query.get('last') === '1'
+          ? { shown: false, code: 'pending', reason: 'Asking manyu-ThinkPad-T480 for the page…', ...BILL, last: STALE }
+          : (await live, { shown: true, ...BILL, image: picture, at: Date.now() }));
+        assert.equal((await dialog.locator('.tab-view-title').innerText()).trim(), 'Sign in or create an account | BILL');
+        assert.equal((await dialog.locator('.tab-view-where').innerText()).trim(), 'bill.com · tavya’s browser on manyu-ThinkPad-T480');
+        assert.ok(await visible(dialog, '.tab-view-where'), 'where it is shows on a phone');
+        assert.equal(await said(dialog), 'Asking manyu-ThinkPad-T480 for the page…', 'never a bare Loading');
+        await dialog.locator('.tab-view-figure.stale:not([hidden])').waitFor();
+        assert.equal((await dialog.locator('.tab-view-age').innerText()).trim(), 'As of 4m ago');
+        if (shots) await page.screenshot({ path: `${shots}/phone-first-paint.png` });
+        release();
+        await dialog.locator('.tab-view-figure:not(.stale):not([hidden])').waitFor();
+        assert.equal(await said(dialog), '');
+        assert.ok(await fits(page), 'the viewer fits the phone');
+        if (shots) await page.screenshot({ path: `${shots}/phone-picture.png` });
+        assert.deepEqual(viewed.slice(0, 2).map((v) => v.last).sort(), [false, true]);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+
+      // Slow: after 2 s it says what it may mean, still waiting; then the picture.
+      {
+        let release;
+        const live = new Promise((resolve) => { release = resolve; });
+        const { context, page, errors, dialog } = await phoneView([BILL], async (query) => query.get('last') === '1'
+          ? { shown: false, code: 'pending', reason: '', ...BILL } : (await live, { shown: true, ...BILL, image: picture, at: Date.now() }));
+        assert.equal(await said(dialog), 'Asking manyu-ThinkPad-T480 for the page…');
+        await page.waitForFunction(() => document.querySelector('.tab-view-message').textContent.startsWith('No picture yet'), null, { timeout: 4000 });
+        assert.equal(await said(dialog), 'No picture yet: manyu-ThinkPad-T480 may be asleep or locked.');
+        if (shots) await page.screenshot({ path: `${shots}/phone-slow.png` });
+        release();
+        await dialog.locator('.tab-view-figure:not(.stale):not([hidden])').waitFor();
+        assert.equal(await said(dialog), '');
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+
+      // No answer: one line why, the last picture dimmed with its age.
+      {
+        const { context, page, errors, dialog } = await phoneView([BILL], (query) => query.get('last') === '1'
+          ? { shown: false, code: 'pending', reason: '', ...BILL, last: STALE }
+          : { shown: false, code: 'no_answer', reason: 'No picture from manyu-ThinkPad-T480: it may be asleep or locked.', detail: 'tavya CLI 1.15.0 sent nothing within 10 s.', ...BILL, last: STALE });
+        await page.waitForFunction(() => document.querySelector('.tab-view-message').textContent.startsWith('No picture from'));
+        assert.equal(await dialog.locator('.tab-view-message').getAttribute('title'), 'tavya CLI 1.15.0 sent nothing within 10 s.', 'the detail is a tooltip');
+        await dialog.locator('.tab-view-figure.stale:not([hidden])').waitFor();
+        assert.equal(await dialog.locator('.tab-view-fix').isHidden(), true, 'nothing to copy');
+        if (shots) await page.screenshot({ path: `${shots}/phone-no-answer.png` });
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+
+      // Offline: said at once (before tavya answers), since when, and how to open it again (the exact command, to copy).
+      {
+        const seenAt = Date.now() - 3 * 3600_000;
+        const away = { ...BILL, online: false, seenAt };
+        let release;
+        const answer = new Promise((resolve) => { release = resolve; });
+        const { context, page, errors, dialog } = await phoneView([away], async () => (await answer, { shown: false, code: 'offline',
+          reason: 'tavya’s browser on manyu-ThinkPad-T480 is offline.', ...away, fix: { title: 'Open tavya’s browser on your computer', command: 'tavya relay --account abhimanyu@example.com' } }));
+        assert.equal(await said(dialog), 'Offline: last seen 3h ago.');
+        assert.equal((await dialog.locator('.tab-view-where').innerText()).trim(), 'bill.com · tavya’s browser on manyu-ThinkPad-T480');
+        release();
+        await dialog.locator('.tab-view-fix:not([hidden])').waitFor();
+        assert.equal((await dialog.locator('.tab-view-fix code').innerText()).trim(), 'tavya relay --account abhimanyu@example.com');
+        assert.equal((await dialog.locator('.tab-view-fix-title').innerText()).trim(), 'Open tavya’s browser on your computer:');
+        assert.ok(await fits(page));
+        if (shots) await page.screenshot({ path: `${shots}/phone-offline.png` });
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+
+      // Too old (what the owner hit): which, why, and the exact update command for his account.
+      {
+        const { context, page, errors, dialog } = await phoneView([BILL], (query) => query.get('last') === '1'
+          ? { shown: false, code: 'pending', reason: '', ...BILL }
+          : { shown: false, code: 'update', reason: 'tavya’s browser on manyu-ThinkPad-T480 is too old to show bill.com.', ...BILL,
+            fix: { title: 'Update the tavya CLI', command: UPDATE }, detail: 'tavya CLI 1.11.1 refuses to picture bill.com; 1.12.0 or later does.' });
+        await page.waitForFunction(() => document.querySelector('.tab-view-message').textContent.includes('too old'));
+        assert.equal(await said(dialog), 'This browser is too old to show bill.com.', 'the line above already names it');
+        assert.equal((await dialog.locator('.tab-view-fix-title').innerText()).trim(), 'Update the tavya CLI:');
+        assert.equal((await dialog.locator('.tab-view-fix code').innerText()).trim(), UPDATE);
+        assert.ok(await visible(dialog, '.tab-view-fix button'), 'a copy button');
+        assert.equal(await dialog.locator('.tab-view-figure').isHidden(), true, 'no picture, no empty frame');
+        assert.ok(await fits(page));
+        if (shots) await page.screenshot({ path: `${shots}/phone-too-old.png` });
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
     }
     console.log('show-tab: ok');
   } finally {

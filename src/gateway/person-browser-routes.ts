@@ -160,6 +160,8 @@ export class PersonBrowserRoutes {
         void this.deps.pages?.reconcile(connection).catch((error) => console.warn('[browser] pages not reconciled:', error?.message ?? error));
       },
       pagesChanged: async (connection: BrowserConnection, taskId: string) => { await this.deps.pages?.remember(connection, taskId); },
+      // The last picture of each page: Show tab's live view on another device paints it at once (and when no live one comes).
+      pictured: (connection: BrowserConnection, taskId: string, pageId: number, png: string) => { this.deps.pages?.pictured(connection.userId, taskId, pageId, png); },
       // Its quota turns are a live flow now (src/scheduling/live-flow.ts): the person's page is open on it.
       used: (connection: BrowserConnection, taskId: string) =>
         markPersonDeviceUse(store, taskId, connection.kind === 'extension' ? 'browser' : 'computer-browser'),
@@ -380,14 +382,15 @@ export class PersonBrowserRoutes {
           return json(res, 200, { tasks, paths }), true;
         }
         if (p === '/api/user/browser/pages/view') {
-          // Show tab's live view: a picture of the page now (GET ?task=&page=); the console asks again every few seconds while it is open.
+          // Show tab's live view: a picture of the page now (GET ?task=&page=&last=1?); the console asks again every few seconds while it is open.
           if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/browser/pages/view?task=<id>&page=<n>' }), true;
           const taskId = url.searchParams.get('task') ?? '';
           const raw = url.searchParams.get('page');
           const page = raw === null || raw === '' ? undefined : Number(raw);
           if (!taskId || (page !== undefined && !Number.isInteger(page))) return json(res, 400, { error: 'task (its id) and page (a number, optional)' }), true;
           if (!(await readable(taskId))) return json(res, 200, { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }), true;
-          return json(res, 200, await pages.view(userId, taskId, page)), true;
+          // `last=1`: where it is and the last picture tavya has, at once (the viewer's first paint), without asking the browser.
+          return json(res, 200, await pages.view(userId, taskId, page, { last: url.searchParams.get('last') === '1' })), true;
         }
         if (method !== 'POST') return json(res, 405, { error: 'POST {task, page?}' }), true;
         const b = await ctx.body(req);
