@@ -22350,10 +22350,8 @@ function renderConversationEntry(entry, v = S.view) {
     // A person's reply to a Status item, or a form's answer: what it replies to, then what they said.
     const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
     const answered = m.role === 'user' && !replied ? formAnswerRef(m.text) : null;
-    const quoted = replied ? replied.rest : answered ? answered.rest : m.text;
     // Said aloud (marked [narrated:] for agents): a small mic by who said it, instead of the mark.
-    const spoken = m.role === 'user' && messageOrigin(m) === 'person' && quoted.includes(NARRATED_MARK.trim());
-    const text = spoken ? withoutNarratedMarks(quoted) : quoted;
+    const { text, mic: spokenMic } = spokenText(m, replied ? replied.rest : answered ? answered.rest : m.text);
     // An open question asked with one form is drawn as a decision: its chips and its question first, then what the agent says, then the form.
     const decision = m.role === 'agent' ? askDecision(entry, v) : null;
     const said = m.role === 'agent' ? (decision ? askHeadHtml(decision) : '') + renderAgentMessageBody(m.text, v, math, formContext(entry))
@@ -22372,7 +22370,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${spoken ? NARRATED_ICON : ''}${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${spokenMic}${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -43376,8 +43374,8 @@ if (typeof document !== 'undefined') {
 // draft in the task form) is not marked. Notes are kept per person in this
 // browser, like drafts, so a reload keeps a dictated draft's mark. Typed or
 // pasted text, and words said through a phone keyboard's own mic, are not
-// marked: the page cannot tell those apart. Profile → Mark dictated messages
-// turns it off (a preference on every device: MARK_DICTATED_OFF dismissed).
+// marked: the page cannot tell those apart. Profile → Mark dictation turns
+// it off (a preference on every device: MARK_DICTATED_OFF dismissed).
 const NARRATED_MARK = '[narrated:] ';
 const MARK_DICTATED_OFF = 'mark-dictated:off';
 const DICTATED_STORE = 'tavya.dictated.';
@@ -43424,9 +43422,12 @@ function narrated(text) {
   if (!said.trim() || said.startsWith(NARRATED_MARK.trim())) return all;
   return `${head}${head && !head.endsWith('\n\n') ? (head.endsWith('\n') ? '\n' : '\n\n') : ''}${NARRATED_MARK}${said}`;
 }
-/** A person's message as people read it: without its marks (the conversation shows NARRATED_ICON). */
-function withoutNarratedMarks(text) { return String(text ?? '').replace(/\[narrated:\] ?/g, ''); }
-const NARRATED_ICON = `<span class="narrated-mark" title="Dictated" aria-label="Dictated" role="img">${ICON.mic}</span>`;
+/** A message as people read it: a person's dictated one without its marks,
+ *  and the small mic the conversation shows by who said it ('' otherwise). */
+function spokenText(m, text) {
+  if (m.role !== 'user' || messageOrigin(m) !== 'person' || !String(text).includes('[narrated:]')) return { text, mic: '' };
+  return { text: String(text).replace(/\[narrated:\] ?/g, ''), mic: `<span class="narrated-mark" title="Dictated" aria-label="Dictated" role="img">${ICON.mic}</span>` };
+}
 /** Whether what the box of `micKey` shows (`shown`) goes marked: words were
  *  dictated into it, and the person did not turn marking off. */
 function sentAsSaid(micKey, shown) { return markDictatedEnabled() && dictatedInto(micKey, shown); }
@@ -45123,7 +45124,7 @@ function profileView() {
           <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-read-aloud" ${readAloudEnabled() ? 'checked' : ''} /></span>
         </label>`}
         ${u ? `<label class="setting-row" for="profile-mark-dictated">
-          <span class="setting-label">Mark dictated messages ${policyTip(`Agents see ${NARRATED_MARK.trim()} before messages you dictate, so they read past mis-heard words.`)}</span>
+          <span class="setting-label">Mark dictation ${policyTip(`Agents see ${NARRATED_MARK.trim()} before messages you dictate, so they read past mis-heard words.`)}</span>
           <span class="setting-value"></span>
           <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-mark-dictated" ${markDictatedEnabled() ? 'checked' : ''} /></span>
         </label>` : ''}
@@ -45736,7 +45737,7 @@ function wireProfileView() {
     setMathjaxEnabled(e.target.checked);
     toast(`MathJax ${e.target.checked ? 'on' : 'off'}`);
   });
-  // Mark dictated messages: a preference on every device (off: MARK_DICTATED_OFF dismissed).
+  // Mark dictation: a preference on every device (off: MARK_DICTATED_OFF dismissed).
   $('#profile-mark-dictated')?.addEventListener('change', async (e) => {
     const box = e.target;
     box.disabled = true;

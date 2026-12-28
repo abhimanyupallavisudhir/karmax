@@ -268,7 +268,7 @@ it('dictates into the new-task prompt and the message box, editable, and hides t
 // ("impregnation" for "implementation"). What is sent from a box tavya's
 // dictation wrote into reaches agents headed [narrated:] (wiki
 // features/push-and-voice § Marked for agents); what is typed is not; Profile →
-// Mark dictated messages (on by default, on every device) turns it off. People
+// Mark dictation (on by default, on every device) turns it off. People
 // see a small mic on the message, not the mark.
 it('marks what was dictated [narrated:] for agents, not what was typed, unless the person turns it off', async () => {
   const { user, organization } = await g.owner({ name: 'Bo', email: 'bo@example.test', password: PASSWORD, organization: 'Narrators' });
@@ -294,7 +294,14 @@ it('marks what was dictated [narrated:] for agents, not what was typed, unless t
     const input = box.locator('.followup-input');
     const mic = box.locator('[data-mic]');
     const recognizer = 'window.__speech.at(-1)';
-    const send = async () => { const count = sent.length; await box.locator('.followup-send').click(); await expect.poll(() => sent.length).toBe(count + 1); return sent.at(-1); };
+    // Sent once the page has it back: the box empties (its draft goes).
+    const send = async () => {
+      const count = sent.length;
+      await box.locator('.followup-send').click();
+      await expect.poll(() => sent.length).toBe(count + 1);
+      await expect.poll(() => input.inputValue()).toBe('');
+      return sent.at(-1);
+    };
 
     await step('people see a small mic on a dictated message, not its mark', async () => {
       await page.goto(`${g.url}/narrators/site/tasks/${task.num}`);
@@ -302,6 +309,7 @@ it('marks what was dictated [narrated:] for agents, not what was typed, unless t
       await said.locator('.narrated-mark').waitFor();
       expect(await said.locator('.narrated-mark').getAttribute('title')).toBe('Dictated');
       expect(await said.locator('.msg-text').innerText()).toBe('Ship the log in page');
+      await shot(page, 'narrated-message', '.msg.user');
     });
 
     await step('dictated, then edited by hand: sent marked', async () => {
@@ -311,11 +319,9 @@ it('marks what was dictated [narrated:] for agents, not what was typed, unless t
       await input.press('End');
       await page.keyboard.type(' as a fallback');
       expect(await send()).toBe('[narrated:] use GitHub and keep email as a fallback');
-      await shot(page, 'narrated-sent', '.ck-compose');
     });
 
     await step('typed: sent as written, though the box was dictated into before', async () => {
-      await input.fill('');
       await input.click();
       await page.keyboard.type('Ship it on Friday');
       expect(await send()).toBe('Ship it on Friday');
@@ -330,13 +336,13 @@ it('marks what was dictated [narrated:] for agents, not what was typed, unless t
       expect(await send()).toBe('[narrated:] merge the impregnation');
     });
 
-    await step('Profile: Mark dictated messages, on by default, with what it does on hover', async () => {
+    await step('Profile: Mark dictation, on by default, with what it does on hover', async () => {
       await page.goto(`${g.url}/profile#preferences`);
       const toggle = page.locator('#profile-preferences #profile-mark-dictated');
       await page.locator('label.setting-row[for="profile-mark-dictated"]').waitFor();
       expect(await toggle.isChecked()).toBe(true);
       const row = page.locator('label.setting-row[for="profile-mark-dictated"]');
-      expect((await row.locator('.setting-label').innerText()).trim()).toMatch(/^Mark dictated messages/);
+      expect((await row.locator('.setting-label').innerText()).trim()).toMatch(/^Mark dictation\b/);
       expect(await row.innerHTML()).toContain('Agents see [narrated:] before messages you dictate, so they read past mis-heard words.');
       await shot(page, 'narrated-profile-setting', '#profile-preferences');
       await row.click();

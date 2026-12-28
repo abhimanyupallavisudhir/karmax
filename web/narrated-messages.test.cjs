@@ -33,9 +33,9 @@ const ctx = vm.createContext({
 });
 vm.runInContext(['const NARRATED_MARK', 'const MARK_DICTATED_OFF', 'const DICTATED_STORE', 'const REPLY_HEAD',
   'function markDictatedEnabled', 'function dictatedNotes', 'function saveDictatedNotes', 'function noteDictated', 'function forgetDictated',
-  'function dictatedInto', 'function narrated', 'function withoutNarratedMarks', 'function sentAsSaid', 'function dictatedSend',
+  'function dictatedInto', 'function narrated', 'function spokenText', 'function sentAsSaid', 'function dictatedSend',
   'function formAnswerFolder', 'const formAnswerPath', 'function formatClock', 'function messageFormAnswer', 'function answersForm'].map(block).join('\n')
-  + '\nObject.assign(globalThis, { NARRATED_MARK, MARK_DICTATED_OFF, narrated, noteDictated, forgetDictated, dictatedInto, dictatedSend, sentAsSaid, withoutNarratedMarks, messageFormAnswer, answersForm });', ctx);
+  + '\nObject.assign(globalThis, { NARRATED_MARK, MARK_DICTATED_OFF, narrated, noteDictated, forgetDictated, dictatedInto, dictatedSend, sentAsSaid, spokenText, messageFormAnswer, answersForm });', ctx);
 
 test('a reply\'s head stays first; the mark heads what was said, once', () => {
   assert.equal(ctx.narrated('Use Postgres'), '[narrated:] Use Postgres');
@@ -85,6 +85,11 @@ test('a form\'s recording: its transcript is marked on its own line, and the ans
 });
 
 test('people read a dictated message without its marks', () => {
-  assert.equal(ctx.withoutNarratedMarks('[narrated:] Use Postgres'), 'Use Postgres');
-  assert.equal(ctx.withoutNarratedMarks('- Why: [narrated:] “it brakes”'), '- Why: “it brakes”');
+  ctx.ICON = { mic: '<svg/>' };
+  ctx.messageOrigin = (m) => (m.role === 'agent' ? 'agent' : m.id?.startsWith('n') ? 'platform' : 'person');
+  const person = { role: 'user', id: 'm1' };
+  assert.deepEqual({ ...ctx.spokenText(person, '[narrated:] Use Postgres') }, { text: 'Use Postgres', mic: '<span class="narrated-mark" title="Dictated" aria-label="Dictated" role="img"><svg/></span>' });
+  assert.equal(ctx.spokenText(person, '- Why: [narrated:] “it brakes”').text, '- Why: “it brakes”');
+  assert.deepEqual({ ...ctx.spokenText(person, 'Typed') }, { text: 'Typed', mic: '' });
+  assert.equal(ctx.spokenText({ role: 'agent', id: 'a1' }, '[narrated:] quoted by an agent').mic, '', 'only a person\'s own message');
 });
