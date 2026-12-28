@@ -22,7 +22,8 @@
    * - a co-ordinator whose prompt is its untouched role text (`rolePrompt`): "CEO";
    * - the first non-blank line of its prompt (else its command), whitespace
    *   collapsed, at most 80 characters cut at a word — what a person asked,
-   *   a fork's (a Continue's) message too;
+   *   a fork's (a Continue's) message too; a dictated prompt's `[narrated:] `
+   *   mark (for its agents, web/app.js narrated) is not part of it;
    * - with nothing asked yet, a fork of another task's agent (`forkOf`, that
    *   task's `{num, title}`): "Fork of #3: Its title";
    * - else "Task".
@@ -31,7 +32,7 @@
     if (context.rolePrompt) return COORDINATOR_TITLE;
     for (const text of [params?.prompt, params?.command]) {
       if (typeof text !== 'string') continue;
-      const line = text.split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find(Boolean);
+      const line = text.replace(/^\s*\[narrated:\]/, '').split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find(Boolean);
       if (line) return clipped(line);
     }
     return context.forkOf ? forkTitle(context.forkOf) : UNTITLED_TASK;

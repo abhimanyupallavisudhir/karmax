@@ -104,6 +104,14 @@ describe('the head that names the question an answer answers', () => {
       .toBe('> Re: Question · form:wait:0 — Hosting: what next?\n\nNothing for now');
   });
 
+  it('a dictated reply (marked [narrated:] after any head) still answers the form, its mark kept for the agent', () => {
+    const answer = person('u3', ASKED + 60_000, '[narrated:] nothing for now');
+    expect(withFormAnswerRef(view(CEO_1216), answer)).toBe(`${HEAD}\n\n[narrated:] nothing for now`);
+    const deploy = agent('a1', ASKED, form({ title: 'Why', fields: [{ name: 'why', label: 'Why', type: 'voice' }] }));
+    const voice = person('u1', ASKED + 60_000, '> Re: Question · form:a1:0\n\n- Why: [narrated:] “it brakes on log in” (.karmax-injection/answers/a1-0/voice.webm, 0:04)');
+    expect(withFormAnswerRef(view([PROMPT, deploy]), voice)).toMatch(/^> Re: Question · form:a1:0 · asked 16 Dec 08:01 UTC — Why\n\n- Why: \[narrated:\] “it brakes/);
+  });
+
   it('anything else is as said: a reply to no form, a Status reply, a head naming no form here (dropped)', () => {
     const v = view(CEO_1216);
     expect(withFormAnswerRef(v, person('u9', ASKED + 13 * 3_600_000, 'Thanks, carry on.'))).toBe('Thanks, carry on.');
