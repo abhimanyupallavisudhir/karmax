@@ -415,6 +415,9 @@ const hostOfUrl = (url) => { try { return new URL(url).host || url; } catch { re
  * (the item's: a host or its subdomains), and it is a text field. A navigation or a frame that took over cannot come
  * between the check and the write: no other task runs in the frame meanwhile. `value` null checks only. A secret in a
  * field that is not type=password is shown as discs (`mask`), so a screenshot does not show it. Never returns the value.
+ * A dropdown (<select>: a card's expiry month or year, a billing country) answers the check with its options, and
+ * takes only the value of one of them (tavya picks which: src/autonomy/card-option.mjs), chosen with the events a
+ * person's choice fires.
  */
 export function WRITE_SECRET(domains, value, mask) {
   const el = this;
@@ -428,6 +431,18 @@ export function WRITE_SECRET(domains, value, mask) {
     return !!d && (host === d || host.endsWith(`.${d}`));
   });
   if (!matches) return { error: 'origin', origin };
+  if (el instanceof HTMLSelectElement) {
+    if (el.disabled) return { error: 'not_text', origin };
+    const options = Array.from(el.options).slice(0, 1000);
+    if (value === null) return { origin, options: options.map((o) => ({ value: o.value, text: (o.label || o.text).trim(), ...(o.disabled ? { disabled: true } : {}) })) };
+    const option = options.find((o) => o.value === value && !o.disabled);
+    if (!option) return { error: 'no_option', origin };
+    el.focus();
+    option.selected = true;
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { origin, chosen: true };
+  }
   const input = el instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(el.type);
   if (!input && !(el instanceof HTMLTextAreaElement)) return { error: 'not_text', origin };
   if (el.disabled || el.readOnly) return { error: 'not_text', origin };
@@ -448,7 +463,7 @@ export async function writeSecret(tabId, ref, domains, value, mask) {
   try { written = await callOn(tabId, ref, WRITE_SECRET, [domains, value, mask]); }
   catch { return { error: 'page_changed' }; }
   // A secret stays masked while it is on the page, whatever the page's own Show password does (lib/keep-masked.js).
-  if (mask && typeof value === 'string' && written && !written.error) await callOn(tabId, ref, KEEP_MASKED, [value]).catch(() => undefined);
+  if (mask && typeof value === 'string' && written && !written.error && !written.chosen) await callOn(tabId, ref, KEEP_MASKED, [value]).catch(() => undefined);
   return written;
 }
 

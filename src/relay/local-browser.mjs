@@ -611,7 +611,7 @@ export class LocalBrowser {
       ws.onopen = () => {
         this.lastHeard = Date.now();
         this.send(ws, { type: 'hello', device: { id: this.deviceId, browser: this.label, version: this.options.version ?? '' }, stopped: false,
-          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1 },
+          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1, selects: 1 },
           pages: [...routes.values()].filter((tab) => tab.browser === this).map(({ taskId, pageId }) => ({ taskId, pageId })) });
       };
       ws.onmessage = (event) => {
