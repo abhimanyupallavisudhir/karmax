@@ -621,7 +621,7 @@ function start() {
         ...relayItems,
         browserTrayItem(signedIn.map((account) => { const id = accounts.slotOf(account); return [id, browserOf(id).view(), accountName(id)]; }),
           (id, enabled) => { void browserOf(id).set({ enabled }).catch((error) => log('tavya’s browser', error.message)); }),
-        // Only where this system's screen can be lent (Linux now): elsewhere it would be a switch that does nothing.
+        // Only where this system's screen can be lent (Linux, the Mac, Windows): elsewhere it would be a switch that does nothing.
         ...(screenUnavailable() === SCREEN_ELSEWHERE ? [] : screenTrayItems(signedIn.map((account) => { const id = accounts.slotOf(account); return [id, screenOf(id).view(), accountName(id)]; }),
           (id, enabled) => { void screenOf(id).set({ enabled }).catch((error) => log('screen', error.message)); },
           { stopped: sharedScreen.stopped, resume: () => sharedScreen.resume() })),

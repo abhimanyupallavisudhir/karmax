@@ -1,4 +1,5 @@
-// Electron main for test/screen-mac.test.cjs: the amber frame and pill on a real Mac, as the window server lists them.
+// Electron main for test/screen-mac.test.cjs and test/screen-windows.test.cjs: the amber frame and pill on a real Mac
+// or Windows, as the system lists them.
 // Prints one JSON line: how many of tavya's own windows the overlay claims (left out of what agents are told), any it
 // misses, and where the pill sits; with SCREEN_SHOTS_DIR, what an agent sees while it works.
 'use strict';
@@ -7,6 +8,7 @@ const path = require('node:path');
 const { app, BrowserWindow, screen } = require('electron');
 const { createOverlay } = require('../../src/screen/overlay.cjs');
 const { MacScreen } = require('../../src/screen/mac.cjs');
+const { WindowsScreen } = require('../../src/screen/windows.cjs');
 const { ScreenController } = require('../../src/screen/controller.cjs');
 
 app.dock?.hide();
@@ -22,7 +24,7 @@ app.whenReady().then(async () => {
     await new Promise((resolve) => setTimeout(resolve, 1000));
     const edges = BrowserWindow.getAllWindows().filter((w) => w !== pill()).map((w) => w.getBounds());
     const display = screen.getPrimaryDisplay().bounds;
-    const backend = await MacScreen.open({ ask: false });
+    const backend = process.platform === 'win32' ? await WindowsScreen.open() : await MacScreen.open({ ask: false });
     const windows = await backend.windows();
     const own = windows.filter((w) => w.own);
     const claimed = own.filter((w) => overlay.passThrough(w));

@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.8.0
+
+**Let agents use this screen on Windows (early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this PC, as on Linux and the Mac: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, the administrator and sign-in prompts and password fields stay off limits, and so does any window running as administrator; Outlook, Teams, WhatsApp, password managers, banking apps and the Terminal (with the Run box, Start’s search, Task Manager and File Explorer’s address bar, which run commands as you) ask you once first. The main display only, for now.
+
 ## 1.7.0
 
 **Let agents use this screen on the Mac (early access).** On macOS 14 or later, tick **Let agents use this screen** in the tavya menu and allow tavya in System Settings → Privacy & Security under **Screen Recording** and **Accessibility** (macOS asks once). Your agents then see and use your Mac’s apps as on Linux: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, password and Touch ID prompts and password fields stay off limits; Mail, Messages, password managers, banking apps and Terminal (with Spotlight, Script Editor and Shortcuts, which run commands as you) ask you once first. The main display only, for now.
