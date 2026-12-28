@@ -176,6 +176,20 @@ export interface LoginSandboxQueued { inUse: number; cap: number; ahead: number 
 
 export const NO_LOGIN_SANDBOX = 'this organization has no cloud computer to run it in';
 
+/** Failures of the sandbox itself, not of the turn: it could not install the
+ * CLI's Node runtime or the CLI (remote-process.ts). Matched by name along the
+ * cause chain, as the turn's failure arrives classified. */
+const SANDBOX_FAULTS = new Set(['RemoteRuntimeUnavailable', 'RemoteAgentCliUnavailable']);
+
+/** Whether a turn failed because its login sandbox cannot run the CLI, so the
+ * sandbox is replaced rather than kept for the retry (a login sandbox holds
+ * nothing the host does not: its CLI's transcript is seeded from the login's home). */
+export function sandboxAtFault(failure: unknown): boolean {
+  for (let cause = failure, depth = 0; cause && typeof cause === 'object' && depth < 8; cause = (cause as { cause?: unknown }).cause, depth++)
+    if (SANDBOX_FAULTS.has(String((cause as { name?: unknown }).name))) return true;
+  return false;
+}
+
 export class LoginSandboxes {
   constructor(private deps: LoginSandboxDeps) {}
 
@@ -267,7 +281,10 @@ export class LoginSandboxes {
           // still opens from a connection this process keeps (E2B's), so every
           // later turn would fail in it for ever (tavya-error 392322d5fc85238d:
           // 15 attempts, then a person). Only the control plane proves it gone.
-          if (failure !== undefined && await this.gone(entry.handle)) {
+          // One that cannot run the CLI at all (its runtime or CLI would not install: #1825, a
+          // Daytona sandbox whose network never reached the registry, failed 12 attempts in a row
+          // over an hour) is no use to the retry either: it gets a new one.
+          if (failure !== undefined && (sandboxAtFault(failure) || await this.gone(entry.handle))) {
             await this.retire(taskId, 'destroy').catch(() => undefined);
             return;
           }
@@ -484,13 +501,15 @@ export class LoginSandboxes {
     const now = this.now();
     const parks = how === 'park' && !!provider.park && LOGIN_SANDBOX_PARKS.includes(entry.provider);
     if (parks) await provider.park!(entry.handle);
-    else await this.destroyHandle(entry.handle);
-    if (entry.state === 'running') await this.book(taskId, entry, now).catch(() => undefined);
-    if (parks) await this.save(taskId, { ...entry, state: 'parked', busyUntil: undefined });
     else {
+      // Forgotten before it goes, so a retry starting meanwhile makes another
+      // instead of reopening this one (a failed turn settles in the background).
       await this.deps.store.kvDelete(entryKey(taskId));
       if (entry.handle.id !== taskId) await this.deps.store.kvDelete(ownerKey(entry.handle.id)).catch(() => undefined);
+      await this.destroyHandle(entry.handle);
     }
+    if (entry.state === 'running') await this.book(taskId, entry, now).catch(() => undefined);
+    if (parks) await this.save(taskId, { ...entry, state: 'parked', busyUntil: undefined });
     if (!options.keepSlot) await this.releaseSlot(entry.organizationId, taskId);
   }
 

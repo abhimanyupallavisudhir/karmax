@@ -8,6 +8,7 @@ import { buildActivities, ActivityDeps } from '../activities/index.js';
 import { memoryBudget, separateWorkerMode, type HeapUsage, type MemoryBudget } from '../runtime/memory-budget.js';
 import { rememberTaskFailure } from '../platform/error-reports.js';
 import { drainFailure, inWorkerDrain, RETRY_AFTER_EXIT, WorkerDrain } from './drain-signals.js';
+import { recordRefusedAttempt, type AttemptProcess } from '../activities/attempt-process.js';
 
 export interface WorkerHandle {
   run(): Promise<void>;
@@ -139,6 +140,21 @@ export function workflowTaskConcurrency(env: NodeJS.ProcessEnv = process.env, co
   return env.KARMAX_DEPLOYMENT === 'hosted' ? Math.min(16, Math.max(8, 2 * cores)) : 8;
 }
 
+/**
+ * A deploy drain's refusal of an activity a long-poll brought after the drain
+ * began (wiki planned/deploy-drain): it never starts here, and runs on the new
+ * worker a second later. An agent turn refused so first records this process
+ * as the one its attempt ran in, so the attempt on the new worker counts as
+ * the deploy's restart (`restart` for a same-release replacement), not as one
+ * with no cause (src/activities/attempt-process.ts).
+ */
+export async function refuseWhileDraining(drain: WorkerDrain, store: ActivityDeps['store'],
+  info: Parameters<typeof recordRefusedAttempt>[1], args: unknown[], current?: AttemptProcess): Promise<void> {
+  if (drain.state === 'serving') return;
+  await recordRefusedAttempt(store, info, args, current);
+  throw drain.handover.signal.reason;
+}
+
 export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, opts: WorkerOpts = {}): Promise<WorkerHandle> {
   const cacheLimit = opts.maxCachedWorkflows ?? workflowCacheSize();
   ensureQuietRuntime();
@@ -206,7 +222,7 @@ export async function makeWorker(conn: TemporalConn, deps: ActivityDeps = {}, op
       // an agent turn and a job watch stop themselves on their own drain
       // signal (src/temporal/drain-signals.ts); the rest finish, or are
       // abandoned as the process exits (abandonActivities).
-      if (workerDrain.state !== 'serving') throw workerDrain.handover.signal.reason;
+      await refuseWhileDraining(workerDrain, deps.store, Context.current().info, input.args);
       // A heartbeating activity of a dead worker is retried at its heartbeat
       // timeout; one that does not heartbeat only at its start-to-close.
       let abandon!: (error: Error) => void;
