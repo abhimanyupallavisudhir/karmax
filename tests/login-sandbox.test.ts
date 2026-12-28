@@ -9,7 +9,9 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
 import { makeCoreActivities } from '../src/activities/core.js';
-import { LoginSandboxes, orderLoginSandboxCandidates, type LoginSandboxRoute } from '../src/agent/login-sandbox.js';
+import { LOGIN_SANDBOX_COMPUTER, LOGIN_SANDBOX_PROVIDERS, LoginSandboxes, type LoginSandboxRoute } from '../src/agent/login-sandbox.js';
+import { ComputeRouter, type RouterConnections } from '../src/world/compute-router.js';
+import { providerFeatures } from '../src/domain/computer-limits.js';
 import { computerlessModelNeed } from '../src/agent/computerless.js';
 import { claudeToolSurface } from '../src/agent/claude.js';
 import { codexToolSurface } from '../src/agent/codex.js';
@@ -337,15 +339,39 @@ describe('login sandboxes', () => {
     delete process.env.KARMAX_LOGIN_SANDBOXES_PER_ORG;
   });
 
-  it('tries the fastest first (measured 2026-11-19: E2B, Fly.io, Agent37, then Daytona), the organization\'s own accounts before managed ones', () => {
-    // As the compute router ranks them: own first, then by price.
-    expect(orderLoginSandboxCandidates([
-      { provider: 'daytona', funding: 'own' }, { provider: 'e2b', funding: 'own' },
-      { provider: 'agent37', funding: 'managed' }, { provider: 'fly', funding: 'managed' }, { provider: 'e2b', funding: 'managed' },
-    ])).toEqual([
-      { provider: 'e2b', funding: 'own' }, { provider: 'daytona', funding: 'own' },
-      { provider: 'e2b', funding: 'managed' }, { provider: 'fly', funding: 'managed' }, { provider: 'agent37', funding: 'managed' },
-    ]);
+  // The owner's rule (#1778, form a1990): one ranking for every computer — an own account set to
+  // "Always use first", then the cheapest to the organization. A login sandbox had its own list
+  // (own accounts first, then the fastest), so with its own E2B turned off an organization's
+  // conversations went to its own Daytona, dearer than tavya's Agent37 (CEO, 2026-12-28, #1825).
+  it('ranks its candidates as every computer is ranked: "Always use first", then the cheapest; never a list of its own', async () => {
+    const hosted = await Store.create(':memory:', { hosted: true });
+    try {
+      const organization = await hosted.createOrganization({ name: 'One rule', ownerUserId: 'owner' });
+      await hosted.setOrganizationPlan(organization.id, 'team');
+      const view = (provider: string, funding: 'own' | 'managed', alwaysFirst = false) => ({ provider, enabled: true, credentialConfigured: true,
+        status: 'ready', ...(funding === 'managed' ? { managed: true } : { alwaysFirst }),
+        limits: { cpu: 16, memoryMb: 65_536, diskGb: 200 }, features: providerFeatures(provider), config: {} });
+      const order = (route: { candidates: Array<{ provider: string; funding?: string }> }) =>
+        route.candidates.filter((c) => LOGIN_SANDBOX_PROVIDERS.includes(c.provider)).map((c) => `${c.provider}:${c.funding}`);
+      const both = async (connections: RouterConnections) => {
+        const login = await new LoginSandboxes({ store: hosted, connections }).route(organization.id);
+        const world = await new ComputeRouter(hosted, connections).route(organization.id, { worldProvider: 'any', ...LOGIN_SANDBOX_COMPUTER } as never);
+        return { login: order(login), world: order(world) };
+      };
+      const accounts = (daytonaFirst: boolean): RouterConnections => ({ managedConnections: async () => [],
+        list: async () => [view('daytona', 'own', daytonaFirst), view('e2b', 'own'), view('agent37', 'managed'), view('fly', 'managed'), view('hetzner', 'managed')] });
+
+      // An own account set to "Always use first" leads, for a conversation as for a task.
+      const first = await both(accounts(true));
+      expect(first.login).toEqual(first.world);
+      expect(first.login[0]).toBe('daytona:own');
+      expect(first.login).toHaveLength(4);
+      // Without it the cheapest leads, whoever pays: tavya's Agent37 before the organization's own E2B and Daytona.
+      const cheapest = await both(accounts(false));
+      expect(cheapest.login).toEqual(cheapest.world);
+      expect(cheapest.login[0]).toBe('agent37:managed');
+      expect(cheapest.login.indexOf('agent37:managed')).toBeLessThan(cheapest.login.indexOf('e2b:own'));
+    } finally { await hosted.close(); }
   });
 
   it('on a VM that stops in seconds (Agent37, Fly.io) it parks and pools as on E2B; on Daytona an idle one is deleted', async () => {

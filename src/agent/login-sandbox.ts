@@ -35,10 +35,14 @@ import { loginCliPackages } from './remote-process.js';
  * parks.
  */
 
-/** Providers a login sandbox runs on, fastest first: machines that start in
- * seconds and bill by the second or minute — E2B and Daytona sandboxes, and the
- * VMs that stop and start in seconds (Agent37, Fly.io). Hetzner (whole hours,
- * ~35 s to wake), AWS and Google Cloud (30–50 s) never are.
+/** Providers a login sandbox can run on: machines that start in seconds and
+ * bill by the second or minute — E2B and Daytona sandboxes, and the VMs that
+ * stop and start in seconds (Agent37, Fly.io). Hetzner (whole hours, ~35 s to
+ * wake), AWS and Google Cloud (30–50 s) never are. A filter, not an order:
+ * which of them a turn tries first is the one ranking every computer has
+ * (compute-router.ts `rankComputeOptions`, #1778: an own account set to
+ * "Always use first", then the cheapest to the organization), never a list
+ * of its own (CEO, 2026-12-28, #1825).
  *
  * Measured 2026-11-19 (tests/login-sandbox-live.test.ts, wiki
  * features/computerless-tasks § Start latency), first token of a first
@@ -48,17 +52,10 @@ import { loginCliPackages } from './remote-process.js';
  * and Agent37 cost a quarter and a ninth of E2B an hour, Daytona as much. */
 export const LOGIN_SANDBOX_PROVIDERS: readonly string[] = ['e2b', 'fly', 'agent37', 'daytona'];
 
-/** The order a turn tries an organization's candidates in: its own accounts
- * before managed compute (a conversation takes no credit there), then the
- * fastest (`LOGIN_SANDBOX_PROVIDERS`) — a login sandbox is waited on by a
- * person, and a conversation costs cents anywhere, so unlike a task's
- * computer (compute-router.ts) it is not ranked by price. */
-export function orderLoginSandboxCandidates<T extends LoginSandboxCandidate>(candidates: readonly T[]): T[] {
-  const rank = (candidate: T): [number, number] => [candidate.funding === 'managed' ? 1 : 0, LOGIN_SANDBOX_PROVIDERS.indexOf(candidate.provider)];
-  return candidates.map((candidate, index) => ({ candidate, index }))
-    .sort((a, b) => { const [fa, pa] = rank(a.candidate), [fb, pb] = rank(b.candidate); return fa - fb || pa - pb || a.index - b.index; })
-    .map(({ candidate }) => candidate);
-}
+/** The computer a login sandbox is routed as: the default machine (no size of
+ * its own: no template to build), any internet (the CLI reaches only its
+ * model's API and tavya). */
+export const LOGIN_SANDBOX_COMPUTER = { network: { unrestricted: true, basic: true } } as const;
 /** Providers whose parked sandbox comes back quickly (E2B resumes in 0.1–0.4 s;
  * an Agent37 or Fly machine starts in seconds, its disk alone billed while
  * stopped), so it is parked and pooled. An idle sandbox elsewhere is deleted
@@ -206,17 +203,16 @@ export class LoginSandboxes {
     return Math.max(1, Math.floor(policy?.maxLoginSandboxes ?? defaultLoginSandboxes()));
   }
 
-  /** Where this organization's login sandboxes run, cheapest first. */
+  /** Where this organization's login sandboxes run, in the order every computer is ranked (#1778). */
   async route(organizationId: string): Promise<LoginSandboxRoute> {
     if (this.deps.route) return this.deps.route(organizationId);
     if (!this.deps.connections) return { candidates: [], reason: NO_LOGIN_SANDBOX };
-    // The default sandbox (no size of its own: no template to build), any
-    // internet: the CLI reaches only its model's API and tavya.
     const route = await new ComputeRouter(this.deps.store, this.deps.connections)
-      .route(organizationId, { network: { unrestricted: true, basic: true } as never });
+      .route(organizationId, LOGIN_SANDBOX_COMPUTER as never);
     const fits = (provider: string) => LOGIN_SANDBOX_PROVIDERS.includes(provider);
-    const candidates = orderLoginSandboxCandidates(route.candidates.filter((candidate) => fits(candidate.provider))
-      .map((candidate) => ({ provider: candidate.provider, funding: candidate.funding })));
+    // The router's order as it is: only providers a login sandbox cannot run on are left out.
+    const candidates = route.candidates.filter((candidate) => fits(candidate.provider))
+      .map((candidate) => ({ provider: candidate.provider, funding: candidate.funding }));
     const rejected = route.rejected.filter((option) => fits(option.provider));
     const busy = rejected.find((option) => option.busy && !option.outOfCredit);
     const spent = rejected.find((option) => option.outOfCredit)?.outOfCredit;
