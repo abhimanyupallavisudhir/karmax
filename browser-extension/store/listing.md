@@ -60,7 +60,7 @@ Requires a tavya account (tavya.io); the extension is in Early access there.
 ### Single purpose (1000)
 
 ```
-Lets the user's own tavya agents operate web pages in tabs the extension opens for them, and lets the user see and use those tabs from tavya.
+Lets the user's own tavya agents operate web pages in tabs the extension opens for them, asking the user once before agents use a site the user is signed in to.
 ```
 
 ### Permission justifications (1000 each)
@@ -68,7 +68,7 @@ Lets the user's own tavya agents operate web pages in tabs the extension opens f
 #### debugger (1000)
 
 ```
-The extension's single purpose is to let the user's agents operate web pages, which only the debugger API allows: it reads the page agents work on (accessibility tree, screenshot, console errors), clicks and types with trusted input events (an agent's, or the user's own from tavya's live view), attaches files the user approved to file inputs, and, before a page loads (Fetch), checks whether the user's browser holds sign-in data for its site (cookies and storage, only whether they exist; nothing leaves the device), and stops that page from loading until the user lends the site to agents. It attaches only to tabs the extension itself opened for an agent's task (and pop-ups those tabs open), grouped and labelled; never to the user's own tabs. It detaches after two idle minutes and at once when the user presses Stop agents, so Chrome's "started debugging this browser" bar shows exactly while an agent works. It runs no code from the network: only fixed functions in the package.
+The extension's single purpose is to let the user's agents operate web pages, which only the debugger API allows: it reads the page agents work on (accessibility tree, screenshot, console errors), clicks and types with trusted input events (an agent's, or the user's own from tavya's live view), fills file inputs with an agent's files, returns files the page downloads, and, before a page loads (Fetch), checks whether the user's browser holds sign-in data for its site (only whether cookies or storage exist; nothing leaves the device), and stops that page from loading until the user lends the site to agents. It attaches only to tabs the extension itself opened for an agent's task (and pop-ups those tabs open), grouped and labelled; never to the user's own tabs. It detaches after two idle minutes and at once when the user presses Stop agents, so Chrome's "started debugging this browser" bar shows exactly while an agent works. It runs no remote code, only fixed functions in the package.
 ```
 
 #### tabGroups (1000)
@@ -86,7 +86,7 @@ Signs the extension in to the user's tavya account through the browser's own sig
 #### storage (1000)
 
 ```
-Keeps on the user's computer the tavya sign-in token, which tabs belong to which task, the user's site settings and the extension's own activity log (the last 300 entries).
+Keeps on the user's computer the tavya sign-in token, which tabs belong to which task, the sites the user lent to agents and the extension's own activity log (the last 300 entries).
 ```
 
 #### alarms (1000)
@@ -98,7 +98,7 @@ Reconnects to tavya after the browser sleeps, and detaches the debugger from age
 #### activeTab (1000)
 
 ```
-When the user opens the popup, shows the current tab's site so the user can allow or block it for agents there, or give its sign-in to one of their tasks.
+When the user opens the popup, shows the current tab's site, whether it is lent to agents (with Revoke), and lets the user give its sign-in to one of their tasks.
 ```
 
 #### cookies (optional) (1000)

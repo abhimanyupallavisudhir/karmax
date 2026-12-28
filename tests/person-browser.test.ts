@@ -102,7 +102,7 @@ describe('the extension', () => {
   it('its store listing fits the stores’ limits', () => {
     const listing = fs.readFileSync(path.resolve('browser-extension/store/listing.md'), 'utf8');
     const fields = [...listing.matchAll(/^(#{3,4}) (.+) \((\d+)\)$/gm)];
-    expect(fields.length, "name, summary, description, single purpose and nine permission justifications").toBeGreaterThanOrEqual(13);
+    expect(fields.length, "name, summary, description, single purpose and the permission justifications").toBeGreaterThanOrEqual(13);
     for (const [heading, , field, limit] of fields) {
       const block = listing.slice(listing.indexOf(heading)).match(/```\n([\s\S]*?)\n```/)![1]!;
       expect([...block].length, field).toBeLessThanOrEqual(Number(limit));
@@ -110,6 +110,13 @@ describe('the extension', () => {
     // The store shows the manifest's description as the listing's summary and refuses an upload over 132.
     const summary = listing.slice(listing.indexOf('### Summary')).match(/```\n([\s\S]*?)\n```/)![1]!;
     expect(manifest.description).toBe(summary);
+  });
+  it('its store listing justifies exactly the permissions the package asks for (a stale one misleads the store review)', () => {
+    const listing = fs.readFileSync(path.resolve('browser-extension/store/listing.md'), 'utf8');
+    const section = listing.slice(listing.indexOf('### Permission justifications'), listing.indexOf('### Remote code'));
+    const justified = [...section.matchAll(/^#### (\w+)(?: \(optional\))? \(\d+\)$/gm)].map(([, permission]) => permission!).sort();
+    expect(justified).toEqual([...manifest.permissions, ...(manifest.optional_permissions ?? [])].sort());
+    expect(section, 'host permissions are justified too').toMatch(/^#### Host permissions/m);
   });
   it('/download and the docs send people to the Chrome Web Store listing first, the unpacked folder second', () => {
     const store = `https://chromewebstore.google.com/detail/tavya/${STORE_EXTENSION_IDS.chrome}`;
