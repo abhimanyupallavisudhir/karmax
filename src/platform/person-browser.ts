@@ -210,8 +210,11 @@ export class PersonBrowser {
    * sites lent to agents (and a renewal's own sites, for its task); any other site opens unasked unless Chrome
    * holds sign-in data for it, or it is the target of a "Sign in with…" (the extension looks: needs_site).
    */
-  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'pages' | 'kind'>): Promise<Record<string, unknown>> {
-    if (connection.kind === 'computer') return { free: 1, sites: {}, otherSites: 'allow', ordinaryActions: 'allow', downloads: 'allow' };
+  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'pages' | 'kind' | 'named'>): Promise<Record<string, unknown>> {
+    // An older one (before simple permissions) still refuses its own sensitive categories unless the policy names the
+    // site: each it refused is named here (runCommand), so it opens what tavya opens; a newer one reads them the same.
+    if (connection.kind === 'computer') return { free: 1, sites: Object.fromEntries([...connection.named ?? []].map((site) => [site, { access: 'allowed' }])),
+      otherSites: 'allow', ordinaryActions: 'allow', downloads: 'allow' };
     const owner = connection.userId;
     const now = Date.now();
     for (const [taskId, info] of connection.attached)
@@ -227,6 +230,19 @@ export class PersonBrowser {
   /** Bring one browser's policy up to date (sent when it changed). */
   async syncPolicy(connection: BrowserConnection): Promise<void> {
     this.deps.hub.pushPolicy(connection, await this.policyFor(connection));
+  }
+
+  /**
+   * tavya's browser on a computer refused `site` (`needs_site`): one from before simple permissions judges payments,
+   * banking, accounts and password sites by categories of its own, and opens one only when its policy names it
+   * (tavya-error df96fe87b088163d). Named now, for this connection, and sent: true when the caller may send its command
+   * again. Never a lending: this browser holds no identity of the person's. Any other browser: false (lending decides).
+   */
+  async nameRefused(connection: BrowserConnection, site: string): Promise<boolean> {
+    if (connection.kind !== 'computer' || !site) return false;
+    (connection.named ??= new Set()).add(site);
+    await this.syncPolicy(connection);
+    return true;
   }
 
   /** A newly connected browser: who, its policy, tavya's own hosts. */
@@ -582,7 +598,9 @@ export class PersonBrowser {
           const url = String(result.url ?? '');
           const site = String(result.site ?? '') || siteFromUrl(url);
           if (!site) throw new Refused('failed', refusalText(code, result, ownerName));
-          await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
+          // tavya's browser on a computer opens every site (it holds no identity of the person's): one that refuses a site
+          // judged it by categories of its own (an older one, tavya-error df96fe87b088163d). Nothing to borrow: its policy names the site now.
+          if (!(await this.nameRefused(connection, site))) await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
           // Lent: refused before anything happened (opening a page, or acting on one on its way there), sent again it happens now.
           if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
           // Done, and its page was stopped on the way there: it goes on now (a GET; a form is not sent twice).
