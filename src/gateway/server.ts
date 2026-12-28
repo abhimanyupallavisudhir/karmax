@@ -62,7 +62,7 @@ import { AppGrants, grantCapabilities, isAppBearer, sessionCapabilities, type Ap
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
-import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
 import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
 import { PersonScreen } from '../platform/person-screen.js';
 import { screenIdentity } from '../platform/person-screen-identity.js';
@@ -1584,6 +1584,8 @@ export class Gateway {
       revoked: (userId) => this.personBrowser.pushPolicies(userId) });
     // Show tab: a task's pages in its person's own browser, brought to the front from its ask or Status card.
     const browserPages = new BrowserPages({ store: deps.store, hub: this.browserHub, reveal: (c, taskId, pageId, ms) => this.browserHub.reveal(c, taskId, pageId, ms),
+      // Its person drives it (Show tab's live view): marked looked at, as the picture is.
+      startView: (c, view, sink, ms) => { this.personBrowser.viewed(view.task.id); return this.browserHub.startView(c, view, sink, ms); },
       // The live view's picture: that page's screenshot, marked as the person's look (not logged as an agent's action by browsers that read `view`).
       capture: async (c, task, page, ms) => {
         this.personBrowser.viewed(task.id);
@@ -1719,6 +1721,30 @@ export class Gateway {
       const tab = clientId(client);
       if (organizationId) this.publishChange({ area: 'files', organizationId, projectId, ...(tab ? { client: tab } : {}) }, share);
     }
+  }
+
+  /**
+   * Show tab's live view (`/ws/tab-view?task=&page=&w=&h=`, PersonBrowserRoutes.tabView): the person's own session,
+   * present (an agent's token, a CLI's or any token standing for them may not drive their browser), about one task's page.
+   */
+  private async tabViewSocket(ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const auth = await this.socketAuth(req, url);
+    const record = auth ? await this.deps.tokens.verify(auth.apiToken) : undefined;
+    if (!auth || !record) { ws.close(4401, 'unauthorized'); return; }
+    const identity = resolveCallerIdentity(record, auth.userId);
+    const userId = identity.humanSubject?.userId;
+    if (!userId) { ws.close(4403, 'a person is required'); return; }
+    let page: number | undefined;
+    try { page = queryNumber(url.searchParams, 'page', { min: 1 }); } catch (error) { ws.close(4400, (error as Error).message.slice(0, 120)); return; }
+    // The console's figure, in CSS pixels: a size it cannot read is no reason to refuse the view (the browser's own then).
+    const size = (name: string) => {
+      try { const n = queryNumber(url.searchParams, name, { integer: false }); return n !== undefined && n >= 200 ? Math.min(4000, Math.round(n)) : undefined; } catch { return undefined; }
+    };
+    const maxWidth = size('w'), maxHeight = size('h');
+    await this.personBrowserRoutes.tabView(ws, { userId, token: auth.apiToken, interactive: identity.actor.kind === 'interactive-human',
+      taskId: url.searchParams.get('task') ?? '', ...(page === undefined ? {} : { page }),
+      ...(maxWidth ? { maxWidth } : {}), ...(maxHeight ? { maxHeight } : {}) });
   }
 
   /** The live event stream (`/ws`): every durable event the caller may read. */
@@ -2531,7 +2557,7 @@ export class Gateway {
     if (url.pathname === BROWSER_SOCKET_PATH) return this.personBrowserRoutes.upgradePrincipal(req);
     // The tavya app lending its screen: its own sign-in's token, as the browser's (person-screen-routes.ts).
     if (url.pathname === SCREEN_SOCKET_PATH) return this.personScreenRoutes.upgradePrincipal(req);
-    if (!['/ws', '/ws/terminal', '/ws/review-action'].includes(url.pathname) || !this.sameOriginRequest(req)) return;
+    if (!['/ws', '/ws/terminal', '/ws/review-action', TAB_VIEW_SOCKET_PATH].includes(url.pathname) || !this.sameOriginRequest(req)) return;
     const ticket = url.pathname === '/ws/terminal' ? this.terminalTickets.get(url.searchParams.get('ticket') ?? '') : undefined;
     // A live ticket admits its person while the session that asked for it is
     // signed in: signing out any other session revokes its cached token early.
@@ -2604,6 +2630,8 @@ export class Gateway {
     const wssTerm = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     const wssAction = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     const wssPreview = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+    // Show tab's live view: frames out, the person's input in (a paste is the largest: 10 000 characters).
+    const wssTabView = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     // Screenshots and uploads cross it: up to 24 MiB a message.
     const wssBrowser = new WebSocketServer({ noServer: true, maxPayload: 24 * 1024 * 1024, handleProtocols: PersonBrowserRoutes.handleProtocols });
     // A screenshot (≤ 1280×800 PNG, a few MB at most) is the largest message.
@@ -2620,7 +2648,7 @@ export class Gateway {
     this.personDevices.setPresence('computer', (user) => relayHub.devices(user));
     let pendingUpgrades = 0;
     const socketCounts = new Map<string, number>();
-    this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser];
+    this.socketServers = [wssEvents, wssTerm, wssAction, wssPreview, wssRelay, wssBrowser, wssTabView];
     // Who asks for a socket is decided within UPGRADE_DECIDE_MS of running time:
     // a gateway that stood still (a long synchronous step, a major GC) must not
     // refuse every socket it was admitting as it wakes (#1666; as LiveWaits'
@@ -2634,7 +2662,8 @@ export class Gateway {
     server.on('upgrade', (req, socket, head) => {
       const eventSocket = (req.url ?? '').split('?')[0] === '/ws';
       const refused = (reason: UpgradeRefusal) => { if (eventSocket) this.operationalMetrics?.upgradeRefused(reason); socket.destroy(); };
-      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size;
+      const total = wssEvents.clients.size + wssTerm.clients.size + wssAction.clients.size + wssPreview.clients.size + wssRelay.clients.size + wssBrowser.clients.size
+        + wssTabView.clients.size;
       if (this.closing || this.handedOff || this.deps.runtimeReady?.() === false || pendingUpgrades >= 64 || total + pendingUpgrades >= 1024) {
         refused('busy'); return;
       }
@@ -2679,7 +2708,8 @@ export class Gateway {
         const wss = onPreviewOrigin || (url.pathname.startsWith('/preview/') && !configuredPreviewOrigin()) ? wssPreview
           : url.pathname === '/ws' ? wssEvents
           : url.pathname === '/ws/terminal' ? wssTerm : url.pathname === '/ws/review-action' ? wssAction
-          : url.pathname === BROWSER_SOCKET_PATH ? wssBrowser : url.pathname === SCREEN_SOCKET_PATH ? wssScreen : undefined;
+          : url.pathname === BROWSER_SOCKET_PATH ? wssBrowser : url.pathname === SCREEN_SOCKET_PATH ? wssScreen
+          : url.pathname === TAB_VIEW_SOCKET_PATH ? wssTabView : undefined;
         if (!wss) { socket.destroy(); return; }
         socketCounts.set(principal, (socketCounts.get(principal) ?? 0) + 1);
         socket.once('close', () => {
@@ -2706,6 +2736,10 @@ export class Gateway {
     wssBrowser.on('connection', (ws, req) => {
       ws.on('error', () => {});
       this.personBrowserRoutes.connection(ws, req);
+    });
+    wssTabView.on('connection', (ws, req) => {
+      ws.on('error', () => {});
+      void this.tabViewSocket(ws, req).catch(() => { try { ws.close(1011, 'unavailable'); } catch {} });
     });
     wssScreen.on('connection', (ws, req) => {
       ws.on('error', () => {});

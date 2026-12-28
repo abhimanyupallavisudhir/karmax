@@ -7676,3 +7676,15 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .tab-view-fix-title { grid-column: 1 / -1; color: var(--ink-2); text-align: center; }
 .tab-view-fix code { min-width: 0; }
 .tab-view-message { margin: 0; color: var(--ink-2); font-size: var(--fs-13, 13px); }
+/* Live and usable: the page takes the mouse, a finger (one scrolls the page, two zoom the picture) and the keyboard. */
+.tab-view-live { flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: var(--fs-12); font-weight: 600;
+  color: var(--ok, #15803d); background: color-mix(in srgb, var(--ok, #15803d) 12%, transparent); cursor: help; }
+.tab-view-live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: tab-view-pulse 2s ease-in-out infinite; }
+.tab-view-live[hidden], .tab-view-type[hidden], .tab-view-hint[hidden] { display: none; }
+@keyframes tab-view-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .tab-view-live::before { animation: none; } }
+.tab-view-figure.driven .tab-view-image { cursor: default; touch-action: pinch-zoom; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.tab-view-figure:has(.tab-view-keys:focus) .tab-view-image { outline: 2px solid color-mix(in srgb, var(--accent, #2563eb) 55%, transparent); outline-offset: 1px; }
+/* The field that takes keys and the phone's keyboard: there, never seen. */
+.tab-view-keys { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; font-size: 16px; caret-color: transparent; pointer-events: none; }
+.tab-view-hint { margin: 0; color: var(--ink-2); font-size: var(--fs-12); text-align: center; overflow-wrap: anywhere; }

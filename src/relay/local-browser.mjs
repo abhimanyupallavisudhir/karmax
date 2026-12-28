@@ -21,6 +21,8 @@ import os from 'node:os';
 import path from 'node:path';
 import * as cdp from '../../browser-extension/driver.js';
 import { agentCommands, openedNote, refuse } from '../../browser-extension/lib/commands.js';
+import { liveViews } from '../../browser-extension/lib/live-view.js';
+import { raiseWindow } from './raise-window.mjs';
 import { Transfers } from './transfers.mjs';
 
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
@@ -120,6 +122,17 @@ export function chromeArgs(profile) {
  * launch's arguments only: the running Chrome itself never has the switch, so nothing else of it changes.
  * CDP opens a window instead (with no title) if this one does not come.
  */
+/**
+ * The title to raise and name tavya's window by (Show tab): its own (`tavya — <account>`) when windowArgs' launch gave
+ * it one (`titled`); else Chrome's, which is the active tab's (`<page title> - Chromium`), and reveal has just made the
+ * task's tab active, so its page title starts it. Undefined (only a raise by process, none by title) when it has none.
+ */
+export function windowTitle({ titled, title, pageTitle }) {
+  if (titled) return title ?? 'tavya';
+  const text = String(pageTitle ?? '').trim();
+  return text && text !== 'about:blank' ? text.slice(0, 100) : undefined;
+}
+
 export function windowArgs(profile, title) {
   return [`--user-data-dir=${profile}`, `--window-name=${title}`, '--test-type', 'about:blank'];
 }
@@ -334,6 +347,10 @@ export class LocalBrowser {
       taskOf: async (tabId) => routes.get(tabId)?.taskId,
       files: { receive: (files, asked) => this.transfers.receive(files, asked), path: (file, asked) => this.transfers.path(file, asked) },
     });
+    // Show tab's live view, driven by its person (browser-extension/lib/live-view.js): frames to tavya, their input to the tab.
+    this.views = liveViews({ cdp, pages: { get: (task, pageId) => this.page(task, pageId), show: (tabId) => cdp.send(tabId, 'Page.bringToFront').catch(() => {}),
+      unhide: async (tabId) => { const tab = routes.get(tabId); if (tab) await this.restore(tab.targetId); } },
+    post: (message) => { if (this.live()) this.send(this.socket, message); } });
   }
 
   /** Is a large upload arriving here, or one a page may still be sending (given to an open tab within the hour)? */
@@ -506,6 +523,7 @@ export class LocalBrowser {
 
   forget(tabId) {
     const tab = routes.get(tabId);
+    this.views?.tabGone(tabId);
     routes.delete(tabId);
     cdp.tabs.delete(tabId);
     // A received file given to this tab only: the page that would read it is gone.
@@ -526,8 +544,14 @@ export class LocalBrowser {
     const [, tab] = found;
     await this.restore(tab.targetId);
     await this.cdp.send('Target.activateTarget', { targetId: tab.targetId });
+    // Chrome activates the tab, but on Linux (Wayland above all) no program may raise its own window: the window is
+    // raised by what this desktop offers, when it offers anything (raise-window.mjs); else tavya names the window.
+    const pageTitle = this.titled ? undefined
+      : (await this.cdp.send('Target.getTargetInfo', { targetId: tab.targetId }).catch(() => undefined))?.targetInfo?.title;
+    const window = windowTitle({ titled: this.titled, title: this.options.title, pageTitle });
+    const { raised } = await (this.options.raise ?? raiseWindow)({ title: window, pid: this.child?.pid }).catch(() => ({ raised: false }));
     this.record({ taskId, num: this.tasks.get(taskId)?.num, action: 'show_tab', outcome: 'done' });
-    return { page_id: tab.pageId };
+    return { page_id: tab.pageId, raised: !!raised, window };
   }
 
   /** A target's window un-minimised (Chrome paints nothing in a minimised one). */
@@ -582,6 +606,7 @@ export class LocalBrowser {
       else if (message.method === 'Target.detachedFromTarget' && message.params?.sessionId) this.sessions.delete(message.params.sessionId);
       const own = routes.get(tabId)?.sessionId === message.sessionId;
       this.commands.onEvent(tabId, message.method, message.params ?? {}, own ? undefined : message.sessionId);
+      this.views.onEvent(tabId, message.method, message.params ?? {}, own ? undefined : message.sessionId);
       return;
     }
     if (message.method === 'Target.targetCreated' && message.params.targetInfo?.type === 'page') this.pageTargets.add(message.params.targetInfo.targetId);
@@ -657,7 +682,7 @@ export class LocalBrowser {
       ws.onopen = () => {
         this.lastHeard = Date.now();
         this.send(ws, { type: 'hello', device: { id: this.deviceId, browser: this.label, version: this.options.version ?? '' }, stopped: false,
-          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1, selects: 1 },
+          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1, selects: 1, drive: 1 },
           pages: [...routes.values()].filter((tab) => tab.browser === this).map(({ taskId, pageId }) => ({ taskId, pageId })) });
       };
       ws.onmessage = (event) => {
@@ -668,6 +693,8 @@ export class LocalBrowser {
       ws.onclose = (event) => {
         if (this.socket !== ws) return;
         this.socket = undefined;
+        // Its live views were tavya's to show: they end with the socket (tavya starts them again on the next).
+        void this.views.stopAll();
         if (this.ended) return;
         // Signed out from tavya (Profile → app sign-ins), or its sign-in refused: said, and not tried again with the same sign-in.
         if (ENDED_CODES.has(event.code)) { this.end(`Stopped: ${event.reason || 'signed out of tavya'}.`); return; }
@@ -703,6 +730,7 @@ export class LocalBrowser {
     const dead = (ws.readyState === 0 && Date.now() - ws.startedAt > OPEN_WITHIN_MS) || (ws.readyState === 1 && Date.now() - this.lastHeard > HEARD_WITHIN_MS);
     if (!dead) return;
     this.socket = undefined;
+    void this.views.stopAll();
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
     try { ws.close(4000, 'no heartbeat'); } catch {}
     this.status('offline', 'no answer from tavya');
@@ -737,6 +765,16 @@ export class LocalBrowser {
       catch (error) { answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra }; }
       return this.send(ws, answer);
     }
+    // Show tab's live view (its person's own look and input, never an agent's command: no receipt, nothing logged).
+    if (message.type === 'view-start') {
+      let answer;
+      try { answer = { type: 'result', id: message.id, ok: true, data: await this.views.start(message) }; }
+      catch (error) { answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra }; }
+      return this.send(ws, answer);
+    }
+    if (message.type === 'view-input') return this.views.input(String(message.view ?? ''), message.events);
+    if (message.type === 'view-ack') return this.views.ack(String(message.view ?? ''), Number(message.seq));
+    if (message.type === 'view-stop') return this.views.stop(String(message.view ?? ''));
     if (message.type === 'command') {
       const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
       if (kept) this.keepReceipt(message.id, { state: 'running' });

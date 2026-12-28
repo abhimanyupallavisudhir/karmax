@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.9.0
+
+**Use a task's tab from anywhere.** Show tab (and every tab link an agent sends you) now opens the page live in tavya, and you can use it there: click, scroll, type, paste, enter a code. It works the same from your phone. On this computer the app's browser window also comes to the front where your desktop allows it (Windows, the Mac, X11, Sway, Hyprland, KDE); on GNOME under Wayland, which lets no app raise its own window, tavya names the window to switch to: *tavya — your name*.
+
 ## 1.8.1
 
 **No more warning bar in tavya’s browser.** Its window no longer opens with Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still see the ordinary Chrome it is, so Google’s sign-in still works there, and the window still has its “tavya — <account>” title.

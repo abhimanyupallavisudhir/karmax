@@ -151,7 +151,7 @@ const ATTACHMENT_SCHEMA = {
 };
 /** An ask's attachment: the same fields, described once on update_status (Antigravity's tool budget). */
 /** pause's and escalate_to_human's `tab` (wiki features/browser-extension § Tab links). */
-const TAB_PARAMETER = 'A person_browser page_id: shown as Show tab.';
+const TAB_PARAMETER = 'A person_browser page_id: shown as Show tab (the live page, theirs to use).';
 const ASK_ATTACHMENT_SCHEMA = {
   type: 'object',
   properties: { kind: { type: 'string', enum: ['open', 'run'] }, label: { type: 'string' }, target: { type: 'string' },

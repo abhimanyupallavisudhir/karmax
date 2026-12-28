@@ -81,6 +81,11 @@ const PAGES: Record<string, string> = {
     <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
     <label>Note <input id="note" aria-label="Note" oninput="document.title='Note: ' + this.value"></label>`,
   'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  // #1840: a page its person uses from Show tab's live view: a button that changes what it paints, a field, room to scroll.
+  'shop.example/verify': `<!doctype html><title>Verify it's you</title><style>body{margin:0;font:16px sans-serif}#go{position:absolute;left:40px;top:40px;width:200px;height:60px}
+    #code{position:absolute;left:40px;top:140px;width:200px;height:30px}#tall{height:3000px}</style>
+    <button id="go" onclick="document.body.style.background='rgb(0, 160, 0)'; document.title='Confirmed'">It's me</button>
+    <input id="code" aria-label="Code"><div id="tall"></div>`,
   // tavya-error 6d3025f74d9cbea9: Tello's checkout, reduced. Its Finalize Order goes on in the page's next frame, as checkout
   // scripts do (a framework's render, a payment provider's tokenizing); a tab behind another one draws no frame.
   'shop.example/finalize': `<!doctype html><title>Checkout</title><h1>Your order summary</h1>
@@ -948,6 +953,75 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     // Its Chrome paints a window behind others (Show tab's live view, from a phone).
     const chrome = descendants(relayChild!.pid!).find((pid) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('--remote-debugging-pipe'); } catch { return false; } })!;
     expect(fs.readFileSync(`/proc/${chrome}/cmdline`, 'utf8').split('\0')).toContain('--disable-backgrounding-occluded-windows');
+  });
+
+  // #1840: the owner, at the ThinkPad itself, got a picture he could not use, and the agent had asked him to click there.
+  it('Show tab’s live view is the tab itself: its frames stream, and the person’s click, typing (IME too) and scrolling happen there', async () => {
+    const own = await task(ABHI, 'Verify the sign-in');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/verify` });
+    const pageId = opened.data?.page_id ?? opened.page_id;
+    const read = async (fn: string) => JSON.parse((await personBrowser(token, { action: 'evaluate_script', page_id: pageId, function: fn })).result ?? 'null');
+    const logged = relayOutput.length; // the relay's log from here on: earlier tests' agents clicked and typed
+    const frames: Array<{ seq: number; data: string; w: number; h: number; at: number }> = [];
+    const ended: unknown[] = [];
+    const sink = { frame: (f: { seq: number; data: string; w: number; h: number }) => frames.push({ ...f, at: Date.now() }), ended: (why: unknown) => ended.push(why) };
+    const driven = await showTab().drive(ABHI, own.id, pageId, sink, { maxWidth: 800 });
+    expect(driven).toMatchObject({ live: true, page: pageId, kind: 'computer', computer: os.hostname(), width: expect.any(Number), height: expect.any(Number) });
+    // The page as it is now at once (a JPEG), however still it is.
+    await until(() => frames.length > 0, 5_000, 'the first frame');
+    expect(Buffer.from(frames[0]!.data, 'base64').subarray(0, 3).toString('hex')).toBe('ffd8ff');
+    expect(frames[0]).toMatchObject({ w: driven.width, h: driven.height });
+    const ack = () => hub().viewAck(driven.view, frames.at(-1)!.seq);
+    ack();
+    // A click where the button is: it happens in that tab, and a frame showing what it did (the page turned green)
+    // arrives within 300 ms. Frames are read as the console reads them: decoded by a browser.
+    const viewer = await chromium.launch({ executablePath: CHROMIUM, args: ['--no-sandbox'] });
+    const decoder = await viewer.newPage();
+    const green = (data: string) => decoder.evaluate(async (src) => {
+      const page = globalThis as any; // runs in the decoding page (this file has no DOM types)
+      const img = new page.Image(); img.src = src; await img.decode();
+      const canvas = page.document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
+      const context = canvas.getContext('2d'); context.drawImage(img, 0, 0);
+      const [r, g, b] = context.getImageData(4, 4, 1, 1).data as number[];
+      return g! > 120 && r! < 80 && b! < 80;
+    }, `data:image/jpeg;base64,${data}`);
+    try {
+      expect(await green(frames[0]!.data)).toBe(false);
+      const before = frames.length;
+      const clicked = Date.now();
+      hub().viewInput(driven.view, [{ t: 'mouse', type: 'down', x: 140, y: 70, button: 'left', clicks: 1 }, { t: 'mouse', type: 'up', x: 140, y: 70, button: 'left', clicks: 1 }]);
+      let shown: (typeof frames)[number] | undefined;
+      await until(async () => {
+        for (const frame of frames.slice(before)) if (!shown && await green(frame.data)) shown = frame;
+        if (frames.length) ack();
+        return !!shown;
+      }, 3_000, 'a frame showing the click');
+      const latency = shown!.at - clicked;
+      process.stderr.write(`[computer-browser] live view: the click's result showed ${latency} ms after it\n`);
+      expect(latency).toBeLessThan(process.env.CI ? 1_000 : 300);
+    } finally { await viewer.close(); }
+    expect(await read('() => document.title')).toBe('Confirmed');
+    shot('show-tab-driven', frames.at(-1)!.data);
+    ack();
+    // Typing: a click into the field, keys (their key events too), a paste, and an IME's composition committed.
+    hub().viewInput(driven.view, [{ t: 'mouse', type: 'down', x: 100, y: 155, button: 'left', clicks: 1 }, { t: 'mouse', type: 'up', x: 100, y: 155, button: 'left', clicks: 1 },
+      { t: 'key', type: 'down', key: '4', code: 'Digit4', keyCode: 52 }, { t: 'key', type: 'up', key: '4', code: 'Digit4', keyCode: 52 },
+      { t: 'text', text: '82' }, { t: 'compose', text: 'にほ' }, { t: 'compose', text: '日本' }, { t: 'text', text: '日本' },
+      { t: 'key', type: 'down', key: 'Backspace', code: 'Backspace', keyCode: 8 }, { t: 'key', type: 'up', key: 'Backspace', code: 'Backspace', keyCode: 8 }]);
+    await until(async () => await read('() => document.querySelector("#code").value') === '482日', 3_000, 'the typing to land');
+    // Scrolling the page with the wheel.
+    hub().viewInput(driven.view, [{ t: 'wheel', x: 300, y: 300, dx: 0, dy: 600 }]);
+    await until(async () => Number(await read('() => scrollY')) > 0, 3_000, 'the page to scroll');
+    // Nothing the person did is an agent's action: the relay logged none of it.
+    expect(relayOutput.slice(logged)).not.toMatch(/browser\s+(click|type_text|fill|press_key)/);
+    expect(relayOutput.slice(logged)).toMatch(/browser\s+evaluate_script\s+shop\.example/); // the log is read: the test’s own reads (an agent token) are in it
+    hub().stopView(driven.view);
+    expect(ended).toEqual([]);
+    // Show tab at that computer: the tab comes to the front in its window, the window as far as this desktop allows
+    // (Xvfb runs no window manager and has no wmctrl or xdotool: not raised), and the answer names the window.
+    const shown = await showTab().show(ABHI, own.id, pageId);
+    expect(shown).toMatchObject({ shown: true, page: pageId, raised: false, window: 'tavya — Abhimanyu' });
   });
 
   it('a drop (sleep, a network change) heals by itself: a command sent meanwhile runs once it is back', async () => {
