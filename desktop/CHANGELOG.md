@@ -6,6 +6,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **No more warning bar in tavya’s browser.** Its window no longer opens with Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still see the ordinary Chrome it is, so Google’s sign-in still works there, and the window still has its “tavya — <account>” title.
 
+**Agents' clicks work in every tab of the app's browser.** A click in a tab you were not looking at (one behind another tab, or in a minimised window) used to take five seconds and sometimes do nothing: a checkout's Finalize Order, for one. The app now keeps the pages agents work in drawn, without switching your tab or bringing the window forward.
+
 ## 1.8.0
 
 **Let agents use this screen on Windows (early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this PC, as on Linux and the Mac: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, the administrator and sign-in prompts and password fields stay off limits, and so does any window running as administrator; Outlook, Teams, WhatsApp, password managers, banking apps and the Terminal (with the Run box, Start’s search, Task Manager and File Explorer’s address bar, which run commands as you) ask you once first. The main display only, for now.

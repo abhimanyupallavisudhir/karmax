@@ -18,8 +18,10 @@ beforeAll(async () => {
   page = await browser.newPage();
   cdp = await page.context().newCDPSession(page);
   (globalThis as any).chrome = { debugger: { sendCommand: (_target: unknown, method: string, params: object) => cdp.send(method as any, params) } };
+  // The driver's debugger is the module's own: a tavya browser launched earlier in this process (computer-browser's) set its own.
+  driver.useDebugger((globalThis as any).chrome.debugger);
 });
-afterAll(async () => { await browser?.close(); delete (globalThis as any).chrome; });
+afterAll(async () => { await browser?.close(); driver.useDebugger(undefined); delete (globalThis as any).chrome; });
 
 beforeEach(() => { driver.tabs.clear(); });
 

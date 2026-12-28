@@ -81,6 +81,10 @@ const PAGES: Record<string, string> = {
     <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
     <label>Note <input id="note" aria-label="Note" oninput="document.title='Note: ' + this.value"></label>`,
   'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  // tavya-error 6d3025f74d9cbea9: Tello's checkout, reduced. Its Finalize Order goes on in the page's next frame, as checkout
+  // scripts do (a framework's render, a payment provider's tokenizing); a tab behind another one draws no frame.
+  'shop.example/finalize': `<!doctype html><title>Checkout</title><h1>Your order summary</h1>
+    <button onclick="requestAnimationFrame(() => { document.title = 'Ordered (' + document.visibilityState + ')'; })">Finalize Order</button>`,
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
   // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true. In the
@@ -501,6 +505,25 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(relayOutput).toMatch(/#\d+  browser  click  shop\.example\n/);
     expect(relayOutput).not.toMatch(/browser  click  shop\.example  asked/);
     expect(relayOutput).not.toContain('gift wrap');
+  });
+
+  // tavya-error 6d3025f74d9cbea9: admin-docs #12's clicks on Tello took 5.7 s and did nothing whenever its tab was not
+  // the window's front one (it had opened another since, or the window was minimised): Chrome renders no hidden tab,
+  // so a click waits out its 5 s hit test and the page's next frame, where its order goes on, never comes.
+  it('a tab behind another is driven like the front one: a click lands at once and the page goes on', async () => {
+    const own = await task(ABHI, 'Buy a SIM');
+    const token = await agentToken(own.id, ABHI);
+    const checkout = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/finalize` });
+    expect(checkout).toMatchObject({ status: 'done' });
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: checkout.page_id });
+    const finalize = uidOf(snapshot.snapshot, /button "Finalize Order"/);
+    // The tab the person sees now: the next page the task opened.
+    const front = await personBrowser(token, { action: 'new_page', url: `http://mybank.example:${sitePort}/` });
+    expect(front).toMatchObject({ status: 'done', page_id: checkout.page_id + 1 });
+    const started = Date.now();
+    expect(await personBrowser(token, { action: 'click', uid: finalize, page_id: checkout.page_id })).toMatchObject({ status: 'done' });
+    expect(Date.now() - started).toBeLessThan(2_500);
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Ordered (visible)'), 3_000, 'the order to go on');
   });
 
   // tavya-error 1e384b0e56bc63fa (#1519): Google's payment form is a frame of another site, so a process of its own that
