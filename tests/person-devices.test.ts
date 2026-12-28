@@ -726,6 +726,46 @@ describe('the exact command, with the account (owner, 2026-12-20)', () => {
     expect(deviceMeanwhileText('computer-browser')).toContain('person_browser {action: "ask_person", browser: "computer", why: "…"}');
   });
 
+  it('tavya’s browser online but too old: the step is the update (the CLI’s exact command, the app’s menu), never "Open"', () => {
+    const step = (app?: 'cli' | 'desktop', version = '1.11.1', minVersion = '1.13.0') => deviceStepText({ kind: 'computer-browser', cause: 'too-old',
+      selector: 'nisada', name: 'Niṣāda', version, minVersion, ...(app ? { app } : {}), ...(app === 'cli' ? { cliVersion: version } : app === 'desktop' ? { appVersion: version } : {}) });
+    // A CLI new enough to open the browser (≥ 1.9.0) but too old for the feature still gets the update in front, and a restart.
+    const cli = step('cli');
+    expect(cli).toMatchObject({ title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account nisada' });
+    expect(cli.how).toContain('It runs 1.11.1; this needs 1.13.0 or later.');
+    expect(cli.how).toContain('stop the relay running now (Ctrl+C in its terminal)');
+    expect(cli.how).toContain('```\nnpm install -g @tavya/cli@latest && tavya relay --account nisada\n```');
+    expect(cli.how).not.toContain('tavya app');
+    const app = step('desktop', '1.4.0', '1.5.0');
+    expect(app.title).toBe('Update the tavya app');
+    expect(app.command).toBeUndefined();
+    expect(app.how).toContain('It runs 1.4.0; this needs 1.5.0 or later.');
+    expect(app.how).toContain('**Check for updates…**');
+    expect(app.how).not.toMatch(/tavya relay|npm/);
+    const unknown = step(undefined);
+    expect(unknown.title).toBe('Update tavya on your computer');
+    expect(unknown.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada');
+    expect(unknown.how).toContain('**Check for updates…**');
+  });
+
+  it('#1573: ask_person after an upload refused a CLI 1.11.1 browser opens "Update the tavya CLI" with the command, not "Open"', async () => {
+    const f = await fixture();
+    const devices = f.devices();
+    devices.setPresence('computer-browser', (user) => f.online[`${user}:computer-browser`] ?? []);
+    f.connect({ user: 'nisada', kind: 'computer-browser', version: '1.11.1', app: 'cli' });
+    const task = await f.task();
+    // The refusal (olderBrowser) writes the waiter with the version the feature needs; ask_person carries it.
+    await devices.wait({ user: 'nisada', kind: 'computer-browser', minVersion: '1.13.0', feature: 'upload_file' }, task.id);
+    const answer = await devices.ask({ user: 'nisada', kind: 'computer-browser', minVersion: '1.13.0', feature: 'person_browser' }, task.id, { explicit: true });
+    expect(answer.status).toBe('asked');
+    if (answer.status !== 'asked') return;
+    expect(answer.ask.cause).toBe('too-old');
+    expect(answer.ask.title).toBe('Update the tavya CLI');
+    expect(answer.text).toContain('“Update the tavya CLI”');
+    const step = await devices.stepText('nisada', 'computer-browser', answer.ask);
+    expect(step.command).toBe('npm install -g @tavya/cli@latest && tavya relay --account nisada@example.com');
+  });
+
   it('the step follows the CLI the person runs: its browser’s version, else their relay’s', async () => {
     const f = await fixture();
     const devices = f.devices();
