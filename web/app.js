@@ -41400,7 +41400,7 @@ const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', clo
   type_text: 'typed', take_screenshot: 'took a screenshot', list_console_messages: 'read the console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages' };
 // "opened papercorner.example", but "clicked on papercorner.example": the others act on a page of the site, not on the site.
 const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
-const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'],
+const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], no_effect: ['no effect', ''], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'],
   breach: ['without asking', 'failed'] };
 // A browser's connects and drops (wiki features/browser-extension § Connection), in plain words; the details in the tip.
 function browserHistoryWhat(e) {

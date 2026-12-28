@@ -232,7 +232,8 @@ async function connect(now = false) {
         // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
         // `files`: upload_file gives files through any door (a button's chooser, showOpenFilePicker, a drop zone), several at once.
         // `drive`: Show tab's live view streams a tab and takes its person's clicks and typing there (lib/live-view.js).
-        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, drive: 1 },
+        // `focused`: its tabs act as in a focused window, and a click says what followed it (driver.js § A focused window).
+        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, drive: 1, focused: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -430,14 +431,6 @@ const commands = agentCommands({
       await chrome.tabs.remove(tabId).catch(() => {});
       await forget(tabId);
     },
-    // Activated in the agents' window (the person's own window keeps its focus).
-    show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
-    // Its person looks at it from tavya (Show tab's live view): a minimised window is restored (Chrome paints nothing there).
-    async unhide(tabId) {
-      const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-      const window = tab ? await chrome.windows.get(tab.windowId).catch(() => undefined) : undefined;
-      if (window?.state === 'minimized') await chrome.windows.update(window.id, { state: 'normal' }).catch(() => {});
-    },
   },
   taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
 });
@@ -482,7 +475,9 @@ async function groupTab(task, tabId, windowId) {
 
 async function openPage(task) {
   const { windowId, firstTab } = await agentWindow();
-  const tabId = firstTab ?? (await chrome.tabs.create({ windowId, url: 'about:blank', active: true })).id;
+  // Behind the tab the agents' window shows (driver.js § A focused window): agents work there as in a focused window, and
+  // a mouse press there never brings the agents' window in front of the person's.
+  const tabId = firstTab ?? (await chrome.tabs.create({ windowId, url: 'about:blank', active: false })).id;
   const groupId = await groupTab(task, tabId, windowId);
   const pageId = await changeAgents((value) => {
     const entry = value.tasks[task.id] ??= { num: task.num, title: task.title, next: 1 };

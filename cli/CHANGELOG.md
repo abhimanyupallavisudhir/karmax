@@ -3,6 +3,20 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.19.0
+
+**tavya's browser stays behind your windows.** New agent pages open in a tab
+behind the one you are looking at, and tavya's window no longer jumps in front
+of your own windows when an agent opens a page. Checkouts whose card fields
+check themselves when you leave them (as many payment forms do) are ready
+when the agent presses Pay, even while you work in another window.
+
+**A click says what happened.** After an agent clicks, tavya tells it what
+followed within two seconds: a new page, a new tab, a download, a request, or
+a change on the page. When nothing followed, or something covered the button,
+the click shows as "no effect" in your browser's log and the agent is told
+not to press a Pay or Order button again blindly.
+
 ## 1.18.0
 
 **Use a task's tab from anywhere.** Show tab (and every tab link an agent
