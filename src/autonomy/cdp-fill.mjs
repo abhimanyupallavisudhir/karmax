@@ -66,6 +66,18 @@ const WRITE_IN_PAGE = `(selector, domains, value) => {
   while (selector === '@focused' && target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
   if (!target || (selector === '@focused' && target === document.body)) return { error: 'no element matches selector ' + selector };
   if (target.tagName === 'IFRAME' || target.tagName === 'FRAME') return { error: 'refusing: the field is in another frame' };
+  if (target instanceof HTMLSelectElement) {
+    if (target.disabled) return { error: 'refusing: ' + selector + ' is disabled' };
+    const options = Array.from(target.options).slice(0, 1000);
+    if (value === null) return { origin: location.origin, options: options.map((o) => ({ value: o.value, text: (o.label || o.text).trim(), ...(o.disabled ? { disabled: true } : {}) })) };
+    const option = options.find((o) => o.value === value && !o.disabled);
+    if (!option) return { error: 'refusing: ' + selector + ' has no option with that value' };
+    target.focus();
+    option.selected = true;
+    target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    return { origin: location.origin };
+  }
   const input = target instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(target.type);
   if (!input && !(target instanceof HTMLTextAreaElement) && !target.isContentEditable)
     return { error: 'refusing: ' + selector + ' is not a text field' };

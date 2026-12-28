@@ -10,7 +10,9 @@
 // - nobody is asked about the card fields (an older browser's own ask is answered at once);
 // - the number and CVC reach the browser only once a field was found fillable, and never an answer, the browser
 //   log, an audit row, kv or stdout;
-// - an extension too old to type values is told so.
+// - an extension too old to type values is told so;
+// - a dropdown (Tello's Month 01…12 and Year 2026…2046, tavya-error 94a3a037240a7e17) gets the option showing the
+//   card's detail, from the options the browser's check read; an older browser that refuses one is told to update.
 // The real thing (relay + Chromium, a cross-site card frame): tests/computer-browser.browser.test.ts.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
@@ -78,13 +80,19 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
 
     // The browser, standing in: a checkout on shop.example.com whose card boxes are in pay.vendor.test's frame.
     const sent: Command[] = [];
-    const frames: Record<string, string> = { n: 'https://pay.vendor.test', e: 'https://pay.vendor.test', c: 'https://pay.vendor.test', own: 'https://checkout.shop.example.com' };
+    const frames: Record<string, string> = { n: 'https://pay.vendor.test', e: 'https://pay.vendor.test', c: 'https://pay.vendor.test', own: 'https://checkout.shop.example.com',
+      mm: 'https://checkout.shop.example.com', yy: 'https://checkout.shop.example.com' };
+    // Tello's dropdowns: Month 01…12 (values 1…12), Year 2026…2046.
+    const dropdowns: Record<string, Array<{ value: string; text: string }>> = {
+      mm: [{ value: '', text: 'Month' }, ...Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), text: String(i + 1).padStart(2, '0') }))],
+      yy: [{ value: '', text: 'Year' }, ...Array.from({ length: 21 }, (_, i) => ({ value: String(2026 + i), text: String(2026 + i) }))],
+    };
     let top = 'https://checkout.shop.example.com/pay';
     const written: Record<string, string> = {};
     const browsers = new Map<string, any>();
-    const browser = (userId: string, credentials = true) => {
-      const connection = { id: `c-${userId}`, userId, grantId: `g-${userId}`, kind: 'computer', device: { id: `d-${userId}`, browser: 'Chrome', version: credentials ? '1.11.1' : '1.2.0' },
-        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, pending: new Map(), alive: true, lastHeard: Date.now(),
+    const browser = (userId: string, credentials = true, selects = true) => {
+      const connection = { id: `c-${userId}`, userId, grantId: `g-${userId}`, kind: 'computer', app: 'cli', device: { id: `d-${userId}`, browser: 'Chrome', version: credentials ? '1.11.1' : '1.2.0' },
+        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, selects, pending: new Map(), alive: true, lastHeard: Date.now(),
         connectedAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
       browsers.set(userId, connection);
       return connection;
@@ -97,7 +105,7 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
       whenOnline: async () => false,
       pushPolicy: (connection: any, policy: unknown) => { connection.policy.json = JSON.stringify(policy); connection.policy.version++; connection.policy.acked = connection.policy.version; return connection.policy.version; },
       policyHeld: async () => true,
-      commandOn: async (_connection: any, command: Command) => {
+      commandOn: async (connection: any, command: Command) => {
         sent.push({ name: command.name, args: { ...command.args }, ...(command.approved ? { approved: command.approved } : {}) });
         const page = { page_id: 1, url: top, title: 'Checkout', site: new URL(top).hostname };
         if (command.name !== 'fill_credential') return { ok: true, data: page };
@@ -107,7 +115,11 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
         const domains = command.args.domains as string[];
         if (!domains.some((d) => new URL(origin).hostname === d || new URL(origin).hostname.endsWith(`.${d}`)))
           return { ok: false, error: `Refused: the field is on ${origin}`, code: 'origin_mismatch', origin };
-        if (typeof command.args.value !== 'string') return { ok: true, data: { ...page, checked: true, origin } };
+        const options = dropdowns[String(command.args.uid)];
+        // A browser before `selects` writes text fields only (driver.js WRITE_SECRET).
+        if (options && !connection.selects) return { ok: false, error: 'That element is not a text field.', code: 'bad_request' };
+        if (typeof command.args.value !== 'string') return { ok: true, data: { ...page, checked: true, origin, ...(options ? { options } : {}) } };
+        if (options && !options.some((o) => o.value === command.args.value)) return { ok: false, error: 'That dropdown has no option with the value tavya sent.', code: 'bad_request' };
         written[String(command.args.uid)] = command.args.value;
         return { ok: true, data: { ...page, filled: true, origin, ...(command.args.secret ? { masked: true } : {}) } };
       },
@@ -129,7 +141,8 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
       const text = await response.text();
       return { status: response.status, text, body: JSON.parse(text) };
     };
-    return { store, gateway, sent, written, browser, task, spend, pay, retrieved, setTop: (url: string) => { top = url; } };
+    return { store, gateway, sent, written, browser, task, spend, pay, retrieved, setTop: (url: string) => { top = url; },
+      setYears: (from: number) => { dropdowns.yy = Array.from({ length: 5 }, (_, i) => ({ value: String(from + i), text: String(from + i) })); } };
   }
 
   const FIELDS = { fields: { number: 'n', expiry: 'e', cvc: 'c' } };
@@ -163,6 +176,34 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
     expect(await (f.gateway as any).elicitations().records(own.id)).toEqual([]);
     expect((await (f.gateway as any).personBrowser.log('boss')).filter((e: any) => e.outcome === 'approved').every((e: any) => e.spend)).toBe(true);
     await nowhere(f, [answer.text]);
+  });
+
+  it('picks the card’s month and year in Tello’s dropdowns, from the options the browser read', async () => {
+    const f = await setup();
+    f.browser('boss');
+    const own = await f.task('boss');
+    const answer = await f.pay(own.id, await f.spend(own.id), { fields: { number: 'n', expMonth: 'mm', expYear: 'yy', cvc: 'c' } });
+    expect(answer.body).toMatchObject({ status: 'done', fields: ['number', 'exp_month', 'exp_year', 'cvc'] });
+    expect(f.written).toEqual({ n: CARD.number, mm: '3', yy: '2032', c: CARD.cvc });
+    await nowhere(f, [answer.text]);
+  });
+
+  it('a dropdown with no option for the card, or a browser too old to fill one: said, with what was typed before', async () => {
+    const f = await setup();
+    f.browser('boss', true, false);
+    const own = await f.task('boss');
+    const old = await f.pay(own.id, await f.spend(own.id), { fields: { number: 'n', expMonth: 'mm', expYear: 'yy', cvc: 'c' } });
+    expect(old.body).toMatchObject({ status: 'refused', code: 'update_browser', field: 'exp_month', filled_fields: ['number'] });
+    expect(old.body.reason).toMatch(/too old to fill a dropdown.*1\.15\.0/);
+    expect(f.written).toEqual({ n: CARD.number });
+    f.browser('boss');
+    for (const key of Object.keys(f.written)) delete f.written[key];
+    f.setYears(2040);
+    const none = await f.pay(own.id, await f.spend(own.id), { fields: { number: 'n', expMonth: 'mm', expYear: 'yy', cvc: 'c' } });
+    expect(none.body).toMatchObject({ status: 'refused', code: 'bad_request', field: 'exp_year', filled_fields: ['number', 'exp_month'] });
+    expect(none.body.reason).toBe('None of that dropdown’s options is the card’s expiry year.');
+    expect(f.written).toEqual({ n: CARD.number, mm: '3' });
+    await nowhere(f, [old.text, none.text]);
   });
 
   it('refuses a checkout tab that is not on the spend’s merchant: nothing typed, the card not even read', async () => {

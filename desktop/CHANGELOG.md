@@ -6,6 +6,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
 
+**Agents can pay at checkouts whose expiry is a dropdown.** When an agent fills your card into a checkout in the app’s browser, a Month, Year or Country dropdown now gets the right choice (Tello’s, for one, used to stop the payment at the month). The card is still typed without the agent seeing it.
+
 ## 1.5.0
 
 **Agents can upload large files in tavya’s browser.** A Store package, a video or a disk image of up to 5 GB now reaches a page’s file field, “Select file” button or drop zone (it used to stop at 10 MB). The app downloads the file in the background into a private folder of its own, checks every piece, picks up where it stopped after a dropped connection or sleep, and keeps 2 GB of your disk free; the page reads it from your disk, as if you had chosen it. Each file is deleted once the tab that got it closes, after a day, or when the app quits. Agents may send at most 15 GB a day to your computer.
