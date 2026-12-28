@@ -67,7 +67,7 @@ import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, console
 import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
 import { PersonScreen } from '../platform/person-screen.js';
 import { screenIdentity } from '../platform/person-screen-identity.js';
-import { SCREEN_SOCKET_PATH } from '../domain/person-screen.js';
+import { SCREEN_SOCKET_PATH, screenFillField } from '../domain/person-screen.js';
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { LOGIN_NEEDS_ATTENTION_EVENT } from '../domain/model-login-sign-in.js';
@@ -12249,9 +12249,7 @@ export class Gateway {
             const answer = await this.personScreen.fillCredential({ taskId: callerTaskId, token, signal: abort.signal,
               args: { ...(b.x !== undefined ? { x: b.x } : {}), ...(b.y !== undefined ? { y: b.y } : {}) } }, {
               itemId: item.id, label: item.label, domains: item.domains ?? [],
-              // A one-time code is spent within the minute (get_credential reads it without a reveal): typed into any field, as a username is.
-              secret: field !== 'username' && field !== 'totp',
-              what: field === 'totp' ? 'one-time code' : field === 'username' || field === 'password' ? field : 'key',
+              ...screenFillField(field),
               mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
               access: async () => {
                 const decision = await vault.access(caps, callerTaskId, item, 'use', { turn: fillTurn });

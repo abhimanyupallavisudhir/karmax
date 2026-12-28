@@ -243,10 +243,13 @@ describe('a saved login on this Mac', { skip: !onMac && 'needs a Mac with deskto
     const screen = await MacScreen.open({ ask: false });
     const controller = new ScreenController({ backend: screen });
     const fill = (phase, extra = {}) => controller.run({ args: { action: 'fill_credential' }, fill: { phase, what: 'password', ...extra } });
-    const { spawn } = require('node:child_process');
-    const dialog = spawn('osascript', ['-e', 'tell me to activate', '-e', 'text returned of (display dialog "Sign in to Example" default answer "" with hidden answer)']);
-    let out = '';
-    dialog.stdout.on('data', (chunk) => { out += chunk; });
+    // The dialog must be the person's, not tavya's: anything this process starts is tavya's own (the helper's
+    // isOwn), so a shell starts it and exits, and launchd adopts it. Its answer comes back through a file.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-fill-'));
+    const answer = path.join(dir, 'answer.txt');
+    const pid = Number(execFileSync('/bin/sh', ['-c', 'nohup osascript -e "$2" -e "$3" > "$1" 2>/dev/null < /dev/null & echo $!', 'sh', answer,
+      'tell me to activate', 'text returned of (display dialog "Sign in to Example" default answer "" with hidden answer)'], { encoding: 'utf8', timeout: 10_000 }).trim());
+    const out = () => { try { return fs.readFileSync(answer, 'utf8'); } catch { return ''; } };
     try {
       await until(async () => (await screen.focusedField()).secure, 30_000, 'the secure field focused');
       const checked = await fill('check', { secret: true });
@@ -257,14 +260,15 @@ describe('a saved login on this Mac', { skip: !onMac && 'needs a Mac with deskto
       assert.match(shot.hidden ?? '', /the password field tavya filled/);
       assert.equal((await controller.run({ args: { action: 'key', key: 'cmd+c' } }).catch((e) => e.extra)).code, 'blocked');
       await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
-      await until(() => out.trim() === 'S3cret pass!', 15_000, `the dialog answered (it said ${JSON.stringify(out)})`);
+      await until(() => out().trim() === 'S3cret pass!', 15_000, 'the dialog answered').catch((error) => { throw new Error(`${error.message} (it said ${JSON.stringify(out())})`); });
     } catch (error) {
       console.log('windows:', JSON.stringify((await screen.windows().catch(() => [])).map((w) => [w.name, w.ids[0], w.layer, w.title, w.rect])));
       console.log('focused:', JSON.stringify(screen.lastFocus), JSON.stringify(await screen.helper.call('focused').catch(() => ({}))));
       throw error;
     } finally {
       controller.close();
-      dialog.kill();
+      try { process.kill(pid); } catch {}
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

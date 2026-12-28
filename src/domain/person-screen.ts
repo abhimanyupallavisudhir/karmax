@@ -68,6 +68,19 @@ export const TERMINAL_LEND_NOTE = 'Lending Terminal lends everything your accoun
 /** The tavya app types saved logins tavya sends (`capabilities: {credentials: 1}` in its hello) from this version. */
 export const SCREEN_FILL_APP_VERSION = '1.11.0';
 
+/**
+ * How a vault field is typed on a person's screen: a secret (only into a field accessibility calls a password field)
+ * unless it is the user name or a one-time code (spent within the minute; get_credential reads it without a reveal);
+ * `what` names it in the app's pill and the audit row. Any other field — password, key, or a named field (a PIN,
+ * a memorable word) — is a secret, called by its own name.
+ */
+export function screenFillField(field: string): { secret: boolean; what: string } {
+  if (field === 'username') return { secret: false, what: 'username' };
+  if (field === 'totp') return { secret: false, what: 'one-time code' };
+  const what = field.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+  return { secret: true, what: what || 'secret' };
+}
+
 /** An app as the tavya app's check names the window a saved login would be typed into. */
 export interface FillApp { key: string; name: string; ids?: string[] }
 

@@ -14,7 +14,7 @@ import { PersonScreenRoutes, screenAdmission } from '../src/gateway/person-scree
 import { personDeviceUseKey, readDeviceUse } from '../src/scheduling/live-flow.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { deviceAskCall, deviceStepText } from '../src/domain/person-devices.js';
-import { PERSON_ONLY_APPS, PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, appSignInSites, loginFitsApp, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
+import { PERSON_ONLY_APPS, PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, appSignInSites, loginFitsApp, screenFillField, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
 import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopActionTitle, desktopToolSchema, forWorld, personScreenHandler } from '../src/agent/desktop-tool.js';
 import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../src/auth/oauth-server.js';
 
@@ -98,6 +98,16 @@ describe('the desktop tool', () => {
 });
 
 describe('a saved login on the person’s screen: which app it is for', () => {
+  it('every field but the user name and a one-time code is a secret, named by its own name (a PIN, a memorable word)', () => {
+    expect(screenFillField('username')).toEqual({ secret: false, what: 'username' });
+    expect(screenFillField('totp')).toEqual({ secret: false, what: 'one-time code' });
+    expect(screenFillField('password')).toEqual({ secret: true, what: 'password' });
+    expect(screenFillField('key')).toEqual({ secret: true, what: 'key' });
+    expect(screenFillField('pin')).toEqual({ secret: true, what: 'pin' });
+    expect(screenFillField('memorable_word')).toEqual({ secret: true, what: 'memorable word' });
+    expect(screenFillField('Card number')).toEqual({ secret: true, what: 'Card number' });
+    expect(screenFillField('__')).toEqual({ secret: true, what: 'secret' });
+  });
   it('an app named in its sites (any of the app’s names), or the app’s own sign-in site; never another', () => {
     const slack = { key: 'slack', name: 'Slack', ids: ['com.tinyspeck.slackmacgap'] };
     expect(appSignInSites(slack)).toEqual(['slack.com']);
