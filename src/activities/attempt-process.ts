@@ -62,12 +62,15 @@ export function failureKind(error: unknown): RestartFailure {
   // A network edge's block page says "Failed to authenticate" too, but is no sign-in (tavya-error 3263761e3afa5929).
   if (!chain.some((e) => e.name === 'NetworkEdgeBlock')
     && chain.some((e) => e.metadata?.kind === 'credential' || (e.details?.[0] as { kind?: string } | undefined)?.kind === 'credential' || AUTH_TEXT.test(String(e.message ?? '')))) return 'auth';
-  if (chain.some((e) => ['world-infra', 'world-capacity', 'computer-unfit'].includes(String(e.type)) || e.name === 'SandboxNotFoundError'
+  if (chain.some((e) => ['world-infra', 'world-capacity', 'computer-unfit'].includes(String(e.type)) || SANDBOX_ERRORS.has(String(e.name))
     || SANDBOX_TEXT.test(String(e.message ?? '')))) return 'sandbox';
   return 'other';
 }
 const AUTH_TEXT = /OAuth token (?:has been )?(?:revoked|expired)|Failed to authenticate|authentication_error|invalid (?:x-)?api[ -]key|\b401\b/i;
 const SANDBOX_TEXT = /\bsandbox\b/i;
+/** Errors of the machine itself, whatever their text says: a sandbox gone, or one that could not install the
+ * agent's runtime (#1825: a login sandbox whose network never reached the registry read as `other`). */
+const SANDBOX_ERRORS = new Set(['SandboxNotFoundError', 'RemoteRuntimeUnavailable']);
 
 /** Record, as an attempt of `turnId` fails, what kind of failure ended it, for the attempt that resumes it.
  * Only the record of this very process: a deploy or restart already says what ended it. Never throws. */
@@ -78,5 +81,23 @@ export async function recordAttemptFailure(store: KvStore, turnId: string | unde
     const record = await readRecord(store, turnId);
     if (record?.id !== current.id) return;
     await store.kvSet(key(turnId), JSON.stringify({ ...record, failure: failureKind(error) }));
+  } catch { /* a label for the metrics only */ }
+}
+
+/** The attempt a turn's key names: `agentTurnId`, else the legacy id runAgentTurn derives (src/activities/core.ts). */
+function turnIdOf(args: unknown, info: { activityId: string; workflowExecution?: { runId?: string } }): string {
+  const turnId = (args as { agentTurnId?: unknown } | undefined)?.agentTurnId;
+  return typeof turnId === 'string' && turnId ? turnId : `legacy:${info.workflowExecution?.runId ?? 'standalone'}:${info.activityId}`;
+}
+
+/** Record that an agent turn's attempt was refused at its start by a worker whose deploy drain had begun (the
+ * activity a long-poll brought after it: src/temporal/worker.ts). It never reached runAgentTurn, so without this
+ * the attempt that takes it on the new worker finds the record of an earlier attempt or none, and the restart
+ * counts as `unknown` instead of `deploy` (`restart` for a same-release replacement). Never throws. */
+export async function recordRefusedAttempt(store: KvStore | undefined, info: { activityType: string; activityId: string;
+  workflowExecution?: { runId?: string } }, args: unknown[], current: AttemptProcess = THIS_PROCESS): Promise<void> {
+  if (!store || info.activityType !== 'runAgentTurn') return;
+  try {
+    await store.kvSet(key(turnIdOf(args[0], info)), JSON.stringify({ id: current.id, ...(current.revision ? { revision: current.revision } : {}) }));
   } catch { /* a label for the metrics only */ }
 }

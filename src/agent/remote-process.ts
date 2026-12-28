@@ -420,6 +420,18 @@ export class RemoteAgentCliUnavailable extends Error {
   }
 }
 
+/** The sandbox could not install the agent's Node runtime (no Node 22.12+ and
+ * its download failed): the machine's fault, not the agent's — most often a
+ * sandbox whose network does not reach the registry. Retryable; a login
+ * sandbox that fails this way is replaced (login-sandbox.ts `sandboxAtFault`),
+ * and the restart counts as `failure:sandbox`. */
+export class RemoteRuntimeUnavailable extends Error {
+  constructor(detail: string) {
+    super(`remote world needs Node 22.12+ and automatic runtime installation failed: ${detail}`);
+    this.name = 'RemoteRuntimeUnavailable';
+  }
+}
+
 // Exit statuses by which the bootstrap command names the step that failed.
 const BOOTSTRAP_NODE = 64, BOOTSTRAP_EXPOSE = 65, BOOTSTRAP_QUIESCE = 66, BOOTSTRAP_PROTECT = 67, BOOTSTRAP_LOCKED = 68;
 /** sandboxLock's status when another holder kept the lock past its wait. */
@@ -477,7 +489,7 @@ async function runBootstrap(world: World, request: Omit<BootstrapRequest, 'key'>
   ].join('\n');
   const result = await world.exec('bash', ['-lc', command], { timeoutMs: 5 * 60_000 });
   const detail = result.stderr || result.stdout;
-  if (result.code === BOOTSTRAP_NODE) throw new Error(`remote world needs Node 22.12+ and automatic runtime installation failed: ${detail}`);
+  if (result.code === BOOTSTRAP_NODE) throw new RemoteRuntimeUnavailable(detail);
   if (result.code === BOOTSTRAP_LOCKED)
     throw new Error('the managed runtime is still being installed by another turn in this sandbox; its lock stayed busy');
   if (result.code === BOOTSTRAP_EXPOSE)

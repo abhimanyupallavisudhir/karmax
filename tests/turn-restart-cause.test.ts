@@ -6,7 +6,8 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { asyncLocalStorage, Context } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
 import { restartCause, restartLabel } from '../src/domain/turn-admission.js';
-import { attemptRestart, attemptRestartCause, failureKind, recordAttemptFailure, type AttemptProcess } from '../src/activities/attempt-process.js';
+import { attemptRestart, attemptRestartCause, failureKind, recordAttemptFailure, recordRefusedAttempt, type AttemptProcess } from '../src/activities/attempt-process.js';
+import { RemoteRuntimeUnavailable } from '../src/agent/remote-process.js';
 import { AgentToolsUnavailable, NetworkEdgeBlock, ProviderFailure, ProviderOutage } from '../src/agent/limits.js';
 import { makeCoreActivities } from '../src/activities/core.js';
 import { ProfileResolver } from '../src/agent/profiles.js';
@@ -120,6 +121,9 @@ describe('what kind of failure a turn restarted after', () => {
     // #1456, 19:12: E2B could not place the sandbox.
     expect(failureKind(ApplicationFailure.create({ message: '504: Failed to place sandbox', type: 'world-infra', nonRetryable: false }))).toBe('sandbox');
     expect(failureKind(infra(new Error('Sandbox is probably not running anymore')))).toBe('sandbox');
+    // #1825, CEO #229 2026-12-28 00:18–01:10: a login sandbox whose network never reached the registry (8 restarts read as "other").
+    expect(failureKind(infra(new RemoteRuntimeUnavailable('curl: (28) Connection timed out after 30000 milliseconds\n'
+      + 'could not download https://registry.npmjs.org/node-linux-x64/-/node-linux-x64-22.16.0.tgz\n')))).toBe('sandbox');
     // A network edge's block page says "Failed to authenticate" too, and is no sign-in.
     expect(failureKind(infra(new NetworkEdgeBlock('claude', 'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare')))).toBe('other');
     expect(failureKind(infra(new Error('Agent exited with code 1')))).toBe('other');
@@ -142,6 +146,36 @@ describe('what kind of failure a turn restarted after', () => {
       // Nothing to label without a turn, and a store that fails is no reason to fail the turn.
       await recordAttemptFailure(store, undefined, new Error('x'));
       await expect(recordAttemptFailure({ kvGet: async () => { throw new Error('down'); }, kvSet: async () => undefined }, 'turn', new Error('x'))).resolves.toBeUndefined();
+    } finally { await store.close(); }
+  });
+
+  // A deploy drain (wiki planned/deploy-drain): a turn a long-poll brought to the old worker after its drain
+  // began is refused before runAgentTurn runs (src/temporal/worker.ts) and starts again on the new worker.
+  it('a turn a draining worker refused at its start counts as the deploy\'s on the new worker, not as unknown', async () => {
+    const store = await Store.create(':memory:');
+    const info = (activityId: string) => ({ activityType: 'runAgentTurn', activityId, workflowExecution: { runId: 'run-1' } });
+    try {
+      // Its first attempt is refused by the draining worker of the old release; the next runs on the new release.
+      await recordRefusedAttempt(store, info('7'), [{ agentTurnId: 'task_x:run-1#3' }], OLD);
+      expect(await attemptRestart(store, 'task_x:run-1#3', 2, NEW_RELEASE)).toEqual({ cause: 'deploy' });
+      // A replacement of the same release (`karmax up` after an env edit) is a restart.
+      await recordRefusedAttempt(store, info('7'), [{ agentTurnId: 'task_x:run-1#4' }], OLD);
+      expect(await attemptRestart(store, 'task_x:run-1#4', 2, SAME_RELEASE)).toEqual({ cause: 'restart' });
+      // A refused attempt after one that failed on the old release is still the deploy's, not that failure's.
+      expect(await attemptRestart(store, 'task_x:run-1#5', 1, OLD)).toEqual({});
+      await recordAttemptFailure(store, 'task_x:run-1#5', new Error('OAuth token revoked'), OLD);
+      await recordRefusedAttempt(store, info('7'), [{ agentTurnId: 'task_x:run-1#5' }], OLD);
+      expect(await attemptRestart(store, 'task_x:run-1#5', 3, NEW_RELEASE)).toEqual({ cause: 'deploy' });
+      // A turn without a stable id is keyed as runAgentTurn keys it.
+      await recordRefusedAttempt(store, info('9'), [{}], OLD);
+      expect(await attemptRestart(store, 'legacy:run-1:9', 2, NEW_RELEASE)).toEqual({ cause: 'deploy' });
+      // Without the record (before this fix) the same restart had no cause: counted as "unknown".
+      expect(await attemptRestart(store, 'task_x:run-1#6', 2, NEW_RELEASE)).toEqual({});
+      // Other activities keep no such record, and a store that fails never stops the hand-over.
+      await recordRefusedAttempt(store, { ...info('8'), activityType: 'awaitJobs' }, [{ agentTurnId: 'task_x:run-1#7' }], OLD);
+      expect(await store.kvGet('turnsession:task_x:run-1#7:process')).toBeUndefined();
+      await expect(recordRefusedAttempt({ kvGet: async () => undefined, kvSet: async () => { throw new Error('down'); } }, info('7'), [{}])).resolves.toBeUndefined();
+      await expect(recordRefusedAttempt(undefined, info('7'), [{}])).resolves.toBeUndefined();
     } finally { await store.close(); }
   });
 
