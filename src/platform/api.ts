@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { fillReportAsk, fillReportKey } from '../domain/fill-reports.js';
 import type { DeviceKind } from '../domain/person-devices.js';
-import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent } from '../domain/card-shortfall.js';
+import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent, shortfallForDecider } from '../domain/card-shortfall.js';
 import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
 import { money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
@@ -6076,11 +6076,11 @@ export class KarmaxApi {
   }
 
   /** A payment its organization's or project's card is short for, as a list row says it: its ask, and the reader's one click if theirs. */
-  async spendShortfallAsk(token: string, request: { amount: number; currency: string; merchant?: string | null; resolvedBy?: string | null; organizationId: string },
+  async spendShortfallAsk(token: string, request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; resolvedBy?: string | null; organizationId: string },
     card: import('../autonomy/payments.js').Card): Promise<{ ask: { title: string; line: string }; shortfall: number; mayRaiseLimit?: true; raiseTip?: string; raisers?: string }> {
     const shortfall = request.amount - card.available;
     const ask = shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant, shortfall,
-      approvedBy: await approverName(this.deps.store, request.resolvedBy) });
+      approvedBy: await approverName(this.deps.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id }) });
     if (shortfall <= 0) return { ask, shortfall };
     if (raisesInOneStep(fundingRail(card.provider)) && await this.mayRaiseCardLimit(token, card, request.organizationId))
       return { ask, shortfall, mayRaiseLimit: true, raiseTip: raiseTip({ card, currency: request.currency, shortfall }) };
@@ -6100,21 +6100,24 @@ export class KarmaxApi {
     await this.deps.store.kvSet(key, String(Date.now()));
     const audience = await this.cardRaisers(card, request.organizationId);
     const { title } = shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant,
-      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy) });
+      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id }) });
     return this.announceSpend(request, card, undefined, audience, [], { ask: title, funding: fundingRail(card.provider) });
   }
 
   /**
-   * A payment its card is short for, in words its agent (or the decider whose approval left it short) can act on:
-   * which card, by how much, who may raise it (wiki features/payments § A card's limit too low).
+   * A payment its card is short for, in words (wiki features/payments § A card's limit too low): for the decider whose
+   * approval left it short, which card, by how much and who may raise it; for the asking agent, that it is approved and
+   * activates by itself, so it asks nobody.
    */
-  async spendShortfallWords(request: { id: string; amount: number; currency: string; merchant?: string | null; cardId?: string | null;
-    resolvedBy?: string | null; organizationId: string }): Promise<string | undefined> {
+  async spendShortfallWords(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; cardId?: string | null;
+    resolvedBy?: string | null; organizationId: string }, to: 'decider' | 'agent'): Promise<string | undefined> {
     const card = request.cardId ? (await this.deps.store.getCard(request.cardId).catch(() => undefined)) as import('../autonomy/payments.js').Card | undefined : undefined;
     if (!card) return undefined;
-    return shortfallForAgent({ card, cardId: card.id, requestId: request.id, amount: request.amount, currency: request.currency, merchant: request.merchant,
-      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy),
-      raisers: await this.cardRaisersText(card, request.organizationId) });
+    const approvedBy = await approverName(this.deps.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id });
+    const words = { card, cardId: card.id, requestId: request.id, amount: request.amount, currency: request.currency, merchant: request.merchant,
+      shortfall: request.amount - card.available, ...(approvedBy ? { approvedBy } : {}),
+      ...(card.scope !== 'user' ? { raisers: await this.cardRaisersText(card, request.organizationId) } : {}) };
+    return to === 'agent' ? shortfallForAgent(words) : shortfallForDecider(words);
   }
 
   async spendDecision(token: string, caller: ScopedToken,
@@ -6316,18 +6319,17 @@ export class KarmaxApi {
             route: { method: 'POST' as const, path: `${route}/approve`, body: {} }, ...(tip ? { tip } : {}) });
           const stripe = shortfall > 0 && rail === 'balance'
             ? await this.budgets().fundingUrl({ ...raw.request, organizationId }).then((href) => href ? [{ label: 'Add funds in Stripe', href }] : [], () => []) : [];
+          // Approved, or within its budget: on a card whose funds tavya keeps it pays by itself once the card has room
+          // (BudgetService.grantHeld), so its only action is the one that makes room now; a Pay would read as a new decision.
           const actions = !decide.allow ? undefined
             : shortfall <= 0 ? [pay(true), deny]
             : raise ? [{ label: rail === 'test' ? 'Add funds and pay' : 'Raise limit and pay', primary: true,
               route: { method: 'POST' as const, path: `${route}/approve`, body: { raiseLimit: true } },
-              tip: raiseTip({ card, currency: raw.request.currency, shortfall }) }, deny]
+              tip: raiseTip({ card, currency: raw.request.currency, shortfall }) }]
             : rail === 'balance' ? [...stripe, pay(false, 'Once the Stripe balance covers it'), deny]
-            : [deny];
-          if (!decide.allow) return { mayDecide: false, ...(raisers ?? waitingOn ? { waitingOn: raisers ?? waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}) };
-          // Someone who may approve it but not raise the limit: who may, on its line.
-          const line = raisers && rail !== 'balance' ? `${shortfallAsk({ card, amount: raw.request.amount, currency: raw.request.currency,
-            shortfall, approvedBy: await approverName(this.deps.store, (raw.request as { resolvedBy?: string }).resolvedBy) }).line} · ${raisers} can raise it` : undefined;
-          return { mayDecide: true, dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions, ...(line ? { line } : {}) };
+            : [];
+          if (!decide.allow || !actions?.length) return { mayDecide: false, ...(raisers ?? waitingOn ? { waitingOn: raisers ?? waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}) };
+          return { mayDecide: true, dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions };
         }
         // A card the task may not use yet (wiki features/payments § Asking for a card): how far to let it.
         const cardAsk = !funding && raw.request.cardId && await this.deps.store.kvGet(`spend-card-ask:${raw.request.id}`);

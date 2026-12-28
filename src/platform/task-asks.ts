@@ -15,11 +15,12 @@ import { credentialFill } from '../domain/credential-fill.js';
 import { personalSpendAsk } from './personal-owner.js';
 import { fillReportAsk, fillReportKey, type FillReport } from '../domain/fill-reports.js';
 import { avatarDecision } from './avatar-decisions.js';
+import { approverName } from './decision-maker.js';
 import { relayRequests, type RelayRequest } from './relays.js';
 import { changedFieldsWords, environmentDiffMarkdown, taskEnvironmentChanges, type EnvironmentChange } from './environment-changes.js';
 import { relayOnlineTitle } from '../domain/browsing-relay.js';
 import { formatMinorUnits, minorUnitDigits } from '../util/currency.js';
-import { shortfallAsk } from '../domain/card-shortfall.js';
+import { fundingRail, raisesInOneStep, shortfallAsk } from '../domain/card-shortfall.js';
 
 /** A task's spend request as the to-do list reads it (Store.taskSpendRequests). */
 export interface SpendRequestRow { id: string; taskId?: string; cardId?: string; amount: number; currency: string; merchant?: string; why?: string;
@@ -152,7 +153,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     // A payment its agent reported the merchant never charged asks whoever decides payments on the card to release it
     // (wiki features/payments § Payments that didn't go through): open until they answer or put it aside.
     const report = request.status === 'settled' ? await spendFillReport(store, request.id, strict) : undefined;
-    const asking = SPEND_ASKING.has(request.status) || !!report;
+    // Approved (or within budget) and waiting only for its card (wiki features/payments § A card's limit too low): once
+    // a card whose funds tavya keeps covers it, it is granted by itself (BudgetService.grantHeld), so it asks nobody.
+    const heldOn = request.status === 'needs_funding' && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    const covered = !!heldOn && raisesInOneStep(fundingRail(heldOn.provider)) && Number(heldOn.available ?? 0) >= request.amount;
+    const asking = (SPEND_ASKING.has(request.status) && !covered) || !!report;
     const off = asking ? spendsOff[`spend:${request.id}`] : undefined;
     const asked = asking && !off;
     // A spend within its policy asked nobody: only one a person decided was an ask.
@@ -162,7 +167,7 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     // A person's card: whose it is, in the ask (wiki features/personal-items § Cards). A card too low says which
     // card and by how much in every reader (wiki features/payments § A card's limit too low).
     const funding = request.status === 'needs_funding' && asking;
-    const card = (!lean || funding) && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined;
+    const card = heldOn ?? ((!lean || funding) && request.cardId ? await store.getCard(request.cardId).catch(() => undefined) : undefined);
     // A card it may not use yet asks for the card too (wiki features/payments § Asking for a card).
     const cardAsk = card && asking && request.status !== 'needs_funding' && !!(await store.kvGet(`spend-card-ask:${request.id}`).catch(() => undefined));
     // A payment its agent reported failed asks about the real world: was the card charged, and where
@@ -170,10 +175,11 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const reported = report ? fillReportAsk({ amount: money(request.amount, request.currency), merchant: request.merchant, why: request.why,
       ...(card ? { card: card.label } : {}), reason: report.reason }) : undefined;
     const short = funding && card ? shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant,
-      shortfall: request.amount - Number(card.available ?? 0), approvedBy: await approverName(store, request.resolvedBy) }) : undefined;
+      shortfall: request.amount - Number(card.available ?? 0), approvedBy: await approverName(store, request.resolvedBy, { taskId, requestId: request.id }) }) : undefined;
     const title = reported ? reported.title
       : short ? short.title
       : cardAsk && card.scope !== 'user' ? `Let it use “${card.label}” to pay ${amount}`
+      : covered ? `Pay ${amount}`
       : card?.scope === 'user' && request.status !== 'needs_funding' ? await personalSpendAsk(store, { ...request, taskId }, card)
       : spendAskTitle(request);
     // Whoever decides reads the card owner's note beside the agent's reason; one that was released says why
@@ -278,20 +284,7 @@ const hostOf = (url: string) => { try { return new URL(url).host; } catch { retu
 /** Spend requests a person still has to approve or fund. */
 const SPEND_ASKING = new Set(['pending_approval', 'needs_funding']);
 
-/**
- * Who approved a spend, as its ask says it ("Approved by Ada"): a person by name, an Authorizer, a task by its number.
- * None for a release by tavya itself (`system:*`, within a budget) or nobody yet.
- */
-export async function approverName(store: Pick<Store, 'userDisplayName' | 'getTask'>, resolvedBy: string | null | undefined): Promise<string | undefined> {
-  if (!resolvedBy || resolvedBy.startsWith('system')) return undefined;
-  if (resolvedBy.startsWith('avatar:')) return 'the Authorizer';
-  if (resolvedBy.startsWith('task:')) {
-    const num = (await store.getTask(resolvedBy.slice('task:'.length)).catch(() => undefined))?.num;
-    return num != null ? `#${num}` : 'a task';
-  }
-  const userId = resolvedBy.startsWith('user:') ? resolvedBy.slice('user:'.length) : resolvedBy.includes(':') ? undefined : resolvedBy;
-  return userId ? (await store.userDisplayName(userId).catch(() => undefined)) ?? 'a member' : 'someone';
-}
+export { approverName } from './decision-maker.js';
 
 /** A spend's Needs-you title, each amount in its own currency (1250 JPY is ¥1,250, never $12.50). */
 export function spendAskTitle(request: Pick<SpendRequestRow, 'amount' | 'currency' | 'merchant' | 'status' | 'cardId'>): string {
