@@ -116,7 +116,7 @@ export type DeviceProgram = 'extension' | RelayApp;
 /**
  * The first release of each program whose hello says it can: `credentials` (types vault values), `files` (#1786:
  * files through any door, dialogs, hover, drag), `transfers` (#1815: files over 10 MB to the computer; never the
- * extension), `ordinary` (tavya's browser hides automation from sites, #1759; its hello says so from #1761, and every
+ * extension), `selects` (fill_credential writes a dropdown: a card's Month and Year), `ordinary` (tavya's browser hides automation from sites, #1759; its hello says so from #1761, and every
  * release a person updates to now does). Said to the person and the agent; the hello's own word is what a step waits for.
  */
 export const CAPABILITY_FROM: Readonly<Record<string, Partial<Record<DeviceProgram, string>>>> = {
@@ -124,6 +124,7 @@ export const CAPABILITY_FROM: Readonly<Record<string, Partial<Record<DeviceProgr
   ordinary: { cli: '1.10.2', desktop: '1.2.1' },
   files: { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' },
   transfers: { cli: '1.13.0', desktop: '1.5.0' },
+  selects: { extension: '1.5.0', cli: '1.15.0', desktop: '1.7.0' },
 };
 
 /** The version of `program` that has every one of these capabilities (the highest of their firsts), if known. */

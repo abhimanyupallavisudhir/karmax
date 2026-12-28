@@ -3,6 +3,13 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.15.0
+
+**Agents can pay at checkouts whose expiry is a dropdown.** When an agent
+fills your card into a checkout in tavya’s browser, a Month, Year or Country
+dropdown now gets the right choice (Tello’s, for one, used to stop the
+payment at the month). The card is still typed without the agent seeing it.
+
 ## 1.14.0
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in tavya’s

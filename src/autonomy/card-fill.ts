@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { World } from '../world/types.js';
 import { ADVANCE_WAIT_MS, FOCUSED_ELEMENT, MASK_FIELD, fillViaCdp, type FillField } from './fill.js';
+import { dropdownValue } from './card-option.mjs';
 
 /** Billing fields a checkout may ask for alongside the card itself (no state or region yet). */
 export const BILLING_FIELDS = ['line1', 'city', 'postalCode', 'country'] as const;
@@ -48,6 +49,26 @@ export function yearForName(year: number, name: string | undefined, digits?: num
   return two ? String(year).slice(-2) : String(year);
 }
 
+/** A card detail as a fill writes it: `text` into a text field; into a dropdown, the option showing `wanted` (`kind`). */
+export interface CardFieldWrite {
+  /** What is typed into a text field. */
+  text: string;
+  /** How a dropdown shows it (card-option.mjs); without it, the detail is never a dropdown's (the number, the CVC). */
+  kind?: 'month' | 'year' | 'text';
+  wanted?: string | number;
+  /** The detail's words in a refusal ("expiry year"): never its value. */
+  label: string;
+}
+
+/**
+ * What a card fill writes into `field`: its text, or for a dropdown (<select>, whose options the fill's check read)
+ * the value of the option that shows the detail (tavya-error 94a3a037240a7e17: Tello's Month and Year dropdowns).
+ * Throws, naming the detail and never its value, when no option (or more than one) shows it.
+ */
+export function cardFieldValue(field: FillField, write: CardFieldWrite): string {
+  return field.options ? dropdownValue(field.options, write) : write.text;
+}
+
 /**
  * Fill a card into the host browser this task's agent launched (a local
  * world), field by field through fillViaCdp: every field's page origin is
@@ -64,22 +85,23 @@ export async function fillCardViaCdp(args: {
 }): Promise<CardFillResult> {
   const { selectors, details } = args;
   const month = String(details.expMonth).padStart(2, '0');
-  const steps: Array<{ selector: string; text: (field: FillField) => string; mask?: boolean }> = [
-    { selector: selectors.number, text: () => details.number, mask: true },
+  const steps: Array<{ selector: string; write: (field: FillField) => CardFieldWrite; mask?: boolean }> = [
+    { selector: selectors.number, write: () => ({ text: details.number, label: 'number' }), mask: true },
     ...(selectors.expiry
-      ? [{ selector: selectors.expiry, text: () => `${month}/${String(details.expYear).slice(-2)}` }]
-      : [{ selector: selectors.expMonth!, text: () => month }, { selector: selectors.expYear!, text: (field: FillField) => yearFor(details.expYear, field) }]),
-    { selector: selectors.cvc, text: () => details.cvc, mask: true },
-    // Billing fields, where the card carries one and the form asks.
+      ? [{ selector: selectors.expiry, write: () => ({ text: `${month}/${String(details.expYear).slice(-2)}`, label: 'expiry' }) }]
+      : [{ selector: selectors.expMonth!, write: () => ({ text: month, kind: 'month' as const, wanted: details.expMonth, label: 'expiry month' }) },
+        { selector: selectors.expYear!, write: (field: FillField) => ({ text: yearFor(details.expYear, field), kind: 'year' as const, wanted: details.expYear, label: 'expiry year' }) }]),
+    { selector: selectors.cvc, write: () => ({ text: details.cvc, label: 'CVC' }), mask: true },
+    // Billing fields, where the card carries one and the form asks (a country is often a dropdown).
     ...BILLING_FIELDS.flatMap((name) => selectors[name] && details.billing?.[name]
-      ? [{ selector: selectors[name]!, text: () => details.billing![name]! }] : []),
+      ? [{ selector: selectors[name]!, write: () => ({ text: details.billing![name]!, kind: 'text' as const, wanted: details.billing![name]!, label: `billing ${name}` }) }] : []),
   ];
   let origin = '';
   let previous: number | undefined;
   let masked = true;
   for (const step of steps) {
     const filled = await fillViaCdp({ cdpUrl: args.cdpUrl, selector: step.selector, expectDomains: [args.domain],
-      resolveText: step.text, previous, describe: true, mask: step.mask, advanceWaitMs: args.advanceWaitMs });
+      resolveText: (field) => cardFieldValue(field, step.write(field)), previous, describe: true, mask: step.mask, advanceWaitMs: args.advanceWaitMs });
     origin = filled.origin;
     previous = filled.field;
     if (step.mask && !filled.masked) masked = false;
@@ -130,8 +152,10 @@ export async function fillCardInWorld(world: World, args: {
   return { origin: value.origin, masked: value.masked === true };
 }
 
-/** browser-secrets.mjs, carried inside the helper: it needs no file of its own in the world. */
-const BROWSER_SECRETS_MODULE = `data:text/javascript;base64,${fs.readFileSync(fileURLToPath(new URL('./browser-secrets.mjs', import.meta.url))).toString('base64')}`;
+/** browser-secrets.mjs and card-option.mjs, carried inside the helper: they need no file of their own in the world. */
+const carried = (file: string) => `data:text/javascript;base64,${fs.readFileSync(fileURLToPath(new URL(file, import.meta.url))).toString('base64')}`;
+const BROWSER_SECRETS_MODULE = carried('./browser-secrets.mjs');
+const CARD_OPTION_MODULE = carried('./card-option.mjs');
 
 // Self-contained because a remote World does not have Karmax's source tree.
 // Values beginning with @ are focus controls: @focused types into the field the
@@ -142,6 +166,10 @@ const BROWSER_SECRETS_MODULE = `data:text/javascript;base64,${fs.readFileSync(fi
 // follows through same- and cross-origin frames (#1456). The number and CVC are
 // masked once typed, so a screenshot or snapshot of the form does not show them.
 const REMOTE_CARD_FILL = String.raw`
+// A failure says only its own words (fillCardInWorld passes them on): Node's report of an uncaught error starts with
+// where it was thrown (a long data: URL) and would bury them.
+for (const event of ['uncaughtException', 'unhandledRejection'])
+  process.on(event, (error) => { process.stderr.write(String(error && error.message || error)); process.exit(1); });
 const card = await new Promise((resolve, reject) => {
   let buf = '';
   process.stdin.setEncoding('utf8');
@@ -245,7 +273,8 @@ const focusedField = async (session = undefined, frameId = mainFrame, depth = 0)
     }
     return frames.has(node.frameId) ? focusedField(frames.get(node.frameId), node.frameId, depth + 1) : null;
   }
-  return { session, node: node.backendNodeId, key: (session || '') + ':' + node.backendNodeId, attributes: attributeMap(node.attributes) };
+  return { session, node: node.backendNodeId, key: (session || '') + ':' + node.backendNodeId, attributes: attributeMap(node.attributes),
+    tag: node.nodeName, objectId, contextId: world.executionContextId };
 };
 // Same rule as yearFor in card-fill.ts: two digits where the field says so.
 const yearFor = (year, attributes) => {
@@ -282,24 +311,36 @@ const focus = async selector => {
   if (!field) throw new Error('no checkout field has focus');
   return field;
 };
-const type = async (selector, text) => {
+// In the field's frame's isolated world (the page cannot redefine what it calls).
+const onField = async (field, fn, args = []) => (await call('Runtime.callFunctionOn', { objectId: field.objectId,
+  functionDeclaration: fn, arguments: args.map((value) => ({ value })), returnByValue: true }, field.session))?.result?.value;
+// A dropdown (Tello's Month and Year: tavya-error 94a3a037240a7e17) gets the option that shows the detail (card-option.mjs),
+// with the events a choice fires; typing into it would set nothing.
+const OPTIONS = 'function () { return Array.from(this.options).slice(0, 1000).map((o) => ({ value: o.value, text: (o.label || o.text).trim(), ...(o.disabled ? { disabled: true } : {}) })); }';
+const CHOOSE = 'function (value) { const option = Array.from(this.options).find((o) => o.value === value && !o.disabled); if (!option || this.disabled) return false; '
+  + 'option.selected = true; this.dispatchEvent(new Event("input", { bubbles: true, composed: true })); this.dispatchEvent(new Event("change", { bubbles: true })); return true; }';
+const type = async (selector, text, write) => {
   const field = await focus(selector);
-  await call('Input.insertText', { text: typeof text === 'function' ? text(field.attributes) : text });
+  if (field.tag === 'SELECT') {
+    const value = dropdownValue(await onField(field, OPTIONS), write ?? {});
+    if (await onField(field, CHOOSE, [value]) !== true) throw new Error('That dropdown would not take the option.');
+  } else await call('Input.insertText', { text: typeof text === 'function' ? text(field.attributes) : text });
   last = field;
   return field;
 };
+const { dropdownValue } = await import(${JSON.stringify(CARD_OPTION_MODULE)});
 // The browser's tool launcher redacts the number from every answer, told before it is typed.
 await import(${JSON.stringify(BROWSER_SECRETS_MODULE)}).then((secrets) => secrets.registerBrowserSecrets(cdp.port, [card.number, card.cvc]), () => 0);
-const typed = [await type(selectors.number, card.number)];
-if (selectors.expiry) await type(selectors.expiry, card.month + '/' + card.year.slice(-2));
+const typed = [await type(selectors.number, card.number, { label: 'number' })];
+if (selectors.expiry) await type(selectors.expiry, card.month + '/' + card.year.slice(-2), { label: 'expiry' });
 else {
-  await type(selectors.expMonth, card.month);
-  await type(selectors.expYear, attributes => yearFor(card.year, attributes));
+  await type(selectors.expMonth, card.month, { kind: 'month', wanted: Number(card.month), label: 'expiry month' });
+  await type(selectors.expYear, attributes => yearFor(card.year, attributes), { kind: 'year', wanted: Number(card.year), label: 'expiry year' });
 }
-typed.push(await type(selectors.cvc, card.cvc));
+typed.push(await type(selectors.cvc, card.cvc, { label: 'CVC' }));
 const billing = card.billing || {};
 for (const field of ['line1', 'city', 'postalCode', 'country'])
-  if (selectors[field] && billing[field]) await type(selectors[field], billing[field]);
+  if (selectors[field] && billing[field]) await type(selectors[field], billing[field], { kind: 'text', wanted: billing[field], label: 'billing ' + field });
 let masked = true;
 for (const field of typed) {
   try {

@@ -1,6 +1,6 @@
 // This computer's screen backend, by platform and session (wiki features/person-computer-use § Platforms): Linux on
-// X11 (the app's own X client) and on GNOME under Wayland (GNOME Shell, through tavya's extension); the Mac and
-// Windows follow.
+// X11 (the app's own X client) and on GNOME under Wayland (GNOME Shell, through tavya's extension), and the Mac
+// (macOS 14+, the app's tavya-screen helper); Windows follows.
 'use strict';
 
 /** Not on this operating system yet (the tray shows no switch). */
@@ -15,7 +15,8 @@ const wayland = (env) => {
 const gnome = (env) => String(env.XDG_CURRENT_DESKTOP ?? '').split(':').some((d) => /^(gnome|ubuntu|pop|zorin)$/i.test(d));
 
 /** Why this computer's screen cannot be lent to agents yet, or undefined when it can. */
-function screenUnavailable(env = process.env, platform = process.platform) {
+function screenUnavailable(env = process.env, platform = process.platform, mac = {}) {
+  if (platform === 'darwin') return require('./mac.cjs').macUnavailable(mac);
   if (platform !== 'linux') return SCREEN_ELSEWHERE;
   if (wayland(env)) return gnome(env) ? undefined : 'on Wayland, GNOME only for now';
   if (!env.DISPLAY) return 'no screen here';
@@ -23,9 +24,10 @@ function screenUnavailable(env = process.env, platform = process.platform) {
 }
 
 /** Open the backend (it throws, with `unavailable`, where it cannot and says why). */
-async function openScreen({ env = process.env, platform = process.platform, self = process.pid, installExtension, LinuxGnomeScreen } = {}) {
-  const why = screenUnavailable(env, platform);
+async function openScreen({ env = process.env, platform = process.platform, self = process.pid, installExtension, LinuxGnomeScreen, mac } = {}) {
+  const why = screenUnavailable(env, platform, mac);
   if (why) throw Object.assign(new Error(why), { unavailable: true });
+  if (platform === 'darwin') return require('./mac.cjs').MacScreen.open({ self, ...mac });
   if (!wayland(env)) {
     const { LinuxX11Screen } = require('./linux-x11.cjs');
     return LinuxX11Screen.open({ display: env.DISPLAY, self });

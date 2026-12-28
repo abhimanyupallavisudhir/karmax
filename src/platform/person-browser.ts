@@ -20,6 +20,7 @@ import { normalizeSharing, possessive, sharingAllows, sharingShows, widensSharin
 import { lentSites, siteLent } from './lent.js';
 import { recordOnce } from './agent-actions.js';
 import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
+import type { DropdownOption } from '../autonomy/card-option.mjs';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
@@ -307,10 +308,14 @@ export class PersonBrowser {
             if (!onMerchant(url, card.merchant))
               throw new Refused('not_merchant', `Refused: the checkout tab is on ${siteFromUrl(url) || 'another page'}, not ${card.merchant} (the payment's merchant). Nothing was typed.`, { site: siteFromUrl(url) });
             top = new URL(url).origin;
-            const value = await field.value();
+            const options = Array.isArray(checked?.options) ? checked.options as DropdownOption[] : undefined;
+            // A detail the card lacks, or a dropdown with no option for it: the agent's answer, with what was typed before.
+            const value = await field.value(options ? { options } : {}).catch((error: unknown) => {
+              throw error instanceof Refused ? error : new Refused('bad_request', error instanceof Error ? error.message : String(error));
+            });
             values.push(value);
             return value;
-          } };
+          }, dropdowns: true };
         answered = await this.runCommand({ ...input, action: 'fill_credential', args: { ...input.args, uid: field.uid } }, { credential });
         // The field is in another site's frame (a payment form): checked again against that frame's own origin.
         const origin = answered.status === 'refused' && answered.code === 'origin_mismatch' ? httpsOrigin(answered.origin) : undefined;
@@ -594,6 +599,9 @@ export class PersonBrowser {
         // An older browser does not know this action (#1786).
         if (PERSON_BROWSER_NEWER_ACTIONS.includes(command.name) && String(result.error ?? '').startsWith('Unknown action'))
           throw await this.olderBrowser(context, connection, `${command.name.replace(/_/g, ' ')}`, 'files');
+        // An older browser writes text fields only: a card's dropdown (Tello's Month and Year) needs a newer one.
+        if (credential?.dropdowns && !connection.selects && /not a text field/i.test(String(result.error ?? '')))
+          throw await this.olderBrowser(context, connection, 'fill a dropdown (as that field may be)', 'selects', 'fill_payment_card');
         // An older browser gives a file to the file input itself only: a button or a drop zone needs a newer one.
         if (command.name === 'upload_file' && !connection.files && /not a file input/i.test(String(result.error ?? '')))
           throw await this.olderBrowser(context, connection, 'give a file through a button or a drop zone', 'files');
@@ -776,14 +784,14 @@ export class PersonBrowser {
 
   /**
    * Too old for what this command needs (#1786: an upload through a button, a dialog, hover, drag; #1815: a large
-   * file): tavya's browser on a computer waits for its update — for a hello that says it can (`capability`), so the
+   * file; a card's dropdown): tavya's browser on a computer waits for its update — for a hello that says it can (`capability`), so the
    * person's "Update" step ticks with the update itself, from the CLI or the app alike, and never with the old one.
    */
-  private async olderBrowser(context: Context, connection: BrowserConnection, what: string, capability: BrowserCapability): Promise<Refused> {
+  private async olderBrowser(context: Context, connection: BrowserConnection, what: string, capability: BrowserCapability, feature = context.input.action): Promise<Refused> {
     const versions = BROWSER_VERSIONS[capability];
     if (connection.kind === 'computer') {
       const minVersion = connection.app === 'desktop' ? versions.desktop : versions.cli;
-      await this.deps.devices.wait({ user: context.owner, kind: deviceKindOf('computer'), minVersion, capabilities: [capability], feature: context.input.action },
+      await this.deps.devices.wait({ user: context.owner, kind: deviceKindOf('computer'), minVersion, capabilities: [capability], feature },
         context.task.id).catch(() => undefined);
     }
     return new Refused('update_browser', olderBrowserText(context, connection, what, versions));
@@ -882,16 +890,17 @@ export class PersonBrowser {
 }
 
 type BrowserVersions = { extension: string; cli: string; desktop: string };
-/** What an older browser lacks: `files` (#1786: files through any door, dialogs, hover, drag) or `transfers` (#1815: large files). */
-type BrowserCapability = 'files' | 'transfers';
+/** What an older browser lacks: `files` (#1786: files through any door, dialogs, hover, drag), `transfers` (#1815: large files) or
+ *  `selects` (fill_credential writes a dropdown, tavya-error 94a3a037240a7e17). */
+type BrowserCapability = 'files' | 'transfers' | 'selects';
 const versionsOf = (capability: BrowserCapability): BrowserVersions =>
   ({ extension: CAPABILITY_FROM[capability]?.extension ?? '', cli: CAPABILITY_FROM[capability]!.cli!, desktop: CAPABILITY_FROM[capability]!.desktop! });
 /** The first versions of each program with each capability (src/domain/person-devices.ts CAPABILITY_FROM); the extension never takes large files. */
-const BROWSER_VERSIONS: Record<BrowserCapability, BrowserVersions> = { files: versionsOf('files'), transfers: versionsOf('transfers') };
+const BROWSER_VERSIONS: Record<BrowserCapability, BrowserVersions> = { files: versionsOf('files'), transfers: versionsOf('transfers'), selects: versionsOf('selects') };
 
 /** What a browser's hello said it can, by the capability names it uses (what a person-device waiter waits for). */
-export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers'>): string[] {
-  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers'] as const).filter((name) => connection[name] === true);
+export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects'>): string[] {
+  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers', 'selects'] as const).filter((name) => connection[name] === true);
 }
 
 /** Why the extension takes no large file, and the way that does. */
@@ -1015,6 +1024,8 @@ export interface CredentialFill {
   access(): Promise<Record<string, unknown> | undefined>;
   /** The value (a once approval spent), only when it is about to be sent; `checked` is the browser's answer to the check (its page). */
   resolve(checked?: Record<string, unknown>): Promise<string>;
+  /** A card's field, which may be a dropdown (an older browser that refuses one is told to update). */
+  dropdowns?: boolean;
 }
 
 /** A card to type into a person's browser: fill_payment_card with uids (the gateway's POST /api/payments/requests/:id/fill). */
@@ -1025,8 +1036,11 @@ export interface CardFill {
   merchant: string;
   /** Whether the browser's person may see this card themselves; the refusal's words when not. */
   mayFillFor(owner: string, ownerName: string): Promise<string | undefined>;
-  /** In order: each field's uid, whether it is masked, and its value, resolved only when it is about to be written. */
-  fields: Array<{ name: string; uid: string; secret: boolean; value(): Promise<string> }>;
+  /**
+   * In order: each field's uid, whether it is masked, and its value, resolved only when it is about to be written,
+   * from what the browser's check read of the field: a dropdown's options, of which the value must be one.
+   */
+  fields: Array<{ name: string; uid: string; secret: boolean; value(field: { options?: DropdownOption[] }): Promise<string> }>;
 }
 
 /** A URL's page is on the merchant (its host, or a subdomain of it), over https. */

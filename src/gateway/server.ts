@@ -16169,7 +16169,7 @@ export class Gateway {
     const provider = this.deps.paymentRegistry?.forCard(card);
     if (!provider?.retrieveCardDetails) return { status: 409, body: { error: `the ${card.provider} rail has no card that can be filled into a checkout` } };
     const { cardRef, recordSecretRefs } = await import('../autonomy/task-secrets.js');
-    const { yearForName } = await import('../autonomy/card-fill.js');
+    const { yearForName, cardFieldValue } = await import('../autonomy/card-fill.js');
     let details: Promise<import('../autonomy/payments.js').CardDetails> | undefined;
     const read = () => details ??= (async () => {
       const got = await provider.retrieveCardDetails!(card.id);
@@ -16177,21 +16177,26 @@ export class Gateway {
       await recordSecretRefs(store, taskId, [cardRef(card.id)]);
       return got;
     })();
-    const month = async () => String((await read()).expMonth).padStart(2, '0');
-    const fields: import('../platform/person-browser.js').CardFill['fields'] = [
-      { name: 'number', uid: uid('number')!, secret: true, value: async () => (await read()).number },
+    type Field = import('../platform/person-browser.js').CardFill['fields'][number];
+    // Each field's value as the field takes it: typed text, or a dropdown's option that shows the detail (Tello's Month
+    // and Year: tavya-error 94a3a037240a7e17).
+    const field = (name: string, id: string, secret: boolean, write: (got: import('../autonomy/payments.js').CardDetails) => import('../autonomy/card-fill.js').CardFieldWrite): Field =>
+      ({ name, uid: id, secret, value: async (checked) => cardFieldValue({ attributes: {}, ...checked }, write(await read())) });
+    const month = (got: { expMonth: number }) => String(got.expMonth).padStart(2, '0');
+    const fields: Field[] = [
+      field('number', uid('number')!, true, (got) => ({ text: got.number, label: 'number' })),
       ...(uid('expiry')
-        ? [{ name: 'expiry', uid: uid('expiry')!, secret: false, value: async () => `${await month()}/${String((await read()).expYear).slice(-2)}` }]
-        : [{ name: 'exp_month', uid: uid('expMonth')!, secret: false, value: month },
-          { name: 'exp_year', uid: uid('expYear')!, secret: false,
-            value: async () => yearForName((await read()).expYear, this.personBrowser.fieldLabel(taskId, uid('expYear')!), digits) }]),
-      { name: 'cvc', uid: uid('cvc')!, secret: true, value: async () => (await read()).cvc },
+        ? [field('expiry', uid('expiry')!, false, (got) => ({ text: `${month(got)}/${String(got.expYear).slice(-2)}`, label: 'expiry' }))]
+        : [field('exp_month', uid('expMonth')!, false, (got) => ({ text: month(got), kind: 'month', wanted: got.expMonth, label: 'expiry month' })),
+          field('exp_year', uid('expYear')!, false, (got) => ({ text: yearForName(got.expYear, this.personBrowser.fieldLabel(taskId, uid('expYear')!), digits),
+            kind: 'year', wanted: got.expYear, label: 'expiry year' }))]),
+      field('cvc', uid('cvc')!, true, (got) => ({ text: got.cvc, label: 'CVC' })),
       ...(['line1', 'city', 'postalCode', 'country'] as const).flatMap((name) => uid(name)
-        ? [{ name, uid: uid(name)!, secret: false, value: async () => {
-          const value = (await read()).billing?.[name];
+        ? [field(name, uid(name)!, false, (got) => {
+          const value = got.billing?.[name];
           if (!value) throw new Error(`this card carries no billing ${name}: type it with person_browser fill`);
-          return value;
-        } }] : []),
+          return { text: value, kind: 'text', wanted: value, label: `billing ${name}` };
+        })] : []),
     ];
     const role = identity.actor.kind === 'task-agent' ? String(identity.actor.role ?? 'do') : 'do';
     const abort = new AbortController();
