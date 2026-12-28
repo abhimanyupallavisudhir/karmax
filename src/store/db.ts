@@ -193,9 +193,10 @@ import { FILE_IMPORT_TABLES, deletePlaceImportRows, deleteProjectFileImports } f
 import { LINK_UPLOAD_TABLES, deleteProjectLinkUploads } from './link-uploads.js';
 import { FILE_ACTIVITY_ROWS_MAX, foldChanges, normalActivityPath, validActor } from '../domain/file-activity.js';
 import { METRIC_TABLES, METRIC_TABLE_NAMES, METRIC_TASK_TABLE_NAMES } from './metrics.js';
-import { REPOSITORY_PRUNE_TABLES, abandonRepositoryPrune, deleteRepositoryPruneState, finishRepositoryPrune, markRepositoryGarbage,
-  repositoryPackBytesSince, repositoryPruneStates, repositoryStoredBytes, requestRepositoryPrune, startRepositoryPrune,
-  type PruneAttempt, type RepositoryPruneOutcome, type RepositoryPruneState } from './repository-prunes.js';
+import { REPOSITORY_PRUNE_TABLES, abandonRepositoryPrune, deleteRepositoryPruneState, finishRepositoryPrune, interruptRepositoryPrune,
+  markRepositoryGarbage, migrateRepositoryPrunes, repositoryPackBytesSince, repositoryPruneRecords, repositoryPruneStates, repositoryStoredBytes,
+  requestRepositoryPrune, startRepositoryPrune, type PruneAttempt, type PruneCause, type PruneRecord, type RepositoryPruneOutcome,
+  type RepositoryPruneState } from './repository-prunes.js';
 import { REPOSITORY_USAGE_MARKER, REPOSITORY_USAGE_TABLES, REPOSITORY_USAGE_TABLE_NAMES, attachmentRepositoryBytes,
   checkRepositoryUsage, computeRepositoryUsage, countRepositoryFile, dropRepositoryUsage, locationRepositoryBytes, managedRepositoryBytesByAttachment,
   managedRepositoryBytesByProject } from './repository-usage.js';
@@ -2053,6 +2054,7 @@ export class Store {
     if (!providerCols.some(column => column.name === 'limits')) await this.db.exec('ALTER TABLE world_provider_connections ADD COLUMN limits TEXT');
     const preferenceCols = await this.db.prepare('PRAGMA table_info(user_preferences)').all() as { name: string }[];
     if (!preferenceCols.some(column => column.name === 'dismissed')) await this.db.exec('ALTER TABLE user_preferences ADD COLUMN dismissed TEXT');
+    await migrateRepositoryPrunes(this.db);
     // Phone apps' native push devices (wiki features/phone-apps) beside browsers.
     const pushCols = await this.db.prepare('PRAGMA table_info(push_subscriptions)').all() as { name: string }[];
     if (!pushCols.some(column => column.name === 'kind')) {
@@ -11760,11 +11762,20 @@ export class Store {
   }
   requestRepositoryPrune(repository: string, at = Date.now()): Promise<boolean> { return requestRepositoryPrune(this.db, repository, at); }
   repositoryPruneStates(repositories?: readonly string[]): Promise<RepositoryPruneState[]> { return repositoryPruneStates(this.db, repositories); }
-  startRepositoryPrune(repository: string, at = Date.now()): Promise<PruneAttempt> { return startRepositoryPrune(this.db, repository, at); }
+  startRepositoryPrune(repository: string, cause: PruneCause, at = Date.now()): Promise<PruneAttempt> {
+    return startRepositoryPrune(this.db, repository, at, cause);
+  }
   finishRepositoryPrune(attempt: PruneAttempt, outcome: RepositoryPruneOutcome, at = Date.now()): Promise<void> {
     return finishRepositoryPrune(this.db, attempt, outcome, at);
   }
+  interruptRepositoryPrune(attempt: PruneAttempt, how: { cause: 'stopped' | 'failed'; error?: string }, at = Date.now()): Promise<void> {
+    return interruptRepositoryPrune(this.db, attempt, at, how);
+  }
   abandonRepositoryPrune(attempt: PruneAttempt): Promise<void> { return abandonRepositoryPrune(this.db, attempt); }
+  /** Each prune's record, newest first (wiki features/resource-storage § Prunes, GET /api/diagnostics/prunes). */
+  repositoryPruneRecords(options: { since: number; until?: number; repository?: string; limit?: number }): Promise<Array<PruneRecord & { at: number }>> {
+    return repositoryPruneRecords(this.db, options);
+  }
   deleteRepositoryPruneState(repository: string): Promise<void> { return deleteRepositoryPruneState(this.db, repository); }
   repositoryStoredBytes(repository: string): Promise<number> { return repositoryStoredBytes(this.db, repository); }
   repositoryPackBytesSince(repository: string, since: number): Promise<number> { return repositoryPackBytesSince(this.db, repository, since); }

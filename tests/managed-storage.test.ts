@@ -522,7 +522,7 @@ describe.each(BACKENDS)('%s', (name) => {
       const first = (await f.resources.importFiles(scratch.id, [{ path: 'c.bin', data: crypto.randomBytes(60_000) }]));
       (await f.resources.importFiles(scratch.id, [{ path: 'c.bin', data: Buffer.from('small') }]));
       // Its last prune finished 10 h ago.
-      const attempt = (await f.store.startRepositoryPrune(name, Date.now() - 10 * 3_600_000));
+      const attempt = (await f.store.startRepositoryPrune(name, { rule: 'requested', thresholdBytes: 2 ** 30, bytesBefore: 0 }, Date.now() - 10 * 3_600_000));
       (await f.store.finishRepositoryPrune(attempt, { bytesBefore: 0, bytesAfter: 0, durationMs: 1 }, Date.now() - 10 * 3_600_000));
       expect((await f.resources.deleteRevision(first.id))).toBeDefined();
       const marked = (await f.store.repositoryPruneStates([name]))[0]!;
@@ -546,7 +546,7 @@ describe.each(BACKENDS)('%s', (name) => {
       const name = repositoryName(f.older.id, f.managed.id);
       (await f.store.markRepositoryGarbage(name, { bytes: 1_000 }));
       // A prune of it failed a minute ago: it is retried within the hour, and only then is anything deleted.
-      (await f.store.startRepositoryPrune(name, Date.now() - 60_000));
+      (await f.store.startRepositoryPrune(name, { rule: 'requested', thresholdBytes: 2 ** 30, bytesBefore: 0 }, Date.now() - 60_000));
       (await f.service.enforceQuota(f.organizationId, f.now));
       (await f.service.enforceQuota(f.organizationId, f.now + STORAGE_POLICY.overQuotaDeletionMs));
       expect((await f.store.listResourceRevisions(f.older.id))).toHaveLength(2);

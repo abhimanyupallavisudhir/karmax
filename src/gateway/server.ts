@@ -6625,6 +6625,22 @@ export class Gateway {
           ts: Date.now(),
         });
       }
+      // Each resource repository prune's record (task #1845, wiki features/resource-storage § Prunes):
+      // when, which rule fired, the estimate and threshold, bytes before → after, interrupted or not.
+      // Installation-wide (every organization's repositories), so for an unscoped caller, as /api/diagnostics' controlPlane.
+      if (p === '/api/diagnostics/prunes' && method === 'GET') {
+        const scoped = !!(authRecord.organizationId || authRecord.projectId || authRecord.projectIds?.length
+          || requestedScope.organizationId || requestedScope.projectId);
+        if (scoped) return this.json(res, 403, { error: 'prune history spans every organization: an installation operator reads it' });
+        const q = url.searchParams;
+        const until = q.has('until') ? latencyTime(q.get('until')!) : Date.now();
+        const since = q.has('since') ? latencyTime(q.get('since')!) : until === undefined ? undefined : until - 30 * 86_400_000;
+        const limit = q.has('limit') ? Number(q.get('limit')) : undefined;
+        if (since === undefined || until === undefined) return this.json(res, 400, { error: 'since and until are epoch milliseconds or ISO times' });
+        if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) return this.json(res, 400, { error: 'limit is a whole number above 0' });
+        return this.json(res, 200, { since, until, prunes: await store.repositoryPruneRecords({ since, until,
+          ...(q.get('repository') ? { repository: q.get('repository')! } : {}), ...(limit ? { limit } : {}) }) });
+      }
       // Each route's latency over up to 30 days (wiki ops/diagnostics § Route latency), as /api/metrics is read: diagnostic:read.
       if (p === '/api/metrics/latency' && method === 'GET') {
         const q = url.searchParams;

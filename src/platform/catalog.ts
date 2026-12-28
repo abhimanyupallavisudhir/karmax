@@ -592,6 +592,7 @@ export const PLATFORM_API_CATALOG = {
     'DELETE /api/scheduling/run-now/:taskId (let the scheduler hold it back again)',
     'GET /api/metrics',
     'GET /api/metrics/latency?from=&to=&route=&kind=api|transfer|web|preview&step=5m|1h|1d&limit= (each route template\'s request count, errors and time to first byte — p50/p95/p99, histogram — in 5-minute buckets kept 30 days; default the last 24 h; series is the range per step)',
+    'GET /api/diagnostics/prunes?since=&until=&repository=&limit= (installation operators: each resource repository prune, newest first — rule that fired requested|threshold|week, estimateBytes/unestimated at its start, thresholdBytes, startedAt/endedAt/durationMs, bytesBefore → bytesAfter, freedBytes, interrupted with cause stopped|failed|lost; default the last 30 days; kept 365 days)',
     'GET|POST /api/remote-access (host-local only; body {action: setup|enable|disable})',
     // The inbox is per-USER by construction, so these three are the human surface:
     // a scoped agent token has no session.userId and gets a 400, whatever its

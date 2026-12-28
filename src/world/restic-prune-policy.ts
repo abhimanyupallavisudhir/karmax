@@ -33,7 +33,10 @@ export const PRUNE_POLICY = {
   retries: 3,
 } as const;
 
-export type PruneReason = 'requested' | 'garbage' | 'week';
+/** The rule that made a prune due, as each prune's record names it
+ * (src/store/repository-prunes.ts): asked for, the estimate reached the
+ * threshold (`worthBytes`), or the oldest garbage is a week old. */
+export type PruneReason = 'requested' | 'threshold' | 'week';
 
 export interface PruneDecision {
   due: boolean;
@@ -62,7 +65,7 @@ export function pruneDecision(state: RepositoryPruneState | undefined, now: numb
   // Asked for: now, whatever the schedule says.
   if (state.requestedAt !== undefined) return { due: true, reason: 'requested' };
   if (state.endedAt !== undefined && now - state.endedAt < PRUNE_POLICY.floorMs) return { due: false, waiting: 'floor' };
-  if (state.estimateBytes >= worthBytes(storedBytes)) return { due: true, reason: 'garbage' };
+  if (state.estimateBytes >= worthBytes(storedBytes)) return { due: true, reason: 'threshold' };
   if (now - state.markedAt >= PRUNE_POLICY.oldestMs) return { due: true, reason: 'week' };
   return { due: false, waiting: 'small' };
 }

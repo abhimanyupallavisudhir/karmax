@@ -8,7 +8,7 @@ import { readPolicies, skipExcludes } from './resource-policy.js';
 import type { CredentialBroker } from '../autonomy/broker.js';
 import type { ResourceAttachment, ResourceChangeSummary, ResourceRevision } from '../domain/types.js';
 import type { Store } from '../store/db.js';
-import type { RepositoryPruneOutcome } from '../store/repository-prunes.js';
+import type { PruneCause, RepositoryPruneOutcome } from '../store/repository-prunes.js';
 import type { ObjectStore } from '../store/objects.js';
 import { uploadAnchors } from '../store/file-uploads.js';
 import { SYSTEM_JOB_ROOT, WORLD_TICKS_MS, followJob, jobStatuses, startJob, stopJobs } from './jobs.js';
@@ -1491,27 +1491,38 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
    * Delete the data no snapshot uses. Upkeep only, when no save holds the
    * repository (ProjectResourceService.pruneRepositories decides when). Its
    * start is recorded before restic runs, so a prune a deploy kills is told
-   * from one that finished (src/store/repository-prunes.ts). `signal` stops
+   * from one that finished (src/store/repository-prunes.ts), with `why` (the
+   * rule that made it due and the threshold), for its record. `signal` stops
    * it (a shutdown): restic gets SIGTERM and deletes its exclusive lock before
    * it exits; one killed outright leaves its lock to expire on the server
    * (resource-repository.ts STALE_LOCK_MS).
    */
-  async prune(attachment: Repository, options: { signal?: AbortSignal } = {}): Promise<RepositoryPruneOutcome> {
+  async prune(attachment: Repository, why: Omit<PruneCause, 'bytesBefore'>, options: { signal?: AbortSignal } = {}): Promise<RepositoryPruneOutcome> {
     const name = attachment.name;
     const bytesBefore = await this.deps.store.repositoryStoredBytes(name);
-    const attempt = await this.deps.store.startRepositoryPrune(name);
-    const run = await this.onHost(attachment, 'admin', false, ['prune', '--max-unused', '5%', '--retry-lock', UPKEEP_LOCK_WAIT],
-      { key: 'host', ...(options.signal ? { signal: options.signal } : {}) });
+    const attempt = await this.deps.store.startRepositoryPrune(name, { ...why, bytesBefore });
+    let run: { code: number; stdout: string; stderr: string };
+    try {
+      run = await this.onHost(attachment, 'admin', false, ['prune', '--max-unused', '5%', '--retry-lock', UPKEEP_LOCK_WAIT],
+        { key: 'host', ...(options.signal ? { signal: options.signal } : {}) });
+    } catch (error) {
+      await this.deps.store.interruptRepositoryPrune(attempt, { cause: options.signal?.aborted ? 'stopped' : 'failed',
+        error: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
     if (run.code !== 0) {
+      const failure = resticFailure(run, 'pruning the resource');
       // Never ran (a save or another instance holds the lock): as if not started, so it is tried at the next run.
       // Only restic's own exit 11: a backend failing while the lock is written is a failure, and backs off.
       if (run.code === RESTIC_LOCK_FAILED) await this.deps.store.abandonRepositoryPrune(attempt);
-      throw resticFailure(run, 'pruning the resource');
+      else await this.deps.store.interruptRepositoryPrune(attempt, { cause: options.signal?.aborted ? 'stopped' : 'failed', error: failure.message });
+      throw failure;
     }
     const outcome = { bytesBefore, bytesAfter: await this.deps.store.repositoryStoredBytes(name), durationMs: Date.now() - attempt.startedAt };
     await this.deps.store.finishRepositoryPrune(attempt, outcome);
     console.log(`[restic] pruned ${name} in ${Math.round(outcome.durationMs / 1000)} s: ${formatBytes(bytesBefore)} → ${formatBytes(outcome.bytesAfter)}`
-      + ` (freed ${formatBytes(Math.max(0, bytesBefore - outcome.bytesAfter))})`);
+      + ` (freed ${formatBytes(Math.max(0, bytesBefore - outcome.bytesAfter))}; rule ${why.rule}, estimate ${formatBytes(attempt.estimateBytes)}`
+      + ` + ${attempt.unestimated} unestimated, threshold ${formatBytes(why.thresholdBytes)})`);
     return outcome;
   }
 
