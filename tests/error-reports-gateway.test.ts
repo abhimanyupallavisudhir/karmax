@@ -474,7 +474,7 @@ describe('reporting a bug or feedback, with a receipt', () => {
     expect(routeCapability('POST', `/api/error-reports/${id}/answer`)).toBe('none');
 
     // Its fixer run: an agent of a task in the reports' project.
-    const fixer = (await tokens.mintPrincipal('task-agent:task_fixer_run:do', ['project:read', 'task:*'], ops.id)).token;
+    const fixer = (await tokens.mintPrincipal('task-agent:task_fixer_run:do', ['project:read', 'task:read', 'task:conversation:message'], ops.id)).token;
     const listed = await (await call(fixer, 'GET', `/api/error-reports?key=${event.key}`)).json() as { reports: Array<Record<string, unknown>> };
     expect(listed.reports.map((report) => [report.id, report.by])).toEqual([[id, `task-agent:${sender.id}:do`], [second.id, `task-agent:${sender.id}:do`]]);
     expect((await call(fixer, 'GET', '/api/error-reports?key=nonsense')).status).toBe(400);
@@ -482,8 +482,8 @@ describe('reporting a bug or feedback, with a receipt', () => {
     expect((await call(reporter, 'GET', `/api/error-reports?key=${event.key}`)).status).toBe(404);
     expect((await call(reporter, 'POST', `/api/error-reports/${id}/answer`, { text: 'Refunded!' })).status).toBe(404);
     expect((await call(tokenFor.outsider!, 'POST', `/api/error-reports/${id}/answer`, { text: 'x' })).status).toBe(404);
-    // A reader of the project who may not edit its fixer does not speak for it.
-    const reader = (await tokens.mintPrincipal('user:reader', ['project:read'], ops.id)).token;
+    // A reader of the project who may not message its fixer does not speak for it.
+    const reader = (await tokens.mintPrincipal('user:reader', ['project:read', 'task:read'], ops.id)).token;
     expect((await call(reader, 'POST', `/api/error-reports/${id}/answer`, { text: 'x' })).status).toBe(403);
     expect((await call(fixer, 'POST', `/api/error-reports/${id}/answer`, { text: '  ' })).status).toBe(400);
     expect(said).toEqual([]);
@@ -512,7 +512,7 @@ describe('reporting a bug or feedback, with a receipt', () => {
     sayToTask.mockReset();
     const person = (await tokens.mintPrincipal('user:owner', ORGANIZATION_GRANT_CEILING, undefined, undefined, tenantId)).token;
     const { id } = await (await call(person, 'POST', '/api/error-reports', { message: 'The bill doubled overnight.' })).json() as { id: string };
-    const fixer = (await tokens.mintPrincipal('task-agent:task_fixer_run:do', ['project:read', 'task:*'], ops.id)).token;
+    const fixer = (await tokens.mintPrincipal('task-agent:task_fixer_run:do', ['project:read', 'task:read', 'task:conversation:message'], ops.id)).token;
     expect(await (await call(fixer, 'POST', `/api/error-reports/${id}/answer`, { text: 'A pack renewed; nothing was charged twice.' })).json())
       .toMatchObject({ answered: true, status: { answers: [{ text: 'A pack renewed; nothing was charged twice.' }] } });
     expect(sayToTask).not.toHaveBeenCalled();

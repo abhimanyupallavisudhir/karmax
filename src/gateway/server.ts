@@ -4350,16 +4350,17 @@ export class Gateway {
         return this.json(res, 200, { reports: await Promise.all(receipts.map(async (receipt) => ({ ...await reportStatus(store, receipt), by: receipt.by }))) });
       }
       // Answer a report's sender (tavya-error 337d04d85061eaf3): kept on its
-      // receipt, and told to the task that sent it. Whoever may edit the fixer
-      // of the reports' project may answer: its runs, and the operators.
+      // receipt, and told to the task that sent it. It speaks through the
+      // reports' fixer series, so whoever may message that series answers: its
+      // runs and the project's other agents and people, not mere readers.
       const answerMatch = p.match(/^\/api\/error-reports\/([^/]+)\/answer$/);
       if (answerMatch && method === 'POST') {
         const receipt = await reportReceipt(store, answerMatch[1]!);
         const { fixerTaskId } = receipt ? await errorReportSettings(store) : {};
         if (!receipt || !(await this.authz.check(token, 'project:read', await this.reportsScope(receipt.projectId))).ok)
           return this.json(res, 404, { error: `no report ${answerMatch[1]}` });
-        if (!fixerTaskId || !(await this.authz.check(token, 'task:edit', { taskId: fixerTaskId, ...await this.reportsScope(receipt.projectId) })).ok)
-          return this.json(res, 403, { error: 'Only the task that fixes this report, or someone who may edit that series, answers it.' });
+        if (!fixerTaskId || !(await this.authz.check(token, 'task:conversation:message', { taskId: fixerTaskId, ...await this.reportsScope(receipt.projectId) })).ok)
+          return this.json(res, 403, { error: 'Only those who may message the series that fixes reports (its runs among them) answer one.' });
         const b = await this.body(req);
         let answered: ReportReceipt;
         try {
