@@ -331,6 +331,9 @@ describe('reporting a bug or feedback, with a receipt', () => {
   let fixerTaskId: string;
   let stuck: { id: string };
   let failed: { id: string };
+  let tenantData: { id: string };
+  let tenantId: string;
+  const sayToTask = vi.fn();
   const tokens = new TokenAuthority();
   const tokenFor: Record<string, string> = {};
   const call = (token: string, method: string, route: string, body?: unknown) =>
@@ -350,6 +353,7 @@ describe('reporting a bug or feedback, with a receipt', () => {
       getTaskView: async (_token: string, taskId: string) => (await store.getTask(taskId))?.lastView,
       createTask: async (_token: string, input: any) => store.createTask({ projectId: input.projectId, title: input.title,
         workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: input.prompt, ...input.params } }),
+      sayToTask: (...args: unknown[]) => sayToTask(...args),
     }, { get: (target, key) => key in target ? (target as any)[key] : async () => { throw new Error(`unexpected api.${String(key)}`); } });
     const gateway = await Gateway.create({
       store, bus: new KarmaxBus(), tokens, contributions: new ContributionRegistry(), overlays: new Overlays(),
@@ -361,6 +365,8 @@ describe('reporting a bug or feedback, with a receipt', () => {
     close = running.close;
     const tenant = await store.createOrganization({ name: 'Tenant', ownerUserId: 'owner' });
     const data = await store.createProject('data', {}, tenant.id);
+    tenantData = data;
+    tenantId = tenant.id;
     stuck = await store.createTask({ projectId: data.id, title: 'land the data', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'p' } });
     await store.saveView(stuck.id, { taskId: stuck.id, title: 'land the data', workflow: 'software-dev', stage: 'review', status: 'active',
       messages: [], actions: [], state: { applyingResources: true }, updatedAt: Date.now() } as any);
@@ -448,6 +454,70 @@ describe('reporting a bug or feedback, with a receipt', () => {
     expect(await (await look()).json()).toMatchObject({ state: 'declined', reason: 'the customer\'s own credential expired' });
   });
 
+  // tavya-error 337d04d85061eaf3 (2026-12-28): a customer's agent asked for a
+  // refund in three reports. Each receipt came to say `fixed` and nothing more,
+  // while the owner had decided against the refund the first time; two fixers
+  // wrote "someone needs to tell the customer" and nobody could. A fixer now
+  // answers the report itself, and the answer reaches the task that sent it.
+  it('lets the fixer answer a report: kept on its receipt, told to the task that sent it, and its other reports found by key', async () => {
+    const said: unknown[][] = [];
+    sayToTask.mockImplementation(async (...args: unknown[]) => { said.push(args); });
+    const sender = await store.createTask({ projectId: tenantData.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'p' } });
+    const reporter = (await tokens.mintPrincipal(`task-agent:${sender.id}:do`, ORGANIZATION_GRANT_CEILING, undefined, undefined, tenantId)).token;
+    const words = 'Fly usage booked while no machine of ours ran: please refund it.';
+    const { id } = await (await call(reporter, 'POST', '/api/error-reports', { message: words })).json() as { id: string };
+    const second = await (await call(reporter, 'POST', '/api/error-reports', { message: words })).json() as { id: string };
+    // The event its fixer reads names the receipt to answer.
+    const event = (await store.listProjectEvents(ops.id)).find((e) => e.type === ERROR_EVENT_TYPE && e.payload.message === words)!;
+    expect(event.payload.detail).toMatchObject({ reportedBy: `task-agent:${sender.id}:do`, reportId: id });
+    expect(routeCapability('GET', '/api/error-reports')).toBe('none');
+    expect(routeCapability('POST', `/api/error-reports/${id}/answer`)).toBe('none');
+
+    // Its fixer run: an agent of a task in the reports' project.
+    const fixer = (await tokens.mintPrincipal('task-agent:task_fixer_run:do', ['project:read', 'task:*'], ops.id)).token;
+    const listed = await (await call(fixer, 'GET', `/api/error-reports?key=${event.key}`)).json() as { reports: Array<Record<string, unknown>> };
+    expect(listed.reports.map((report) => [report.id, report.by])).toEqual([[id, `task-agent:${sender.id}:do`], [second.id, `task-agent:${sender.id}:do`]]);
+    expect((await call(fixer, 'GET', '/api/error-reports?key=nonsense')).status).toBe(400);
+    // Nobody outside the reports' project lists or answers them, the sender included.
+    expect((await call(reporter, 'GET', `/api/error-reports?key=${event.key}`)).status).toBe(404);
+    expect((await call(reporter, 'POST', `/api/error-reports/${id}/answer`, { text: 'Refunded!' })).status).toBe(404);
+    expect((await call(tokenFor.outsider!, 'POST', `/api/error-reports/${id}/answer`, { text: 'x' })).status).toBe(404);
+    // A reader of the project who may not edit its fixer does not speak for it.
+    const reader = (await tokens.mintPrincipal('user:reader', ['project:read'], ops.id)).token;
+    expect((await call(reader, 'POST', `/api/error-reports/${id}/answer`, { text: 'x' })).status).toBe(403);
+    expect((await call(fixer, 'POST', `/api/error-reports/${id}/answer`, { text: '  ' })).status).toBe(400);
+    expect(said).toEqual([]);
+
+    const text = 'It was real machine time: a world our bug left running (fixed, live 26 Dec). The owner decided on 26 Dec not to credit it.';
+    const answered = await call(fixer, 'POST', `/api/error-reports/${id}/answer`, { text });
+    expect(answered.status).toBe(200);
+    expect(await answered.json()).toMatchObject({ answered: true, told: sender.id, status: { id, answers: [{ text, at: expect.any(String) }] } });
+    // Told to the sending task at once, as tavya, naming the report in the sender's own words.
+    expect(said).toHaveLength(1);
+    const [taskId, notice, label, by] = said[0] as [string, string, string, string];
+    expect([taskId, label, by]).toEqual([sender.id, 'tavya', 'system:error-reports']);
+    expect(notice).toContain(`answer to your report ${id}`);
+    expect(notice).toContain(`> ${words}`);
+    expect(notice).toContain(text);
+    // And on its lookup, without who wrote it.
+    const look = await (await call(reporter, 'GET', `/api/error-reports/${id}`)).json() as Record<string, unknown>;
+    expect(look.answers).toEqual([{ text, at: expect.any(String) }]);
+    expect(JSON.stringify(look)).not.toContain('task_fixer_run');
+    // The other report is answered on its own.
+    expect((await (await call(reporter, 'GET', `/api/error-reports/${second.id}`)).json() as Record<string, unknown>).answers).toBeUndefined();
+    sayToTask.mockReset();
+  });
+
+  it('keeps an answer to a person\'s report on its receipt, telling no task', async () => {
+    sayToTask.mockReset();
+    const person = (await tokens.mintPrincipal('user:owner', ORGANIZATION_GRANT_CEILING, undefined, undefined, tenantId)).token;
+    const { id } = await (await call(person, 'POST', '/api/error-reports', { message: 'The bill doubled overnight.' })).json() as { id: string };
+    const fixer = (await tokens.mintPrincipal('task-agent:task_fixer_run:do', ['project:read', 'task:*'], ops.id)).token;
+    expect(await (await call(fixer, 'POST', `/api/error-reports/${id}/answer`, { text: 'A pack renewed; nothing was charged twice.' })).json())
+      .toMatchObject({ answered: true, status: { answers: [{ text: 'A pack renewed; nothing was charged twice.' }] } });
+    expect(sayToTask).not.toHaveBeenCalled();
+  });
+
   it('says reports are off with 409 instead of an answer that reads as accepted', async () => {
     await reportsOn(false);
     const off = await call(tokenFor.agent!, 'POST', '/api/error-reports', { message: 'HTTP 502' });
@@ -459,7 +529,10 @@ describe('reporting a bug or feedback, with a receipt', () => {
   it('is described for agents: both kinds, the aliases and the receipt', () => {
     const entry = (Object.values(PLATFORM_API_CATALOG).flat() as unknown[]).find((line): line is string => typeof line === 'string' && line.startsWith('POST /api/error-reports'))!;
     for (const word of ['feedback', 'title', 'description', 'receipt', 'lookup']) expect(entry).toContain(word);
-    expect((Object.values(PLATFORM_API_CATALOG).flat() as unknown[]).some((line) => typeof line === 'string' && line.startsWith('GET /api/error-reports/:id '))).toBe(true);
+    const lines = (Object.values(PLATFORM_API_CATALOG).flat() as unknown[]).filter((line): line is string => typeof line === 'string');
+    expect(lines.find((line) => line.startsWith('GET /api/error-reports/:id '))).toContain('answers?');
+    expect(lines.some((line) => line.startsWith('GET /api/error-reports?key='))).toBe(true);
+    expect(lines.some((line) => line.startsWith('POST /api/error-reports/:id/answer {text}'))).toBe(true);
   });
 });
 
@@ -492,5 +565,42 @@ describe('what agents are told about reporting to tavya', () => {
       expect(prompt).toMatch(/"kind": "bug" \| "feedback"/);
       expect(prompt).toContain('receipt: GET its `lookup`');
     }
+  });
+});
+
+// tavya-error 337d04d85061eaf3: the answer must reach the agent that reported,
+// through the real message queue: at once while its task works, as tavya's
+// words; never continuing a task that has finished.
+describe('an answer reaching the task that reported', () => {
+  it('is delivered to a working task as tavya\'s notice, and continues no finished task', async () => {
+    const { KarmaxApi } = await import('../src/platform/api.js');
+    const { reportAnswerNotice } = await import('../src/platform/error-reports.js');
+    const store = await Store.create(':memory:');
+    const tenant = await store.createOrganization({ name: 'Tenant', ownerUserId: 'owner' });
+    const project = await store.createProject('secy', {}, tenant.id);
+    const signals: Array<{ id: string; name: string; args: unknown[] }> = [];
+    const api = new KarmaxApi({ store, taskQueue: 'test', tokens: new TokenAuthority(store),
+      client: { workflow: { getHandle: (id: string) => ({ signal: async (name: string, ...args: unknown[]) => { signals.push({ id, name, args }); },
+        query: async () => undefined, describe: async () => ({ status: { name: 'RUNNING' } }) }) } } as any } as any);
+    const task = async (status: string) => {
+      const made = await store.createTask({ projectId: project.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: 'p' } });
+      await store.saveView(made.id, { taskId: made.id, title: 'CEO', workflow: 'software-dev', workflowVersion: '1.30.0', stage: status === 'done' ? 'done' : 'do',
+        status, messages: [], state: {}, updatedAt: Date.now(),
+        // What the console offers: a working task takes a follow-up; a finished one offers to carry its work on.
+        actions: [status === 'done' ? { name: 'followUp', kind: 'signal', label: 'Continue', enabled: true }
+          : { name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }] } as any);
+      return made;
+    };
+    const notice = reportAnswerNotice({ id: 'rep_0123456789abcdef', text: 'Please refund the Fly charges.' }, 'No credit: the owner decided so on 26 Dec.');
+    const working = await task('active');
+    await api.sayToTask(working.id, notice, 'tavya', 'system:error-reports');
+    const delivered = signals.filter((signal) => signal.id === working.id);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.args[0]).toMatchObject({ role: 'user', authorLabel: 'tavya', text: notice });
+    const finished = await task('done');
+    await api.sayToTask(finished.id, notice, 'tavya', 'system:error-reports');
+    expect(signals.filter((signal) => signal.id === finished.id)).toEqual([]);
+    expect((await store.listTasks(project.id)).map((one) => one.id).sort()).toEqual([working.id, finished.id].sort()); // no continuation made
+    store.close();
   });
 });
