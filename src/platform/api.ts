@@ -9755,22 +9755,28 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
   /** A request for a site of a person's own Chrome (wiki features/simple-permissions): the Authorizer they chose decides first. */
   private async routePersonalSite(task: TaskRecord, request: CredentialAccessRequest, organizationId: string, named?: string[]): Promise<void> {
     const owner = request.ownerUserId!;
-    const { site, reason, from } = request.site!;
+    const { site, reason, from, personOnly } = request.site!;
     const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'its owner';
-    const avatar = await personalAvatar(this.deps.store, owner, organizationId);
+    const app = reason === 'app' ? from ?? site.replace(/^app:/, '') : undefined;
+    // An app only its owner may lend (the Terminal): it waits for them; no Authorizer is called.
+    const avatar = personOnly ? undefined : await personalAvatar(this.deps.store, owner, organizationId);
     if (!avatar || (named && !named.includes(avatar.id))) {
-      if (named) throw new ValidationError(`${possessive(ownerName)} Chrome is theirs: only ${ownerName}${avatar ? ` or their Authorizer ${JSON.stringify(avatar.name)}` : ''} decides it.`);
+      if (named) throw new ValidationError(personOnly ? `Only ${ownerName} can lend ${app ?? site}.`
+        : `${app ? `${app} on ${possessive(ownerName)} computer` : `${possessive(ownerName)} Chrome`} is theirs: only ${ownerName}${avatar ? ` or their Authorizer ${JSON.stringify(avatar.name)}` : ''} decides it.`);
       return;
     }
     const requester = await this.deps.store.taskPersonUserId(task.id);
     const requesterName = requester ? (await this.deps.store.userDisplayName(requester)) ?? 'a member' : 'nobody';
     const ask = site === '*' ? `Let ${possessive(requesterName)} tasks use ${possessive(ownerName)} Chrome?`
+      : app ? `Let agents use ${app} as ${ownerName}?`
       : reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with ${possessive(ownerName)} ${from}` : ` as ${ownerName}`}?` : `Let agents use ${site} as ${ownerName}?`;
     const lends = site === '*' ? `lends ${possessive(ownerName)} Chrome to every task acting for ${requesterName}`
+      : app ? `lends ${app} on ${possessive(ownerName)} computer to every task acting for them`
       : `lends ${site} in ${possessive(ownerName)} Chrome to every task acting for them`;
     await this.callAvatar(avatar, 'decide', avatarTitle(ask),
       `${ask}
 You decide for ${ownerName}. Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) ${site === '*' ? `acts for ${requesterName} and asks to use ${possessive(ownerName)} own Chrome`
+  : app ? `uses ${possessive(ownerName)} screen and asks to use ${app}, which holds their signed-in identity (mail, messages, money or passwords)`
   : reason === 'sso' ? `is signing in to ${site}${from ? ` through ${from}` : ''} in ${possessive(ownerName)} Chrome` : `opened ${site}, where ${possessive(ownerName)} Chrome is signed in`}: agents there act as ${ownerName}.
 ${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}
 ` : ''}
