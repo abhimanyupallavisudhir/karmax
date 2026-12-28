@@ -6455,7 +6455,7 @@ function setupFixes(text, projectId, taskId) {
 }
 /** Every settings place a message can name, linked: a message that tells a
  * person where to change something takes them there. */
-const INSTALLATION_PLACES = { 'Sign-in apps': 'sign-in-apps', 'Host capacity': 'capacity', 'Managed compute': 'compute', 'Phone apps': 'phone-apps', Composio: 'composio', Email: 'email', GitHub: 'github', 'Service limits': 'limits', 'Error reports': 'errors', 'Early access': 'early-access' };
+const INSTALLATION_PLACES = { 'Sign-in apps': 'sign-in-apps', 'Host capacity': 'capacity', 'Managed compute': 'compute', 'Phone apps': 'phone-apps', Composio: 'composio', Email: 'email', Announcements: 'announcements', GitHub: 'github', 'Service limits': 'limits', 'Error reports': 'errors', 'Early access': 'early-access' };
 function namedPlaces(text, projectId, taskId) {
   // A provider's own page, only where the message names the step it is for:
   // a button saying "Open hetzner.com" told nobody what to do there (pramana#231).
@@ -7111,6 +7111,8 @@ async function boot() {
   // Account email (confirmation, password reset) only when the installation can send it.
   S.emailDelivery = session.emailDelivery === true;
   S.missedAlert = session.missedAlert || null;
+  // The latest announcement's banner (wiki features/announcements).
+  S.announcement = session.announcement || null;
   // Accounts linked to this one (Profile → Notifications): their urgent asks alert here too.
   S.linkedAccounts = session.linkedAccounts || 0;
   // Preferences that follow the person to every device (GET|PATCH /api/user/preferences).
@@ -8590,6 +8592,50 @@ function wireVerificationBanner() {
   $('#verify-dismiss')?.addEventListener('click', () => { S.verifyBannerDismissed = true; $('#verify-banner')?.remove(); });
 }
 
+// ── announcements (wiki features/announcements) ─────────────────────────────
+// The operator's latest announcement, in the alert banner's form: its subject,
+// Read (the whole message) and its link. Dismissed for good on every device
+// (a preferences key); Profile → Notifications → Product news turns them off.
+function announcementBanner() {
+  const item = S.announcement;
+  if (!item || (S.preferences?.dismissed || []).includes(`announcement:${item.id}`)) return '';
+  return `<div class="verify-banner alert-banner announcement-banner" id="announcement-banner" role="status">
+    <span><b>${esc(item.subject)}</b></span>
+    <button class="btn sm" id="announcement-read" type="button">Read</button>
+    ${item.link ? `<a class="btn sm primary" id="announcement-open" href="${esc(safeHref(item.link))}" target="_blank" rel="noopener">Open</a>` : ''}
+    <button class="verify-dismiss" id="announcement-dismiss" type="button" title="Dismiss" aria-label="Dismiss">✕</button>
+  </div>`;
+}
+function wireAnnouncementBanner() {
+  const item = S.announcement;
+  if (!item || !$('#announcement-banner')) return;
+  $('#announcement-read')?.addEventListener('click', (event) => openAnnouncement(item, event.currentTarget));
+  $('#announcement-dismiss')?.addEventListener('click', async () => {
+    $('#announcement-banner')?.remove();
+    S.announcement = null;
+    try { S.preferences = await api('/api/user/preferences', { method: 'PATCH', body: JSON.stringify({ dismiss: [`announcement:${item.id}`] }) }); }
+    catch (error) { toast(plainError(error), true); }
+  });
+}
+function openAnnouncement(item, opener) {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card announcement-card" role="dialog" aria-modal="true" aria-labelledby="announcement-title">
+    <div class="modal-head"><b id="announcement-title">${esc(item.subject)}</b><span class="label-row-fill"></span><button class="icon-btn announcement-close" type="button" aria-label="Close">×</button></div>
+    <div class="md announcement-body">${renderMarkdown(item.markdown)}</div>
+    <div class="modal-actions"><a class="setting-muted announcement-optout" data-spa href="${profileRoute()}#notifications">Product news settings</a><span class="label-row-fill"></span>
+      ${item.link ? `<a class="btn primary" href="${esc(safeHref(item.link))}" target="_blank" rel="noopener">Open</a>` : ''}<button class="btn announcement-done" type="button">Close</button></div></div>`;
+  const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); opener?.focus?.(); };
+  const keydown = (event) => { if (event.key === 'Escape') close(); };
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelector('.announcement-close').addEventListener('click', close);
+  overlay.querySelector('.announcement-done').addEventListener('click', close);
+  overlay.querySelector('.announcement-optout').addEventListener('click', close);
+  document.addEventListener('keydown', keydown);
+  document.body.appendChild(overlay);
+  overlay.querySelector('.announcement-done').focus();
+}
+
 // ── push, offered where an ask is ──────────────────────────────────────────
 // One banner, two reasons (wiki features/push-and-voice § Offering push):
 //  - the first ask that arrives in this browser while it has no push: offered
@@ -8942,6 +8988,7 @@ function renderShell() {
       <button class="btn primary mobile-ask" id="mobile-ask" type="button" aria-haspopup="dialog" title="Ask ${esc(siteName())} — no computer, starts in seconds">${ICON.chat}<span>Ask</span></button>
     </div>
     ${verificationBanner()}
+    ${announcementBanner()}
     <div class="body">
       <div class="rail" id="rail">
         <div class="rail-head">
@@ -8989,6 +9036,7 @@ function renderShell() {
   $('#newtab-chip').addEventListener('click', () => setNewTab('')); // a click turns it off
   setNewTab(NEW_TAB.mode); // the shell redrawn: the chip shows what is on
   wireVerificationBanner();
+  wireAnnouncementBanner();
   checkMissedAlert().catch(() => {});
   const closeMobileNav = () => {
     $('#rail')?.classList.remove('mobile-open');
@@ -42467,6 +42515,8 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
     let requests = [];
     let items = [];
     try { [requests, items] = await Promise.all([api(`/api/vault/requests${oq}`), api(`/api/vault/items${oq}`)]); } catch {}
+    // The page may have moved on while the requests loaded.
+    if (!rbox.isConnected || !$('#vault-requests-card')) return;
     rbox.innerHTML = credentialRequestRows(requests, items, { showEmpty: false }) || '';
     syncRequestsCard();
     wireCredentialRequestActions(rbox, organizationId, renderRequests);
@@ -45531,6 +45581,11 @@ function notificationsCard() {
         <span class="setting-value"></span>
         <span class="setting-actions"><input class="toggle" type="checkbox" id="notify-quiet-hours" aria-label="Quiet at night" ${S.deliveryPreferences?.quietHours === false ? '' : 'checked'} ${S.deliveryPreferences?.organizationId !== S.organizationId ? 'disabled' : ''}/></span>
       </div>` : ''}
+      <div class="setting-row" id="product-news-row">
+        <span class="setting-label nowrap"><label for="product-news">Product news</label> ${policyTip(`Rare emails and banners about ${siteName()} itself, such as a new app to try.`)}</span>
+        <span class="setting-value"></span>
+        <span class="setting-actions"><input class="toggle" type="checkbox" id="product-news" aria-label="Product news" checked disabled/></span>
+      </div>
       ${homeScreenForPush() ? `<div class="setting-row" id="push-home-screen"><span class="setting-label">${homeScreenLineHtml()}</span></div>`
         : '<div id="push-devices" class="setting-rows"></div>'}
       <div id="account-links" class="setting-rows"></div>
@@ -45562,6 +45617,15 @@ function wireNotificationsCard() {
       if (S.organizationId === organizationId) S.deliveryPreferences = saved;
     } catch (error) { box.checked = !box.checked; toast(error.message, true); }
     finally { box.disabled = false; }
+  });
+  const news = $('#product-news');
+  api('/api/user/product-news').then(({ subscribed }) => { if (news?.isConnected) { news.checked = subscribed; news.disabled = false; } })
+    .catch(() => { if (news?.isConnected) news.closest('.setting-row').hidden = true; });
+  news?.addEventListener('change', async () => {
+    news.disabled = true;
+    try { news.checked = (await api('/api/user/product-news', { method: 'PUT', body: JSON.stringify({ subscribed: news.checked }) })).subscribed; }
+    catch (error) { news.checked = !news.checked; toast(plainError(error), true); }
+    finally { news.disabled = false; }
   });
   wirePushDevices();
   readAccountLinks();
@@ -46754,7 +46818,7 @@ function installationView() {
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="Installation settings sections">${settingsSearchHtml()}
       <a href="#installation-appearance">Appearance</a><a href="#installation-health">Health</a><a href="#installation-latency">Response times</a><a href="#installation-traffic">Site traffic</a><a href="#installation-errors">Error reports</a><a href="#installation-early-access">Early access</a><a href="#installation-limits">Service limits</a><a href="#installation-compute">Managed compute</a><a href="#installation-capacity">Host capacity</a>
-      <a href="#installation-github">GitHub</a><a href="#installation-composio">Composio</a><a href="#installation-sign-in-apps">Sign-in apps</a><a href="#installation-paid-launch">Paid launch</a><a href="#installation-stripe">Agent cards</a><a href="#installation-email">Email</a><a href="#installation-phone-apps">Phone apps</a>
+      <a href="#installation-github">GitHub</a><a href="#installation-composio">Composio</a><a href="#installation-sign-in-apps">Sign-in apps</a><a href="#installation-paid-launch">Paid launch</a><a href="#installation-stripe">Agent cards</a><a href="#installation-email">Email</a><a href="#installation-announcements">Announcements</a><a href="#installation-phone-apps">Phone apps</a>
       <a href="#installation-access">Phone access</a>${S.meta.hosted ? '<a href="#installation-users">Users</a>' : ''}
     </nav><div class="settings-content">
       <div class="settings-section-title" id="installation-appearance"><div>Appearance</div></div>${appearanceCard()}
@@ -46780,6 +46844,7 @@ function installationView() {
       <div class="settings-section-title" id="installation-paid-launch"><div>Paid launch</div></div>${paidLaunchCard()}
       <div class="settings-section-title" id="installation-stripe"><div>Agent cards ${policyTip(`Optional: the Stripe Connect application behind the cards agents spend from. Not used for plan subscriptions.`)}</div></div>${stripePlatformCard()}
       <div class="settings-section-title" id="installation-email"><div>Email</div></div>${outboundEmailCard()}
+      <div class="settings-section-title" id="installation-announcements"><div>Announcements ${policyTip(`One message to everyone on ${siteName()}: an email each, with an unsubscribe link, and a banner in the console. People with Product news off get neither.`)}</div></div><div class="card" id="announcements-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-phone-apps"><div>Phone apps ${policyTip(`The ${siteName()} apps for Android and iOS`)}</div></div><div class="card" id="native-push-card"><span class="task-sub">Loading…</span></div><div class="card" id="app-links-card"><span class="task-sub">Loading…</span></div>
       <div class="settings-section-title" id="installation-access"><div>Phone access ${policyTip(`Open ${siteName()} from your phone over a private Tailscale network`)}</div></div>${phone}
       ${S.meta.hosted ? `<div class="settings-section-title" id="installation-users"><div>Users ${policyTip('Close a person’s account and erase their data. Closing removes sign-in and access, not shared work. Erasure reviews need a documented decision per item; replacing a name is not anonymisation.')}</div></div><div class="card" id="installation-users-card"><span class="task-sub">Loading…</span></div>` : ''}
@@ -46860,6 +46925,83 @@ function openIncludedModelDialog(settings, onSaved) {
   document.addEventListener('keydown', keydown);
   document.body.appendChild(overlay);
   overlay.querySelector(settings?.keyConfigured ? '.included-model-id' : '.included-key').focus();
+}
+// ── Announcements (Installation; wiki features/announcements) ───────────────
+// Subject and Markdown body; Preview is the dry run (the count and the email as
+// you would get it), Send asks once with the count. Without an id the server
+// names a send by its words, so pressing Send again for the same words mails no
+// one twice; a send stopped by the provider's quota resumes from where it was.
+function announcementStatus(item) {
+  const day = new Date(item.startedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  const count = `${item.sent} of ${item.recipients}`;
+  const [label, tone] = item.status === 'sent' ? ['Sent', 'done'] : item.status === 'stopped' ? ['Stopped', 'failed'] : ['Sending', ''];
+  return `<span class="chip ${tone}"${item.error ? ` title="${esc(item.error)}"` : ''}>${label}</span>
+    <span class="setting-muted ann-count" title="${esc(`${item.sent} sent, ${item.failed} not delivered, ${item.skipped} turned Product news off${item.sentBy?.name ? ` · sent by ${item.sentBy.name}` : ''}`)}">${count} · ${esc(day)}</span>`;
+}
+async function wireAnnouncementsCard() {
+  const card = $('#announcements-card');
+  if (!card) return;
+  let view;
+  try { view = await api('/api/settings/announcements'); }
+  catch (error) { if (card.isConnected) paneError(card, error, () => wireAnnouncementsCard()); return; }
+  if (!card.isConnected) return;
+  card.innerHTML = `<div class="ann-form">
+      <input id="ann-subject" class="setting-input" aria-label="Subject" placeholder="Subject" maxlength="200">
+      <textarea id="ann-body" class="setting-input ann-body" rows="7" aria-label="Message" placeholder="Message (Markdown)"></textarea>
+      <div class="ann-row"><input id="ann-link" class="setting-input" aria-label="Link" placeholder="Link for the banner (optional)" title="The banner’s Open button, and a button in the email">
+        <input id="ann-reply" class="setting-input" aria-label="Replies to" placeholder="Replies to (optional)" title="Where replies go: the email comes from the no-reply address">
+        <button class="btn sm" id="ann-preview" type="button">Preview</button>
+        <button class="btn sm primary" id="ann-send" type="button" ${view.configured ? '' : 'disabled title="Connect email first"'}>Send…</button></div>
+      <div id="ann-preview-box" hidden></div>
+    </div>
+    <div id="ann-history"></div>`;
+  const draft = () => ({ subject: $('#ann-subject').value.trim(), markdown: $('#ann-body').value, audience: 'all',
+    ...($('#ann-link').value.trim() ? { link: $('#ann-link').value.trim() } : {}), ...($('#ann-reply').value.trim() ? { replyTo: $('#ann-reply').value.trim() } : {}) });
+  const dryRun = async (body) => {
+    const preview = await api('/api/settings/announcements', { method: 'POST', body: JSON.stringify({ ...body, dryRun: true }) });
+    const box = $('#ann-preview-box');
+    box.hidden = false;
+    box.innerHTML = `<div class="ann-preview-head"><b>${preview.recipients}</b> ${preview.recipients === 1 ? 'person' : 'people'} ${policyTip('Everyone with a confirmed email and Product news on. The preview is the email as you would get it.')}</div>
+      <iframe class="ann-frame" sandbox title="Email preview"></iframe>`;
+    box.querySelector('iframe').srcdoc = preview.email.html;
+    return preview;
+  };
+  const send = async (button, body) => {
+    button.disabled = true;
+    try {
+      const preview = await dryRun(body);
+      const people = `${preview.recipients} ${preview.recipients === 1 ? 'person' : 'people'}`;
+      if (!confirm(`Email “${body.subject}” to ${people} now?`)) return;
+      const result = await api('/api/settings/announcements', { method: 'POST', body: JSON.stringify(body) });
+      toast(result.duplicate ? 'Already sent: nobody was mailed again' : `Sending to ${people}`);
+      await paintAnnouncementHistory(card, send);
+    } catch (error) { toast(plainError(error), true); }
+    finally { button.disabled = false; }
+  };
+  $('#ann-preview').addEventListener('click', async (event) => {
+    const button = event.currentTarget; button.disabled = true;
+    try { await dryRun(draft()); } catch (error) { toast(plainError(error), true); }
+    finally { button.disabled = false; }
+  });
+  $('#ann-send').addEventListener('click', (event) => send(event.currentTarget, draft()));
+  await paintAnnouncementHistory(card, send, view);
+}
+// Past sends, one line each; while one runs, its count moves (re-read every 3 s, this list only).
+async function paintAnnouncementHistory(card, send, view) {
+  const box = card.querySelector('#ann-history');
+  if (!box) return;
+  if (!view) { try { view = await api('/api/settings/announcements'); } catch { return; } }
+  if (!box.isConnected) return;
+  view = { ...view, announcements: Array.isArray(view?.announcements) ? view.announcements : [] };
+  box.innerHTML = view.announcements.length ? `<div class="setting-rows ruled ann-history">${view.announcements.map((item) => instRow(esc(item.subject), announcementStatus(item),
+    item.status === 'stopped' ? `<button class="btn sm" type="button" data-ann-resume="${esc(item.id)}" title="Send to those not yet mailed">Resume</button>` : '')).join('')}</div>` : '';
+  box.querySelectorAll('[data-ann-resume]').forEach((button) => button.addEventListener('click', () => {
+    const item = view.announcements.find((entry) => entry.id === button.dataset.annResume);
+    send(button, { id: item.id, subject: item.subject, markdown: item.markdown, audience: 'all', ...(item.link ? { link: item.link } : {}), ...(item.replyTo ? { replyTo: item.replyTo } : {}) });
+  }));
+  clearTimeout(paintAnnouncementHistory.timer);
+  if (view.announcements.some((item) => item.status === 'sending'))
+    paintAnnouncementHistory.timer = setTimeout(() => { if (box.isConnected) paintAnnouncementHistory(card, send); }, 3000);
 }
 // ── Phone apps (Installation; wiki features/phone-apps) ─────────────────────
 // Native push needs the service account key of the Firebase project the apps
@@ -48005,6 +48147,7 @@ function wireInstallationSettings() {
   wireServiceLimitsCard();
   wireManagedComputeCard();
   wireNativePushCard();
+  wireAnnouncementsCard();
   wireAppLinksCard();
   wireHostCapacityCard();
   $('#timing-enabled')?.addEventListener('change', async event => {

@@ -3202,6 +3202,22 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
   color: var(--ink-3); font-size: var(--fs-14); padding: 4px 6px; line-height: 1;
 }
 .verify-dismiss:hover { color: var(--ink-1); }
+/* Announcements (wiki features/announcements): the banner's Read dialog, and Installation → Announcements. */
+.announcement-card { width: min(560px, calc(100vw - 32px)); display: grid; gap: 12px; }
+.announcement-card .modal-head, .announcement-card .modal-actions { display: flex; align-items: center; gap: 8px; }
+.announcement-card .label-row-fill { flex: 1; }
+.announcement-body { max-height: 60vh; overflow: auto; font-size: var(--fs-14); line-height: 1.55; }
+.announcement-optout { font-size: var(--fs-12); }
+.ann-form { display: flex; flex-direction: column; gap: 8px; }
+.ann-form .setting-input { width: 100%; box-sizing: border-box; }
+.ann-body { resize: vertical; min-height: 120px; font: inherit; line-height: 1.5; }
+.ann-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ann-row .setting-input { flex: 1 1 180px; width: auto; }
+.ann-row .btn { flex: none; }
+.ann-preview-head { font-size: var(--fs-13); color: var(--ink-2); margin: 4px 0 6px; }
+.ann-frame { width: 100%; height: 420px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.ann-history { margin-top: 12px; }
+.ann-count { font-variant-numeric: tabular-nums; }
 .profile-orgs { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .github-mark { width: 16px; height: 16px; flex: none; }
 .github-account-list { display: grid; gap: 8px; margin-bottom: 10px; }
