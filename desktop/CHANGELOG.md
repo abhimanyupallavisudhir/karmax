@@ -6,11 +6,11 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Let agents use this screen on the Mac (early access).** On macOS 14 or later, tick **Let agents use this screen** in the tavya menu and allow tavya in System Settings → Privacy & Security under **Screen Recording** and **Accessibility** (macOS asks once). Your agents then see and use your Mac’s apps as on Linux: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, password and Touch ID prompts and password fields stay off limits; Mail, Messages, password managers, banking apps and Terminal (with Spotlight, Script Editor and Shortcuts, which run commands as you) ask you once first. The main display only, for now.
 
+**Agents can pay at checkouts whose expiry is a dropdown.** When an agent fills your card into a checkout in the app’s browser, a Month, Year or Country dropdown now gets the right choice (Tello’s, for one, used to stop the payment at the month). The card is still typed without the agent seeing it.
+
 ## 1.6.0
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.
-
-**Agents can pay at checkouts whose expiry is a dropdown.** When an agent fills your card into a checkout in the app’s browser, a Month, Year or Country dropdown now gets the right choice (Tello’s, for one, used to stop the payment at the month). The card is still typed without the agent seeing it.
 
 ## 1.5.0
 

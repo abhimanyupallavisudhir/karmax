@@ -876,7 +876,7 @@ type BrowserVersions = { extension: string; cli: string; desktop: string };
 /** The first versions with #1786: files through any door (a button, a drop zone, showOpenFilePicker), dialogs, hover, drag. */
 export const FILES_VERSIONS: BrowserVersions = { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' };
 /** The first versions whose fill_credential writes a dropdown (`capabilities: {selects: 1}`, tavya-error 94a3a037240a7e17). */
-export const SELECTS_VERSIONS: BrowserVersions = { extension: '1.5.0', cli: '1.15.0', desktop: '1.6.0' };
+export const SELECTS_VERSIONS: BrowserVersions = { extension: '1.5.0', cli: '1.15.0', desktop: '1.7.0' };
 /** The first versions of tavya's browser on a computer that receive large files (#1815); the extension never does. */
 export const TRANSFERS_VERSIONS: BrowserVersions = { extension: '', cli: '1.13.0', desktop: '1.5.0' };
 

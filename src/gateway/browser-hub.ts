@@ -53,7 +53,7 @@ export interface BrowserConnection<K extends string = BrowserKind> {
    *  (`capabilities: {transfers: 1}`, #1815: CLI 1.13.0, app 1.5.0; the receive_files command). */
   transfers?: boolean;
   /** fill_credential writes a dropdown too: its check answers a <select>'s options, its write chooses one (`capabilities:
-   *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.6.0). */
+   *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.7.0). */
   selects?: boolean;
   /** The policy last sent (its sites lent to agents): its version and JSON. */
   policy: { version: number; json: string };
