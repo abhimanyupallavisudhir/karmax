@@ -251,9 +251,20 @@ class MacScreen {
 
   /** `on('input')` for the person's mouse or keys, `on('escape')` for their Esc (the helper's event tap). */
   watch(listener) {
-    this.helper.listeners.add(listener);
+    const heard = (event) => { if (event === 'input' || event === 'escape') listener(event); };
+    this.helper.listeners.add(heard);
     this.watching ??= this.helper.call('watch').catch(() => { this.watching = undefined; });
-    return () => this.helper.listeners.delete(listener);
+    return () => this.helper.listeners.delete(heard);
+  }
+
+  /**
+   * `listener(true)` while an app holds secure keyboard entry: macOS then hides every key from the tap, so the
+   * person's Esc cannot stop agents (their mouse still pauses them; the pill's Stop still works). Told once watching.
+   */
+  escapeHidden(listener) {
+    const heard = (event) => { if (event === 'secure-on' || event === 'secure-off') listener(event === 'secure-on'); };
+    this.helper.listeners.add(heard);
+    return () => this.helper.listeners.delete(heard);
   }
 
   close() { this.helper.close(); }

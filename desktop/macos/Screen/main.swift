@@ -8,7 +8,9 @@
 //   focus    Accessibility: the focused app, its focused window and element (a secure text field is a password),
 //            and the app under a point (what a click there reaches);
 //   input    CGEvent posted at the HID level, every event marked (eventSourceUserData) so the tap below knows its own;
-//   person   an event tap on its own thread: any unmarked mouse or key event is the person's (`input`), Esc `escape`.
+//   person   an event tap on its own thread: any unmarked mouse or key event is the person's (`input`), Esc `escape`;
+//            the tap only raises a flag, told on a queue of its own (it never waits on the pipe). `secure-on`/`-off`:
+//            secure keyboard entry, which hides keys (Esc too) from taps.
 //
 // macOS asks the person for Screen Recording and Accessibility once, for the app that started this helper (it is
 // the "responsible" process), so the grant reads "tavya". Nothing is written to disk.
@@ -360,6 +362,21 @@ func typeChar(_ ch: String, layout: [String: (CGKeyCode, CGEventFlags)]) {
 
 var tap: CFMachPort?
 var lastTold = 0.0
+// The tap only flags what it saw; this queue tells the app. The tap is active, so the person's own mouse and keys wait
+// for it: had it written to the pipe itself, a frame being written (5 MB) or an app slow to read would hold up every
+// event on the computer until macOS timed the tap out. `or` never blocks, and flags raised meanwhile coalesce.
+let PERSON_INPUT: UInt = 1, PERSON_ESCAPE: UInt = 2
+let notices = DispatchQueue(label: "tavya-screen notices")
+let personSaw: DispatchSourceUserDataOr = {
+    let source = DispatchSource.makeUserDataOrSource(queue: notices)
+    source.setEventHandler {
+        let seen = source.data
+        if seen & PERSON_ESCAPE != 0 { send(["event": "escape"]) }
+        if seen & PERSON_INPUT != 0 { send(["event": "input"]) }
+    }
+    source.activate()
+    return source
+}()
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -369,12 +386,28 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         || pid_t(event.getIntegerValueField(.eventSourceUnixProcessID)) == getpid()
     if !ours {
         if type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_Escape) {
-            send(["event": "escape"])
+            personSaw.or(data: PERSON_ESCAPE)
         }
         let now = Date().timeIntervalSince1970
-        if now - lastTold > 0.1 { lastTold = now; send(["event": "input"]) }
+        if now - lastTold > 0.1 { lastTold = now; personSaw.or(data: PERSON_INPUT) }
     }
     return Unmanaged.passUnretained(event)
+}
+
+// While an app holds secure keyboard entry (a password field, Terminal's Secure Keyboard Entry), macOS keeps key
+// events from every tap: the person's Esc cannot reach tavya then (their mouse still can). The app is told, so the pill
+// can say so.
+var secureTold: Bool?
+var secureTimer: DispatchSourceTimer?
+func watchSecureInput() {
+    let timer = DispatchSource.makeTimerSource(queue: .main)
+    timer.schedule(deadline: .now(), repeating: .milliseconds(500))
+    timer.setEventHandler {
+        let on = IsSecureEventInputEnabled()
+        if on != secureTold { secureTold = on; send(["event": on ? "secure-on" : "secure-off"]) }
+    }
+    timer.activate()
+    secureTimer = timer
 }
 
 func watch() throws {
@@ -397,6 +430,7 @@ func watch() throws {
     }
     thread.name = "tavya-screen tap"
     thread.start()
+    watchSecureInput()
 }
 
 // ── Requests ──────────────────────────────────────────────────────────────

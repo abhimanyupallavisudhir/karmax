@@ -57,8 +57,10 @@ function createSharedScreen({ open, overlay: makeOverlay, locked = () => false, 
           pausedTimer = setTimeout(() => overlay?.paused(false), 5000);
           pausedTimer.unref?.();
         });
+        // The Mac: while secure keyboard entry hides keys from tavya, the pill says Esc is off (Stop still works).
+        const unhidden = backend.escapeHidden?.((on) => overlay?.escapeHidden?.(on));
         const close = controller.close.bind(controller);
-        controller.close = () => { unwatch?.(); clearTimeout(pausedTimer); close(); };
+        controller.close = () => { unwatch?.(); unhidden?.(); clearTimeout(pausedTimer); close(); };
         return controller;
       })().finally(() => { opening = undefined; });
       return opening;

@@ -395,6 +395,19 @@ describe('the switch and its socket (plugins/screen.cjs)', () => {
     assert.equal(made.length, 2);
   });
 
+  test('the Mac’s secure keyboard entry (Esc hidden from tavya) reaches the pill', async () => {
+    const screen = standInScreen({ windows: [win(1, ['gedit'], FULL)] });
+    let hide;
+    screen.escapeHidden = (listener) => { hide = listener; return () => { hide = undefined; }; };
+    const told = [];
+    const shared = createSharedScreen({ open: async () => screen, overlay: () => ({ escapeHidden: (on) => told.push(on), passThrough: () => false, acting() {}, paused() {}, stopped() {}, close() {} }) });
+    const controller = await shared.controller();
+    hide(true); hide(false);
+    assert.deepEqual(told, [true, false]);
+    controller.close();
+    assert.equal(hide, undefined, 'let go with the screen');
+  });
+
   test('Esc stops agents: tasks held by it hear `available` once when the person resumes', async () => {
     const screen = standInScreen({ windows: [win(1, ['gedit'], FULL)] });
     const shared = createSharedScreen({ open: async () => screen });

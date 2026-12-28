@@ -128,6 +128,8 @@ jobs:
               - 'desktop/test/screen-mac.test.cjs'
               - 'desktop/test/fixtures/press-escape.swift'
               - 'desktop/test/fixtures/overlay-mac.cjs'
+              - 'desktop/test/fixtures/mouse-latency.swift'
+              - 'desktop/src/plugins/screen.cjs'
               - '.github/workflows/desktop.yml'
 
   # Agents on a person's screen under GNOME on Wayland: the app's GNOME Shell extension in a real, headless GNOME Shell
@@ -292,7 +294,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Build tavya-screen (universal)
         run: macos/Screen/build.sh
-      - name: The screen on a Mac (TextEdit, Safari, Esc, the frame and pill)
+      - name: The screen on a Mac (TextEdit, Safari, Esc, the tap under a stuck pipe, the frame and pill)
         env:
           SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
         run: |

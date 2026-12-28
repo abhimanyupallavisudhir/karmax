@@ -161,6 +161,19 @@ describe('the app’s side of tavya-screen (a stand-in helper)', () => {
     screen.close();
   });
 
+  test('secure keyboard entry: told apart from the person’s input (it is no pause), and the pill says Esc is off', async () => {
+    const child = fakeHelper(() => ({}));
+    const screen = new MacScreen(new Helper(child));
+    const person = [];
+    const hidden = [];
+    screen.watch((e) => person.push(e));
+    screen.escapeHidden((on) => hidden.push(on));
+    child.event('secure-on'); child.event('input'); child.event('secure-off');
+    await until(() => hidden.length === 2, 2000, 'secure input told');
+    assert.deepEqual(hidden, [true, false]);
+    assert.deepEqual(person, ['input'], 'secure entry is not the person moving');
+  });
+
   test('a helper that dies fails what waits on it, at once', async () => {
     const child = fakeHelper(() => undefined);
     child.stdin.removeAllListeners('data');
@@ -237,6 +250,32 @@ describe('tavya-screen on this Mac', { skip: !onMac && 'needs a Mac with desktop
       controller.close();
       for (const app of ['TextEdit', 'Safari']) try { execFileSync('osascript', ['-e', `quit app "${app}"`], { timeout: 10_000 }); } catch {}
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the person’s own input on this Mac', { skip: !onMac && 'needs a Mac with desktop/macos/build/tavya-screen' }, () => {
+  test('the event tap never waits on the pipe: with the app not reading and frames stuck in it, the person’s mouse is not held up', { timeout: 180_000 }, async () => {
+    const screen = await MacScreen.open({ ask: false });
+    const heard = [];
+    screen.watch((e) => heard.push(e));
+    try {
+      await screen.watching;
+      // The app stops reading while frames (megabytes each) are being written: the helper's writer is stuck mid-frame.
+      screen.helper.child.stdout.pause();
+      const frames = [1, 2, 3].map(() => screen.helper.call('frame', {}, 170_000));
+      await new Promise((r) => setTimeout(r, 1000));
+      const out = JSON.parse(execFileSync('swift', [path.join(__dirname, 'fixtures', 'mouse-latency.swift')], { encoding: 'utf8', timeout: 150_000 }).trim().split('\n').at(-1));
+      console.log('mouse moves while the pipe is stuck:', JSON.stringify(out));
+      assert.equal(out.error, undefined, out.error);
+      assert.equal(out.seen, out.posted, 'every move reached the end of the taps');
+      // A tap waiting on the pipe holds each move until macOS times it out (about a second), then drops out of the chain.
+      assert.ok(out.maxMs < 50, `no move held up (slowest ${out.maxMs} ms)`);
+      screen.helper.child.stdout.resume();
+      await Promise.all(frames);
+      await until(() => heard.includes('input'), 10_000, 'the moves told to the app once it reads again');
+    } finally {
+      screen.close();
     }
   });
 });

@@ -29,7 +29,8 @@ const pillHtml = () => `<!doctype html><meta charset="utf-8"><style>
     document.getElementById('words').textContent = state.words;
     document.getElementById('pill').className = 'pill' + (state.paused || state.stopped ? ' paused' : '');
     act.dataset.do = state.stopped ? 'resume' : 'stop';
-    act.innerHTML = state.stopped ? 'Resume' : 'Stop<kbd>Esc</kbd>';
+    act.innerHTML = state.stopped ? 'Resume' : state.escOff ? 'Stop<kbd>Esc off</kbd>' : 'Stop<kbd>Esc</kbd>';
+    act.title = !state.stopped && state.escOff ? 'Another app has secure typing on, so Esc can’t reach tavya. Use Stop.' : '';
   };
 </script>`;
 
@@ -123,6 +124,8 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
     /** An agent acts: shown, and kept up a while after its last action. */
     acting({ task, words }) { state = { ...state, task, words, paused: false }; showAll(); hideLater(); },
     paused(on) { if (state.paused === on) return; state = { ...state, paused: on }; if (!pill?.isVisible?.()) return; paint(); if (!on) hideLater(); },
+    /** The Mac's secure keyboard entry hides the person's Esc from tavya: the pill offers Stop alone. */
+    escapeHidden(on) { if (!!state.escOff === on) return; state = { ...state, escOff: on }; paint(); },
     stopped(on) { state = { ...state, stopped: on, paused: false }; if (on) showAll(); else { paint(); hideLater(1500); } },
     passThrough: (window) => { const ids = frameIds(); return ids.has(window.id) || (window.client != null && ids.has(window.client)); },
     /** An agent's pointer goes to (x, y) (screen pixels): the pill moves to the other edge first if it is there. */
