@@ -48,6 +48,8 @@ tavya agents do work for you: research, sign-ups, forms, orders, admin. Some of 
 
 • Several tasks at once. Every task gets its own group, and the toolbar badge shows how many tabs your agents have open.
 
+• Take over any time. Open a task's tab live in tavya, on your computer or your phone, and click and type in it yourself: enter a code, finish a form, then hand it back.
+
 • Hand a site to a task. On any site, choose “Give this sign-in to an agent”, and one of your tasks carries on there from its own computer.
 
 Requires a tavya account (tavya.io); the extension is in Early access there.
@@ -58,7 +60,7 @@ Requires a tavya account (tavya.io); the extension is in Early access there.
 ### Single purpose (1000)
 
 ```
-Lets the user's own tavya agents operate web pages in tabs the extension opens for them, on sites the user allows, with the user's approval before consequential actions.
+Lets the user's own tavya agents operate web pages in tabs the extension opens for them, and lets the user see and use those tabs from tavya.
 ```
 
 ### Permission justifications (1000 each)
@@ -73,12 +75,6 @@ The extension's single purpose is to let the user's agents operate web pages, wh
 
 ```
 Puts each task's tabs in a group of their own, labelled with the task ("tavya #42"), so the user sees exactly which tabs agents use.
-```
-
-#### downloads (1000)
-
-```
-Cancels and erases a download that an agent's tab starts on a site where the user has not allowed downloads. It does not read or keep the user's download history: it remembers a download's address for ten seconds, only to recognise one that an agent's click started.
 ```
 
 #### identity (1000)
@@ -136,7 +132,7 @@ None are granted at install. Only the one site the user gives a sign-in for is r
 ### Test instructions
 
 ```
-Sign in at tavya.io with this account (its organization has Early access on). Open the extension, click "Sign in to tavya", sign in, click Allow. In tavya, open the project "Website" and run a new task: "Open example.com in my browser and tell me its title." Its computer takes a few minutes to start. On the card asking for example.com, click "Allow site". The agent's tab opens in a group "tavya #N" in its own window; the popup shows it, Stop agents and Activity. It answers "Example Domain".
+Sign in at tavya.io with this account (its organization has Early access on). Open the extension, click "Sign in to tavya", sign in, click Allow. In tavya, open the project "Website" and run a new task: "Open example.com in my browser and tell me its title." Its computer takes a few minutes to start. The agent's tab opens in a group "tavya #N" in its own window; the popup shows it, Stop agents and Activity. It answers "Example Domain".
 ```
 
 ## Distribution
