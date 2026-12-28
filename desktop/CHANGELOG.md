@@ -4,6 +4,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 ## 1.8.1
 
+**No more warning bar in tavya’s browser.** Its window no longer opens with Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still see the ordinary Chrome it is, so Google’s sign-in still works there, and the window still has its “tavya — <account>” title.
+
 **Agents' clicks work in every tab of the app's browser.** A click in a tab you were not looking at (one behind another tab, or in a minimised window) used to take five seconds and sometimes do nothing: a checkout's Finalize Order, for one. The app now keeps the pages agents work in drawn, without switching your tab or bringing the window forward.
 
 ## 1.8.0
