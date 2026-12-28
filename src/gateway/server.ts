@@ -1735,11 +1735,15 @@ export class Gateway {
     const identity = resolveCallerIdentity(record, auth.userId);
     const userId = identity.humanSubject?.userId;
     if (!userId) { ws.close(4403, 'a person is required'); return; }
-    const raw = url.searchParams.get('page');
-    const size = (name: string) => { const n = Number(url.searchParams.get(name)); return Number.isFinite(n) && n >= 200 ? Math.min(4000, Math.round(n)) : undefined; };
+    let page: number | undefined;
+    try { page = queryNumber(url.searchParams, 'page', { min: 1 }); } catch (error) { ws.close(4400, (error as Error).message.slice(0, 120)); return; }
+    // The console's figure, in CSS pixels: a size it cannot read is no reason to refuse the view (the browser's own then).
+    const size = (name: string) => {
+      try { const n = queryNumber(url.searchParams, name, { integer: false }); return n !== undefined && n >= 200 ? Math.min(4000, Math.round(n)) : undefined; } catch { return undefined; }
+    };
     const maxWidth = size('w'), maxHeight = size('h');
     await this.personBrowserRoutes.tabView(ws, { userId, token: auth.apiToken, interactive: identity.actor.kind === 'interactive-human',
-      taskId: url.searchParams.get('task') ?? '', ...(raw === null || raw === '' ? {} : { page: Number(raw) }),
+      taskId: url.searchParams.get('task') ?? '', ...(page === undefined ? {} : { page }),
       ...(maxWidth ? { maxWidth } : {}), ...(maxHeight ? { maxHeight } : {}) });
   }
 
