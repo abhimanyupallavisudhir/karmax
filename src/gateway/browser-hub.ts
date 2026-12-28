@@ -60,7 +60,7 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   selects?: boolean;
   /** Its agent tabs act as in a focused window (driver.js § A focused window: a tab behind others takes clicks, a field's
    *  blur fires) and a click says what followed (`after`) (`capabilities: {focused: 1}`, #1839, admin-docs #12: Tello's
-   *  Finalize Order did nothing; extension 1.7.0, CLI 1.19.0, app 1.10.0). */
+   *  Finalize Order did nothing; extension 1.7.1, CLI 1.19.0, app 1.10.0). */
   focused?: boolean;
   /** Sites tavya named to it as open after it refused them (tavya's browser on a computer only): one from before simple
    *  permissions (CLI ≤ 1.11.x, app ≤ 1.3.x) judges payments, banking, government and password sites by its own categories

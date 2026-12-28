@@ -125,7 +125,7 @@ export const CAPABILITY_FROM: Readonly<Record<string, Partial<Record<DeviceProgr
   files: { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' },
   transfers: { cli: '1.13.0', desktop: '1.5.0' },
   selects: { extension: '1.5.0', cli: '1.15.0', desktop: '1.7.0' },
-  focused: { extension: '1.7.0', cli: '1.19.0', desktop: '1.10.0' },
+  focused: { extension: '1.7.1', cli: '1.19.0', desktop: '1.10.0' },
 };
 
 /** The version of `program` that has every one of these capabilities (the highest of their firsts), if known. */
