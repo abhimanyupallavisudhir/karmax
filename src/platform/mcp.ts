@@ -699,7 +699,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
         attachments: z.array(EVIDENCE_ACTION).max(20).optional().describe(ASK_ATTACHMENTS),
-        tab: z.number().int().min(1).optional().describe('One of your tabs in the person\'s browser (its person_browser page_id): the question shows its Show tab button.'),
+        tab: z.number().int().min(1).optional().describe('One of your tabs in the person\'s browser (its person_browser page_id): the question shows its Show tab button: the live page, theirs to click and type on.'),
         expires_in_minutes: z.number().min(1).max(60).optional().describe('For what only a person can give and lapses within minutes (a one-time code, a prompt on their phone, a card\'s 3-D Secure check): how many minutes it lasts. It rings critical. A form with a field of type "code" is time-limited by itself (10 min).'),
       },
     },

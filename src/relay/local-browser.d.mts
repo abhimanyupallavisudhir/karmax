@@ -39,6 +39,8 @@ export interface LocalBrowserOptions {
   /** The account's access token; `renew` forces a fresh one. Throws `{refused: true}` when the sign-in is gone. */
   token(options: { renew?: boolean }): Promise<string>;
   onEvent?(event: LocalBrowserEvent): void;
+  /** How Show tab tries to bring the window forward (default raiseWindow of raise-window.mjs). */
+  raise?(options: { title: string; pid?: number }): Promise<{ raised: boolean; how?: string }>;
 }
 
 export class LocalBrowser {

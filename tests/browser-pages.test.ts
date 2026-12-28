@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { BrowserHub, type BrowserConnection, type BrowserKind } from '../src/gateway/browser-hub.js';
-import { BrowserPages, REVEAL_VERSIONS, noteTabLinks, resolveTaskTabLinks, tabAttachment, tabNoticeKey, taskAddress, taskTabs, updateText } from '../src/platform/browser-pages.js';
+import { BrowserPages, DRIVE_VERSIONS, REVEAL_VERSIONS, noteTabLinks, resolveTaskTabLinks, tabAttachment, tabNoticeKey, taskAddress, taskTabs, updateText } from '../src/platform/browser-pages.js';
 import { withTabLinks } from '../src/platform/person-browser.js';
 import { PersonBrowserRoutes } from '../src/gateway/person-browser-routes.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -32,11 +32,17 @@ class FakeSocket extends EventEmitter {
       const answer = this.reveal(message);
       if (answer) queueMicrotask(() => this.from({ type: 'result', id: message.id, ...answer }));
     }
+    if (message.type === 'view-start' && this.viewStart) {
+      const answer = this.viewStart(message);
+      if (answer) queueMicrotask(() => this.from({ type: 'result', id: message.id, ...answer }));
+    }
     if (message.type === 'command') {
       const answer = this.command(message);
       if (answer) queueMicrotask(() => this.from({ type: 'result', id: message.id, ...answer }));
     }
   }
+  /** How it answers Show tab's live view starting (undefined: silent). */
+  viewStart?: (message: Record<string, any>) => Record<string, unknown> | undefined;
   /** How it answers a screenshot (undefined: it stays silent, as an asleep or locked computer does). */
   screenshot?: (message: Record<string, any>) => Record<string, unknown> | undefined;
   command(message: Record<string, any>): Record<string, unknown> | undefined {
@@ -69,6 +75,7 @@ async function fixture({ flag = true } = {}) {
   /** What person devices know (the computer's name, when the browser was last connected) and the steps they give. */
   const devices = { computer: 'manyu-ThinkPad-T480' as string | undefined, seenAt: 0, steps: [] as Array<{ kind: BrowserKind; cause: string; minVersion?: string }> };
   pages = new BrowserPages({ store, hub, reveal: (c, taskId, pageId, ms) => hub.reveal(c, taskId, pageId, ms), organizationEnabled: async () => enabled.value,
+    startView: (c, view, sink, ms) => hub.startView(c, view, sink, ms),
     capture: (c, t, page, ms) => hub.commandOn(c, { taskId: t.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task: t }, ms),
     device: async (_user, kind) => ({ ...(kind === 'computer' && devices.computer ? { computer: devices.computer } : {}), ...(devices.seenAt ? { seenAt: devices.seenAt } : {}) }),
     step: async (_user, kind, cause, minVersion) => {
@@ -77,13 +84,13 @@ async function fixture({ flag = true } = {}) {
         : { title: 'Open tavya’s browser on your computer', command: 'tavya relay --account ada@example.com' };
     } });
   /** One of Ada's browsers connects (its hello says what it can do, and the pages it holds). */
-  const connect = async (opts: { kind?: BrowserKind; app?: 'cli' | 'desktop'; reveal?: boolean; device?: string; holds?: Array<{ taskId: string; pageId: number }>; user?: string;
+  const connect = async (opts: { kind?: BrowserKind; app?: 'cli' | 'desktop'; reveal?: boolean; drive?: boolean; device?: string; holds?: Array<{ taskId: string; pageId: number }>; user?: string;
     version?: string } = {}) => {
     const ws = new FakeSocket();
     const before = hellos.length;
     hub.accept(ws as never, { id: `grant_${opts.device ?? 'd1'}`, userId: opts.user ?? 'ada', kind: opts.kind ?? 'extension', ...(opts.app ? { app: opts.app } : {}) });
     ws.from({ type: 'hello', device: { id: opts.device ?? 'd1', browser: opts.kind === 'computer' ? 'Chrome 131 on Linux' : 'Chrome on macOS', version: opts.version ?? '1.4.0' },
-      policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, ...(opts.reveal === false ? {} : { reveal: 1 }) }, pages: opts.holds ?? [] });
+      policy: { decide: 1 }, capabilities: { credentials: 1, receipts: 1, ...(opts.reveal === false ? {} : { reveal: 1 }), ...(opts.drive ? { drive: 1 } : {}) }, pages: opts.holds ?? [] });
     await vi.waitFor(() => expect(hellos.length).toBe(before + 1));
     return { ws, connection: hellos.at(-1)! };
   };
@@ -417,6 +424,142 @@ describe('Show tab: what agents and browsers are told', () => {
     expect(versionAtLeast(manifest.version, REVEAL_VERSIONS.extension)).toBe(true);
     expect(versionAtLeast(cli.version, REVEAL_VERSIONS.cli)).toBe(true);
     expect(versionAtLeast(desktop.version, REVEAL_VERSIONS.desktop)).toBe(true);
+    // The live view the person can use (`drive`) ships in these.
+    expect(versionAtLeast(manifest.version, DRIVE_VERSIONS.extension)).toBe(true);
+    expect(versionAtLeast(cli.version, DRIVE_VERSIONS.cli)).toBe(true);
+    expect(versionAtLeast(desktop.version, DRIVE_VERSIONS.desktop)).toBe(true);
     expect(updateText({ kind: 'extension' })).toBe('Update the tavya extension to show its tabs.');
+  });
+});
+
+/**
+ * #1840: the owner, at the ThinkPad where tavya's browser runs, got a picture he could not use, and the agent had asked
+ * him to click on that page. The live view is the tab itself now: its frames stream to the console, and the person's
+ * clicks, scrolling and typing go to that tab (browser-extension/lib/live-view.js on the browser's side).
+ */
+describe('Show tab’s live view, driven: the person uses the page from tavya', () => {
+  /** A console's socket for PersonBrowserRoutes.tabView: what it was sent, and what it says. */
+  class ConsoleSocket extends EventEmitter {
+    readyState = 1;
+    bufferedAmount = 0;
+    sent: Record<string, any>[] = [];
+    closed?: { code: number; reason?: string };
+    send(raw: string) { this.sent.push(JSON.parse(raw)); }
+    close(code = 1000, reason?: string) { if (this.readyState === 3) return; this.readyState = 3; this.closed = { code, ...(reason ? { reason } : {}) }; this.emit('close', code); }
+    say(message: Record<string, unknown>) { this.emit('message', Buffer.from(JSON.stringify(message))); }
+  }
+  const routesOf = (f: Awaited<ReturnType<typeof fixture>>, readable = true) => new PersonBrowserRoutes({ store: f.store, grants: {} as never, service: {} as never, hub: f.hub,
+    consoleHosts: () => [], pages: f.pages, mayReadTask: async () => readable });
+
+  it('streams the page and sends the person’s input, checked, to that tab; frames go to the console, acks back', async () => {
+    const f = await fixture();
+    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true, version: '1.17.0' });
+    await f.opened(connection);
+    ws.viewStart = () => ({ ok: true, data: { page_id: 2, width: 1200, height: 800 } });
+    const console = new ConsoleSocket();
+    const audit = vi.spyOn(f.store, 'appendAudit');
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2, maxWidth: 1170 });
+    // First: where it is (and the last picture tavya has), at once; then live.
+    expect(console.sent[0]).toMatchObject({ type: 'view', shown: false, code: 'pending', kind: 'computer', computer: 'manyu-ThinkPad-T480', page: 2 });
+    expect(console.sent[1]).toMatchObject({ type: 'live', page: 2, width: 1200, height: 800, kind: 'computer', title: 'Create your Trello account' });
+    expect(console.sent[1]).not.toHaveProperty('view');
+    const start = ws.sent.find((m) => m.type === 'view-start')!;
+    expect(start).toMatchObject({ task: { id: f.task.id, title: 'Sign up for Trello' }, page_id: 2, max_width: 1170, view: expect.stringMatching(/^view_/) });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ principalId: 'user:ada', action: 'person-browser.drive-tab', detail: expect.objectContaining({ taskId: f.task.id, page: 2 }) }));
+    // A frame the browser paints reaches the console as a picture; the console's ack goes back to that browser.
+    ws.from({ type: 'frame', view: start.view, seq: 1, data: '/9j/AAA', w: 1200, h: 800 });
+    expect(console.sent.at(-1)).toEqual({ type: 'frame', seq: 1, image: 'data:image/jpeg;base64,/9j/AAA', w: 1200, h: 800, at: expect.any(Number) });
+    console.say({ type: 'ack', seq: 1 });
+    expect(ws.sent.at(-1)).toEqual({ type: 'view-ack', view: start.view, seq: 1 });
+    // Input: only known shapes, finite numbers, bounded text; anything else is dropped before it reaches the browser.
+    console.say({ type: 'input', events: [{ t: 'mouse', type: 'down', x: 10.04, y: 20, button: 'left', clicks: 1 }, { t: 'exec', code: 'rm -rf /' },
+      { t: 'mouse', type: 'down', x: Number.NaN, y: 1 }, { t: 'text', text: 'hello' }, { t: 'key', type: 'down', key: 'Enter', keyCode: 13, code: 'Enter' }] });
+    expect(ws.sent.at(-1)).toEqual({ type: 'view-input', view: start.view, events: [{ t: 'mouse', type: 'down', x: 10, y: 20, button: 'left', clicks: 1 },
+      { t: 'text', text: 'hello' }, { t: 'key', type: 'down', key: 'Enter', keyCode: 13, code: 'Enter' }] });
+    // Another view's frame on this browser is not this console's.
+    ws.from({ type: 'frame', view: 'view_other', seq: 9, data: 'x', w: 1, h: 1 });
+    expect(console.sent.filter((m) => m.type === 'frame')).toHaveLength(1);
+    // The console closes: the browser stops streaming.
+    console.close(1000);
+    expect(ws.sent.at(-1)).toEqual({ type: 'view-stop', view: start.view });
+    console.say({ type: 'input', events: [{ t: 'text', text: 'late' }] });
+    expect(ws.sent.filter((m) => m.type === 'view-input')).toHaveLength(1);
+  });
+
+  it('only the person themself, present: a token or an agent acting for them may not drive their browser', async () => {
+    const f = await fixture();
+    const { connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true });
+    await f.opened(connection);
+    const console = new ConsoleSocket();
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: false, taskId: f.task.id, page: 2 });
+    expect(console.closed).toMatchObject({ code: 4403 });
+    expect(console.sent).toEqual([]);
+    // Jane is no person this task acts for: she learns nothing of Ada's tab.
+    const jane = new ConsoleSocket();
+    await routesOf(f).tabView(jane as never, { userId: 'jane', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    expect(jane.sent).toEqual([expect.objectContaining({ type: 'view', shown: false, code: 'not_found' })]);
+    expect(jane.closed?.code).toBe(1000);
+    // Nor anyone who may not read the task.
+    const unread = new ConsoleSocket();
+    await routesOf(f, false).tabView(unread as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    expect(unread.sent).toEqual([expect.objectContaining({ type: 'view', code: 'not_found' })]);
+  });
+
+  it('a browser too old to be driven: pictures, each saying it is only one and the exact update command', async () => {
+    const f = await fixture();
+    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', version: '1.16.0' });
+    await f.opened(connection);
+    ws.screenshot = () => ({ ok: true, data: { page_id: 2, png: 'iVBOR', title: 'Create your Trello account', url: 'https://trello.com/signup' } });
+    const console = new ConsoleSocket();
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await vi.waitFor(() => expect(console.sent.some((m) => m.type === 'view' && m.shown)).toBe(true));
+    const picture = console.sent.find((m) => m.type === 'view' && m.shown)!;
+    expect(picture).toMatchObject({ image: 'data:image/png;base64,iVBOR', note: { reason: 'Picture only: update the tavya CLI to use it here.',
+      fix: { title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account ada@example.com' },
+      detail: `1.16.0 sends pictures only; ${DRIVE_VERSIONS.cli} or later takes your clicks and typing.` } });
+    expect(f.devices.steps).toContainEqual({ kind: 'computer', cause: 'too-old', minVersion: DRIVE_VERSIONS.cli });
+    expect(ws.sent.some((m) => m.type === 'view-start')).toBe(false);
+    expect(console.sent.some((m) => m.type === 'live')).toBe(false);
+    console.close();
+  });
+
+  it('the tab closes, the browser drops, another device takes over: said; a drop is tried again, the others end', async () => {
+    const f = await fixture();
+    const first = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true });
+    await f.opened(first.connection);
+    first.ws.viewStart = () => ({ ok: true, data: { page_id: 2, width: 1200, height: 800 } });
+    const console = new ConsoleSocket();
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    const view = first.ws.sent.find((m) => m.type === 'view-start')!.view;
+    // Taken over by her phone: said, and this console's socket ends (asking again would take it back).
+    first.ws.from({ type: 'view-ended', view, code: 'replaced', reason: 'Opened on another device.' });
+    expect(console.sent.at(-1)).toEqual({ type: 'ended', code: 'replaced', reason: 'Opened on another device.' });
+    expect(console.closed?.code).toBe(1000);
+    // A browser that drops ends its views with `offline`.
+    const again = new ConsoleSocket();
+    await routesOf(f).tabView(again as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    first.ws.close();
+    expect(again.sent.at(-1)).toEqual({ type: 'ended', code: 'offline', reason: 'The browser disconnected.' });
+    expect(again.closed).toBeUndefined();
+    again.close();
+    // A tab closed under it: `closed`, from the browser's answer.
+    const second = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true, holds: [{ taskId: f.task.id, pageId: 2 }] });
+    second.ws.viewStart = () => ({ ok: false, error: 'That tab was closed.', code: 'no_page' });
+    const gone = new ConsoleSocket();
+    await routesOf(f).tabView(gone as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    expect(gone.sent.at(-1)).toMatchObject({ type: 'view', shown: false, code: 'closed', reason: 'That tab was closed.' });
+    expect(gone.closed?.code).toBe(1000);
+  });
+
+  it('Show tab says whether the window came in front there, and which window or tab group it is', async () => {
+    const f = await fixture();
+    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1' });
+    await f.opened(connection);
+    ws.reveal = () => ({ ok: true, data: { page_id: 2, raised: false, window: 'tavya — Ada' } });
+    expect(await f.pages.show('ada', f.task.id, 2)).toEqual({ shown: true, page: 2, browser: 'Chrome 131 on Linux', raised: false, window: 'tavya — Ada' });
+    const extension = await f.connect({ device: 'e1' });
+    await f.opened(extension.connection);
+    extension.ws.reveal = () => ({ ok: true, data: { page_id: 2, raised: true, group: 'Admin docs #1' } });
+    expect(await f.pages.show('ada', f.task.id, 2)).toMatchObject({ shown: true, raised: true, group: 'Admin docs #1' });
   });
 });

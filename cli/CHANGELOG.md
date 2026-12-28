@@ -3,6 +3,15 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.17.0
+
+**Use a task's tab from anywhere.** Show tab (and every tab link an agent
+sends you) now opens the page live in tavya, and you can use it there: click,
+scroll, type, paste, enter a code. It works the same from your phone. On the
+computer where tavya's browser runs, its window also comes to the front where
+your desktop allows it (X11, Sway, Hyprland, KDE); elsewhere tavya names the
+window to switch to: *tavya — your account*.
+
 ## 1.16.0
 
 **Show tab works from your phone.** When you open a task's tab from another

@@ -14,8 +14,9 @@
  * not is kept per person and task, so a task waiting on someone whose laptop is
  * asleep still says where its page is (and that the computer is offline).
  */
+import crypto from 'node:crypto';
 import type { Store } from '../store/db.js';
-import type { BrowserConnection, BrowserHub, BrowserKind, BrowserResult } from '../gateway/browser-hub.js';
+import type { BrowserConnection, BrowserHub, BrowserKind, BrowserResult, ViewSink } from '../gateway/browser-hub.js';
 import { featureEnabled } from './early-access.js';
 import { PERSON_BROWSER_FLAG, siteFromUrl, taskOwnerKey } from './person-browser.js';
 import { consoleOrigin, tabAnchor, taskPath } from '../domain/console-links.js';
@@ -24,6 +25,10 @@ import { versionAtLeast } from '../domain/person-devices.js';
 
 /** The versions that bring a tab to the front (`capabilities: {reveal: 1}`): older ones are asked to update. */
 export const REVEAL_VERSIONS = { extension: '1.4.0', cli: '1.11.0', desktop: '1.3.0' } as const;
+/** The versions whose live view the person can use (`capabilities: {drive: 1}`): older ones only send pictures. */
+export const DRIVE_VERSIONS = { extension: '1.6.0', cli: '1.17.0', desktop: '1.9.0' } as const;
+/** How long a browser has to start streaming a page (it activates the tab and measures it). */
+const DRIVE_MS = 8_000;
 /** How long a browser has to answer (it focuses a window and a tab: instant when it is there). */
 const REVEAL_MS = 8_000;
 /** What is kept of a browser that is not connected is forgotten after this (its tabs are long gone or forgotten). */
@@ -50,7 +55,7 @@ export interface ShownPage {
 }
 
 /** Why a page could not be shown, in one line for the person; `code` for the console. */
-export type ShowAnswer = { shown: true; page: number; browser: string }
+export type ShowAnswer = { shown: true; page: number; browser: string; raised?: boolean; window?: string; group?: string }
   | { shown: false; code: 'not_found' | 'closed' | 'offline' | 'update' | 'no_answer' | 'unavailable'; reason: string; page?: number; browser?: string };
 /**
  * A live look at a page (Show tab's viewer, on any device): its picture now, or why there is none — always with where
@@ -61,6 +66,13 @@ export type ShowAnswer = { shown: true; page: number; browser: string }
 export type ViewAnswer = ViewWhere & ({ shown: true; image: string; at: number }
   | { shown: false; code: ViewCode; reason: string; fix?: ViewFix; detail?: string; last?: Picture });
 export type ViewCode = Extract<ShowAnswer, { shown: false }>['code'] | 'blocked' | 'pending';
+/**
+ * Show tab's live view, driven (drive): the page streaming to `sink` (`live`, the view's id and the page's viewport in CSS
+ * pixels), or why it is not, as a view answer says it (with where the page is). `update`: a browser that only sends
+ * pictures (the console shows those, saying so).
+ */
+export type DriveAnswer = ViewWhere & ({ live: true; view: string; width: number; height: number }
+  | { live: false; code: ViewCode; reason: string; fix?: ViewFix; detail?: string });
 /** Where a page is, as its person reads it. */
 export interface ViewWhere { page?: number; browser?: string; kind?: BrowserKind; computer?: string; title?: string; site?: string; online?: boolean; seenAt?: number }
 /** What the person does about it: one short line, and the exact command when there is one (their own account's). */
@@ -86,6 +98,8 @@ export interface BrowserPagesDeps {
   store: Store;
   hub: Pick<BrowserHub, 'online'>;
   reveal: BrowserHub['reveal'];
+  /** Start a live view on a browser that can be driven (BrowserHub.startView). */
+  startView?: BrowserHub['startView'];
   /** A picture of a task's page as its browser shows it now (take_screenshot of that page, for its person to look at). */
   capture?(connection: BrowserConnection, task: { id: string; num?: number; title?: string }, page: number, ms: number): Promise<BrowserResult>;
   organizationEnabled(organizationId: string): Promise<boolean>;
@@ -213,7 +227,10 @@ export class BrowserPages {
     if (!connection) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
     if (!connection.reveal) return { shown: false, code: 'update', reason: updateText(connection), ...said };
     const result = await this.deps.reveal(connection, taskId, wanted.page, REVEAL_MS);
-    if (result.ok) return { shown: true, ...said };
+    // Whether its window came in front (the desktop's to allow), and which window or tab group it is, for the person to switch to.
+    if (result.ok) return { shown: true, ...said, ...(typeof result.data.raised === 'boolean' ? { raised: result.data.raised } : {}),
+      ...(typeof result.data.window === 'string' && result.data.window ? { window: result.data.window.slice(0, 120) } : {}),
+      ...(typeof result.data.group === 'string' && result.data.group ? { group: result.data.group.slice(0, 60) } : {}) };
     if (result.code === 'no_page') {
       await this.remember(connection, taskId);
       return { shown: false, code: 'closed', reason: 'That tab was closed.', ...said };
@@ -280,6 +297,46 @@ export class BrowserPages {
     const title = typeof result.data.title === 'string' ? result.data.title.slice(0, 200) : wanted.title;
     const site = typeof result.data.url === 'string' && /^https?:/i.test(result.data.url) ? siteFromUrl(result.data.url) : wanted.site;
     return { ...where, shown: true, image: `data:image/png;base64,${png}`, at: Date.now(), ...(title ? { title } : {}), ...(site ? { site } : {}) };
+  }
+
+  /**
+   * Show tab's live view, driven by its person (browser-extension/lib/live-view.js): the page streams to `sink` and
+   * takes their input (BrowserHub.viewInput) until its view is stopped. The same who and which page as `view`. A browser
+   * that cannot be driven (too old) says `update` with the step that updates it; the console then shows pictures.
+   */
+  async drive(userId: string, taskId: string, page: number | undefined, sink: ViewSink,
+    opts: { maxWidth?: number; maxHeight?: number; quality?: number } = {}): Promise<DriveAnswer> {
+    if (!this.deps.startView || !(await this.actsFor(userId, taskId))) return { live: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
+    const pages = await this.placed(this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
+    const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
+    if (!wanted) return { live: false, code: 'closed', reason: 'That tab was closed.' };
+    const where: ViewWhere = { page: wanted.page, browser: wanted.browser, kind: wanted.kind, online: wanted.online,
+      ...(wanted.computer ? { computer: wanted.computer } : {}), ...(wanted.title ? { title: wanted.title } : {}), ...(wanted.site ? { site: wanted.site } : {}),
+      ...(wanted.seenAt ? { seenAt: wanted.seenAt } : {}) };
+    const place = placeOf(wanted);
+    const connection = wanted.online ? this.deps.hub.online(userId, wanted.kind).find((candidate) => candidate.pages.has(`${taskId}:${wanted.page}`)) : undefined;
+    if (!connection) {
+      const fix = await this.deps.step?.(userId, wanted.kind, 'offline').catch(() => undefined);
+      return { ...where, live: false, code: 'offline', reason: `${capital(place)} is offline.`, ...(fix ? { fix } : {}) };
+    }
+    if (!connection.drive) {
+      const min = DRIVE_VERSIONS[connection.kind === 'extension' ? 'extension' : connection.app === 'desktop' ? 'desktop' : 'cli'];
+      const fix = await this.deps.step?.(userId, connection.kind, 'too-old', min).catch(() => undefined);
+      return { ...where, live: false, code: 'update', reason: `Picture only: update ${connection.kind === 'extension' ? 'the tavya extension' : connection.app === 'desktop' ? 'the tavya app' : 'the tavya CLI'} to use it here.`,
+        ...(fix ? { fix } : {}), detail: `${connection.device.version || 'This version'} sends pictures only; ${min} or later takes your clicks and typing.` };
+    }
+    const task = await this.deps.store.getTask(taskId);
+    const id = `view_${crypto.randomUUID()}`;
+    const result = await this.deps.startView(connection, { id, task: { id: taskId, ...(task?.num != null ? { num: task.num } : {}), ...(task?.title ? { title: task.title } : {}) },
+      pageId: wanted.page, ...(opts.maxWidth ? { maxWidth: opts.maxWidth } : {}), ...(opts.maxHeight ? { maxHeight: opts.maxHeight } : {}), ...(opts.quality ? { quality: opts.quality } : {}) }, sink, DRIVE_MS);
+    if (result.ok) return { ...where, live: true, view: id, width: Number(result.data.width) || 0, height: Number(result.data.height) || 0 };
+    if (result.code === 'no_page') {
+      await this.remember(connection, taskId);
+      return { ...where, live: false, code: 'closed', reason: 'That tab was closed.' };
+    }
+    if (result.code === 'offline') return { ...where, live: false, code: 'offline', reason: `${capital(place)} is offline.` };
+    return { ...where, live: false, code: 'no_answer', reason: `No answer from ${computerOf(wanted)}: it may be asleep or locked.`,
+      detail: String(result.error ?? '').slice(0, 200) };
   }
 
   /**

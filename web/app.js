@@ -40591,7 +40591,12 @@ async function showTab(taskId, page) {
   try {
     const answer = await api('/api/user/browser/pages/show', { method: 'POST', body: JSON.stringify({ task: taskId, ...(page ? { page } : {}) }) });
     // Brought forward there, and live here; a browser too old to bring it forward still paints it.
-    if (answer?.shown || ['update', 'no_answer'].includes(answer?.code)) { openTabView(taskId, answer.page ?? page, { ...known, browser: answer.browser || known?.browser }); return; }
+    // Also in front there when its desktop allowed it; else the viewer names the window (or tab group) to switch to.
+    if (answer?.shown || ['update', 'no_answer'].includes(answer?.code)) {
+      openTabView(taskId, answer.page ?? page, { ...known, browser: answer.browser || known?.browser,
+        ...(answer.raised !== undefined ? { raised: answer.raised } : {}), ...(answer.window ? { window: answer.window } : {}), ...(answer.group ? { group: answer.group } : {}) });
+      return;
+    }
     toast(answer?.reason || 'That tab can’t be shown now.', true);
     // A closed tab is not offered again.
     if (['closed', 'not_found'].includes(answer?.code) && S.browserPages?.[taskId]) {
@@ -40601,13 +40606,12 @@ async function showTab(taskId, page) {
     }
   } catch (error) { toast(plainError(error), true); }
 }
-/** How often the live view asks its browser for a new picture while it is open and seen (one with none to give: TAB_VIEW_IDLE_MS). */
-const TAB_VIEW_MS = 2500;
-const TAB_VIEW_IDLE_MS = 5000;
 /** What an answer says of where its page is (the rest is the picture or why there is none). */
 const TAB_VIEW_WHERE = ['page', 'browser', 'kind', 'computer', 'title', 'site', 'online', 'seenAt'];
 /** No picture by then: the viewer says so, and what it may mean, while it still waits. */
 const TAB_VIEW_SLOW_MS = 2000;
+/** A live view's socket that dropped (not closed by tavya for good) opens again after this. */
+const TAB_VIEW_RETRY_MS = 2000;
 /** Where a page's browser is, as its person says it: "tavya’s browser on manyu-ThinkPad-T480", "Chrome on macOS". */
 function tabViewPlace(where) {
   if (where.kind !== 'computer') return where.browser || 'your browser';
@@ -40631,40 +40635,196 @@ function tabViewReason(where, code, reason) {
   return short.replace(/^(?!tavya)./, (c) => c.toUpperCase());
 }
 /**
- * A task's page, live, on any device (wiki features/browser-extension § Show tab): from the first moment it says where
- * the page is (its title, site, which browser on which computer, offline since when); it paints the last picture tavya
- * has of it at once (`last=1`), then the live one, refreshed while the viewer is open and the console seen. No picture
- * within TAB_VIEW_SLOW_MS, or none at all: one short line why and what fixes it (the exact command to copy), the
- * last picture dimmed with its age; never a bare "Loading…".
+ * The one line under a live page: it is live and usable here, and where else it is — in front on its computer
+ * (`raised`), or which window (tavya's browser: "tavya — <account>") or tab group (the extension's) to switch to there.
+ */
+function tabViewHint(where, { touch = false } = {}) {
+  const here = touch ? 'Tap to use it here' : 'Click and type here';
+  if (where.raised) return `${here} · also in front on ${tabViewComputer(where)}`;
+  if (where.window) return `${here}, or switch to “${where.window}” on ${tabViewComputer(where)}`;
+  if (where.group) return `${here}, or open the tab group “${where.group}” in ${where.browser || 'your browser'}`;
+  return here;
+}
+/** CDP's modifier bits (Alt 1, Control 2, Meta 4, Shift 8), from an event; a Mac's ⌘ is Control for a page on another system. */
+function tabViewMods(event, macToCtrl) {
+  const meta = event.metaKey && !macToCtrl, ctrl = event.ctrlKey || (event.metaKey && macToCtrl);
+  return (event.altKey ? 1 : 0) | (ctrl ? 2 : 0) | (meta ? 4 : 0) | (event.shiftKey ? 8 : 0);
+}
+const TAB_VIEW_BUTTON = ['left', 'middle', 'right'];
+const TAB_VIEW_SILENT_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'Dead', 'Unidentified', 'Process', 'Escape', 'Fn', 'OS']);
+/**
+ * The person's input on the live picture, as Show tab's events (src/domain/tab-input.ts): the mouse (a click, a drag,
+ * a double click, the right button, hovering), the wheel, a finger (a tap clicks, a drag scrolls; two fingers zoom the
+ * picture), keys and text through a hidden text field (its IME and the phone's keyboard; a paste is one text). Points are
+ * the page's own CSS pixels (`size()`); a wheel or a finger's scroll moves the page as far as it moved the picture.
+ * `send(events)`.
+ */
+function tabViewInput({ image, keys, size, send, remoteMac }) {
+  const consoleMac = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || '');
+  const mac = { get toCtrl() { return consoleMac && !remoteMac(); } };
+  const point = (clientX, clientY) => {
+    const box = image.getBoundingClientRect();
+    const { w, h } = size();
+    const width = image.clientWidth || box.width, height = image.clientHeight || box.height;
+    if (!w || !h || !width || !height) return undefined;
+    const x = (clientX - box.left - image.clientLeft) / width * w, y = (clientY - box.top - image.clientTop) / height * h;
+    return { x: Math.max(0, Math.min(w - 1, x)), y: Math.max(0, Math.min(h - 1, y)) };
+  };
+  const scale = () => { const { w } = size(); return w && image.clientWidth ? w / image.clientWidth : 1; };
+  let moved = null, frame = 0;
+  const flush = () => { frame = 0; if (moved) { send([moved]); moved = null; } };
+  const later = (event) => { moved = event; if (!frame) frame = requestAnimationFrame(flush); };
+  const now = (events) => { if (frame) { cancelAnimationFrame(frame); flush(); } send(events); };
+  image.draggable = false;
+  // The mouse (a finger's compatibility mouse events never come: its pointerdown is cancelled below).
+  image.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    keys.focus({ preventScroll: true });
+    const at = point(event.clientX, event.clientY);
+    if (at) now([{ t: 'mouse', type: 'down', ...at, button: TAB_VIEW_BUTTON[event.button] || 'left', clicks: Math.max(1, Math.min(3, event.detail || 1)), mods: tabViewMods(event, mac.toCtrl) }]);
+    const up = (released) => {
+      removeEventListener('mouseup', up, true);
+      const last = point(released.clientX, released.clientY) || at;
+      if (last) now([{ t: 'mouse', type: 'up', ...last, button: TAB_VIEW_BUTTON[released.button] || 'left', clicks: Math.max(1, Math.min(3, event.detail || 1)), mods: tabViewMods(released, mac.toCtrl) }]);
+    };
+    addEventListener('mouseup', up, true);
+  });
+  // Hovering and dragging: at most once a frame.
+  const hover = (event) => {
+    const at = point(event.clientX, event.clientY);
+    if (at) later({ t: 'mouse', type: 'move', ...at, buttons: event.buttons & 7, mods: tabViewMods(event, mac.toCtrl) });
+  };
+  image.addEventListener('mousemove', hover);
+  image.addEventListener('contextmenu', (event) => event.preventDefault());
+  image.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const at = point(event.clientX, event.clientY);
+    const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1;
+    if (at) send([{ t: 'wheel', ...at, dx: Math.round(event.deltaX * unit * scale()), dy: Math.round(event.deltaY * unit * scale()), mods: tabViewMods(event, mac.toCtrl) }]);
+  }, { passive: false });
+  // A finger: a tap is a click where it lifted; a drag scrolls the page with it.
+  let touch = null;
+  image.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse') return;
+    event.preventDefault();
+    touch = { id: event.pointerId, x: event.clientX, y: event.clientY, lastX: event.clientX, lastY: event.clientY, scrolled: false };
+    try { image.setPointerCapture?.(event.pointerId); } catch { /* a pointer already gone */ }
+  });
+  image.addEventListener('pointermove', (event) => {
+    if (!touch || event.pointerId !== touch.id) return;
+    if (!touch.scrolled && Math.hypot(event.clientX - touch.x, event.clientY - touch.y) < 8) return;
+    touch.scrolled = true;
+    const at = point(touch.x, touch.y);
+    const dx = (touch.lastX - event.clientX) * scale(), dy = (touch.lastY - event.clientY) * scale();
+    touch.lastX = event.clientX; touch.lastY = event.clientY;
+    if (at) later({ t: 'wheel', ...at, dx: Math.round(dx), dy: Math.round(dy) });
+  });
+  const lifted = (event) => {
+    if (!touch || event.pointerId !== touch.id) return;
+    const tap = !touch.scrolled && event.type === 'pointerup';
+    touch = null;
+    const at = tap ? point(event.clientX, event.clientY) : undefined;
+    if (at) now([{ t: 'mouse', type: 'down', ...at, button: 'left', clicks: 1 }, { t: 'mouse', type: 'up', ...at, button: 'left', clicks: 1 }]);
+  };
+  image.addEventListener('pointerup', lifted);
+  image.addEventListener('pointercancel', lifted);
+  // Keys: one that types, types (its key events too, for pages that listen to them); others go as keys; an IME composes.
+  const down = new Set();
+  keys.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229 || TAB_VIEW_SILENT_KEYS.has(event.key)) return;
+    const mods = tabViewMods(event, mac.toCtrl);
+    // Paste is the paste event's (the clipboard's text, as one text).
+    if ((mods & 6) && /^v$/i.test(event.key) && !(mods & 1)) return;
+    event.preventDefault();
+    down.add(event.code || event.key);
+    const types = [...event.key].length === 1 && !(mods & 7);
+    now([{ t: 'key', type: 'down', key: event.key, ...(event.code ? { code: event.code } : {}), ...(event.keyCode ? { keyCode: event.keyCode } : {}),
+      ...(types ? { text: event.key } : {}), mods }]);
+  });
+  keys.addEventListener('keyup', (event) => {
+    if (!down.delete(event.code || event.key)) return;
+    event.preventDefault();
+    now([{ t: 'key', type: 'up', key: event.key, ...(event.code ? { code: event.code } : {}), ...(event.keyCode ? { keyCode: event.keyCode } : {}), mods: tabViewMods(event, mac.toCtrl) }]);
+  });
+  // A phone's keyboard (its keys are Unidentified): what it types, deletes or breaks.
+  const press = (key, keyCode, text) => now([{ t: 'key', type: 'down', key, code: key, keyCode, ...(text ? { text } : {}) }, { t: 'key', type: 'up', key, code: key, keyCode }]);
+  keys.addEventListener('beforeinput', (event) => {
+    if (event.isComposing || event.inputType === 'insertCompositionText') return;
+    if (event.inputType === 'insertText' && event.data) { event.preventDefault(); now([{ t: 'text', text: event.data }]); }
+    else if (event.inputType === 'deleteContentBackward') { event.preventDefault(); press('Backspace', 8); }
+    else if (event.inputType === 'deleteContentForward') { event.preventDefault(); press('Delete', 46); }
+    else if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') { event.preventDefault(); press('Enter', 13, '\r'); }
+    else if (event.inputType !== 'insertFromPaste') event.preventDefault();
+  });
+  // What an IME composes (each change once: Chrome repeats the last as it commits), then what it commits.
+  let composed = null;
+  keys.addEventListener('compositionupdate', (event) => {
+    if ((event.data || '') === composed) return;
+    composed = event.data || '';
+    now([{ t: 'compose', text: composed }]);
+  });
+  keys.addEventListener('compositionend', (event) => {
+    composed = null;
+    now([event.data ? { t: 'text', text: event.data } : { t: 'compose', text: '' }]);
+    setTimeout(() => { keys.value = ''; }, 0);
+  });
+  keys.addEventListener('paste', (event) => {
+    event.preventDefault();
+    const text = event.clipboardData?.getData('text/plain') || '';
+    if (text) now([{ t: 'text', text: text.slice(0, 10_000) }]);
+  });
+  // Nothing stays in the field: what it took went to the page.
+  keys.addEventListener('input', (event) => { if (!event.isComposing) keys.value = ''; });
+}
+/**
+ * A task's page, live and usable, on any device (wiki features/browser-extension § Show tab): it says where the page is
+ * from the first moment (its title, site, which browser on which computer, offline since when) and paints the last
+ * picture tavya has of it at once; then the page itself streams in (`/ws/tab-view`), and what the person clicks,
+ * scrolls and types on it happens in that tab. One line says so, and where else it is (in front on its computer, or
+ * which window to switch to there). A browser too old to be driven sends a picture every few seconds, saying so and
+ * what to update. No picture within TAB_VIEW_SLOW_MS, or none at all: one short line why and what fixes it (the exact
+ * command to copy), the last picture dimmed with its age; never a bare "Loading…".
  */
 function openTabView(taskId, page, known = {}) {
   document.querySelector('dialog.tab-view')?.close();
   const dialog = document.createElement('dialog');
   dialog.className = 'mcp-dialog tab-view';
   dialog.setAttribute('aria-label', 'Tab');
+  const touch = !!globalThis.matchMedia?.('(pointer: coarse)').matches;
   let where = { page, ...known };
   dialog.innerHTML = `<div class="mcp-dialog-header"><h2 class="tab-view-title">${ICON.tab}<span></span></h2>
+      <span class="tab-view-live" hidden title="The real tab, live: what you click, scroll and type here happens there">Live</span>
+      ${touch ? `<button type="button" class="btn sm tab-view-type" hidden aria-label="Type" title="Type into the page">${ICON.keyboard}</button>` : ''}
       <button type="button" class="btn sm tab-view-close" aria-label="Close">✕</button></div>
     <p class="tab-view-where"></p>
-    <div class="tab-view-body"><figure class="tab-view-figure" hidden><img class="tab-view-image" alt=""><figcaption class="tab-view-age"></figcaption></figure>
+    <div class="tab-view-body"><figure class="tab-view-figure" hidden><img class="tab-view-image" alt=""><figcaption class="tab-view-age"></figcaption>
+      <textarea class="tab-view-keys" aria-label="Type into the page" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea></figure>
+      <p class="tab-view-hint" hidden></p>
       <div class="tab-view-said"><p class="tab-view-message" role="status"></p><span class="device-cmd tab-view-fix" hidden><span class="tab-view-fix-title"></span><code></code><button type="button" class="btn sm" aria-label="Copy command" title="Copy">${ICON.copy}</button></span></div></div>`;
   document.body.appendChild(dialog);
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   dialog.querySelector('.tab-view-close').onclick = () => dialog.close();
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
-  let timer = 0;
-  let slow = 0;
+  let slow = 0, retry = 0;
   let open = true;
   let live = false;
+  let interactive = false;
   let shownAt = 0;
   let answered = false;
-  dialog.addEventListener('close', () => { open = false; clearTimeout(timer); clearTimeout(slow); dialog.remove(); }, { once: true });
+  let socket = null;
+  let painted = 0;
+  let size = { w: 0, h: 0 };
   const figure = dialog.querySelector('.tab-view-figure');
   const image = dialog.querySelector('.tab-view-image');
+  const keys = dialog.querySelector('.tab-view-keys');
   const age = dialog.querySelector('.tab-view-age');
+  const hint = dialog.querySelector('.tab-view-hint');
+  const chip = dialog.querySelector('.tab-view-live');
+  const typeButton = dialog.querySelector('.tab-view-type');
   const message = dialog.querySelector('.tab-view-message');
   const fix = dialog.querySelector('.tab-view-fix');
   fix.querySelector('button').onclick = () => copyToClipboard(fix.querySelector('code').textContent).then(() => toast('Copied'), () => {});
+  if (typeButton) typeButton.onclick = () => keys.focus({ preventScroll: true });
   const paintWhere = (more = {}) => {
     const said = Object.entries(more || {}).filter(([key, value]) => TAB_VIEW_WHERE.includes(key) && value !== undefined && value !== '');
     where = { ...where, ...Object.fromEntries(said) };
@@ -40680,6 +40840,16 @@ function openTabView(taskId, page, known = {}) {
     fix.hidden = !step?.command;
     if (step?.command) { fix.querySelector('code').textContent = step.command; fix.querySelector('.tab-view-fix-title').textContent = step.title ? `${step.title}:` : ''; }
   };
+  /** Live and usable here, or not (a picture, or none): the chip, the one line, the input. */
+  const usable = (on) => {
+    interactive = on;
+    chip.hidden = !on;
+    if (typeButton) typeButton.hidden = !on;
+    hint.hidden = !on;
+    hint.textContent = on ? tabViewHint(where, { touch }) : '';
+    figure.classList.toggle('driven', on);
+    if (on && !touch) keys.focus({ preventScroll: true });
+  };
   /** A picture: live (`at` now), or the last one tavya has, dimmed with its age. */
   const paint = (picture, isLive) => {
     image.src = picture.image;
@@ -40690,46 +40860,100 @@ function openTabView(taskId, page, known = {}) {
     live = isLive;
     shownAt = picture.at || Date.now();
   };
-  const query = `/api/user/browser/pages/view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}`;
-  const waiting = () => (where.online === false ? tabViewReason(where, 'offline') : `Asking ${tabViewComputer(where)} for the page…`);
-  const refresh = async () => {
-    if (!open) return;
-    if (document.visibilityState === 'hidden') { timer = setTimeout(refresh, TAB_VIEW_MS); return; }
-    let next = TAB_VIEW_MS;
-    try {
-      const view = await api(query);
-      if (!open) return;
-      answered = true;
-      clearTimeout(slow);
-      paintWhere(view);
-      if (view?.shown) {
-        paint(view, true);
-        say('');
-      } else {
-        if (view?.last && !live) paint(view.last, false);
-        // The live picture it showed stays, dimmed, saying how old it is.
-        if (live) { figure.classList.add('stale'); age.hidden = false; age.textContent = `As of ${fmtAgo(shownAt)}`; live = false; }
-        say(tabViewReason(where, view?.code, view?.reason) || 'That tab can’t be shown now.', { fix: view?.fix, tip: view?.detail });
-        // A closed tab does not come back by asking again; an offline or outdated browser may, so it is asked less often.
-        if (['closed', 'not_found'].includes(view?.code)) { if (view.code === 'closed') figure.hidden = true; return; }
-        next = TAB_VIEW_IDLE_MS;
-      }
-    } catch (error) { if (open) { answered = true; say(plainError(error)); next = TAB_VIEW_IDLE_MS; } }
-    if (open) timer = setTimeout(refresh, next);
+  const dim = () => { if (live) { figure.classList.add('stale'); age.hidden = false; age.textContent = `As of ${fmtAgo(shownAt)}`; live = false; } };
+  const send = (body) => { if (socket?.readyState === 1) socket.send(JSON.stringify(body)); };
+  tabViewInput({ image, keys, size: () => size, remoteMac: () => /macOS/.test(where.browser || ''),
+    send: (events) => { if (interactive && events.length) send({ type: 'input', events }); } });
+  /** A frame of the stream: painted once decoded (never a blank between two), then acknowledged so the next comes. */
+  const frame = (next) => {
+    const picture = new Image();
+    picture.src = next.image;
+    const done = () => {
+      if (!open || next.seq < painted) return;
+      painted = next.seq;
+      if (next.w && next.h) size = { w: next.w, h: next.h };
+      paint({ image: next.image, at: next.at }, true);
+      say('');
+      send({ type: 'ack', seq: next.seq });
+    };
+    (picture.decode ? picture.decode() : Promise.resolve()).then(done, done);
   };
+  /** A view answer (where it is; a picture, the last one, or why not). */
+  const view = (answer) => {
+    // Still asking (the first paint's answer): the line that says what a silence may mean still comes.
+    if (answer?.code !== 'pending') { answered = true; clearTimeout(slow); }
+    paintWhere(answer);
+    if (answer?.shown) {
+      paint(answer, true);
+      // A browser that only sends pictures: said, with what to update.
+      say(answer.note?.reason || '', { fix: answer.note?.fix, tip: answer.note?.detail });
+      return;
+    }
+    if (answer?.last && !live) paint(answer.last, false);
+    dim();
+    if (answer?.code === 'pending') { if (!answered) say(waiting()); return; }
+    say(tabViewReason(where, answer?.code, answer?.reason) || 'That tab can’t be shown now.', { fix: answer?.fix, tip: answer?.detail });
+    if (answer?.code === 'closed') figure.hidden = true;
+  };
+  const waiting = () => (where.online === false ? tabViewReason(where, 'offline') : `Asking ${tabViewComputer(where)} for the page…`);
+  const width = () => Math.round(Math.min(1600, Math.max(320, (dialog.clientWidth || innerWidth) * (globalThis.devicePixelRatio || 1))));
+  const connect = () => {
+    clearTimeout(retry);
+    if (!open || document.visibilityState === 'hidden' || socket) return;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws/tab-view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}&w=${width()}`);
+    socket = ws;
+    let final = false;
+    ws.onmessage = (event) => {
+      let data;
+      try { data = JSON.parse(event.data); } catch { return; }
+      if (!open) return;
+      if (data.type === 'frame') { frame(data); return; }
+      if (data.type === 'live') {
+        answered = true;
+        clearTimeout(slow);
+        paintWhere(data);
+        if (data.width && data.height) size = { w: data.width, h: data.height };
+        if (!live) say(waiting());
+        usable(true);
+        return;
+      }
+      if (data.type === 'ended') { usable(false); dim(); say(tabViewReason(where, data.code, data.reason) || 'That tab can’t be shown now.'); final = data.code === 'closed' || data.code === 'replaced'; return; }
+      if (data.type === 'view') {
+        usable(false);
+        view(data);
+        if (['closed', 'not_found'].includes(data.code)) final = true;
+      }
+    };
+    ws.onclose = (event) => {
+      if (socket === ws) socket = null;
+      usable(false);
+      if (!open || final || event.code === 1000 || event.code === 4400 || event.code === 4403) return;
+      if (event.code === 4401) { say('Sign in again to see this tab.'); return; }
+      dim();
+      retry = setTimeout(connect, TAB_VIEW_RETRY_MS);
+    };
+  };
+  // Hidden: the stream stops (no frames for nobody); seen again, it starts again.
+  const visibility = () => {
+    if (document.visibilityState === 'hidden') { const ws = socket; socket = null; try { ws?.close(1000, 'hidden'); } catch {} usable(false); }
+    else connect();
+  };
+  document.addEventListener('visibilitychange', visibility);
+  dialog.addEventListener('close', () => {
+    open = false;
+    clearTimeout(slow); clearTimeout(retry);
+    document.removeEventListener('visibilitychange', visibility);
+    const ws = socket; socket = null;
+    try { ws?.close(1000, 'closed'); } catch {}
+    dialog.remove();
+  }, { once: true });
   paintWhere();
   say(waiting());
   dialog.showModal();
-  // First paint: where it is (above), and the last picture tavya has, before the browser is asked.
-  void api(`${query}&last=1`).then((view) => {
-    if (!open || answered) return;
-    paintWhere(view);
-    if (view?.last && !live) paint(view.last, false);
-    if (view?.code === 'offline' || view?.code === 'closed') say(tabViewReason(where, view.code, view.reason), { fix: view.fix, tip: view.detail });
-  }, () => {});
   // Nothing yet: say what it may mean, still waiting.
   slow = setTimeout(() => { if (open && !answered) say(`No picture yet: ${tabViewComputer(where)} may be asleep or locked.`); }, TAB_VIEW_SLOW_MS);
-  void refresh();
+  connect();
   return dialog;
 }
 // One handler for every Show tab and every link to a task's page, wherever it is drawn (before a row opens its task).
