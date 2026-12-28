@@ -48,7 +48,8 @@ export function formSubject(form: MessageForm): string {
 
 /** Whether a person's reply reads as this form's answer (web/app.js answersForm: the console writes it so). */
 export function answersForm(form: MessageForm, text: string): boolean {
-  const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').trim();
+  // A dictated reply is marked `[narrated:] ` after any head (web/app.js narrated): the words are the answer.
+  const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').replace(/^\[narrated:\] ?/, '').trim();
   if (!reply) return false;
   if (form.quick) {
     const said = reply.toLowerCase();

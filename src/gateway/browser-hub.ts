@@ -41,6 +41,9 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   receipts?: boolean;
   /** It brings a task's tab to the front when its person asks (`capabilities: {reveal: 1}`, extension 1.4.0, CLI 1.10.0, app 1.3.0): reveal(). */
   reveal?: boolean;
+  /** Show tab's live view streams a tab and takes its person's input there (`capabilities: {drive: 1}`, extension 1.6.0, CLI 1.16.0,
+   *  app 1.8.0; browser-extension/lib/live-view.js): startView(). Older ones send a picture when asked (take_screenshot). */
+  drive?: boolean;
   /** What tavya last saw of each page it holds (`<taskId>:<pageId>`), from its commands' answers: the person's Show tab names it. */
   pageInfo: Map<string, PageInfo>;
   /** tavya's browser on a computer that tells sites nothing about automation (`capabilities: {ordinary: 1}`: no
@@ -52,10 +55,29 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** tavya's browser on a computer that receives large files first and gives them to a page from disk
    *  (`capabilities: {transfers: 1}`, #1815: CLI 1.13.0, app 1.5.0; the receive_files command). */
   transfers?: boolean;
+  /** fill_credential writes a dropdown too: its check answers a <select>'s options, its write chooses one (`capabilities:
+   *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.7.0). */
+  selects?: boolean;
+  /** Its agent tabs act as in a focused window (driver.js § A focused window: a tab behind others takes clicks, a field's
+   *  blur fires) and a click says what followed (`after`) (`capabilities: {focused: 1}`, #1839, admin-docs #12: Tello's
+   *  Finalize Order did nothing; extension 1.7.1, CLI 1.19.0, app 1.10.0). */
+  focused?: boolean;
+  /** Sites tavya named to it as open after it refused them (tavya's browser on a computer only): one from before simple
+   *  permissions (CLI ≤ 1.11.x, app ≤ 1.3.x) judges payments, banking, government and password sites by its own categories
+   *  and opens one only when its policy names it (tavya-error df96fe87b088163d). Kept for this connection. */
+  named?: Set<string>;
   /** The policy last sent (its sites lent to agents): its version and JSON. */
   policy: { version: number; json: string };
   /** Tasks attached to it (they hold pages or sent it a command). */
   attached: Map<string, { organizationId: string; projectId: string; person?: string; at: number }>;
+}
+/**
+ * Where a live view's stream goes (the person's console socket, src/gateway/person-browser-routes.ts tabView): each frame the
+ * browser paints (a JPEG, base64; `w`×`h` the page's viewport in CSS pixels), and once, why it ended.
+ */
+export interface ViewSink {
+  frame(frame: { seq: number; data: string; w: number; h: number }): void;
+  ended(why: { code: string; reason: string }): void;
 }
 /** A page as its person's Show tab names it: its title and address when a command last saw them, and when. */
 export interface PageInfo { title?: string; url?: string; at: number }
@@ -73,6 +95,8 @@ export interface HubEvents<K extends string = BrowserKind> {
   request?(connection: BrowserConnection<K>, message: Record<string, unknown>): Promise<unknown>;
   /** What a browser holds of a task changed (a page opened, closed or went elsewhere): its person's Show tab keeps it (BrowserPages). */
   pagesChanged?(connection: BrowserConnection<K>, taskId: string): Promise<void>;
+  /** A picture of a task's page as its window shows it (an agent's screenshot, or Show tab's live view): its person's live view keeps the last. */
+  pictured?(connection: BrowserConnection<K>, taskId: string, pageId: number, png: string): void;
   /** It ran a command for a task (answered ok): that task is working in the person's browser now (its turns are a live flow). */
   used?(connection: BrowserConnection<K>, taskId: string): Promise<void>;
   /** A connection that had said hello closed: its code, its words, and tavya's own reason when tavya ended it (the history). */
@@ -86,6 +110,8 @@ const DISCONNECTED: BrowserResult = Object.freeze({ ok: false, error: 'The brows
 
 export class BrowserHub<K extends string = BrowserKind> {
   private connections = new Map<string, Set<BrowserConnection<K>>>();
+  /** Live views (Show tab), by their id: the browser streaming it and where its frames go. */
+  private views = new Map<string, { connection: BrowserConnection<K>; sink: ViewSink }>();
   private timer?: NodeJS.Timeout;
   /** Commands waiting for a person's browser to connect (whenOnline). */
   private arrivals = new Map<string, Set<() => void>>();
@@ -115,6 +141,9 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.ordinary = Number(message.capabilities?.ordinary) >= 1;
         connection.files = Number(message.capabilities?.files) >= 1;
         connection.transfers = Number(message.capabilities?.transfers) >= 1;
+        connection.selects = Number(message.capabilities?.selects) >= 1;
+        connection.drive = Number(message.capabilities?.drive) >= 1;
+        connection.focused = Number(message.capabilities?.focused) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);
@@ -144,6 +173,20 @@ export class BrowserHub<K extends string = BrowserKind> {
         waiting.resolve(ok === true ? { ok: true, data: data ?? {} } : { ok: false, error: String(rest.error ?? 'failed'), ...rest });
         return;
       }
+      // A live view's frame, and its end (Show tab): to the console that watches it, never kept.
+      if (message.type === 'frame' && typeof message.view === 'string') {
+        const view = this.views.get(message.view);
+        if (view?.connection === connection && typeof message.data === 'string')
+          view.sink.frame({ seq: Number(message.seq) || 0, data: message.data, w: Number(message.w) || 0, h: Number(message.h) || 0 });
+        return;
+      }
+      if (message.type === 'view-ended' && typeof message.view === 'string') {
+        const view = this.views.get(message.view);
+        if (view?.connection !== connection) return;
+        this.views.delete(message.view);
+        view.sink.ended({ code: String(message.code ?? 'ended').slice(0, 40), reason: String(message.reason ?? '').slice(0, 300) });
+        return;
+      }
       if (message.type === 'pong') return;
       // The extension checking the connection itself (after a network change): any answer proves it.
       if (message.type === 'ping') { this.send(connection, { type: 'pong' }); return; }
@@ -169,6 +212,10 @@ export class BrowserHub<K extends string = BrowserKind> {
       if (!this.connections.get(grant.userId)?.size) this.connections.delete(grant.userId);
       for (const [, waiting] of connection.pending) { clearTimeout(waiting.timer); waiting.resolve(DISCONNECTED); }
       connection.pending.clear();
+      for (const [id, view] of this.views) if (view.connection === connection) {
+        this.views.delete(id);
+        view.sink.ended({ code: 'offline', reason: 'The browser disconnected.' });
+      }
       if (connection.helloAt === undefined || !this.events.closed) return;
       const written = this.events.closed(connection, { code: Number(code) || 1006, reason: String(reason ?? ''), ...(connection.endedBy ? { endedBy: connection.endedBy } : {}) })
         .catch((error) => console.warn('[browser] history write failed:', error?.message ?? error));
@@ -289,6 +336,10 @@ export class BrowserHub<K extends string = BrowserKind> {
         ...(typeof page.url === 'string' ? { url: page.url } : before?.url ? { url: before.url } : {}), at: Date.now() });
     };
     if (data) seen(data);
+    if (data && command.name === 'take_screenshot' && typeof data.png === 'string' && typeof data.page_id === 'number'
+      && (command.args as { full_page?: unknown } | undefined)?.full_page !== true) {
+      try { this.events.pictured?.(connection, command.taskId, data.page_id, data.png); } catch (error) { console.warn('[browser] picture not kept:', (error as Error)?.message ?? error); }
+    }
     if (data && typeof data.closed === 'number') this.forgetPage(connection, command.taskId, data.closed);
     if (data && Array.isArray(data.pages)) {
       for (const page of connection.pages) if (page.startsWith(`${command.taskId}:`)) connection.pages.delete(page);
@@ -326,6 +377,48 @@ export class BrowserHub<K extends string = BrowserKind> {
     });
     if (!result.ok && result.code === 'no_page') this.forgetPage(connection, taskId, pageId);
     return result;
+  }
+
+  /**
+   * Show tab's live view (`drive`, never an agent's command: its person's own look and input): the browser streams the
+   * task's page to `sink` until stopView, the page closes or either side goes. Answered within `ms` with the page's
+   * viewport ({page_id, width, height}); a browser without `drive` is never sent it: `update`.
+   */
+  async startView(connection: BrowserConnection<K>, view: { id: string; task: { id: string } & Record<string, unknown>; pageId: number;
+    maxWidth?: number; maxHeight?: number; quality?: number }, sink: ViewSink, ms: number): Promise<BrowserResult> {
+    if (!connection.drive) return { ok: false, error: 'too old to be used from tavya', code: 'update' };
+    if (connection.ws.readyState !== 1) return { ok: false, error: 'not connected', code: 'offline' };
+    const id = crypto.randomUUID();
+    // Its frames may come before its answer: they go to the sink from the start.
+    this.views.set(view.id, { connection, sink });
+    const result = await new Promise<BrowserResult>((resolve) => {
+      const timer = setTimeout(() => { connection.pending.delete(id); resolve({ ok: false, error: 'The browser did not answer in time', code: 'timeout' }); }, ms);
+      connection.pending.set(id, { resolve, timer });
+      this.send(connection, { type: 'view-start', id, view: view.id, task: view.task, page_id: view.pageId,
+        ...(view.maxWidth ? { max_width: view.maxWidth } : {}), ...(view.maxHeight ? { max_height: view.maxHeight } : {}), ...(view.quality ? { quality: view.quality } : {}) });
+    });
+    if (!result.ok) {
+      if (this.views.get(view.id)?.sink === sink) this.views.delete(view.id);
+      if (result.code === 'no_page') this.forgetPage(connection, view.task.id, view.pageId);
+    }
+    return result;
+  }
+
+  /** The person's input to a live view (checked by src/domain/tab-input.ts), and the frames their console painted. */
+  viewInput(viewId: string, events: unknown[]): void {
+    const view = this.views.get(viewId);
+    if (view) this.send(view.connection, { type: 'view-input', view: viewId, events });
+  }
+  viewAck(viewId: string, seq: number): void {
+    const view = this.views.get(viewId);
+    if (view) this.send(view.connection, { type: 'view-ack', view: viewId, seq });
+  }
+  /** The console stopped watching: the browser stops streaming. */
+  stopView(viewId: string): void {
+    const view = this.views.get(viewId);
+    if (!view) return;
+    this.views.delete(viewId);
+    this.send(view.connection, { type: 'view-stop', view: viewId });
   }
 
   /**

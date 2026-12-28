@@ -77,7 +77,8 @@ export interface RunTurnDeps {
   };
   spendCtx?: { projectId: string; taskId: string; organizationId?: string; capabilities?: string[]; participant?: string };
   /** Told of every spend: records it and routes one that waits for approval. */
-  onSpend?: (req: any, outcome: any) => void | Promise<void>;
+  /** Records (and routes) a spend; what it returns, if anything, is what the agent reads instead (the gateway's words, or its grant). */
+  onSpend?: (req: any, outcome: any) => unknown;
   /** Cancellation propagated from the workflow (SPEC §5.6 mid-turn cancel). */
   signal?: AbortSignal;
   heartbeat?: () => void;
@@ -467,7 +468,8 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
     async requestSpend(args) {
       if (!deps.budget || !deps.spendCtx) return { status: 'denied', reason: 'payments not configured' };
       const asked = await deps.budget.request(deps.spendCtx, args);
-      await deps.onSpend?.(args, asked);
+      const told = await deps.onSpend?.(args, asked) as typeof asked | undefined;
+      if (told) return told;
       // A spend waiting on a person is its Status card's Needs-you item, with
       // its Approve/Deny (src/platform/task-asks.ts): nothing goes into the
       // review info, which only the agent writes (#1592).

@@ -62,8 +62,24 @@ const FORM = `<form id="card" onsubmit="return false">
   };
 </script>`;
 
+// tavya-error 94a3a037240a7e17: Tello's checkout, whose expiry is two native dropdowns (Month 01…12 with values
+// 1…12, Year 2026…2046) and whose billing country is one too.
+const SELECTS = `<form id="card" onsubmit="return false">
+  <input id="number" autocomplete="cc-number" aria-label="Card number">
+  <select id="month" aria-label="Month"><option value="">Month</option>${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}">${String(i + 1).padStart(2, '0')}</option>`).join('')}</select>
+  <select id="year" aria-label="Year"><option value="">Year</option>${Array.from({ length: 21 }, (_, i) => `<option>${2026 + i}</option>`).join('')}</select>
+  <input id="cvc" maxlength="4" aria-label="Security code">
+  <select id="country" aria-label="Country"><option value="">Country</option><option value="CA">Canada</option><option value="US">United States</option></select>
+</form>
+<p id="changed"></p>
+<script>
+  for (const id of ['month', 'year', 'country']) document.getElementById(id).addEventListener('change', (e) => { changed.textContent += id + ' '; });
+  window.check = () => Object.fromEntries(['number', 'month', 'year', 'cvc', 'country'].map((id) => [id, document.getElementById(id).value]).concat([['changed', changed.textContent.trim()]]));
+</script>`;
+
 const pages: Record<string, string> = {
   'shop.example.test/form': FORM,
+  'shop.example.test/selects': SELECTS,
   // The card form inside a payment provider's frame from another site, out of process.
   'shop.example.test/checkout': `<h1>Checkout</h1><iframe id="pay" src="https://pay.vendor.test:PORT/form" width="600" height="200"></iframe>`,
   'pay.vendor.test/form': FORM,
@@ -184,6 +200,25 @@ describe.each(Object.keys(paths) as Array<keyof typeof paths>)('the %s card fill
       expect(text).not.toMatch(/"value":"123"|: 123\b/);
     }
     expect(aria).toContain('textbox "Street": 1 Main St');
+  });
+
+  it('picks the card’s month, year and country in native dropdowns (Tello), with the change events a choice fires', async () => {
+    const page = await open(`https://shop.example.test:${port}/selects`);
+    const withCountry = { ...card, billing: { country: 'US' } };
+    const selectors = { number: '#number', expMonth: '#month', expYear: '#year', cvc: '#cvc', country: '#country' };
+    if (name === 'world') await fillCardInWorld(hostWorld as any, { cdpUrl: devtools, domain: 'shop.example.test', selectors, details: withCountry });
+    else await fillCardViaCdp({ cdpUrl: devtools, domain: 'shop.example.test', selectors, details: withCountry });
+    expect(await page.evaluate('window.check()')).toEqual({ number: card.number, month: '3', year: '2031', cvc: card.cvc, country: 'US', changed: 'month year country' });
+  });
+
+  it('refuses a dropdown with no option for the card, leaving it as it was', async () => {
+    const page = await open(`https://shop.example.test:${port}/selects`);
+    const expired = { ...card, expYear: 2020 };
+    const selectors = { number: '#number', expMonth: '#month', expYear: '#year', cvc: '#cvc' };
+    const run = name === 'world' ? fillCardInWorld(hostWorld as any, { cdpUrl: devtools, domain: 'shop.example.test', selectors, details: expired })
+      : fillCardViaCdp({ cdpUrl: devtools, domain: 'shop.example.test', selectors, details: expired });
+    await expect(run).rejects.toThrow(/None of that dropdown’s options is the card’s expiry year/);
+    expect(await page.evaluate('window.check()')).toMatchObject({ year: '', cvc: '' });
   });
 });
 

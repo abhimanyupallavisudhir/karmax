@@ -13,7 +13,7 @@
 // Password fields are a fourth rule, judged on the focused element (accessibility), not here.
 'use strict';
 
-/** Browsers, by Linux desktop id (lowercased), executable or WM_CLASS; and by Mac bundle id / Windows exe for later. */
+/** Browsers, by Linux desktop id (lowercased), executable or WM_CLASS, Mac bundle id or app name, and Windows exe. */
 const BROWSERS = [
   'google-chrome', 'google-chrome-stable', 'google-chrome-beta', 'google-chrome-unstable', 'com.google.chrome', 'chrome', 'chromium', 'chromium-browser',
   'org.chromium.chromium', 'firefox', 'firefox-esr', 'org.mozilla.firefox', 'firefox_firefox', 'brave-browser', 'com.brave.browser', 'brave',
@@ -22,6 +22,13 @@ const BROWSERS = [
   'floorp', 'one.ablaze.floorp', 'torbrowser', 'tor browser', 'org.torproject.torbrowser-launcher', 'falkon', 'org.kde.falkon', 'konqueror',
   'org.kde.konqueror', 'midori', 'qutebrowser', 'org.qutebrowser.qutebrowser', 'yandex-browser', 'thorium-browser', 'ungoogled-chromium',
   'io.github.ungoogled_software.ungoogled_chromium', 'mullvad-browser', 'com.apple.safari', 'safari', 'arc', 'company.thebrowser.browser',
+  // Mac bundle ids and app names.
+  'com.apple.safaritechnologypreview', 'com.google.chrome.canary', 'com.google.chrome.beta', 'com.google.chrome.dev', 'google chrome',
+  'com.microsoft.edgemac', 'com.microsoft.edgemac.beta', 'microsoft edge', 'org.mozilla.firefoxdeveloperedition', 'org.mozilla.nightly',
+  'com.operasoftware.opera', 'com.operasoftware.operagx', 'com.kagi.kagimacos', 'orion', 'com.duckduckgo.macos.browser', 'duckduckgo',
+  'app.zen-browser.zen', 'net.mullvad.mullvadbrowser', 'org.torproject.torbrowser', 'com.sigmaos.sigmaos.macos', 'com.openai.atlas', 'company.thebrowser.dia',
+  // Windows executables (each also without .exe, as the Linux names above): chrome, msedge, firefox, brave… are there.
+  'iexplore', 'thorium', 'perplexity comet',
 ];
 
 /** Terminals and command launchers, by the same kinds of ids: one identity app, `terminal` ("Terminal"). */
@@ -36,6 +43,15 @@ const TERMINALS = [
   'krunner', 'org.kde.krunner', 'xfce4-appfinder', 'rofi', 'dmenu', 'ulauncher', 'albert', 'synapse', 'kupfer', 'gmrun', 'grun', 'wofi', 'fuzzel',
   'bemenu', 'tofi', 'lxpanel-run', 'mate-panel-run', 'xdg-terminal-exec', 'com.apple.terminal', 'com.googlecode.iterm2', 'windowsterminal.exe',
   'cmd.exe', 'powershell.exe', 'pwsh.exe', 'conhost.exe',
+  // Mac: terminals, and what runs commands or scripts as the person (Spotlight and its kind run apps and shortcuts).
+  'com.github.wez.wezterm', 'net.kovidgoyal.kitty', 'io.alacritty', 'org.alacritty', 'dev.warp.warp-stable', 'co.zeit.hyper', 'org.tabby',
+  'com.apple.spotlight', 'spotlight', 'com.runningwithcrayons.alfred', 'com.raycast.macos', 'com.apple.scripteditor2', 'com.apple.automator',
+  'com.apple.shortcuts', 'com.apple.shortcuts.droplet',
+  // Windows: its terminals, and what runs commands as the person: the Run box (windows.cjs RUN_BOX), Start's search,
+  // Task Manager (Run new task), PowerToys Run and its kind.
+  'windows-run', 'wt.exe', 'openconsole.exe', 'wsl.exe', 'wslhost.exe', 'mintty.exe', 'powershell_ise.exe', 'bash.exe', 'searchhost.exe',
+  'searchapp.exe', 'searchui.exe', 'startmenuexperiencehost.exe', 'taskmgr.exe', 'powertoys.powerlauncher.exe', 'flow.launcher.exe', 'wox.exe',
+  'keypirinha.exe', 'listary.exe', 'everything.exe',
 ];
 const TERMINAL = { key: 'terminal', name: 'Terminal' };
 
@@ -56,6 +72,15 @@ const IDENTITY = [
   ['org.gnome.polari', 'Polari'], ['hexchat', 'HexChat'], ['io.github.hexchat', 'HexChat'], ['pidgin', 'Pidgin'], ['im.pidgin.pidgin', 'Pidgin'],
   ['dino', 'Dino'], ['im.dino.dino', 'Dino'], ['gajim', 'Gajim'], ['org.gajim.gajim', 'Gajim'], ['com.apple.mail', 'Mail'], ['com.apple.mobilesms', 'Messages'],
   ['outlook', 'Outlook'], ['com.microsoft.outlook', 'Outlook'],
+  // Mac bundle ids.
+  ['com.tinyspeck.slackmacgap', 'Slack'], ['com.hnc.discord', 'Discord'], ['ru.keepcoder.telegram', 'Telegram'], ['telegram', 'Telegram'],
+  ['org.whispersystems.signal-desktop', 'Signal'], ['net.whatsapp.whatsapp', 'WhatsApp'], ['desktop.whatsapp', 'WhatsApp'],
+  ['com.microsoft.teams2', 'Teams'], ['com.microsoft.teams', 'Teams'], ['us.zoom.xos', 'Zoom'], ['com.apple.facetime', 'FaceTime'],
+  ['com.readdle.smartemail-mac', 'Spark'], ['com.superhuman.electron', 'Superhuman'], ['it.bloop.airmail2', 'Airmail'], ['im.riot.app', 'Element'],
+  ['com.agilebits.onepassword7', '1Password'],
+  // Windows executables (without .exe): the new Outlook, Mail and Calendar, Teams, Phone Link (the phone's messages).
+  ['olk', 'Outlook'], ['hxoutlook', 'Mail'], ['ms-teams', 'Teams'], ['teams', 'Teams'], ['whatsapp.root', 'WhatsApp'], ['phoneexperiencehost', 'Phone Link'],
+  ['keepass', 'KeePass'], ['proton mail', 'Proton Mail'], ['protonmail', 'Proton Mail'], ['proton pass', 'Proton Pass'],
   // Password managers and keyrings.
   ['1password', '1Password'], ['com.1password.1password', '1Password'], ['bitwarden', 'Bitwarden'], ['com.bitwarden.desktop', 'Bitwarden'],
   ['keepassxc', 'KeePassXC'], ['org.keepassxc.keepassxc', 'KeePassXC'], ['keepass2', 'KeePass'], ['org.gnome.seahorse.application', 'Passwords and Keys'],
@@ -83,6 +108,11 @@ const SYSTEM_PROMPTS = [
   'xdg-desktop-portal-lxqt', 'xdg-desktop-portal-xapp', 'org.freedesktop.impl.portal.desktop.gnome', 'org.freedesktop.impl.portal.desktop.kde',
   'gnome-initial-setup', 'org.gnome.shell.extensions', 'software-properties-gtk', 'update-manager', 'org.gnome.software',
   'com.apple.securityagent', 'securityagent', 'coreautha', 'com.apple.coreservicesuiagent', 'consent.exe', 'credentialuibroker.exe', 'userconsentverifier',
+  // Mac: Touch ID and password sheets, the privacy consent prompts ("… would like to access …", Accessibility's).
+  'com.apple.localauthentication.uiagent', 'localauthenticationremoteservice', 'com.apple.usernotificationcenter', 'usernotificationcenter',
+  'com.apple.accessibility.universalaccessauthwarn', 'universalaccessauthwarn', 'com.apple.tccd', 'com.apple.coreautha',
+  // Windows: the administrator prompt, sign-in and Windows Hello, the lock screen.
+  'logonui.exe', 'lockapp.exe', 'credentialenrollmentmanager.exe', 'securityhealthhost.exe',
 ];
 
 /** A tavya console page's title (web/app.js syncDocumentTitle: "… · tavya"), "tavya" its own segment, whatever a wrapper adds. */
@@ -94,10 +124,19 @@ const norm = (value) => String(value ?? '').trim().toLowerCase().replace(/\.desk
 /**
  * Judge a window from what the computer says of it: `ids` its app's possible ids (desktop id, flatpak or snap id,
  * WM_CLASS, executable name), `title`, `own` (one of tavya's own windows: its process is the app's), `prompt`
- * (the desktop shell says a system dialog is up there).
+ * (the desktop shell says a system dialog is up there), `elevated` (Windows: it runs as administrator, above the
+ * person's apps, so no input of theirs reaches it).
  * → {kind: 'ordinary' | 'browser' | 'identity' | 'blocked', key, name, why?}
  */
-function judgeWindow({ ids = [], name, title = '', own = false, prompt = false } = {}) {
+function judgeWindow({ ids = [], name, title = '', own = false, prompt = false, elevated = false } = {}) {
+  const judged = judgeApp({ ids, name, title, own, prompt });
+  if (!elevated || judged.kind === 'blocked') return judged;
+  // Hidden still where the app would be (a browser run as administrator is a browser).
+  return { kind: 'blocked', key: judged.key, name: judged.name, why: `${judged.name} runs as administrator: agents can’t act in it`,
+    ...(judged.kind === 'browser' || judged.kind === 'identity' ? { hide: true } : {}) };
+}
+
+function judgeApp({ ids, name, title, own, prompt }) {
   const keys = [...new Set(ids.map(norm).filter(Boolean))];
   const key = keys[0] ?? norm(name) ?? '';
   const shown = name || title || key || 'this window';

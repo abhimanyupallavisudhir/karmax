@@ -44,7 +44,7 @@ import { screenEnvironment, type SkippedEnv } from '../util/work-env.js';
 import { CHUNK_BYTES, chunkObjectKey, openCompressed, openDeterministic, openRandom,
   organizationKey, organizationKeyHandle, sha256 } from './chunk-store.js';
 import { REPOSITORY_ROUTE, RepositoryTokens, ResourceRepositoryServer, parseRepositoryName } from './resource-repository.js';
-import { PRUNE_POLICY, pruneDecision } from './restic-prune-policy.js';
+import { PRUNE_POLICY, pruneDecision, worthBytes } from './restic-prune-policy.js';
 import type { RepositoryPruneState } from '../store/repository-prunes.js';
 import { EditRefused, nativeReads, type FileEdit, type NativeRepository } from './restic-native/index.js';
 import { trashExits } from '../store/file-trash.js';
@@ -1750,10 +1750,13 @@ export class ProjectResourceService {
       if (state.markedAt === undefined) continue;
       const repository = await this.repositoryNamed(state.repository);
       if (!repository) { await this.store.deleteRepositoryPruneState(state.repository); continue; }
-      if (!pruneDecision(state, now, await this.store.repositoryStoredBytes(state.repository)).due) continue;
+      const stored = await this.store.repositoryStoredBytes(state.repository);
+      const decision = pruneDecision(state, now, stored);
+      if (!decision.due) continue;
       // An upload in progress does not hold it: its anchor snapshot keeps its blobs.
       if (await this.restic.saveInProgress(repository)) continue;
-      try { await this.restic.prune(repository, options.signal ? { signal: options.signal } : {}); pruned++; }
+      const why = { rule: decision.reason!, thresholdBytes: worthBytes(stored) };
+      try { await this.restic.prune(repository, why, options.signal ? { signal: options.signal } : {}); pruned++; }
       catch (error) { console.warn(`resource repository ${repository.name}: prune deferred: ${message(error)}`); continue; }
       await this.derivedFiles?.pruned(repository.name, () => this.restic.native(repository))
         .catch((error) => console.warn(`resource repository ${repository.name}: derived files not checked: ${message(error)}`));

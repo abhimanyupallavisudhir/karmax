@@ -12431,11 +12431,12 @@ function askTavya({ listen = false, share = null, projectFiles = null } = {}) {
       const projectId = home || where.projectId;
       const created = where.canAsk && (!home || home === where.ceoProjectId)
         ? await api(`/api/organizations/${encodeURIComponent(organizationId)}/ask`, { method: 'POST',
-          body: JSON.stringify({ prompt: text, ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}) }) })
+          body: JSON.stringify({ prompt: dictatedSend('ask', text), ...(images ? { images } : {}), ...(files ? { files } : {}), ...(projectFiles ? { projectFiles } : {}) }) })
         : await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: 'POST', body: JSON.stringify({
           workflow: NEW_TASK_WORKFLOW, ownAuthority: true, ...(projectFiles ? { projectFiles } : {}),
-          params: { prompt: text, computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
+          params: { prompt: dictatedSend('ask', text), computer: { provider: NO_COMPUTER }, ...(images ? { images } : {}), ...(files ? { files } : {}) } }) });
       asked = true;
+      if (draft.text.trim() === text) forgetDictated('ask');
       // Asked: the draft goes (unless more was written meanwhile, which stays for next time).
       if (draft.text.trim() === text) clearMessageDraft(draftKey);
       else { draft.images.length = 0; draft.files.length = 0; draft.projectFiles.length = 0; saveMessageDraft(draftKey); }
@@ -14627,6 +14628,9 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
     // An attachment still uploading belongs to what is being saved: wait for it.
     if (pendingAttachments(formImages).length) await attachmentsSettled(formImages);
     const st = formState();
+    // Run (or saved to run, armed or a series): a prompt dictated into is marked for its agents; a draft stays as written.
+    const spoken = !draftMode && promptField && typeof st.body[promptField.name] === 'string' ? dictatedSend('prompt', st.body[promptField.name]) : null;
+    if (spoken != null) st.body[promptField.name] = spoken;
     // Drain any in-flight auto-save first: it may still be creating the draft (setting
     // draftId) or PATCHing older text. Waiting lets the branches below see the right
     // draftId and land last, so the explicit save/queue reflects the final form state.
@@ -14723,6 +14727,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
         }
       }
       succeeded = true;
+      if (spoken != null) forgetDictated('prompt');
       // Running a repeatable task starts a new task, its run: name it and go
       // there, so it is never mistaken for this one (#616/#617). So does
       // installing a store task that runs when installed.
@@ -21960,7 +21965,14 @@ async function finishTalk(how) {
     reset();
     bar.querySelector('.ask-talk-caption').textContent = '';
     const field = conversationComposer(pageEndHost()) || document.querySelector('.followup-input:not([disabled])');
-    if (field && words) { field.value = joinHeard(field.value, words); field.dispatchEvent(new Event('input', { bubbles: true })); field.focus(); }
+    if (field && words) {
+      const said = dictatedInto(talk.micKey, words);
+      field.value = joinHeard(field.value, words);
+      forgetDictated(talk.micKey);
+      if (said && micKeyOf(field)) noteDictated(micKeyOf(field), field.value); // what was said stays said in the box
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.focus();
+    }
     return;
   }
   // A slip (a tap with nothing said) sends nothing.
@@ -21973,8 +21985,10 @@ async function finishTalk(how) {
     const ext = /ogg/.test(blob.type) ? '.ogg' : /mp4/.test(blob.type) ? '.m4a' : '.webm';
     const ref = await uploadFormFile(v, entry, blob, `voice${ext}`, 'audio');
     const author = bar.closest('[data-form-author]')?.dataset.formAuthor;
-    const text = `> Re: Question · ${askId}\n\n${words || `(a voice answer, ${formatClock(seconds)})`}`;
+    const said = words ? dictatedSend(talk.micKey, words) : `(a voice answer, ${formatClock(seconds)})`;
+    const text = `> Re: Question · ${askId}\n\n${said}`;
     const result = await postReply(v, 'do', { text, to: [author || defaultRecipientFor(v)], files: [{ ...ref, answer: folder }] });
+    forgetDictated(talk.micKey);
     S.answeredForms ||= new Set();
     S.answeredForms.add(key);
     reset();
@@ -22071,7 +22085,7 @@ function messageFormsIn(text) {
 }
 /** Whether a person's reply reads as this form's answer (as messageFormAnswer writes it, or typed alike; a head is skipped). */
 function answersForm(form, text) {
-  const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').trim();
+  const reply = String(text).replace(/^(?:>.*\n)+\n?/, '').replace(/^\[narrated:\] ?/, '').trim();
   if (!reply) return false;
   if (form.quick) {
     const said = reply.toLowerCase();
@@ -22179,8 +22193,9 @@ function messageFormValues(formEl, form, submitter) {
 }
 
 /** What the agent reads: the answer as the person might have typed it, headed by the form it answers
- * (`askId`, its Needs-you id: the server writes the head whole). Secrets are never in it. */
-function messageFormAnswer(form, values, target, askId = form.askId) {
+ * (`askId`, its Needs-you id: the server writes the head whole). Secrets are never in it.
+ * `said`: the fields whose words were dictated (a recording's transcript), each marked [narrated:]. */
+function messageFormAnswer(form, values, target, askId = form.askId, said = new Set()) {
   const optionText = (field, value) => {
     const option = field.options.find((o) => o.value === value);
     return !option ? value : option.label === option.value ? option.label : `${option.label} (${option.value})`;
@@ -22194,7 +22209,7 @@ function messageFormAnswer(form, values, target, askId = form.askId) {
     if (field.type === 'secret') return value ? 'saved' : '';
     // Each file by where the agent finds it in its world.
     if (field.type === 'file') return (value || []).map((ref) => formAnswerPath(folder, ref)).join(', ');
-    if (field.type === 'voice') return !value ? '' : [value.transcript ? `“${value.transcript}”` : '',
+    if (field.type === 'voice') return !value ? '' : [value.transcript ? `${said.has(field.name) ? NARRATED_MARK : ''}“${value.transcript}”` : '',
       value.ref ? `(${formAnswerPath(folder, value.ref)}, ${formatClock(value.seconds || 0)})` : ''].filter(Boolean).join(' ');
     if (field.type === 'spot') return !value?.length ? '' : `${value.map((mark) => `(${percent(mark.x)}, ${percent(mark.y)})`).join(', ')} from the top left of ${field.media}`;
     if (field.type === 'draft') return !value ? '' : value.approved ? 'approved as drafted' : value.edited;
@@ -22286,11 +22301,16 @@ function wireMessageForms(root, v) {
         const author = formEl.closest('[data-form-author]')?.dataset.formAuthor;
         // Asked again or withdrawn since this page read it (an old tab): the answer goes to the current copy if it fits it.
         const askId = await checkFormStillAsked(v, form, messageFormAnswer(form, values, target, ''));
-        const text = messageFormAnswer(form, values, target, askId);
+        // A recording's transcript, as dictation wrote it (or edited since): marked as said.
+        const recordings = form.fields.filter((field) => field.type === 'voice');
+        const said = new Set(recordings.filter((field) => values[field.name]?.transcript && sentAsSaid(`form:${key}:${field.name}`, values[field.name].transcript)).map((field) => field.name));
+        const spoken = recordings.map((field) => `form:${key}:${field.name}`);
+        const text = messageFormAnswer(form, values, target, askId, said);
         const files = formAnswerFiles(form, values, formAnswerFolder(askId, key));
         const result = await postReply(v, role, { text, to: [author || defaultRecipientFor(v)], ...(files.length ? { files } : {}) });
         ok = true;
         S.answeredForms.add(key);
+        forgetDictated(...spoken);
         forgetFormMedia(key);
         delete S.formDrafts[key];
         delete S.formErrors[key];
@@ -22378,7 +22398,8 @@ function renderConversationEntry(entry, v = S.view) {
     // A person's reply to a Status item, or a form's answer: what it replies to, then what they said.
     const replied = m.role === 'user' ? parseStatusQuote(m.text) : null;
     const answered = m.role === 'user' && !replied ? formAnswerRef(m.text) : null;
-    const text = replied ? replied.rest : answered ? answered.rest : m.text;
+    // Said aloud (marked [narrated:] for agents): a small mic by who said it, instead of the mark.
+    const { text, mic: spokenMic } = spokenText(m, replied ? replied.rest : answered ? answered.rest : m.text);
     // An open question asked with one form is drawn as a decision: its chips and its question first, then what the agent says, then the form.
     const decision = m.role === 'agent' ? askDecision(entry, v) : null;
     const said = m.role === 'agent' ? (decision ? askHeadHtml(decision) : '') + renderAgentMessageBody(m.text, v, math, formContext(entry))
@@ -22397,7 +22418,7 @@ function renderConversationEntry(entry, v = S.view) {
     const mark = bookmarkMark(entry, v);
     // A system note (who stopped an agent, who took over a wait) is one quiet line; its time is on hover.
     if (m.role === 'system') return `<div class="msg system note-line${mark.cls}"${mark.attrs}${m.ts ? ` title="${esc(new Date(m.ts).toLocaleString())}"` : ''}><div class="msg-text${md}">${body}</div></div>`;
-    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
+    return `<div class="msg ${m.role}${otherAgent}${platform}${mark.cls}${decision ? ' ask-msg' : ''}"${asker}${mark.attrs}><div class="msg-meta"><span class="role">${esc(role)}</span>${spokenMic}${shared ? recipientsHtml(m, v) : ''}${conversationTimeHtml(m.ts)}<span class="msg-meta-gap"></span>${m.role === 'agent' ? waitDismissHtml(v, (item) => item.messageId === m.id) + (entry.inherited ? '' : statusBackLink(v, m.id)) : ''}${mark.html}${messageForkButton(entry, v)}${messageCopyButton(m.text)}</div><div class="msg-text${md}">${body}</div>${renderMessageImages(m.images)}${renderMessageFiles(m.files)}${formAt >= 0 ? '' : evidence}${decision ? askTalkHtml(decision) : ''}${m.role === 'agent' && !entry.inherited ? messageShowTabHtml(v, m.id, m.text) : ''}${m.role === 'agent' ? explainMessageAffordance(entry, v) : ''}</div>`;
   }
   if (entry.type === 'setup') return setupGroupHtml(entry, v);
   if (entry.type === 'explanation') {
@@ -27721,7 +27742,7 @@ function wireFollowupBox(view, box) {
       // prompt names no agent of this one: there it only picks who carries on.
       const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
       const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
-      const message = await composedMessage(sealed ? text : said.text, images, files);
+      const message = await composedMessage(dictatedSend(`followup:${key}`, text, sealed ? text : said.text), images, files);
       if (!text && !images.length && !files.length) return;
       // A shared conversation addresses whoever was mentioned, in order;
       // new agents travel with the message that calls them.
@@ -27732,6 +27753,7 @@ function wireFollowupBox(view, box) {
       const result = await postReply(v, role, { ...message, ...(shared ? { to } : {}),
         ...(Object.keys(newAgents).length ? { agents: newAgents } : {}) });
       sent = true;
+      forgetDictated(`followup:${key}`);
       if (shared) {
         countMentions(to);
         delete S.followupMentions[key];
@@ -40560,7 +40582,7 @@ function onPhone() {
 function showTabPageName(page) { return page.title || page.site || `Page ${page.page}`; }
 function showTabTip(page) {
   const what = [page.title, page.site].filter(Boolean).join(' · ') || 'This task’s page';
-  return `${what} — in ${page.browser}${page.online ? '' : ' (offline)'}`;
+  return `${what} — in ${tabViewPlace(page)}${page.online ? '' : ' (offline)'}`;
 }
 /** Show tab for a task's pages in the reader's browser ('' without any). */
 function showTabHtml(taskId) {
@@ -40617,7 +40639,12 @@ async function showTab(taskId, page) {
   try {
     const answer = await api('/api/user/browser/pages/show', { method: 'POST', body: JSON.stringify({ task: taskId, ...(page ? { page } : {}) }) });
     // Brought forward there, and live here; a browser too old to bring it forward still paints it.
-    if (answer?.shown || ['update', 'no_answer'].includes(answer?.code)) { openTabView(taskId, answer.page ?? page, { ...known, browser: answer.browser || known?.browser }); return; }
+    // Also in front there when its desktop allowed it; else the viewer names the window (or tab group) to switch to.
+    if (answer?.shown || ['update', 'no_answer'].includes(answer?.code)) {
+      openTabView(taskId, answer.page ?? page, { ...known, browser: answer.browser || known?.browser,
+        ...(answer.raised !== undefined ? { raised: answer.raised } : {}), ...(answer.window ? { window: answer.window } : {}), ...(answer.group ? { group: answer.group } : {}) });
+      return;
+    }
     toast(answer?.reason || 'That tab can’t be shown now.', true);
     // A closed tab is not offered again.
     if (['closed', 'not_found'].includes(answer?.code) && S.browserPages?.[taskId]) {
@@ -40627,50 +40654,354 @@ async function showTab(taskId, page) {
     }
   } catch (error) { toast(plainError(error), true); }
 }
-/** How often the live view asks its browser for a new picture while it is open and seen. */
-const TAB_VIEW_MS = 2500;
-/** A task's page, live: its picture as its browser paints it, refreshed while the viewer is open and the console seen. */
+/** What an answer says of where its page is (the rest is the picture or why there is none). */
+const TAB_VIEW_WHERE = ['page', 'browser', 'kind', 'computer', 'title', 'site', 'online', 'seenAt'];
+/** No picture by then: the viewer says so, and what it may mean, while it still waits. */
+const TAB_VIEW_SLOW_MS = 2000;
+/** A live view's socket that dropped (not closed by tavya for good) opens again after this. */
+const TAB_VIEW_RETRY_MS = 2000;
+/** Where a page's browser is, as its person says it: "tavya’s browser on manyu-ThinkPad-T480", "Chrome on macOS". */
+function tabViewPlace(where) {
+  if (where.kind !== 'computer') return where.browser || 'your browser';
+  return `tavya’s browser on ${where.computer || 'your computer'}`;
+}
+/** The computer itself, for what only it explains (asleep, locked). */
+function tabViewComputer(where) {
+  return where.computer || (where.kind === 'computer' ? 'your computer' : where.browser || 'your browser');
+}
+/** The line under the title: its site, and which browser on which computer. */
+function tabViewWhere(where) {
+  return [where.site, tabViewPlace(where)].filter(Boolean).join(' · ');
+}
+/**
+ * Why there is no picture, without repeating the line above it: an offline browser says since when; a reason naming
+ * the browser says "this browser".
+ */
+function tabViewReason(where, code, reason) {
+  if (code === 'offline') return `Offline${where.seenAt ? `: last seen ${fmtAgo(where.seenAt)}` : ''}.`;
+  const short = String(reason || '').split(tabViewPlace(where)).join('this browser');
+  return short.replace(/^(?!tavya)./, (c) => c.toUpperCase());
+}
+/**
+ * The one line under a live page: it is live and usable here, and where else it is — in front on its computer
+ * (`raised`), or which window (tavya's browser: "tavya — <account>") or tab group (the extension's) to switch to there.
+ */
+function tabViewHint(where, { touch = false } = {}) {
+  const here = touch ? 'Tap to use it here' : 'Click and type here';
+  if (where.raised) return `${here} · also in front on ${tabViewComputer(where)}`;
+  if (where.window) return `${here}, or switch to “${where.window}” on ${tabViewComputer(where)}`;
+  if (where.group) return `${here}, or open the tab group “${where.group}” in ${where.browser || 'your browser'}`;
+  return here;
+}
+/** CDP's modifier bits (Alt 1, Control 2, Meta 4, Shift 8), from an event; a Mac's ⌘ is Control for a page on another system. */
+function tabViewMods(event, macToCtrl) {
+  const meta = event.metaKey && !macToCtrl, ctrl = event.ctrlKey || (event.metaKey && macToCtrl);
+  return (event.altKey ? 1 : 0) | (ctrl ? 2 : 0) | (meta ? 4 : 0) | (event.shiftKey ? 8 : 0);
+}
+const TAB_VIEW_BUTTON = ['left', 'middle', 'right'];
+const TAB_VIEW_SILENT_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'Dead', 'Unidentified', 'Process', 'Escape', 'Fn', 'OS']);
+/**
+ * The person's input on the live picture, as Show tab's events (src/domain/tab-input.ts): the mouse (a click, a drag,
+ * a double click, the right button, hovering), the wheel, a finger (a tap clicks, a drag scrolls; two fingers zoom the
+ * picture), keys and text through a hidden text field (its IME and the phone's keyboard; a paste is one text). Points are
+ * the page's own CSS pixels (`size()`); a wheel or a finger's scroll moves the page as far as it moved the picture.
+ * `send(events)`.
+ */
+function tabViewInput({ image, keys, size, send, remoteMac }) {
+  const consoleMac = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform || '');
+  const mac = { get toCtrl() { return consoleMac && !remoteMac(); } };
+  const point = (clientX, clientY) => {
+    const box = image.getBoundingClientRect();
+    const { w, h } = size();
+    const width = image.clientWidth || box.width, height = image.clientHeight || box.height;
+    if (!w || !h || !width || !height) return undefined;
+    const x = (clientX - box.left - image.clientLeft) / width * w, y = (clientY - box.top - image.clientTop) / height * h;
+    return { x: Math.max(0, Math.min(w - 1, x)), y: Math.max(0, Math.min(h - 1, y)) };
+  };
+  const scale = () => { const { w } = size(); return w && image.clientWidth ? w / image.clientWidth : 1; };
+  let moved = null, frame = 0;
+  const flush = () => { frame = 0; if (moved) { send([moved]); moved = null; } };
+  const later = (event) => { moved = event; if (!frame) frame = requestAnimationFrame(flush); };
+  const now = (events) => { if (frame) { cancelAnimationFrame(frame); flush(); } send(events); };
+  image.draggable = false;
+  // The mouse (a finger's compatibility mouse events never come: its pointerdown is cancelled below).
+  image.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    keys.focus({ preventScroll: true });
+    const at = point(event.clientX, event.clientY);
+    if (at) now([{ t: 'mouse', type: 'down', ...at, button: TAB_VIEW_BUTTON[event.button] || 'left', clicks: Math.max(1, Math.min(3, event.detail || 1)), mods: tabViewMods(event, mac.toCtrl) }]);
+    const up = (released) => {
+      removeEventListener('mouseup', up, true);
+      const last = point(released.clientX, released.clientY) || at;
+      if (last) now([{ t: 'mouse', type: 'up', ...last, button: TAB_VIEW_BUTTON[released.button] || 'left', clicks: Math.max(1, Math.min(3, event.detail || 1)), mods: tabViewMods(released, mac.toCtrl) }]);
+    };
+    addEventListener('mouseup', up, true);
+  });
+  // Hovering and dragging: at most once a frame.
+  const hover = (event) => {
+    const at = point(event.clientX, event.clientY);
+    if (at) later({ t: 'mouse', type: 'move', ...at, buttons: event.buttons & 7, mods: tabViewMods(event, mac.toCtrl) });
+  };
+  image.addEventListener('mousemove', hover);
+  image.addEventListener('contextmenu', (event) => event.preventDefault());
+  image.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const at = point(event.clientX, event.clientY);
+    const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1;
+    if (at) send([{ t: 'wheel', ...at, dx: Math.round(event.deltaX * unit * scale()), dy: Math.round(event.deltaY * unit * scale()), mods: tabViewMods(event, mac.toCtrl) }]);
+  }, { passive: false });
+  // A finger: a tap is a click where it lifted; a drag scrolls the page with it.
+  let touch = null;
+  image.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse') return;
+    event.preventDefault();
+    touch = { id: event.pointerId, x: event.clientX, y: event.clientY, lastX: event.clientX, lastY: event.clientY, scrolled: false };
+    try { image.setPointerCapture?.(event.pointerId); } catch { /* a pointer already gone */ }
+  });
+  image.addEventListener('pointermove', (event) => {
+    if (!touch || event.pointerId !== touch.id) return;
+    if (!touch.scrolled && Math.hypot(event.clientX - touch.x, event.clientY - touch.y) < 8) return;
+    touch.scrolled = true;
+    const at = point(touch.x, touch.y);
+    const dx = (touch.lastX - event.clientX) * scale(), dy = (touch.lastY - event.clientY) * scale();
+    touch.lastX = event.clientX; touch.lastY = event.clientY;
+    if (at) later({ t: 'wheel', ...at, dx: Math.round(dx), dy: Math.round(dy) });
+  });
+  const lifted = (event) => {
+    if (!touch || event.pointerId !== touch.id) return;
+    const tap = !touch.scrolled && event.type === 'pointerup';
+    touch = null;
+    const at = tap ? point(event.clientX, event.clientY) : undefined;
+    if (at) now([{ t: 'mouse', type: 'down', ...at, button: 'left', clicks: 1 }, { t: 'mouse', type: 'up', ...at, button: 'left', clicks: 1 }]);
+  };
+  image.addEventListener('pointerup', lifted);
+  image.addEventListener('pointercancel', lifted);
+  // Keys: one that types, types (its key events too, for pages that listen to them); others go as keys; an IME composes.
+  const down = new Set();
+  keys.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229 || TAB_VIEW_SILENT_KEYS.has(event.key)) return;
+    const mods = tabViewMods(event, mac.toCtrl);
+    // Paste is the paste event's (the clipboard's text, as one text).
+    if ((mods & 6) && /^v$/i.test(event.key) && !(mods & 1)) return;
+    event.preventDefault();
+    down.add(event.code || event.key);
+    const types = [...event.key].length === 1 && !(mods & 7);
+    now([{ t: 'key', type: 'down', key: event.key, ...(event.code ? { code: event.code } : {}), ...(event.keyCode ? { keyCode: event.keyCode } : {}),
+      ...(types ? { text: event.key } : {}), mods }]);
+  });
+  keys.addEventListener('keyup', (event) => {
+    if (!down.delete(event.code || event.key)) return;
+    event.preventDefault();
+    now([{ t: 'key', type: 'up', key: event.key, ...(event.code ? { code: event.code } : {}), ...(event.keyCode ? { keyCode: event.keyCode } : {}), mods: tabViewMods(event, mac.toCtrl) }]);
+  });
+  // A phone's keyboard (its keys are Unidentified): what it types, deletes or breaks.
+  const press = (key, keyCode, text) => now([{ t: 'key', type: 'down', key, code: key, keyCode, ...(text ? { text } : {}) }, { t: 'key', type: 'up', key, code: key, keyCode }]);
+  keys.addEventListener('beforeinput', (event) => {
+    if (event.isComposing || event.inputType === 'insertCompositionText') return;
+    if (event.inputType === 'insertText' && event.data) { event.preventDefault(); now([{ t: 'text', text: event.data }]); }
+    else if (event.inputType === 'deleteContentBackward') { event.preventDefault(); press('Backspace', 8); }
+    else if (event.inputType === 'deleteContentForward') { event.preventDefault(); press('Delete', 46); }
+    else if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') { event.preventDefault(); press('Enter', 13, '\r'); }
+    else if (event.inputType !== 'insertFromPaste') event.preventDefault();
+  });
+  // What an IME composes (each change once: Chrome repeats the last as it commits), then what it commits.
+  let composed = null;
+  keys.addEventListener('compositionupdate', (event) => {
+    if ((event.data || '') === composed) return;
+    composed = event.data || '';
+    now([{ t: 'compose', text: composed }]);
+  });
+  keys.addEventListener('compositionend', (event) => {
+    composed = null;
+    now([event.data ? { t: 'text', text: event.data } : { t: 'compose', text: '' }]);
+    setTimeout(() => { keys.value = ''; }, 0);
+  });
+  keys.addEventListener('paste', (event) => {
+    event.preventDefault();
+    const text = event.clipboardData?.getData('text/plain') || '';
+    if (text) now([{ t: 'text', text: text.slice(0, 10_000) }]);
+  });
+  // Nothing stays in the field: what it took went to the page.
+  keys.addEventListener('input', (event) => { if (!event.isComposing) keys.value = ''; });
+}
+/**
+ * A task's page, live and usable, on any device (wiki features/browser-extension § Show tab): it says where the page is
+ * from the first moment (its title, site, which browser on which computer, offline since when) and paints the last
+ * picture tavya has of it at once; then the page itself streams in (`/ws/tab-view`), and what the person clicks,
+ * scrolls and types on it happens in that tab. One line says so, and where else it is (in front on its computer, or
+ * which window to switch to there). A browser too old to be driven sends a picture every few seconds, saying so and
+ * what to update. No picture within TAB_VIEW_SLOW_MS, or none at all: one short line why and what fixes it (the exact
+ * command to copy), the last picture dimmed with its age; never a bare "Loading…".
+ */
 function openTabView(taskId, page, known = {}) {
   document.querySelector('dialog.tab-view')?.close();
   const dialog = document.createElement('dialog');
   dialog.className = 'mcp-dialog tab-view';
   dialog.setAttribute('aria-label', 'Tab');
-  const where = known?.browser ? `in ${known.browser}` : 'in your browser';
-  dialog.innerHTML = `<div class="mcp-dialog-header"><h2 class="tab-view-title">${ICON.tab}<span>${esc(showTabPageName({ page, ...known }))}</span></h2>
-      <span class="tab-view-where" title="${esc(`Live from ${where} on your computer`)}">${esc(where)}</span>
+  const touch = !!globalThis.matchMedia?.('(pointer: coarse)').matches;
+  let where = { page, ...known };
+  dialog.innerHTML = `<div class="mcp-dialog-header"><h2 class="tab-view-title">${ICON.tab}<span></span></h2>
+      <span class="tab-view-live" hidden title="The real tab, live: what you click, scroll and type here happens there">Live</span>
+      ${touch ? `<button type="button" class="btn sm tab-view-type" hidden aria-label="Type" title="Type into the page">${ICON.keyboard}</button>` : ''}
       <button type="button" class="btn sm tab-view-close" aria-label="Close">✕</button></div>
-    <div class="tab-view-body"><img class="tab-view-image" alt="" hidden><p class="tab-view-message" role="status">Loading…</p></div>`;
+    <p class="tab-view-where"></p>
+    <div class="tab-view-body"><figure class="tab-view-figure" hidden><img class="tab-view-image" alt=""><figcaption class="tab-view-age"></figcaption>
+      <textarea class="tab-view-keys" aria-label="Type into the page" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea></figure>
+      <p class="tab-view-hint" hidden></p>
+      <div class="tab-view-said"><p class="tab-view-message" role="status"></p><span class="device-cmd tab-view-fix" hidden><span class="tab-view-fix-title"></span><code></code><button type="button" class="btn sm" aria-label="Copy command" title="Copy">${ICON.copy}</button></span></div></div>`;
   document.body.appendChild(dialog);
   dialog.addEventListener('keydown', (event) => event.stopPropagation());
   dialog.querySelector('.tab-view-close').onclick = () => dialog.close();
   dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
-  let timer = 0;
+  let slow = 0, retry = 0;
   let open = true;
-  dialog.addEventListener('close', () => { open = false; clearTimeout(timer); dialog.remove(); }, { once: true });
+  let live = false;
+  let interactive = false;
+  let shownAt = 0;
+  let answered = false;
+  let socket = null;
+  let painted = 0;
+  let size = { w: 0, h: 0 };
+  const figure = dialog.querySelector('.tab-view-figure');
   const image = dialog.querySelector('.tab-view-image');
+  const keys = dialog.querySelector('.tab-view-keys');
+  const age = dialog.querySelector('.tab-view-age');
+  const hint = dialog.querySelector('.tab-view-hint');
+  const chip = dialog.querySelector('.tab-view-live');
+  const typeButton = dialog.querySelector('.tab-view-type');
   const message = dialog.querySelector('.tab-view-message');
-  const refresh = async () => {
-    if (!open) return;
-    if (document.visibilityState === 'hidden') { timer = setTimeout(refresh, TAB_VIEW_MS); return; }
-    try {
-      const view = await api(`/api/user/browser/pages/view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}`);
-      if (!open) return;
-      if (view?.shown) {
-        image.src = view.image;
-        image.hidden = false;
-        message.textContent = '';
-        dialog.querySelector('.tab-view-title span').textContent = showTabPageName({ page, ...known, ...view });
-        if (view.browser) dialog.querySelector('.tab-view-where').textContent = `in ${view.browser}`;
-      } else {
-        message.textContent = view?.reason || 'That tab can’t be shown now.';
-        // A closed tab or an offline browser does not come back by asking again.
-        if (['closed', 'not_found', 'offline'].includes(view?.code)) { image.hidden = true; return; }
-      }
-    } catch (error) { if (open) message.textContent = plainError(error); }
-    if (open) timer = setTimeout(refresh, TAB_VIEW_MS);
+  const fix = dialog.querySelector('.tab-view-fix');
+  fix.querySelector('button').onclick = () => copyToClipboard(fix.querySelector('code').textContent).then(() => toast('Copied'), () => {});
+  if (typeButton) typeButton.onclick = () => keys.focus({ preventScroll: true });
+  const paintWhere = (more = {}) => {
+    const said = Object.entries(more || {}).filter(([key, value]) => TAB_VIEW_WHERE.includes(key) && value !== undefined && value !== '');
+    where = { ...where, ...Object.fromEntries(said) };
+    dialog.querySelector('.tab-view-title span').textContent = showTabPageName(where);
+    const line = dialog.querySelector('.tab-view-where');
+    line.textContent = tabViewWhere(where);
+    line.title = [where.browser, where.title].filter(Boolean).join(' — ');
   };
+  /** One line: why there is no (new) picture, and the fix to copy. `tip`: the detail, for whoever wants it. */
+  const say = (text, { fix: step, tip } = {}) => {
+    message.textContent = text ? `${text}${step?.title && !step.command ? ` ${step.title.replace(/[^.]$/, '$&.')}` : ''}` : '';
+    message.title = tip || '';
+    fix.hidden = !step?.command;
+    if (step?.command) { fix.querySelector('code').textContent = step.command; fix.querySelector('.tab-view-fix-title').textContent = step.title ? `${step.title}:` : ''; }
+  };
+  /** Live and usable here, or not (a picture, or none): the chip, the one line, the input. */
+  const usable = (on) => {
+    interactive = on;
+    chip.hidden = !on;
+    if (typeButton) typeButton.hidden = !on;
+    hint.hidden = !on;
+    hint.textContent = on ? tabViewHint(where, { touch }) : '';
+    figure.classList.toggle('driven', on);
+    if (on && !touch) keys.focus({ preventScroll: true });
+  };
+  /** A picture: live (`at` now), or the last one tavya has, dimmed with its age. */
+  const paint = (picture, isLive) => {
+    image.src = picture.image;
+    figure.hidden = false;
+    figure.classList.toggle('stale', !isLive);
+    age.textContent = isLive ? '' : `As of ${fmtAgo(picture.at)}`;
+    age.hidden = isLive;
+    live = isLive;
+    shownAt = picture.at || Date.now();
+  };
+  const dim = () => { if (live) { figure.classList.add('stale'); age.hidden = false; age.textContent = `As of ${fmtAgo(shownAt)}`; live = false; } };
+  const send = (body) => { if (socket?.readyState === 1) socket.send(JSON.stringify(body)); };
+  tabViewInput({ image, keys, size: () => size, remoteMac: () => /macOS/.test(where.browser || ''),
+    send: (events) => { if (interactive && events.length) send({ type: 'input', events }); } });
+  /** A frame of the stream: painted once decoded (never a blank between two), then acknowledged so the next comes. */
+  const frame = (next) => {
+    const picture = new Image();
+    picture.src = next.image;
+    const done = () => {
+      if (!open || next.seq < painted) return;
+      painted = next.seq;
+      if (next.w && next.h) size = { w: next.w, h: next.h };
+      paint({ image: next.image, at: next.at }, true);
+      say('');
+      send({ type: 'ack', seq: next.seq });
+    };
+    (picture.decode ? picture.decode() : Promise.resolve()).then(done, done);
+  };
+  /** A view answer (where it is; a picture, the last one, or why not). */
+  const view = (answer) => {
+    // Still asking (the first paint's answer): the line that says what a silence may mean still comes.
+    if (answer?.code !== 'pending') { answered = true; clearTimeout(slow); }
+    paintWhere(answer);
+    if (answer?.shown) {
+      paint(answer, true);
+      // A browser that only sends pictures: said, with what to update.
+      say(answer.note?.reason || '', { fix: answer.note?.fix, tip: answer.note?.detail });
+      return;
+    }
+    if (answer?.last && !live) paint(answer.last, false);
+    dim();
+    if (answer?.code === 'pending') { if (!answered) say(waiting()); return; }
+    say(tabViewReason(where, answer?.code, answer?.reason) || 'That tab can’t be shown now.', { fix: answer?.fix, tip: answer?.detail });
+    if (answer?.code === 'closed') figure.hidden = true;
+  };
+  const waiting = () => (where.online === false ? tabViewReason(where, 'offline') : `Asking ${tabViewComputer(where)} for the page…`);
+  const width = () => Math.round(Math.min(1600, Math.max(320, (dialog.clientWidth || innerWidth) * (globalThis.devicePixelRatio || 1))));
+  const connect = () => {
+    clearTimeout(retry);
+    if (!open || document.visibilityState === 'hidden' || socket) return;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const ws = new WebSocket(`${proto}://${location.host}/ws/tab-view?task=${encodeURIComponent(taskId)}${page ? `&page=${page}` : ''}&w=${width()}`);
+    socket = ws;
+    let final = false;
+    ws.onmessage = (event) => {
+      let data;
+      try { data = JSON.parse(event.data); } catch { return; }
+      if (!open) return;
+      if (data.type === 'frame') { frame(data); return; }
+      if (data.type === 'live') {
+        answered = true;
+        clearTimeout(slow);
+        paintWhere(data);
+        if (data.width && data.height) size = { w: data.width, h: data.height };
+        if (!live) say(waiting());
+        usable(true);
+        return;
+      }
+      if (data.type === 'ended') { usable(false); dim(); say(tabViewReason(where, data.code, data.reason) || 'That tab can’t be shown now.'); final = data.code === 'closed' || data.code === 'replaced'; return; }
+      if (data.type === 'view') {
+        usable(false);
+        view(data);
+        if (['closed', 'not_found'].includes(data.code)) final = true;
+      }
+    };
+    ws.onclose = (event) => {
+      if (socket === ws) socket = null;
+      usable(false);
+      if (!open || final || event.code === 1000 || event.code === 4400 || event.code === 4403) return;
+      if (event.code === 4401) { say('Sign in again to see this tab.'); return; }
+      dim();
+      retry = setTimeout(connect, TAB_VIEW_RETRY_MS);
+    };
+  };
+  // Hidden: the stream stops (no frames for nobody); seen again, it starts again.
+  const visibility = () => {
+    if (document.visibilityState === 'hidden') { const ws = socket; socket = null; try { ws?.close(1000, 'hidden'); } catch {} usable(false); }
+    else connect();
+  };
+  document.addEventListener('visibilitychange', visibility);
+  dialog.addEventListener('close', () => {
+    open = false;
+    clearTimeout(slow); clearTimeout(retry);
+    document.removeEventListener('visibilitychange', visibility);
+    const ws = socket; socket = null;
+    try { ws?.close(1000, 'closed'); } catch {}
+    dialog.remove();
+  }, { once: true });
+  paintWhere();
+  say(waiting());
   dialog.showModal();
-  void refresh();
+  // Nothing yet: say what it may mean, still waiting.
+  slow = setTimeout(() => { if (open && !answered) say(`No picture yet: ${tabViewComputer(where)} may be asleep or locked.`); }, TAB_VIEW_SLOW_MS);
+  connect();
   return dialog;
 }
 // One handler for every Show tab and every link to a task's page, wherever it is drawn (before a row opens its task).
@@ -41117,7 +41448,7 @@ const BROWSER_ACTION_WORDS = { new_page: 'opened', navigate_page: 'went to', clo
   type_text: 'typed', take_screenshot: 'took a screenshot', list_console_messages: 'read the console', wait_for: 'waited', upload_file: 'uploaded', list_pages: 'listed pages' };
 // "opened papercorner.example", but "clicked on papercorner.example": the others act on a page of the site, not on the site.
 const BROWSER_SITE_OBJECT = new Set(['new_page', 'navigate_page', 'take_snapshot']);
-const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'],
+const BROWSER_OUTCOME_CHIP = { approved: ['approved', 'done'], no_effect: ['no effect', ''], asked: ['asked', ''], refused: ['refused', 'failed'], declined: ['you said no', 'failed'], failed: ['failed', 'failed'],
   breach: ['without asking', 'failed'] };
 // A browser's connects and drops (wiki features/browser-extension § Connection), in plain words; the details in the tip.
 function browserHistoryWhat(e) {
@@ -43217,6 +43548,7 @@ function toggleDictation(key) {
     target.value = state.written = `${before}${lead}${text}${tail}${after}`;
     const caret = before.length + lead.length + text.length;
     target.setSelectionRange?.(caret, caret);
+    if (text) noteDictated(key, target.value); // what is sent from this box is marked as said (dictatedSend)
     target.dispatchEvent(new Event('input', { bubbles: true })); // drafts, sizing, @ and [[ menus
   };
   // The stop phrase said: what came before it stays, and dictation ends.
@@ -43385,6 +43717,97 @@ if (typeof document !== 'undefined') {
   window.addEventListener('online', () => S.dictation?.resume?.());
   window.addEventListener('offline', () => S.dictation?.offline?.());
 }
+
+// ── Dictated messages marked for agents (wiki features/push-and-voice § Marked for agents)
+// Transcription hears sound-alikes ("impregnation" for "implementation", a
+// capital mid-sentence), so what a person sends from a box they dictated into
+// reaches every agent headed `[narrated:] `, which every agent's working
+// instructions explain (GLOBAL_INSTRUCTIONS): read it by its meaning. The mark
+// is in the stored text, so every later reader has it too: any provider, a
+// fork, the history tools. One path for every box with tavya's mic (a task's
+// message box, Ask, the task form's prompt, a form's recording, hold to talk):
+// dictation notes the box it wrote into, by its mic key, with the box's text,
+// kept current as the person edits it (any input in it) and forgotten when it
+// is emptied; the box's send passes its text through dictatedSend and, once
+// sent, forgets the note. A box whose text is no longer the noted one (another
+// draft in the task form) is not marked. Notes are kept per person in this
+// browser, like drafts, so a reload keeps a dictated draft's mark. Typed or
+// pasted text, and words said through a phone keyboard's own mic, are not
+// marked: the page cannot tell those apart. Profile → Mark dictation turns
+// it off (a preference on every device: MARK_DICTATED_OFF dismissed).
+const NARRATED_MARK = '[narrated:] ';
+const MARK_DICTATED_OFF = 'mark-dictated:off';
+const DICTATED_STORE = 'tavya.dictated.';
+function markDictatedEnabled() { return !(S.preferences?.dismissed || []).includes(MARK_DICTATED_OFF); }
+function dictatedNotes() {
+  const key = `${DICTATED_STORE}${S.user?.id || 'local'}`;
+  if (S.dictatedNotes?.key !== key) {
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem(key) || 'null'); } catch { /* private mode */ }
+    const fresh = Date.now() - DRAFT_MAX_AGE_MS;
+    S.dictatedNotes = { key, boxes: Object.fromEntries(Object.entries(stored && typeof stored === 'object' ? stored : {})
+      .filter(([, note]) => typeof note?.text === 'string' && Number(note.at) > fresh)) };
+  }
+  return S.dictatedNotes;
+}
+function saveDictatedNotes(notes) {
+  try { if (Object.keys(notes.boxes).length) localStorage.setItem(notes.key, JSON.stringify(notes.boxes)); else localStorage.removeItem(notes.key); } catch { /* kept for this page */ }
+}
+function noteDictated(micKey, text) {
+  const notes = dictatedNotes();
+  notes.boxes[micKey] = { text: String(text), at: Date.now() };
+  saveDictatedNotes(notes);
+}
+function forgetDictated(...micKeys) {
+  const notes = dictatedNotes();
+  if (!micKeys.some((micKey) => notes.boxes[micKey])) return;
+  for (const micKey of micKeys) delete notes.boxes[micKey];
+  saveDictatedNotes(notes);
+}
+/** Whether the box of `micKey`, showing `text`, holds words dictated into it. */
+function dictatedInto(micKey, text) {
+  const noted = dictatedNotes().boxes[micKey]?.text.trim();
+  return !!noted && noted === String(text ?? '').trim();
+}
+// A reply's head that tavya writes (a form's answer: `> Re: Question · …`; a
+// Status item's quote: `> Re: Status · …` and its excerpt line) stays first,
+// where the server and the console read it: the mark heads what the person said.
+const REPLY_HEAD = /^> Re: (?:Question|Status) · [^\n]*(?:\n>[^\n]*)?\n*/;
+/** `text` marked as said aloud (after a reply's head; once). */
+function narrated(text) {
+  const all = String(text ?? '');
+  const head = REPLY_HEAD.exec(all)?.[0] || '';
+  const said = all.slice(head.length);
+  if (!said.trim() || said.startsWith(NARRATED_MARK.trim())) return all;
+  return `${head}${head && !head.endsWith('\n\n') ? (head.endsWith('\n') ? '\n' : '\n\n') : ''}${NARRATED_MARK}${said}`;
+}
+/** A message as people read it: a person's dictated one without its marks,
+ *  and the small mic the conversation shows by who said it ('' otherwise). */
+function spokenText(m, text) {
+  if (m.role !== 'user' || messageOrigin(m) !== 'person' || !String(text).includes('[narrated:]')) return { text, mic: '' };
+  return { text: String(text).replace(/\[narrated:\] ?/g, ''), mic: `<span class="narrated-mark" title="Dictated" aria-label="Dictated" role="img">${ICON.mic}</span>` };
+}
+/** Whether what the box of `micKey` shows (`shown`) goes marked: words were
+ *  dictated into it, and the person did not turn marking off. */
+function sentAsSaid(micKey, shown) { return markDictatedEnabled() && dictatedInto(micKey, shown); }
+/** What the box of `micKey` sends: `text` (by default what it shows) marked when sentAsSaid. */
+function dictatedSend(micKey, shown, text = shown) { return sentAsSaid(micKey, shown) ? narrated(text) : text; }
+// The mic key of a box's text field: its mic's, or a message box's own (a
+// hold-to-talk answer moved into it by Edit, where the box shows no mic).
+function micKeyOf(field) {
+  const button = field?.closest?.('.prompt-field, [data-dictation-box]')?.querySelector('[data-mic]');
+  if (button) return micField(button.dataset.mic).field === field ? button.dataset.mic : null;
+  const box = field?.classList?.contains('followup-input') ? field.closest('.followup-box') : null;
+  return box ? `followup:${box.dataset.taskId}/${box.dataset.role}` : null;
+}
+if (typeof document !== 'undefined') document.addEventListener('input', (event) => {
+  const field = event.target;
+  if (field?.tagName !== 'TEXTAREA') return;
+  const micKey = micKeyOf(field);
+  if (!micKey || !dictatedNotes().boxes[micKey]) return;
+  if (field.value.trim()) noteDictated(micKey, field.value);
+  else forgetDictated(micKey);
+}, true);
 
 // Read replies aloud (Profile, this device): each new answer that lands on the
 // open task is spoken. Starting to type, dictate or send stops it.
@@ -45059,6 +45482,11 @@ function profileView() {
           <span class="setting-value"></span>
           <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-read-aloud" ${readAloudEnabled() ? 'checked' : ''} /></span>
         </label>`}
+        ${u ? `<label class="setting-row" for="profile-mark-dictated">
+          <span class="setting-label">Mark dictation ${policyTip(`Agents see ${NARRATED_MARK.trim()} before messages you dictate, so they read past mis-heard words.`)}</span>
+          <span class="setting-value"></span>
+          <span class="setting-actions"><input class="toggle" type="checkbox" id="profile-mark-dictated" ${markDictatedEnabled() ? 'checked' : ''} /></span>
+        </label>` : ''}
         ${u ? profileTipsRow() : ''}
         ${profileWalkthroughRow(u?.id)}
       </div>
@@ -45681,6 +46109,15 @@ function wireProfileView() {
   $('#profile-mathjax')?.addEventListener('change', (e) => {
     setMathjaxEnabled(e.target.checked);
     toast(`MathJax ${e.target.checked ? 'on' : 'off'}`);
+  });
+  // Mark dictation: a preference on every device (off: MARK_DICTATED_OFF dismissed).
+  $('#profile-mark-dictated')?.addEventListener('change', async (e) => {
+    const box = e.target;
+    box.disabled = true;
+    try {
+      S.preferences = await api('/api/user/preferences', { method: 'PATCH', body: JSON.stringify(box.checked ? { undismiss: [MARK_DICTATED_OFF] } : { dismiss: [MARK_DICTATED_OFF] }) });
+    } catch (error) { box.checked = !box.checked; toast(error.message, true); }
+    finally { box.disabled = false; }
   });
   $('#profile-read-aloud')?.addEventListener('change', (e) => {
     try { localStorage.setItem('karmax-read-aloud', e.target.checked ? '1' : '0'); } catch {}

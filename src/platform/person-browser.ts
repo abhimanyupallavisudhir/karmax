@@ -20,12 +20,13 @@ import { normalizeSharing, possessive, sharingAllows, sharingShows, widensSharin
 import { lentSites, siteLent } from './lent.js';
 import { recordOnce } from './agent-actions.js';
 import type { CredentialAccessRequest } from '../autonomy/vault-items.js';
+import type { DropdownOption } from '../autonomy/card-option.mjs';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_NEWER_ACTIONS, PERSON_BROWSER_UPLOAD_MAX_FILES } from '../domain/person-browser-tool.js';
 import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
-import { CLI_UPDATE, deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
+import { CAPABILITY_FROM, deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
@@ -77,11 +78,13 @@ export interface BrowserLogEntry {
   /** Older rows: what an action card named, and its kind. */
   target?: string; kind?: string;
   /** `asked`: a site to lend (its identity request); `approved`/`breach`: older rows. */
-  outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined' | 'breach';
+  outcome: 'done' | 'approved' | 'asked' | 'refused' | 'failed' | 'declined' | 'breach' | 'no_effect';
 }
 
 /** What the agent is told. */
 export type BrowserAnswer = { status: 'done' } & Record<string, unknown>
+  /** A click that reached nothing, or that nothing followed (clickFollowed). */
+  | { status: 'no_effect'; note: string } & Record<string, unknown>
   | { status: 'refused'; code: string; reason: string } & Record<string, unknown>
   | { status: 'waiting'; card: string; reason: string }
   /** Large files still on their way to the person's computer (upload_file: wiki features/browser-capabilities § Large files). */
@@ -209,8 +212,11 @@ export class PersonBrowser {
    * sites lent to agents (and a renewal's own sites, for its task); any other site opens unasked unless Chrome
    * holds sign-in data for it, or it is the target of a "Sign in with…" (the extension looks: needs_site).
    */
-  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'pages' | 'kind'>): Promise<Record<string, unknown>> {
-    if (connection.kind === 'computer') return { free: 1, sites: {}, otherSites: 'allow', ordinaryActions: 'allow', downloads: 'allow' };
+  async policyFor(connection: Pick<BrowserConnection, 'userId' | 'attached' | 'pages' | 'kind' | 'named'>): Promise<Record<string, unknown>> {
+    // An older one (before simple permissions) still refuses its own sensitive categories unless the policy names the
+    // site: each it refused is named here (runCommand), so it opens what tavya opens; a newer one reads them the same.
+    if (connection.kind === 'computer') return { free: 1, sites: Object.fromEntries([...connection.named ?? []].map((site) => [site, { access: 'allowed' }])),
+      otherSites: 'allow', ordinaryActions: 'allow', downloads: 'allow' };
     const owner = connection.userId;
     const now = Date.now();
     for (const [taskId, info] of connection.attached)
@@ -226,6 +232,19 @@ export class PersonBrowser {
   /** Bring one browser's policy up to date (sent when it changed). */
   async syncPolicy(connection: BrowserConnection): Promise<void> {
     this.deps.hub.pushPolicy(connection, await this.policyFor(connection));
+  }
+
+  /**
+   * tavya's browser on a computer refused `site` (`needs_site`): one from before simple permissions judges payments,
+   * banking, accounts and password sites by categories of its own, and opens one only when its policy names it
+   * (tavya-error df96fe87b088163d). Named now, for this connection, and sent: true when the caller may send its command
+   * again. Never a lending: this browser holds no identity of the person's. Any other browser: false (lending decides).
+   */
+  async nameRefused(connection: BrowserConnection, site: string): Promise<boolean> {
+    if (connection.kind !== 'computer' || !site) return false;
+    (connection.named ??= new Set()).add(site);
+    await this.syncPolicy(connection);
+    return true;
   }
 
   /** A newly connected browser: who, its policy, tavya's own hosts. */
@@ -297,6 +316,10 @@ export class PersonBrowser {
     let top = '';
     let last: Record<string, unknown> | undefined;
     const done: string[] = [];
+    // The agent's last snapshot of the checkout shows a dropdown among the card's fields (Tello's Month and Year): a
+    // browser that cannot write one is told to update before anything is typed, not after the number, which would hold
+    // the spend until a person checked the statement (admin-docs #12).
+    const dropdown = card.fields.some((field) => this.isDropdown(input.taskId, field.uid));
     for (const field of card.fields) {
       let domains = [card.merchant];
       let answered: BrowserAnswer;
@@ -307,10 +330,14 @@ export class PersonBrowser {
             if (!onMerchant(url, card.merchant))
               throw new Refused('not_merchant', `Refused: the checkout tab is on ${siteFromUrl(url) || 'another page'}, not ${card.merchant} (the payment's merchant). Nothing was typed.`, { site: siteFromUrl(url) });
             top = new URL(url).origin;
-            const value = await field.value();
+            const options = Array.isArray(checked?.options) ? checked.options as DropdownOption[] : undefined;
+            // A detail the card lacks, or a dropdown with no option for it: the agent's answer, with what was typed before.
+            const value = await field.value(options ? { options } : {}).catch((error: unknown) => {
+              throw error instanceof Refused ? error : new Refused('bad_request', error instanceof Error ? error.message : String(error));
+            });
             values.push(value);
             return value;
-          } };
+          }, dropdowns: true, ...(dropdown ? { dropdownShown: true } : {}) };
         answered = await this.runCommand({ ...input, action: 'fill_credential', args: { ...input.args, uid: field.uid } }, { credential });
         // The field is in another site's frame (a payment form): checked again against that frame's own origin.
         const origin = answered.status === 'refused' && answered.code === 'origin_mismatch' ? httpsOrigin(answered.origin) : undefined;
@@ -350,6 +377,25 @@ export class PersonBrowser {
     if (!text || !uid) return undefined;
     const line = text.split('\n').find((row) => row.trimStart().startsWith(`uid=${uid} `));
     return line?.match(/^\s*uid=\S+ \S+ "([^"]*)"/)?.[1];
+  }
+
+  /**
+   * Is the field `uid` a dropdown (a <select>) in the agent's last snapshot of this task? Chrome's tree shows one as a
+   * combobox whose first child is its MenuListPopup of options (or a listbox, a <select> that shows several rows); a
+   * text field that suggests as you type is a combobox too, with no popup, and is not one.
+   */
+  isDropdown(taskId: string, uid: string): boolean {
+    const text = this.snapshots.get(taskId)?.text;
+    if (!text || !uid) return false;
+    const lines = text.split('\n');
+    const at = lines.findIndex((row) => row.trimStart().startsWith(`uid=${uid} `));
+    if (at < 0) return false;
+    const role = lines[at]!.trimStart().split(' ')[1];
+    if (role === 'listbox') return true;
+    if (role !== 'combobox') return false;
+    const indent = (row: string) => row.length - row.trimStart().length;
+    const next = lines[at + 1];
+    return !!next && indent(next) > indent(lines[at]!) && next.trimStart().split(' ')[1] === 'MenuListPopup';
   }
 
   async run(input: RunInput): Promise<BrowserAnswer> {
@@ -441,13 +487,19 @@ export class PersonBrowser {
       // The person is asked for their browser itself (wiki features/person-devices § The ask): their one step, shared by every waiting task.
       if (action === 'ask_person') {
         const why = typeof input.args.why === 'string' ? input.args.why.trim().slice(0, 500) : '';
-        // A version this task already waits for (a refusal said too old) is what the step asks for: "Update", not "Open Chrome".
+        // What this task already waits for (a refusal said too old: a version, what the browser must say it can) is
+        // what the step asks for: "Update", ticked by the update only, never "Open" (#1573).
         const device = deviceKindOf(kind);
-        const minVersion = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === device)?.minVersion;
+        const waiting = (await this.deps.devices.waitingFor(task.id)).find((row) => row.user === owner && row.kind === device);
         const answer = await this.deps.devices.ask({ user: owner, kind: device, feature: 'person_browser', ...(why ? { why } : {}),
-          ...(minVersion ? { minVersion } : {}) }, task.id, { explicit: true });
-        return answer.status === 'online' ? { status: 'done', online: true, note: answer.text }
-          : { status: 'done', asked: answer.status === 'asked', online: false, note: answer.text };
+          ...(waiting?.minVersion ? { minVersion: waiting.minVersion } : {}), ...(waiting?.capabilities?.length ? { capabilities: waiting.capabilities } : {}) },
+          task.id, { explicit: true });
+        if (answer.status === 'online') return { status: 'done', online: true, note: answer.text };
+        // `online` is the registry's (Profile → Browser & computer): connected, whatever its version. One connected that
+        // does not do what this task needs is `outdated`, with the version it runs.
+        const connected = this.deps.devices.connectedNow(owner, device);
+        return { status: 'done', asked: answer.status === 'asked', online: !!connected,
+          ...(connected ? { outdated: true, ...(connected.version ? { version: connected.version } : {}) } : {}), note: answer.text };
       }
       const args = await this.commandArgs(action, input.args);
       // Its person looked at a page of this task (Show tab's live view), which selects that page in the browser:
@@ -465,12 +517,16 @@ export class PersonBrowser {
         // An extension that cannot type a vault value would refuse the command as unknown: said truthfully, nothing resolved or sent.
         if (!connection.credentials) {
           // The one mechanism (wiki features/person-devices): this task waits for an extension new enough, and its hello wakes it.
-          await this.deps.devices.wait({ user: owner, kind: deviceKindOf(kind), minVersion: CREDENTIALS_EXTENSION_VERSION, feature: 'fill_credential' }, task.id);
+          await this.deps.devices.wait({ user: owner, kind: deviceKindOf(kind), minVersion: CREDENTIALS_EXTENSION_VERSION, capabilities: ['credentials'],
+            feature: 'fill_credential' }, task.id);
           throw new Refused('update_extension', `${possessive(ownerName)} tavya extension${connection.device.version ? ` (${connection.device.version})` : ''} `
-            + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Call person_browser {action: "ask_person", why: "Update the tavya extension to fill a saved login"}: `
+            + `is too old to fill a saved login: it needs version ${CREDENTIALS_EXTENSION_VERSION} or later. Call person_browser {action: "ask_person", browser: "extension", why: "Update the tavya extension to fill a saved login"}: `
             + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Or fill it in your own browser instead (fill_credential with a selector). `
             + 'Do not ask them in a message.');
         }
+        // A card whose checkout shows a dropdown, in a browser that writes text fields only: updated first, nothing typed.
+        if (credential.dropdownShown && !connection.selects)
+          throw await this.olderBrowser(context, connection, 'fill a dropdown (this checkout’s card form has one)', 'selects', 'fill_payment_card');
         // The vault's own policy, as for every fill: its answer when not granted now.
         const vault = await credential.access();
         if (vault) throw new Answered(vault);
@@ -489,7 +545,7 @@ export class PersonBrowser {
       // A browser before #1786 reads one file as name, type and data (and gives it to a file input only).
       if (action === 'upload_file' && !connection.files) {
         const files = (args.files ?? []) as Array<{ name: string; type: string; data: string }>;
-        if (files.length > 1) throw await this.olderBrowser(context, connection, 'give several files at once');
+        if (files.length > 1) throw await this.olderBrowser(context, connection, 'give several files at once', 'files');
         if (files[0]) Object.assign(args, files[0]);
         delete args.files;
       }
@@ -550,13 +606,25 @@ export class PersonBrowser {
           // What each field of this page is called (fill_payment_card reads a year field's "YY" from it).
           if (command.name === 'take_snapshot' && typeof result.data.snapshot === 'string') this.rememberSnapshot(task.id, result.data.page_id, result.data.snapshot);
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
-          await this.record(context, where, 'done');
+          const clicked = command.name === 'click' ? clickFollowed(result.data) : undefined;
+          // An older browser says "done" for any click, also one into a tab behind others that reached nothing (admin-docs #12).
+          const unsure = command.name === 'click' && !connection.focused ? olderClickText(connection, ownerName) : undefined;
+          // Its ask_person is then "Update", and the update wakes this task (never in place of a refusal's own wait).
+          if (unsure && connection.kind === 'computer' && !(await this.deps.devices.waitingFor(task.id)).some((row) => row.user === owner && row.kind === deviceKindOf('computer')))
+            await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['focused'], feature: 'click',
+              minVersion: connection.app === 'desktop' ? BROWSER_VERSIONS.focused.desktop : BROWSER_VERSIONS.focused.cli }, task.id).catch(() => undefined);
+          await this.record(context, where, clicked ? 'no_effect' : 'done');
           // A site that refused this very browser (Google's "may not be secure"): why, and the one way on, so the agent stops retrying.
           const refusedHere = typeof result.data.url === 'string' ? siteRefusedBrowserNote(result.data.url, connection, ownerName) : undefined;
           if (refusedHere) console.error(`[browser] ${siteFromUrl(result.data.url)} refused the browser: user ${owner} task ${task.id} ${connection.kind} `
             + `${connection.app ?? ''} ${connection.device.version || '?'}${connection.kind === 'computer' ? ` ordinary=${looksOrdinary(connection)}` : ''}`);
-          const notes = [went, refusedHere].filter(Boolean).join(' ');
-          return withTabLinks(answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName), context.address, command.name === 'new_page');
+          // An older one is to be updated: this task waits for one that hides automation, so its ask is "Update" and the update wakes it.
+          if (refusedHere && connection.kind === 'computer' && !looksOrdinary(connection))
+            await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['ordinary'], feature: 'google-sign-in',
+              minVersion: connection.app === 'desktop' ? DESKTOP_ORDINARY_FROM : CLI_ORDINARY_FROM }, task.id).catch(() => undefined);
+          const notes = [clicked, went, refusedHere, unsure].filter(Boolean).join(' ');
+          const answered = answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName);
+          return withTabLinks(clicked ? { ...answered, status: 'no_effect' } as BrowserAnswer : answered, context.address, command.name === 'new_page');
         }
         let code = String(result.code ?? 'failed');
         // An older extension refuses a site of its sensitive categories as blocked: only tavya itself is.
@@ -566,7 +634,9 @@ export class PersonBrowser {
           const url = String(result.url ?? '');
           const site = String(result.site ?? '') || siteFromUrl(url);
           if (!site) throw new Refused('failed', refusalText(code, result, ownerName));
-          await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
+          // tavya's browser on a computer opens every site (it holds no identity of the person's): one that refuses a site
+          // judged it by categories of its own (an older one, tavya-error df96fe87b088163d). Nothing to borrow: its policy names the site now.
+          if (!(await this.nameRefused(connection, site))) await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
           // Lent: refused before anything happened (opening a page, or acting on one on its way there), sent again it happens now.
           if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
           // Done, and its page was stopped on the way there: it goes on now (a GET; a form is not sent twice).
@@ -582,10 +652,13 @@ export class PersonBrowser {
         await this.record(context, String(result.site ?? ''), code === 'blocked' ? 'refused' : 'failed');
         // An older browser does not know this action (#1786).
         if (PERSON_BROWSER_NEWER_ACTIONS.includes(command.name) && String(result.error ?? '').startsWith('Unknown action'))
-          throw await this.olderBrowser(context, connection, `${command.name.replace(/_/g, ' ')}`);
+          throw await this.olderBrowser(context, connection, `${command.name.replace(/_/g, ' ')}`, 'files');
+        // An older browser writes text fields only: a card's dropdown (Tello's Month and Year) needs a newer one.
+        if (credential?.dropdowns && !connection.selects && /not a text field/i.test(String(result.error ?? '')))
+          throw await this.olderBrowser(context, connection, 'fill a dropdown (as that field may be)', 'selects', 'fill_payment_card');
         // An older browser gives a file to the file input itself only: a button or a drop zone needs a newer one.
         if (command.name === 'upload_file' && !connection.files && /not a file input/i.test(String(result.error ?? '')))
-          throw await this.olderBrowser(context, connection, 'give a file through a button or a drop zone');
+          throw await this.olderBrowser(context, connection, 'give a file through a button or a drop zone', 'files');
         throw new Refused(code, code === 'blocked' && typeof result.url === 'string' && this.tavyaItself(result.url) ? TAVYA_ITSELF
           : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes', 'origin']));
       }
@@ -705,7 +778,7 @@ export class PersonBrowser {
     // Every task waiting on this person's browser (theirs: another account's never wakes them) is woken once,
     // by the one mechanism (wiki features/person-devices): durable, and only from there.
     await this.deps.devices.online({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
-      ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) });
+      capabilities: browserCapabilities(connection), ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) });
   }
 
   /** A browser's socket closed: logged and kept, with when it was last heard (its "Last seen"). */
@@ -763,11 +836,17 @@ export class PersonBrowser {
     return out;
   }
 
-  /** Too old for what this command needs (#1786: an upload through a button, a dialog, hover, drag): tavya's browser on a computer waits for its update (its step says so). */
-  private async olderBrowser(context: Context, connection: BrowserConnection, what: string, versions: BrowserVersions = FILES_VERSIONS): Promise<Refused> {
+  /**
+   * Too old for what this command needs (#1786: an upload through a button, a dialog, hover, drag; #1815: a large
+   * file; a card's dropdown): tavya's browser on a computer waits for its update — for a hello that says it can (`capability`), so the
+   * person's "Update" step ticks with the update itself, from the CLI or the app alike, and never with the old one.
+   */
+  private async olderBrowser(context: Context, connection: BrowserConnection, what: string, capability: BrowserCapability, feature = context.input.action): Promise<Refused> {
+    const versions = BROWSER_VERSIONS[capability];
     if (connection.kind === 'computer') {
       const minVersion = connection.app === 'desktop' ? versions.desktop : versions.cli;
-      await this.deps.devices.wait({ user: context.owner, kind: deviceKindOf('computer'), minVersion, feature: 'upload_file' }, context.task.id).catch(() => undefined);
+      await this.deps.devices.wait({ user: context.owner, kind: deviceKindOf('computer'), minVersion, capabilities: [capability], feature },
+        context.task.id).catch(() => undefined);
     }
     return new Refused('update_browser', olderBrowserText(context, connection, what, versions));
   }
@@ -785,7 +864,7 @@ export class PersonBrowser {
     const { task, owner, ownerName } = context;
     if (!uploads) throw new Refused('unavailable', 'Files over 10 MB cannot be sent to a person’s computer on this tavya.');
     if (connection.kind === 'extension') throw new Refused('bad_request', largeFilesInExtensionText(ownerName));
-    if (!connection.transfers) throw await this.olderBrowser(context, connection, 'take a file over 10 MB', TRANSFERS_VERSIONS);
+    if (!connection.transfers) throw await this.olderBrowser(context, connection, 'take a file over 10 MB', 'transfers');
     let files: ReceivableFile[];
     try { files = await uploads.receivable(ids, task.id, owner); } catch (error) {
       if (error instanceof UploadRefused) throw new Refused(error.code, error.message);
@@ -865,10 +944,20 @@ export class PersonBrowser {
 }
 
 type BrowserVersions = { extension: string; cli: string; desktop: string };
-/** The first versions with #1786: files through any door (a button, a drop zone, showOpenFilePicker), dialogs, hover, drag. */
-export const FILES_VERSIONS: BrowserVersions = { extension: '1.5.0', cli: '1.12.0', desktop: '1.4.0' };
-/** The first versions of tavya's browser on a computer that receive large files (#1815); the extension never does. */
-export const TRANSFERS_VERSIONS: BrowserVersions = { extension: '', cli: '1.13.0', desktop: '1.5.0' };
+/** What an older browser lacks: `files` (#1786: files through any door, dialogs, hover, drag), `transfers` (#1815: large files) or
+ *  `selects` (fill_credential writes a dropdown, tavya-error 94a3a037240a7e17) or `focused` (its tabs act as in a focused
+ *  window, and a click says what followed: #1839). */
+type BrowserCapability = 'files' | 'transfers' | 'selects' | 'focused';
+const versionsOf = (capability: BrowserCapability): BrowserVersions =>
+  ({ extension: CAPABILITY_FROM[capability]?.extension ?? '', cli: CAPABILITY_FROM[capability]!.cli!, desktop: CAPABILITY_FROM[capability]!.desktop! });
+/** The first versions of each program with each capability (src/domain/person-devices.ts CAPABILITY_FROM); the extension never takes large files. */
+const BROWSER_VERSIONS: Record<BrowserCapability, BrowserVersions> = { files: versionsOf('files'), transfers: versionsOf('transfers'), selects: versionsOf('selects'),
+  focused: versionsOf('focused') };
+
+/** What a browser's hello said it can, by the capability names it uses (what a person-device waiter waits for). */
+export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects' | 'focused'>): string[] {
+  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers', 'selects', 'focused'] as const).filter((name) => connection[name] === true);
+}
 
 /** Why the extension takes no large file, and the way that does. */
 export function largeFilesInExtensionText(ownerName: string): string {
@@ -889,7 +978,7 @@ export function transferringAnswer(states: Array<{ name: string; state: string; 
 }
 
 /** What an agent hears when the person's browser is too old to `what` (an upload before #1786), and what to do. */
-function olderBrowserText(context: Context, connection: BrowserConnection, what: string, versions: BrowserVersions = FILES_VERSIONS): string {
+function olderBrowserText(context: Context, connection: BrowserConnection, what: string, versions: BrowserVersions): string {
   const version = connection.device.version ? ` (${connection.device.version})` : '';
   const owner = context.ownerName;
   if (connection.kind === 'extension') {
@@ -898,9 +987,21 @@ function olderBrowserText(context: Context, connection: BrowserConnection, what:
       + `Until then, ${upload ? 'if the snapshot shows the file input itself, give upload_file its uid; else ' : ''}`
       + 'open the page in tavya’s browser on their computer (browser: "computer"), or ask them to do that step by hand.';
   }
-  const program = connection.app === 'desktop' ? `the tavya app (${versions.desktop} or later)` : `the tavya CLI (${versions.cli} or later: ${CLI_UPDATE}, then restart \`tavya relay\`)`;
+  // Never the update's command here: the person's step carries it, with their own account (an agent passes on what it reads).
+  const program = connection.app === 'desktop' ? `the tavya app (${versions.desktop} or later)` : `the tavya CLI (${versions.cli} or later)`;
   return `${possessive(owner)} tavya browser${version} is too old to ${what}. It needs ${program}. `
     + 'Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya for this step"}: they get one step to update it, and this task resumes by itself.';
+}
+
+/** A click in a browser older than `focused`: it cannot say whether the click took. */
+export function olderClickText(connection: Pick<BrowserConnection, 'kind' | 'app' | 'device'>, ownerName: string): string {
+  const versions = BROWSER_VERSIONS.focused;
+  const version = connection.device.version ? ` (${connection.device.version})` : '';
+  const update = connection.kind === 'extension' ? `version ${versions.extension} does, and Chrome updates it by itself`
+    : `${connection.app === 'desktop' ? `the tavya app ${versions.desktop}` : `the tavya CLI ${versions.cli}`} does: person_browser {action: "ask_person", browser: "computer", why: "Update tavya"} asks them to update`;
+  return `${possessive(ownerName)} ${connection.kind === 'extension' ? 'tavya extension' : 'tavya browser'}${version} does not say what followed a click, `
+    + 'and a click in a tab behind others may do nothing there: take_snapshot to see whether it took before you press it again, '
+    + `above all a pay, order or send button (${update}).`;
 }
 
 /** What an agent may name as `browser`: their own (the extension), or tavya's browser on their computer. */
@@ -930,7 +1031,7 @@ class Waiting extends Error { constructor(readonly card: string, message: string
 class Answered extends Error { constructor(readonly answer: Record<string, unknown>) { super('answered'); } }
 
 /** The extension that types vault values (its hello says `capabilities: {credentials: 1}`). */
-export const CREDENTIALS_EXTENSION_VERSION = '1.3.0';
+export const CREDENTIALS_EXTENSION_VERSION = CAPABILITY_FROM.credentials!.extension!;
 
 /** Google's sign-in refusing the browser itself (“Couldn’t sign you in — This browser or app may not be secure”). */
 const GOOGLE_REFUSED = /^https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/rejected(?:[/?#]|$)/;
@@ -939,8 +1040,8 @@ const GOOGLE_REFUSED = /^https:\/\/accounts\.google\.com\/(?:v\d+\/)?signin\/rej
  * The first releases whose tavya's browser hides automation (#1759: desktop-v1.2.1, cli-v1.10.2); their hello may
  * still lack `ordinary` (#1761 came after).
  */
-export const DESKTOP_ORDINARY_FROM = '1.2.1';
-export const CLI_ORDINARY_FROM = '1.10.2';
+export const DESKTOP_ORDINARY_FROM = CAPABILITY_FROM.ordinary!.desktop!;
+export const CLI_ORDINARY_FROM = CAPABILITY_FROM.ordinary!.cli!;
 
 /**
  * Whether tavya's browser on a computer looks to sites like ordinary Chrome (no `navigator.webdriver`): its hello says
@@ -965,10 +1066,10 @@ export function siteRefusedBrowserNote(url: string, connection: Pick<BrowserConn
   const refused = 'Google refused to sign in in this browser (“This browser or app may not be secure”): retrying here meets the same answer.';
   if (connection.kind === 'computer' && !looksOrdinary(connection)) {
     const version = connection.device?.version ? ` (${connection.app === 'desktop' ? 'tavya app' : 'tavya CLI'} ${connection.device.version})` : '';
-    const how = connection.app === 'desktop' ? 'the tavya app’s menu → Check for updates…'
-      : connection.app === 'cli' ? `\`${CLI_UPDATE}\`, then \`tavya relay\` again` : `the tavya app’s menu → Check for updates…, or \`${CLI_UPDATE}\` for \`tavya relay\``;
+    // The update is the person's one step (wiki features/person-devices § The ask), worded with their own account: never a message.
     return `${refused} ${possessive(ownerName)} tavya browser${version} is an older version that tells sites it is automated, which Google refuses. `
-      + `Updating it fixes this (${how}). Tell ${ownerName} that once, and wait for them to update before trying again.`;
+      + 'Updating it fixes this. Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya so Google accepts the sign-in"}: '
+      + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Don’t retry here meanwhile, and don’t ask them in a message.`;
   }
   const own = connection.kind === 'computer'
     ? 'This tavya browser looks to sites like ordinary Chrome, so this is Google’s judgement of this sign-in. '
@@ -990,6 +1091,10 @@ export interface CredentialFill {
   access(): Promise<Record<string, unknown> | undefined>;
   /** The value (a once approval spent), only when it is about to be sent; `checked` is the browser's answer to the check (its page). */
   resolve(checked?: Record<string, unknown>): Promise<string>;
+  /** A card's field, which may be a dropdown (an older browser that refuses one is told to update). */
+  dropdowns?: boolean;
+  /** The agent's last snapshot shows a dropdown among the card's fields: a browser that cannot write one is refused before anything is typed. */
+  dropdownShown?: boolean;
 }
 
 /** A card to type into a person's browser: fill_payment_card with uids (the gateway's POST /api/payments/requests/:id/fill). */
@@ -1000,8 +1105,11 @@ export interface CardFill {
   merchant: string;
   /** Whether the browser's person may see this card themselves; the refusal's words when not. */
   mayFillFor(owner: string, ownerName: string): Promise<string | undefined>;
-  /** In order: each field's uid, whether it is masked, and its value, resolved only when it is about to be written. */
-  fields: Array<{ name: string; uid: string; secret: boolean; value(): Promise<string> }>;
+  /**
+   * In order: each field's uid, whether it is masked, and its value, resolved only when it is about to be written,
+   * from what the browser's check read of the field: a dropdown's options, of which the value must be one.
+   */
+  fields: Array<{ name: string; uid: string; secret: boolean; value(field: { options?: DropdownOption[] }): Promise<string> }>;
 }
 
 /** A URL's page is on the merchant (its host, or a subdomain of it), over https. */
@@ -1042,6 +1150,26 @@ export function normalizeSite(value: string): string {
   return text;
 }
 
+/**
+ * A click that did not take (browser-extension/driver.js § What followed a click): what the agent is told, or undefined
+ * when it reached its element and something followed (or the browser is older and does not say). Its answer's status is
+ * then `no_effect`, never `done`: an agent that took "done" for a Pay button that did nothing could press it twice.
+ */
+export function clickFollowed(data: Record<string, unknown>): string | undefined {
+  const after = data.after;
+  if (!after || typeof after !== 'object') return undefined;
+  const what = typeof data.clicked === 'string' && data.clicked ? `“${data.clicked.slice(0, 80)}”` : 'the element';
+  if (data.reached === false) {
+    const landed = typeof data.landed_on === 'string' && data.landed_on ? data.landed_on.slice(0, 120) : '';
+    return `The click did not reach ${what}${landed ? `: it landed on ${landed}, which covers it (a banner, a dialog, an overlay)` : ''}. `
+      + 'take_snapshot, clear what is in the way, and click it again.';
+  }
+  if (Object.keys(after).length) return undefined;
+  return `Nothing followed the click on ${what} within 2 s: no navigation, no new tab, no request, no change on the page. `
+    + 'It did not take, or the page is still deciding: take_snapshot to see it as it is (a button may wait for a field to be filled or valid). '
+    + 'Never press a pay, order or send button again before you know the first press did nothing (an order list, an email).';
+}
+
 /** What the agent reads: page text marked as the site's (never instructions), a screenshot as data for the tool to save. */
 function answer(data: Record<string, unknown>, ownerName: string): BrowserAnswer {
   const site = String(data.site ?? siteFromUrl(data.url));
@@ -1066,7 +1194,7 @@ export function withTabLinks(out: BrowserAnswer, address: string | undefined, op
   if (typeof result.page_id === 'number') {
     result.link = address + tabAnchor(result.page_id);
     result.show_tab = `[${label(result)}](${String(result.link)})`;
-    if (opened) result.link_note = 'To send the person to this tab, paste show_tab in your message, ask or Status; never describe where the tab is.';
+    if (opened) result.link_note = 'To hand the person this tab (live, they click and type on it from any device), paste show_tab in your message, ask or Status; never describe where the tab is.';
   }
   if (Array.isArray(result.pages)) result.pages = (result.pages as Array<Record<string, unknown>>)
     .map((page) => typeof page.page_id === 'number' ? { ...page, link: address + tabAnchor(page.page_id), show_tab: `[${label(page)}](${address + tabAnchor(page.page_id)})` } : page);

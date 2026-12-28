@@ -269,7 +269,7 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
       const hello = peer.messages.find((m) => m.type === 'hello');
       assert.equal(hello.device.version, '1.2.0');
       assert.match(hello.device.browser, new RegExp(`^(Chrome|Chromium|Edge) \\d+ on ${{ darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform]}$`));
-      assert.deepEqual(hello.capabilities, { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1 });
+      assert.deepEqual(hello.capabilities, { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1, selects: 1, drive: 1, focused: 1 });
       // Its profile is the CLI's, for this account (so `tavya relay` opens the same one).
       const profile = path.join(process.env.TAVYA_CONFIG_DIR, 'browser', new URL(origin).host.replace(/[^A-Za-z0-9.-]/g, '_'), 'u_ada');
       assert.ok(fs.existsSync(path.join(profile, 'tavya-holder.json')));
@@ -304,7 +304,10 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
           token: async () => 'tva_cli', onEvent: (e) => { if (e.type === 'status') console.log(JSON.stringify(e)); } });
         await b.start();
         process.on('SIGTERM', async () => { await b.stop(); process.exit(0); });
-        setInterval(() => {}, 1000);`], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        // Whether its window came from Chrome's own launch (titled, no warning bar) or CDP's fallback.
+        let said = false;
+        setInterval(() => { if (b.titled !== undefined && !said) { said = true; console.log(JSON.stringify({ titled: b.titled })); } }, 200);`],
+      { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
       relay.stdout.on('data', (chunk) => { relayOutput += chunk; });
       relay.stderr.on('data', (chunk) => { relayOutput += chunk; });
       await until(() => /"status":"elsewhere"/.test(relayOutput), 20_000, `the relay to say the app has it\n${relayOutput}`);
@@ -317,6 +320,9 @@ describe('the real thing: the shipped bundle opens Chrome, an agent drives it, a
       assert.equal(peer.closed || tavya.sockets.find((p) => p === peer).closed, true);
       await until(() => tavya.sockets.some((p) => p.token === 'tva_cli' && p.messages.some((m) => m.type === 'hello')), 60_000, `the relay to take over\n${relayOutput}`);
       assert.match(relayOutput, /"status":"opening"/);
+      // Its window is Chrome's own (windowArgs: the title, no "unsupported command-line flag" bar), on this platform too.
+      await until(() => /"titled":/.test(relayOutput), 15_000, `its window\n${relayOutput}`);
+      assert.match(relayOutput, /"titled":true/);
       // And now the app is the second one: it says the relay has it.
       await ada.set({ enabled: true });
       await until(() => ada.view().status === 'elsewhere', 20_000, 'the app to say the relay has it');

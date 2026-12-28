@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import type { ProjectEvent, ProjectEventRecord } from '../domain/project-events.js';
 import { buildHistory, buildRevision, namesCommit } from '../util/build-revision.js';
+import { BRAND } from '../domain/brand.js';
 
 /**
  * Error reports — every unexpected error is one counted event per bug in the
@@ -63,6 +64,7 @@ export interface ErrorReportInput {
 interface ReportsStore {
   kvGet(key: string): Promise<string | undefined>;
   kvSet?(key: string, value: string): Promise<void> | void;
+  kvEntries?(prefix: string): Promise<Array<{ key: string; value: string }>>;
   getProject(id: string): Promise<{ id: string; organizationId?: string } | undefined>;
   recordProjectEvent(input: ProjectEventRecord): Promise<{ event: ProjectEvent; created: boolean }>;
 }
@@ -372,6 +374,16 @@ export const FEEDBACK_EVENT_TYPE = 'tavya.feedback';
 export type ReportKind = 'bug' | 'feedback';
 /** kv: a report's receipt, owned by whoever sent it. */
 export const reportReceiptKey = (id: string) => `error-report:${id}`;
+/** kv: the reports counted under one bug's key (the value is the report's id), so its fixer can answer each. */
+export const reportsOfKeyPrefix = (fingerprint: string) => `error-reports:key:${fingerprint}:`;
+
+/** What tavya told a report's sender: the fixer's own words for them (`answerReport`). */
+export interface ReportAnswer {
+  text: string;
+  at: number;
+  /** Who wrote it (an actor principal): kept for the record, never shown to the sender. */
+  by: string;
+}
 
 /** What a sender gets back, and keeps the right to look up: their own words,
  *  never the bug's (a report of a task's error may count on a bug another
@@ -389,6 +401,8 @@ export interface ReportReceipt {
   /** Where it went, and under which key it is counted (its fixer's key too). */
   projectId: string;
   fingerprint: string;
+  /** What tavya answered, oldest first: a status alone never says what was found or decided. */
+  answers?: ReportAnswer[];
 }
 
 /** Thrown when reports go nowhere: no project was chosen for them. */
@@ -456,16 +470,19 @@ export async function reportFromPerson(store: ReportsStore & { kvSet(key: string
   // The key report() would derive, made here so the receipt can name it.
   fingerprint ??= errorFingerprint(eventKind, name, text);
   const where = (input.task?.stage ? `stage ${input.task.stage}` : input.where?.trim().slice(0, 200)) || undefined;
+  // Named before it is counted, so the event its fixer reads says which receipt to answer.
+  const id = `rep_${crypto.randomBytes(8).toString('hex')}`;
   await current.report({ kind: eventKind, error: Object.assign(new Error(text), { name, stack: undefined }), where,
     ...(input.task ? { taskId: input.task.id, projectId: input.task.projectId } : {}),
     ...(input.organizationId ? { organizationId: input.organizationId } : {}),
-    detail: { reportedBy: input.by, ...(note ? { note: note.slice(0, 1_000) } : {}), ...(taskError ? {} : { inTheirWords: true }),
+    detail: { reportedBy: input.by, reportId: id, ...(note ? { note: note.slice(0, 1_000) } : {}), ...(taskError ? {} : { inTheirWords: true }),
       ...(input.console ? { console: input.console } : {}) },
     fingerprint, ...when });
   await current.flush();
-  const receipt: ReportReceipt = { id: `rep_${crypto.randomBytes(8).toString('hex')}`, kind, at: Date.now(), by: input.by,
+  const receipt: ReportReceipt = { id, kind, at: Date.now(), by: input.by,
     text: scrubSecrets(text), ...(where ? { where } : {}), ...(input.task ? { taskId: input.task.id } : {}), projectId, fingerprint };
   await store.kvSet(reportReceiptKey(receipt.id), JSON.stringify(receipt));
+  await store.kvSet(`${reportsOfKeyPrefix(fingerprint)}${receipt.id}`, receipt.id);
   return receipt;
 }
 
@@ -473,6 +490,50 @@ export async function reportFromPerson(store: ReportsStore & { kvSet(key: string
 export async function reportReceipt(store: Pick<ReportsStore, 'kvGet'>, id: string): Promise<ReportReceipt | undefined> {
   if (!/^rep_[0-9a-f]{16}$/.test(id)) return undefined;
   try { return JSON.parse((await store.kvGet(reportReceiptKey(id))) ?? 'null') ?? undefined; } catch { return undefined; }
+}
+
+/** Every report counted under a bug's key, oldest first (one made before this
+ *  index is not listed; its sender's lookup id still answers it). */
+export async function reportsOfKey(store: Pick<ReportsStore, 'kvGet'> & { kvEntries(prefix: string): Promise<Array<{ key: string; value: string }>> },
+  fingerprint: string): Promise<ReportReceipt[]> {
+  const receipts = await Promise.all((await store.kvEntries(reportsOfKeyPrefix(fingerprint))).map((entry) => reportReceipt(store, entry.value)));
+  return receipts.filter((receipt): receipt is ReportReceipt => !!receipt && receipt.fingerprint === fingerprint).sort((a, b) => a.at - b.at);
+}
+
+/** Longest answer kept; the most kept per report. */
+const ANSWER_CHARS = 4_000;
+const ANSWERS_KEPT = 20;
+
+/** Thrown for an answer with nothing in it. */
+export class EmptyAnswerError extends Error {
+  readonly status = 400;
+  constructor() { super('Nothing to answer: say what you found, what changed and what was decided in `text`.'); }
+}
+
+/**
+ * Answer a report's sender in words for them (tavya-error 337d04d85061eaf3:
+ * a customer's agent asked for a refund three times, because its receipts said
+ * `fixed` and nothing else, while the owner had decided against it the first
+ * time). The answer is kept on the receipt, where its lookup shows it; who
+ * delivers it to the sender is the caller's concern (`reportAnswerNotice`).
+ */
+export async function answerReport(store: Pick<ReportsStore, 'kvGet'> & { kvSet(key: string, value: string): Promise<void> | void },
+  receipt: ReportReceipt, answer: { text: string; by: string; at?: number }): Promise<ReportReceipt> {
+  const text = scrubSecrets(answer.text.trim()).slice(0, ANSWER_CHARS);
+  if (!text) throw new EmptyAnswerError();
+  const current = (await reportReceipt(store, receipt.id)) ?? receipt;
+  const answered: ReportReceipt = { ...current, answers: [...(current.answers ?? []), { text, at: answer.at ?? Date.now(), by: answer.by }].slice(-ANSWERS_KEPT) };
+  await store.kvSet(reportReceiptKey(receipt.id), JSON.stringify(answered));
+  return answered;
+}
+
+/** The notice that brings an answer to the task that sent the report: which
+ *  report it answers (in the sender's own words), then the answer. */
+export function reportAnswerNotice(receipt: Pick<ReportReceipt, 'id' | 'text'>, text: string): string {
+  const theirs = receipt.text.replace(/\s+/g, ' ').trim();
+  return [`[${BRAND}'s answer to your report ${receipt.id}]`,
+    `> ${theirs.length > 200 ? `${theirs.slice(0, 199)}…` : theirs}`, '', text,
+    '', `It stays on the report: GET /api/error-reports/${receipt.id}.`].join('\n');
 }
 
 // ─── Deploys ─────────────────────────────────────────────────────────────────

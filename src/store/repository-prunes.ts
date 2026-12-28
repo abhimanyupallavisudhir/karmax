@@ -18,9 +18,21 @@ import type { SqlDatabase } from './sql.js';
 //     endedAt         the last prune that finished
 //     interruptions   prunes in a row that never finished (a deploy, a failure)
 //     outcome         the last finished prune's figures (JSON)
+//     attempt         the running prune's start (JSON PruneStart) until its
+//                     record is written: still set at the next start, the
+//                     process running it ended first (a deploy's SIGKILL, a crash)
 //
 // Upkeep state, not the customer's data: never exported; a repository's row
 // goes with it (or with the next run that finds it gone).
+//
+// The row keeps only the last prune. Each prune also leaves one record in
+// audit_log (task #1845), the way the runtime's lifecycle is kept: action
+// PRUNE_RECORD_ACTION, principal system:upkeep, scopeKey
+// `resource-repository:<repository>`, detail a PruneRecord. It is written as
+// the prune finishes or fails, or, for one killed outright, when the next prune
+// of that repository starts. Kept as the audit log is (365 days,
+// Store.retentionSweep), also after the repository is deleted; read with
+// GET /api/diagnostics/prunes (repositoryPruneRecords).
 
 export const REPOSITORY_PRUNE_TABLES = `
   CREATE TABLE IF NOT EXISTS resource_repository_prunes (
@@ -28,9 +40,20 @@ export const REPOSITORY_PRUNE_TABLES = `
     markedAt INTEGER, lastMarkedAt INTEGER,
     estimateBytes INTEGER NOT NULL DEFAULT 0, unestimated INTEGER NOT NULL DEFAULT 0,
     requestedAt INTEGER, startedAt INTEGER, endedAt INTEGER,
-    interruptions INTEGER NOT NULL DEFAULT 0, outcome TEXT
+    interruptions INTEGER NOT NULL DEFAULT 0, outcome TEXT, attempt TEXT
   );
 `;
+
+/** Columns added after the table shipped: `attempt` (task #1845). */
+export async function migrateRepositoryPrunes(db: SqlDatabase): Promise<void> {
+  const columns = (await db.prepare('PRAGMA table_info(resource_repository_prunes)').all()) as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === 'attempt')) await db.exec('ALTER TABLE resource_repository_prunes ADD COLUMN attempt TEXT');
+}
+
+/** Each prune's record in audit_log (see above). */
+export const PRUNE_RECORD_ACTION = 'resource.repository.pruned';
+const PRUNE_RECORD_PRINCIPAL = 'system:upkeep';
+const recordScope = (repository: string) => `resource-repository:${repository}`;
 
 export interface RepositoryPruneOutcome {
   /** What the repository stored before and after (our own file rows). */
@@ -52,6 +75,44 @@ export interface RepositoryPruneState {
   outcome?: RepositoryPruneOutcome;
 }
 
+/** Why a prune runs, as its caller decided (src/world/restic-prune-policy.ts). */
+export interface PruneCause {
+  /** The rule that made it due: asked for (Delete older versions, over quota),
+   * the estimate reached the threshold, or the oldest garbage is a week old. */
+  rule: 'requested' | 'threshold' | 'week';
+  /** The estimate that makes a prune worth it (`worthBytes` of what the repository stored). */
+  thresholdBytes: number;
+  /** What the repository stored as it started (our own file rows). */
+  bytesBefore: number;
+}
+
+/** What a prune's record keeps of its start (the row's `attempt` while it runs). */
+export interface PruneStart extends PruneCause {
+  /** The estimate it was decided on. */
+  estimateBytes: number;
+  unestimated: number;
+  /** The oldest garbage it set out to remove (the week's rule counts from it). */
+  markedAt?: number;
+}
+
+/** One prune, as kept in audit_log. Sizes in bytes, times in epoch ms. */
+export interface PruneRecord extends PruneStart {
+  repository: string;
+  /** The data resource (attachment) the repository belongs to. */
+  resourceId: string;
+  startedAt: number;
+  /** Unknown for one whose process ended first (`cause: 'lost'`). */
+  endedAt?: number;
+  durationMs?: number;
+  /** A finished prune's only. */
+  bytesAfter?: number;
+  freedBytes?: number;
+  interrupted: boolean;
+  /** Why an interrupted one did not finish: stopped (a shutdown), failed (restic or its storage), lost (the process ended first). */
+  cause?: 'stopped' | 'failed' | 'lost';
+  error?: string;
+}
+
 /** What one prune started from: given back when it finishes, so garbage
  * recorded meanwhile is kept for the next. */
 export interface PruneAttempt {
@@ -59,6 +120,8 @@ export interface PruneAttempt {
   startedAt: number;
   estimateBytes: number;
   unestimated: number;
+  /** Why it runs and what it set out from: its record's start. */
+  start: PruneStart;
   /** The row as it was before, to put back when the prune did not run at all (the lock was held). */
   previous: { startedAt?: number; interruptions: number };
 }
@@ -111,39 +174,88 @@ export async function repositoryPruneStates(db: SqlDatabase, repositories?: read
   return rows.map(stateOf);
 }
 
+async function writePruneRecord(db: SqlDatabase, record: PruneRecord, at: number): Promise<void> {
+  await db.prepare('INSERT INTO audit_log (ts, principalId, action, scopeKey, detail) VALUES (?, ?, ?, ?, ?)')
+    .run(at, PRUNE_RECORD_PRINCIPAL, PRUNE_RECORD_ACTION, recordScope(record.repository), JSON.stringify(record));
+}
+
+const recordOf = (repository: string, startedAt: number, start: PruneStart): PruneRecord =>
+  ({ repository, resourceId: repository.split('@')[0]!, startedAt, ...start, interrupted: false });
+
+function startOf(value: unknown): PruneStart | undefined {
+  if (!value) return undefined;
+  try { return JSON.parse(String(value)) as PruneStart; } catch { return undefined; }
+}
+
 /** A prune of `repository` starts now: recorded before restic runs, so one a
- * deploy kills is told apart from one that finished (it counts as an interruption). */
-export async function startRepositoryPrune(db: SqlDatabase, repository: string, at: number): Promise<PruneAttempt> {
+ * deploy kills is told apart from one that finished (it counts as an
+ * interruption, and its record is written now: lost). */
+export async function startRepositoryPrune(db: SqlDatabase, repository: string, at: number, cause: PruneCause): Promise<PruneAttempt> {
   return db.transaction(async () => {
     await db.prepare('INSERT INTO resource_repository_prunes (repository) VALUES (?) ON CONFLICT (repository) DO NOTHING').run(repository);
-    const row = stateOf((await db.prepare('SELECT * FROM resource_repository_prunes WHERE repository=?').get(repository)) as Record<string, unknown>);
+    const raw = (await db.prepare('SELECT * FROM resource_repository_prunes WHERE repository=?').get(repository)) as Record<string, unknown>;
+    const row = stateOf(raw);
     const unfinished = row.startedAt !== undefined && (row.endedAt === undefined || row.startedAt > row.endedAt);
-    await db.prepare('UPDATE resource_repository_prunes SET startedAt=?, interruptions=? WHERE repository=?')
-      .run(at, unfinished ? row.interruptions + 1 : 0, repository);
-    return { repository, startedAt: at, estimateBytes: row.estimateBytes, unestimated: row.unestimated,
+    const lost = unfinished ? startOf(raw.attempt) : undefined;
+    if (lost) await writePruneRecord(db, { ...recordOf(repository, row.startedAt!, lost), interrupted: true, cause: 'lost' }, at);
+    const start: PruneStart = { ...cause, estimateBytes: row.estimateBytes, unestimated: row.unestimated,
+      ...(row.markedAt !== undefined ? { markedAt: row.markedAt } : {}) };
+    await db.prepare('UPDATE resource_repository_prunes SET startedAt=?, interruptions=?, attempt=? WHERE repository=?')
+      .run(at, unfinished ? row.interruptions + 1 : 0, JSON.stringify(start), repository);
+    return { repository, startedAt: at, estimateBytes: row.estimateBytes, unestimated: row.unestimated, start,
       previous: { ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}), interruptions: row.interruptions } };
   });
 }
 
 /** The prune finished: the garbage it started from is gone (what was marked
- * while it ran stays for the next), and its figures are kept. */
+ * while it ran stays for the next), and its figures and record are kept. */
 export async function finishRepositoryPrune(db: SqlDatabase, attempt: PruneAttempt, outcome: RepositoryPruneOutcome, at: number): Promise<void> {
-  await db.prepare(`UPDATE resource_repository_prunes SET
+  await db.transaction(async () => {
+    await writePruneRecord(db, { ...recordOf(attempt.repository, attempt.startedAt, attempt.start), endedAt: at,
+      durationMs: outcome.durationMs, bytesBefore: outcome.bytesBefore, bytesAfter: outcome.bytesAfter,
+      freedBytes: Math.max(0, outcome.bytesBefore - outcome.bytesAfter) }, at);
+    await db.prepare(`UPDATE resource_repository_prunes SET
       estimateBytes = CASE WHEN estimateBytes > ? THEN estimateBytes - ? ELSE 0 END,
       unestimated = CASE WHEN unestimated > ? THEN unestimated - ? ELSE 0 END,
       markedAt = CASE WHEN lastMarkedAt IS NOT NULL AND lastMarkedAt > ? THEN lastMarkedAt ELSE NULL END,
       lastMarkedAt = CASE WHEN lastMarkedAt IS NOT NULL AND lastMarkedAt > ? THEN lastMarkedAt ELSE NULL END,
       requestedAt = CASE WHEN requestedAt IS NOT NULL AND requestedAt > ? THEN requestedAt ELSE NULL END,
-      endedAt = ?, interruptions = 0, outcome = ?
+      endedAt = ?, interruptions = 0, outcome = ?, attempt = NULL
     WHERE repository = ? AND startedAt = ?`)
-    .run(attempt.estimateBytes, attempt.estimateBytes, attempt.unestimated, attempt.unestimated,
-      attempt.startedAt, attempt.startedAt, attempt.startedAt, at, JSON.stringify(outcome), attempt.repository, attempt.startedAt);
+      .run(attempt.estimateBytes, attempt.estimateBytes, attempt.unestimated, attempt.unestimated,
+        attempt.startedAt, attempt.startedAt, attempt.startedAt, at, JSON.stringify(outcome), attempt.repository, attempt.startedAt);
+  });
 }
 
-/** The prune never ran (restic's lock was held): as if it had not started. */
+/** The prune ended unfinished (a shutdown stopped it, restic or its storage
+ * failed): its record is written now; the row still shows it unfinished, so it
+ * is tried again after its backoff (restic-prune-policy.ts). */
+export async function interruptRepositoryPrune(db: SqlDatabase, attempt: PruneAttempt, at: number,
+  how: { cause: 'stopped' | 'failed'; error?: string }): Promise<void> {
+  await db.transaction(async () => {
+    await writePruneRecord(db, { ...recordOf(attempt.repository, attempt.startedAt, attempt.start), endedAt: at,
+      durationMs: Math.max(0, at - attempt.startedAt), interrupted: true, cause: how.cause,
+      ...(how.error ? { error: how.error.slice(0, 500) } : {}) }, at);
+    await db.prepare('UPDATE resource_repository_prunes SET attempt=NULL WHERE repository=? AND startedAt=?').run(attempt.repository, attempt.startedAt);
+  });
+}
+
+/** The prune never ran (restic's lock was held): as if it had not started; no record. */
 export async function abandonRepositoryPrune(db: SqlDatabase, attempt: PruneAttempt): Promise<void> {
-  await db.prepare('UPDATE resource_repository_prunes SET startedAt=?, interruptions=? WHERE repository=? AND startedAt=?')
+  await db.prepare('UPDATE resource_repository_prunes SET startedAt=?, interruptions=?, attempt=NULL WHERE repository=? AND startedAt=?')
     .run(attempt.previous.startedAt ?? null, attempt.previous.interruptions, attempt.repository, attempt.startedAt);
+}
+
+/** The prunes recorded from `since` to `until` (newest first), of one repository or every one. */
+export async function repositoryPruneRecords(db: SqlDatabase, options: { since: number; until?: number; repository?: string; limit?: number })
+  : Promise<Array<PruneRecord & { at: number }>> {
+  const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 200), 2000));
+  // The time range leads, so idx_audit_ts bounds the scan.
+  const rows = (await db.prepare(`SELECT ts, detail FROM audit_log WHERE ts >= ? AND ts <= ? AND action = ?${options.repository ? ' AND scopeKey = ?' : ''}
+      ORDER BY ts DESC, seq DESC LIMIT ?`)
+    .all(options.since, options.until ?? Number.MAX_SAFE_INTEGER, PRUNE_RECORD_ACTION,
+      ...(options.repository ? [recordScope(options.repository)] : []), limit)) as Array<{ ts: number | string; detail: string }>;
+  return rows.map((row) => ({ at: Number(row.ts), ...(JSON.parse(row.detail) as PruneRecord) }));
 }
 
 export async function deleteRepositoryPruneState(db: SqlDatabase, repository: string): Promise<void> {

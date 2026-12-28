@@ -5865,7 +5865,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   // asked, and the agent reads which card, by how much and who may raise it.
                   if (outcome.status === 'needs_funding' && outcome.requestId && outcome.cardId && token) {
                     const routed = await turnPlatformRequest({ token, method: 'POST', path: `/api/payments/requests/${encodeURIComponent(outcome.requestId)}/route`, signal })
-                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { reason?: string } | undefined;
+                      .catch(async (error: unknown) => { await record(args.taskId, 'spend.route-failed', { requestId: outcome.requestId, error: error instanceof Error ? error.message : String(error) }); }) as { reason?: string; status?: string } | undefined;
+                    // Its card had room by now: granted as it asked (the gateway's cardRoomGrew).
+                    if (routed?.status === 'granted') return { ...outcome, status: 'granted', shortfall: undefined, reason: routed.reason };
                     if (routed?.reason) return { ...outcome, reason: routed.reason };
                   }
                   if (outcome.status === 'needs_approval' && outcome.requestId && token)

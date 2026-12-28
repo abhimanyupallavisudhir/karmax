@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { EventTrigger } from '../domain/triggers.js';
 import { normalizeTriggers } from '../domain/triggers.js';
 import { eventTypeMatches } from '../domain/project-events.js';
@@ -49,9 +50,25 @@ export const ERROR_FIXER_PROMPT = [
   '4. **Prove it.** Write a test that fails for this error first, then make it pass; run the related suites; verify end to end.',
   '5. **Leave it known.** Add a row to `incidents/lessons` (symptom, cause, fix, how to diagnose) and open the pull request.',
   '',
+  'Answer whoever reported it, also when you change nothing. A report a person or agent sent names its receipt (`detail.reportId`; every report under your key: `GET /api/error-reports?key=<fingerprint>`). Answer each with `POST /api/error-reports/<reportId>/answer {"text": "…"}`: what you found, what you changed and when it is live, and anything they asked for that will not be done, and why (a decision a person made is theirs to know). It reaches the task that sent it at once and stays on its lookup; a status such as `fixed` alone tells them none of this. Write only what their own organization may know.',
+  '',
   FIX_ERRORS_KEY_RULES,
   `Your fix is out once a \`${DEPLOY_EVENT_TYPE}\` event lists your commit: only occurrences after that count against it.`,
 ].join('\n');
+
+/** sha256 of each prompt this module once gave the fixer, word for word: a
+ *  fixer still saying one was never edited, so it gets today's at boot
+ *  (`upgradeErrorFixer`). Without it a fixer kept its first words for good, and
+ *  a new duty (answering reports) never reached its runs. Changing the prompt?
+ *  Add today's digest here (tests/error-reports.test.ts names it). */
+const PREVIOUS_FIXER_PROMPTS = new Set([
+  // Until 2026-12 on tavya.io: "the project wiki's `ops/production-tavya`".
+  'dc6711c6c0798262a7f49a07840d3a46afc2572c24ef272179e376e76affe4a0',
+  // The project's Memory pages; reports not yet answered.
+  '4f4ef8bd422a710f52e0dc0bb64faf6e783275083f19e2c84a072b84d74c91c7',
+]);
+
+export const promptDigest = (prompt: string) => crypto.createHash('sha256').update(prompt).digest('hex');
 
 /** The marker of the fixer this installation made in a project. */
 export const errorFixerKey = (projectId: string) => `error-reports:fixer:${projectId}`;
@@ -108,23 +125,30 @@ export async function saveErrorReportSettings(store: SettingsStore, api: Pick<Ka
 }
 
 /**
- * The fixer made before bugs had a task each told every error to one run at
- * work (`concurrency: {key: '', mode: 'tell'}`). At boot, one still saved that
- * way gets today's trigger, title and prompt, once: it would otherwise keep
- * piling unrelated errors onto one run. A fixer someone has since edited (any
- * other trigger) is theirs and stays, and so does who reviews its runs.
+ * Bring a fixer saved by an earlier release up to today's, once, at boot:
+ * - one made before bugs had a task each told every error to one run at work
+ *   (`concurrency: {key: '', mode: 'tell'}`): it would otherwise keep piling
+ *   unrelated errors onto one run, so it gets today's trigger and title;
+ * - one whose prompt is still word for word one this module gave it
+ *   (PREVIOUS_FIXER_PROMPTS, or the first words with the old trigger) gets
+ *   today's prompt.
+ * A fixer someone has since edited (another trigger, other words) is theirs
+ * and stays, and so does who reviews its runs.
  */
 export async function upgradeErrorFixer(store: SettingsStore, rearm: (taskId: string) => Promise<unknown>): Promise<boolean> {
   const { fixerTaskId } = await errorReportSettings(store);
   const fixer = fixerTaskId ? await store.getTask(fixerTaskId) : undefined;
   if (!fixer) return false;
   const triggers = normalizeTriggers(fixer.params);
-  const old = triggers.length === 1 && triggers[0]!.kind === 'event' && triggers[0]!.type === ERROR_EVENT_TYPE
+  const oldTrigger = triggers.length === 1 && triggers[0]!.kind === 'event' && triggers[0]!.type === ERROR_EVENT_TYPE
     && triggers[0]!.concurrency?.mode === 'tell' && (triggers[0]!.concurrency.key ?? '') === '';
-  if (!old) return false;
-  const wasOurs = typeof fixer.params.prompt === 'string' && fixer.params.prompt.startsWith(`## Fix an error ${BRAND} could not recover from`);
-  await store.updateTaskParams(fixer.id, { ...fixer.params, triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID,
-    ...(wasOurs ? { prompt: ERROR_FIXER_PROMPT } : {}) } as never);
+  const prompt = typeof fixer.params.prompt === 'string' ? fixer.params.prompt : undefined;
+  const oldPrompt = prompt !== undefined && prompt !== ERROR_FIXER_PROMPT
+    && (PREVIOUS_FIXER_PROMPTS.has(promptDigest(prompt)) || (oldTrigger && prompt.startsWith(`## Fix an error ${BRAND} could not recover from`)));
+  if (!oldTrigger && !oldPrompt) return false;
+  await store.updateTaskParams(fixer.id, { ...fixer.params, ...(oldTrigger ? { triggers: [ERROR_FIXER_TRIGGER], template: ERROR_FIXER_TEMPLATE_ID } : {}),
+    ...(oldPrompt ? { prompt: ERROR_FIXER_PROMPT } : {}) } as never);
+  if (!oldTrigger) return true;
   // Its trigger titles each run from its error; the series is called as the store's.
   if (fixer.title === 'Fix: {{summary}}') await store.setTaskTitle(fixer.id, ERROR_FIXER_NAME);
   await rearm(fixer.id);
@@ -146,6 +170,8 @@ export interface ReportStatus {
   taskId?: string;
   reason?: string;
   fix?: { taskId: string; num?: number; liveAt?: string };
+  /** What tavya answered them, oldest first (never who wrote it). */
+  answers?: Array<{ text: string; at: string }>;
 }
 
 export async function reportStatus(store: Pick<SettingsStore, 'kvGet'> & {
@@ -153,7 +179,8 @@ export async function reportStatus(store: Pick<SettingsStore, 'kvGet'> & {
   getTask(id: string): Promise<{ id: string; num?: number; completedAt?: number; lastView?: { stage?: string; status?: string } } | undefined>;
 }, receipt: ReportReceipt): Promise<ReportStatus> {
   const base = { id: receipt.id, kind: receipt.kind, at: new Date(receipt.at).toISOString(), text: receipt.text,
-    ...(receipt.where ? { where: receipt.where } : {}), ...(receipt.taskId ? { taskId: receipt.taskId } : {}) };
+    ...(receipt.where ? { where: receipt.where } : {}), ...(receipt.taskId ? { taskId: receipt.taskId } : {}),
+    ...(receipt.answers?.length ? { answers: receipt.answers.map((answer) => ({ text: answer.text, at: new Date(answer.at).toISOString() })) } : {}) };
   if (receipt.kind !== 'bug') return { ...base, state: 'received' };
   const seriesId = await store.kvGet(errorFixerKey(receipt.projectId));
   const run = seriesId ? await store.keyedRun(seriesId, receipt.fingerprint) : undefined;

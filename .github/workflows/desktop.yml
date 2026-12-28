@@ -56,9 +56,9 @@ on:
   push:
     # Branches are covered by their pull request run.
     branches: [master]
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'tests/person-screen.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'src/relay/transfers.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/keep-masked.js', 'browser-extension/lib/page-files.js', 'browser-extension/lib/sites.json']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'tests/person-screen.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'src/relay/transfers.mjs', 'src/relay/raise-window.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/keep-masked.js', 'browser-extension/lib/page-files.js', 'browser-extension/lib/live-view.js', 'browser-extension/lib/sites.json']
   pull_request:
-    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'tests/person-screen.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'src/relay/transfers.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/keep-masked.js', 'browser-extension/lib/page-files.js', 'browser-extension/lib/sites.json']
+    paths: ['desktop/**', '.github/workflows/desktop.yml', 'tests/files-explorer.test.ts', 'tests/store-screens.windows.test.ts', 'tests/desktop-app.electron.test.ts', 'tests/desktop-accounts.electron.test.ts', 'tests/desktop-packaged.electron.test.ts', 'tests/desktop-browser.electron.test.ts', 'tests/offline-files.electron.test.ts', 'tests/stylesheet-heal.electron.test.ts', 'tests/person-screen.test.ts', 'web/offline-files.js', 'web/service-worker.js', 'web/register-service-worker.js', 'src/relay/local-browser.mjs', 'src/relay/transfers.mjs', 'src/relay/raise-window.mjs', 'browser-extension/driver.js', 'browser-extension/lib/commands.js', 'browser-extension/lib/policy.js', 'browser-extension/lib/keep-masked.js', 'browser-extension/lib/page-files.js', 'browser-extension/lib/live-view.js', 'browser-extension/lib/sites.json']
 
 permissions:
   contents: read
@@ -91,6 +91,7 @@ jobs:
       mac: ${{ steps.filter.outputs.mac }}
       sync: ${{ steps.filter.outputs.sync }}
       gnome: ${{ steps.filter.outputs.gnome }}
+      screen_mac: ${{ steps.filter.outputs.screen_mac }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,6 +121,16 @@ jobs:
               - 'desktop/src/screen/**'
               - 'desktop/test/screen-gnome.test.cjs'
               - 'desktop/scripts/test-gnome-screen.sh'
+              - '.github/workflows/desktop.yml'
+            screen_mac:
+              - 'desktop/macos/Screen/**'
+              - 'desktop/src/screen/**'
+              - 'desktop/test/screen-mac.test.cjs'
+              - 'desktop/test/fixtures/press-escape.swift'
+              - 'desktop/test/fixtures/overlay-screen.cjs'
+              - 'desktop/test/fixtures/fake-helper.cjs'
+              - 'desktop/test/fixtures/mouse-latency.swift'
+              - 'desktop/src/plugins/screen.cjs'
               - '.github/workflows/desktop.yml'
 
   # Agents on a person's screen under GNOME on Wayland: the app's GNOME Shell extension in a real, headless GNOME Shell
@@ -257,6 +268,49 @@ jobs:
             desktop/dist/latest-linux*.yml
           if-no-files-found: error
           retention-days: 14
+
+  # Agents on a person's screen on a Mac: the real helper (desktop/macos/Screen) under the app's real rules, in TextEdit
+  # (typing with é, a chord, saving), Safari refused and hidden, the person's Esc stopping agents, and the amber frame
+  # and pill (Electron) left out of what agents are told. Only the helper is built (no Finder engine, no app
+  # package), so it is quick; its screenshots are an artifact.
+  mac-screen:
+    name: mac (the screen, real helper)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.screen_mac == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # Electron, for the frame and pill (test/fixtures/overlay-screen.cjs).
+      - run: npm ci --no-audit --no-fund
+      - name: Build tavya-screen (universal)
+        run: macos/Screen/build.sh
+      - name: The screen on a Mac (TextEdit, Safari, Esc, the tap under a stuck pipe, the frame and pill)
+        env:
+          SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
+        run: |
+          # TextEdit would correct the typed words; the test reads back exactly what it typed.
+          defaults write -g NSAutomaticSpellingCorrectionEnabled -bool false
+          defaults write -g NSAutomaticCapitalizationEnabled -bool false
+          defaults write -g NSAutomaticPeriodSubstitutionEnabled -bool false
+          defaults write com.apple.TextEdit RichText -int 0
+          node --test test/screen-mac.test.cjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: tavya-desktop-mac-screen-shots
+          path: ${{ runner.temp }}/screen-shots
+          if-no-files-found: ignore
 
   mac:
     name: mac (universal DMG)
@@ -501,16 +555,33 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked -p tavya-sync -p tavya-cloud-files -- --nocapture
       # Each check below runs even when one before it failed (each needs only what it builds), so one run says all.
-      - name: Build tavya-files.exe
+      - name: Build tavya-files.exe and tavya-screen.exe
         if: ${{ !cancelled() }}
         working-directory: desktop/sync
-        run: cargo build --locked --release -p tavya-cloud-files
+        run: cargo build --locked --release -p tavya-cloud-files -p tavya-screen
       - name: Install the app
         if: ${{ !cancelled() }}
         run: npm ci --no-audit --no-fund
       - name: Unit tests
         if: ${{ !cancelled() }}
         run: npm test
+      # Agents on this screen for real, with tavya-screen.exe (test/screen-windows.test.cjs: Notepad, Edge refused and
+      # hidden, the Run box and Explorer's address bar, the person's Esc, the frame and pill). A step of its own, after
+      # the unit tests: node --test runs files side by side, and another file's windows (the app's Chrome) would cover
+      # the ones this test drives.
+      - name: The screen on Windows (real helper)
+        if: ${{ !cancelled() }}
+        env:
+          TAVYA_SCREEN_REAL: '1'
+          SCREEN_SHOTS_DIR: ${{ runner.temp }}/screen-shots
+        run: node --test test/screen-windows.test.cjs
+      - name: What agents saw on this screen
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tavya-desktop-windows-screen-shots
+          path: ${{ runner.temp }}/screen-shots
+          if-no-files-found: ignore
       # The direct download (NSIS) is signed only for a release and only with a certificate (none yet: the CEO chose
       # the Store, which signs the MSIX itself; desktop/README.md § Windows signing names the secrets and their rotation).
       - name: Signing certificate (direct download)

@@ -151,7 +151,7 @@ const ATTACHMENT_SCHEMA = {
 };
 /** An ask's attachment: the same fields, described once on update_status (Antigravity's tool budget). */
 /** pause's and escalate_to_human's `tab` (wiki features/browser-extension § Tab links). */
-const TAB_PARAMETER = 'A person_browser page_id: shown as Show tab.';
+const TAB_PARAMETER = 'A person_browser page_id: shown as Show tab (the live page, theirs to use).';
 const ASK_ATTACHMENT_SCHEMA = {
   type: 'object',
   properties: { kind: { type: 'string', enum: ['open', 'run'] }, label: { type: 'string' }, target: { type: 'string' },
@@ -528,7 +528,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       'After request_spend returns granted, fill that reserved card into its checkout (merchant = checkout domain) within 30 minutes of the grant or approval.'
       + ' Your browser: selectors. A person\'s browser (person_browser, provider frames included): uids from its take_snapshot, page_id/person/browser as there.'
       + ' Number and CVC are typed, never given to you, then masked; never read the fields (evaluate_script), and unless masked take no screenshot of the form.'
-      + ' A separate year field gets 2 digits when it takes two (maxlength 2, YY, exp_year_digits). @tab stays on a box the checkout moved focus to. Only text inputs: pick dropdowns and type a state yourself.',
+      + ' A separate year field gets 2 digits when it takes two (maxlength 2, YY, exp_year_digits). @tab stays on a box the checkout moved focus to. Month, year and country may be dropdowns (tavya picks the option); type a state yourself.',
     parameters: {
       type: 'object',
       properties: {
@@ -541,7 +541,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         line1_selector: { type: 'string', description: 'Billing fields: filled when the card has an address.' },
         city_selector: { type: 'string' },
         postal_code_selector: { type: 'string' },
-        country_selector: { type: 'string', description: 'A text field, not a dropdown.' },
+        country_selector: { type: 'string', description: 'A text field or a dropdown.' },
         number_uid: { type: 'string' },
         cvc_uid: { type: 'string' },
         expiry_uid: { type: 'string' },
@@ -1187,7 +1187,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'message_agent',
-    description: 'Message another task\'s agent — any task you may read: name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
+    description: 'Message another task\'s agent — any task you may read, or one that wrote to yours (to answer it, by the name its message gave): name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
     parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
   },
   {

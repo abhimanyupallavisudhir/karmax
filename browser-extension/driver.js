@@ -20,9 +20,23 @@ export const send = (tabId, method, params = {}, session) => debuggerOf().sendCo
 export const tabs = new Map();
 export function state(tabId) {
   let entry = tabs.get(tabId);
-  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [], choosers: [], dialog: undefined, downloads: [], capturing: 0 });
+  if (!entry) tabs.set(tabId, entry = { attached: false, mainFrameId: '', uids: new Map(), children: new Map(), console: [], notes: [], loading: false, waiters: [], openWaiters: [], choosers: [], dialog: undefined, downloads: [], capturing: 0, frameWaiters: [], casting: 0, viewers: 0, watch: undefined });
   return entry;
 }
+
+// ── a focused window ──────────────────────────────────────────────────────
+// A person types and clicks in the window they are using: it is focused and shown. An agent's tab seldom is: a tab
+// behind others of its window (a later page, the person's own tab), or a window behind the person's other windows.
+// There Chrome draws nothing and fires no focus or blur: a click on a tab not shown reached nothing at all (each mouse
+// event waited 5 s for a hit test that never came, then CDP answered as if done), and a checkout that checks its card
+// fields when the last one loses focus (hosted card fields) never let its Pay button work (admin-docs #12: Tello's
+// Finalize Order "did nothing"; the person's own click went through). So every tab agents drive has focus emulation
+// (Emulation.setFocusEmulationEnabled, as Puppeteer and Playwright do): to the page and its frames the window is
+// focused and shown (document.hasFocus(), focus and blur, visibilityState, rendering), whatever is in front on the
+// person's screen. Nothing else changes for sites (navigator.webdriver stays false). It never raises a window:
+// agents' tabs open behind (src/relay/local-browser.mjs, background.js), and a tab not shown takes input without
+// Chrome activating its window (a mouse press in the tab a window shows activates that window, on Linux at least).
+// Screenshots come from a screencast frame: Page.captureScreenshot never answers for an emulated tab not shown.
 
 // ── other sites' frames ───────────────────────────────────────────────────
 // With Site Isolation, a frame of another site (a payment form, a sign-in widget) runs in a process of its own: a
@@ -137,6 +151,10 @@ export async function attach(tabId) {
   await send(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true });
   await send(tabId, 'Runtime.enable');
   await send(tabId, 'DOM.enable');
+  // § A focused window: the page (its other sites' frames too) is drawn and works as in the window a person is using,
+  // behind another tab or in a minimised window too, without switching tabs or raising the window (tavya-error
+  // 6d3025f74d9cbea9, #1839: Tello's Finalize Order did nothing). document.hasFocus() is true there.
+  await send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   // A file input opens no dialog on the person's screen: upload_file sets files instead.
   await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
   // Every document request of the page pauses here first, so a blocked site never loads in it; and its response, so
@@ -415,6 +433,9 @@ const hostOfUrl = (url) => { try { return new URL(url).host || url; } catch { re
  * (the item's: a host or its subdomains), and it is a text field. A navigation or a frame that took over cannot come
  * between the check and the write: no other task runs in the frame meanwhile. `value` null checks only. A secret in a
  * field that is not type=password is shown as discs (`mask`), so a screenshot does not show it. Never returns the value.
+ * A dropdown (<select>: a card's expiry month or year, a billing country) answers the check with its options, and
+ * takes only the value of one of them (tavya picks which: src/autonomy/card-option.mjs), chosen with the events a
+ * person's choice fires.
  */
 export function WRITE_SECRET(domains, value, mask) {
   const el = this;
@@ -428,6 +449,18 @@ export function WRITE_SECRET(domains, value, mask) {
     return !!d && (host === d || host.endsWith(`.${d}`));
   });
   if (!matches) return { error: 'origin', origin };
+  if (el instanceof HTMLSelectElement) {
+    if (el.disabled) return { error: 'not_text', origin };
+    const options = Array.from(el.options).slice(0, 1000);
+    if (value === null) return { origin, options: options.map((o) => ({ value: o.value, text: (o.label || o.text).trim(), ...(o.disabled ? { disabled: true } : {}) })) };
+    const option = options.find((o) => o.value === value && !o.disabled);
+    if (!option) return { error: 'no_option', origin };
+    el.focus();
+    option.selected = true;
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { origin, chosen: true };
+  }
   const input = el instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(el.type);
   if (!input && !(el instanceof HTMLTextAreaElement)) return { error: 'not_text', origin };
   if (el.disabled || el.readOnly) return { error: 'not_text', origin };
@@ -448,7 +481,7 @@ export async function writeSecret(tabId, ref, domains, value, mask) {
   try { written = await callOn(tabId, ref, WRITE_SECRET, [domains, value, mask]); }
   catch { return { error: 'page_changed' }; }
   // A secret stays masked while it is on the page, whatever the page's own Show password does (lib/keep-masked.js).
-  if (mask && typeof value === 'string' && written && !written.error) await callOn(tabId, ref, KEEP_MASKED, [value]).catch(() => undefined);
+  if (mask && typeof value === 'string' && written && !written.error && !written.chosen) await callOn(tabId, ref, KEEP_MASKED, [value]).catch(() => undefined);
   return written;
 }
 
@@ -461,10 +494,15 @@ export async function click(tabId, ref, clickCount = 1) {
   const { x, y } = await pointOf(tabId, ref);
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   for (let i = 1; i <= clickCount; i++) {
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: i });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: i });
+    // Held as a finger holds it: what the press set off (the blur of a card field in another site's frame, its check
+    // and its message to the page) reaches the page before the click does, as it does for a person.
+    await new Promise((resolve) => setTimeout(resolve, PRESS_MS));
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: i });
   }
 }
+/** How long a click holds the button down (a person's click lasts about 100 ms). */
+const PRESS_MS = 80;
 
 /** The mouse over the node's centre (a menu that opens on hover). */
 export async function hover(tabId, ref) {
@@ -712,12 +750,218 @@ export async function readBlob(tabId, url, where = {}) {
   })()`, where);
 }
 
+/** How long a screenshot waits for Chrome to paint the page (a locked or sleeping screen may paint nothing). */
+const PAINT_MS = 15_000;
+
+/**
+ * A PNG of the page as its window shows it (§ A focused window: one screencast frame, which comes whether or not the
+ * tab is the one its window shows, and never brings it forward). `fullPage`: the whole page, laid out for a moment
+ * at its full height (as Page.captureScreenshot's captureBeyondViewport does). Base64.
+ */
 export async function screenshot(tabId, fullPage) {
-  const params = { format: 'png' };
+  const entry = state(tabId);
+  // Shown to its person live (viewing): the tab is its window's own then, so Chrome's picture of it comes, and the
+  // live view's screencast stays theirs.
+  if (entry.viewers) {
+    const shot = await Promise.race([send(tabId, 'Page.captureScreenshot', { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('The page is not being painted (the screen may be locked or off).')), PAINT_MS))]);
+    return shot.data;
+  }
+  let tall = 0;
   if (fullPage) {
     const metrics = await send(tabId, 'Page.getLayoutMetrics');
     const size = metrics.cssContentSize ?? metrics.contentSize;
-    Object.assign(params, { captureBeyondViewport: true, clip: { x: 0, y: 0, width: Math.min(size.width, 4000), height: Math.min(size.height, 16000), scale: 1 } });
+    tall = Math.max(1, Math.min(Math.ceil(size.height), 16000));
+    await send(tabId, 'Emulation.setDeviceMetricsOverride', { width: Math.max(1, Math.min(Math.ceil(size.width), 4000)), height: tall, deviceScaleFactor: 0, mobile: false });
   }
-  return (await send(tabId, 'Page.captureScreenshot', params)).data;
+  let waiter;
+  try {
+    const painted = new Promise((resolve, reject) => {
+      // A full page: the first frame painted at its full height. One painted before the resize is passed over, also
+      // when its metadata already gives the new size: the picture's own height (its PNG header) says.
+      waiter = (frame) => { if (!tall || pngHeight(frame.data) >= tall - 1) resolve(frame.data); };
+      entry.frameWaiters.push(waiter);
+      setTimeout(() => reject(new Error('The page is not being painted (the screen may be locked or off).')), PAINT_MS);
+    });
+    if (entry.casting++ === 0) await send(tabId, 'Page.startScreencast', { format: 'png' });
+    return await painted;
+  } finally {
+    entry.frameWaiters = entry.frameWaiters.filter((one) => one !== waiter);
+    if (--entry.casting === 0) await send(tabId, 'Page.stopScreencast').catch(() => {});
+    if (tall) await send(tabId, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+  }
+}
+
+/** Its person is watching the tab live (Show tab's live view, which streams it with a screencast of its own and shows
+ *  the tab in its window): `on` when a view starts, off when it ends. */
+export function viewing(tabId, on) {
+  const entry = state(tabId);
+  entry.viewers = Math.max(0, entry.viewers + (on ? 1 : -1));
+}
+
+/** The height of a base64 PNG, from its IHDR (bytes 20-23); 0 if it is none. */
+function pngHeight(data) {
+  try {
+    const head = atob(String(data).slice(0, 44));
+    return head.slice(1, 4) === 'PNG' ? ((head.charCodeAt(20) << 24) | (head.charCodeAt(21) << 16) | (head.charCodeAt(22) << 8) | head.charCodeAt(23)) >>> 0 : 0;
+  } catch { return 0; }
+}
+
+/** A screencast frame of the tab (Page.screencastFrame): to the screenshots waiting for one, and acknowledged (only
+ *  a screenshot's own: a live view's frames are paced by the live view). */
+export function screencastFrame(tabId, params) {
+  const entry = state(tabId);
+  if (!entry.casting) return;
+  void send(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+  for (const waiter of entry.frameWaiters) waiter(params);
+}
+
+// ── what followed a click ─────────────────────────────────────────────────
+// A click answers what it did, never just "done": whether it reached the element (or what it landed on instead, an
+// overlay over it), and what followed within a moment: a navigation, a new tab, a download, a request, a change on the
+// page. Nothing at all says so, so an agent never presses a Pay button twice blind (admin-docs #12).
+/** How long a click is watched for something to follow (it answers as soon as something does). */
+export const FOLLOW_MS = 2000;
+/** Requests that follow any page by themselves (pictures, fonts, beacons): not what a click did. */
+const PASSIVE = new Set(['Image', 'Media', 'Font', 'Stylesheet', 'Manifest', 'TextTrack', 'Ping', 'CSPViolationReport', 'Preflight', 'Prefetch']);
+
+/**
+ * Runs in a frame's isolated world, `this` the clicked node (or a document: a frame watched around it): what reaches
+ * and follows, until stop(). A press is the browser's own (isTrusted); the page's styling of the pressed element (its
+ * class and style, and its ancestors') is not a change. Through the prototypes, as DESCRIBE (a page cannot steer it).
+ */
+export function WATCH() {
+  const node = this instanceof Document ? null : this;
+  const doc = node ? Node.prototype.getRootNode.call(node, { composed: true }) : this;
+  const win = Reflect.get(Document.prototype, 'defaultView', doc);
+  const near = new Set();
+  for (let at = node; at;) { near.add(at); at = Reflect.get(Node.prototype, 'parentNode', at) ?? (at instanceof ShadowRoot ? at.host : null); }
+  const seen = { presses: 0, reached: false, landed: '', added: 0, removed: 0, text: 0, attributes: 0, fields: 0 };
+  const words = (e) => {
+    const el = e instanceof Element ? e : Reflect.get(Node.prototype, 'parentElement', e);
+    if (!el) return '';
+    const tag = Reflect.get(Element.prototype, 'tagName', el).toLowerCase();
+    const said = (Element.prototype.getAttribute.call(el, 'aria-label') || (el instanceof HTMLElement ? Reflect.get(HTMLElement.prototype, 'innerText', el) : '') || '').replace(/\s+/g, ' ').trim();
+    return `${tag}${said ? ` “${said.slice(0, 80)}”` : ''}`;
+  };
+  const press = (event) => {
+    if (!event.isTrusted) return;
+    seen.presses++;
+    const path = event.composedPath();
+    if (node && path.includes(node)) seen.reached = true;
+    else if (!seen.landed) seen.landed = words(path[0]);
+  };
+  const field = () => { seen.fields++; };
+  const listeners = [['mousedown', press], ['click', press], ['input', field], ['change', field]];
+  for (const [type, fn] of listeners) win.addEventListener(type, fn, true);
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'childList') { seen.added += record.addedNodes.length; seen.removed += record.removedNodes.length; }
+      else if (record.type === 'characterData') seen.text++;
+      else if (!(near.has(record.target) && (record.attributeName === 'class' || record.attributeName === 'style'))) seen.attributes++;
+    }
+  });
+  observer.observe(doc, { subtree: true, childList: true, characterData: true, attributes: true });
+  const editable = (el) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement
+    || (el instanceof HTMLElement && Reflect.get(HTMLElement.prototype, 'isContentEditable', el));
+  return {
+    read() {
+      const active = Reflect.get(Document.prototype, 'activeElement', Reflect.get(Node.prototype, 'ownerDocument', node ?? doc) ?? doc);
+      return { ...seen, focused: !!node && !!active && (active === node || Node.prototype.contains.call(node, active)) && editable(active) };
+    },
+    stop() { observer.disconnect(); for (const [type, fn] of listeners) win.removeEventListener(type, fn, true); },
+  };
+}
+
+/** Arm WATCH in a frame (`ref` the node; `where` {frame, session} a document instead): its handle, or undefined. */
+async function armIn(tabId, ref, where) {
+  try {
+    const { node, frame, session } = ref ? refOf(ref) : { frame: where.frame, session: where.session };
+    const contextId = await isolated(tabId, frame, session);
+    const target = ref
+      ? (await send(tabId, 'DOM.resolveNode', { backendNodeId: node, executionContextId: contextId }, session)).object
+      : (await send(tabId, 'Runtime.evaluate', { expression: 'document', contextId }, session)).result;
+    const armed = await send(tabId, 'Runtime.callFunctionOn', { objectId: target.objectId, functionDeclaration: WATCH.toString(), returnByValue: false }, session);
+    return armed.exceptionDetails || !armed.result?.objectId ? undefined : { objectId: armed.result.objectId, session };
+  } catch { return undefined; }
+}
+
+/** Call a method of an armed WATCH: its value, or undefined (its frame went: it navigated). */
+async function onArmed(tabId, armed, method) {
+  if (!armed) return undefined;
+  const out = await send(tabId, 'Runtime.callFunctionOn', { objectId: armed.objectId, returnByValue: true,
+    functionDeclaration: `function () { return this.${method}(); }` }, armed.session).catch(() => undefined);
+  return out && !out.exceptionDetails ? out.result?.value : undefined;
+}
+
+/** Watch what follows a click on `ref` (before it is pressed): its frame and the page's, the tab's events, its requests. */
+export async function watch(tabId, ref) {
+  const entry = state(tabId);
+  const { session, frame } = refOf(ref);
+  const sessions = [undefined, ...[...entry.children.values()].map((child) => child.session)];
+  entry.watch = { navigated: '', requests: [], opened: entry.openedAt, notes: entry.notes.length, downloads: entry.downloads.length };
+  // Requests of every frame of the page (their own processes too), heard only while it is watched.
+  await Promise.all(sessions.map((at) => send(tabId, 'Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, at).catch(() => {})));
+  const own = await armIn(tabId, ref);
+  const page = session || frame ? await armIn(tabId, undefined, {}) : undefined;
+  return { own, page, sessions };
+}
+
+/** A CDP event of a tab being watched (commands.js onEvent): a navigation of the page, a request of any of its frames. */
+export function watched(tabId, method, params, session) {
+  const seen = tabs.get(tabId)?.watch;
+  if (!seen) return;
+  const main = state(tabId).mainFrameId;
+  if (session && method !== 'Network.requestWillBeSent') return;
+  if ((method === 'Page.frameNavigated' && !params.frame?.parentId) || (method === 'Page.navigatedWithinDocument' && params.frameId === main)) seen.navigated = params.frame?.url ?? params.url ?? '';
+  else if (method === 'Page.frameStartedLoading' && params.frameId === main) seen.navigated ||= 'loading';
+  else if (method === 'Network.requestWillBeSent' && !PASSIVE.has(params.type) && seen.requests.length < 50) {
+    let where = '';
+    try { const url = new URL(params.request?.url ?? ''); if (!/^https?:$/.test(url.protocol)) return; where = `${url.host}${url.pathname}`; } catch { return; }
+    seen.requests.push(`${params.request.method ?? 'GET'} ${where.slice(0, 160)}`);
+  }
+}
+
+/**
+ * What followed the click watch() armed, waiting up to `ms` for something to: {reached, landed?, after} where `after`
+ * holds only what happened ({navigated, opened, download, chooser, requests, changed, fields, focused}): empty, nothing
+ * did. `reached` false: no press reached the element (`landed`: what it fell on instead, when that is known).
+ */
+export async function followed(tabId, watching, ms = FOLLOW_MS) {
+  const entry = state(tabId);
+  const seen = entry.watch;
+  const read = async () => {
+    const own = await onArmed(tabId, watching.own, 'read');
+    const page = await onArmed(tabId, watching.page, 'read');
+    const sum = (key) => (own?.[key] ?? 0) + (page?.[key] ?? 0);
+    const changed = Object.fromEntries(['added', 'removed', 'text', 'attributes'].map((key) => [key, sum(key)]).filter(([, n]) => n > 0));
+    const after = {
+      ...(seen.navigated ? { navigated: seen.navigated } : {}),
+      ...(entry.openedAt !== seen.opened || entry.opening > 0 ? { opened: true } : {}),
+      ...(entry.downloads.length > seen.downloads || entry.capturing > 0 ? { download: true } : {}),
+      ...(entry.notes.length > seen.notes ? { chooser: true } : {}),
+      ...(seen.requests.length ? { requests: [...new Set(seen.requests)].slice(0, 5) } : {}),
+      ...(Object.keys(changed).length ? { changed } : {}),
+      ...(sum('fields') ? { fields: sum('fields') } : {}),
+      ...(own?.focused ? { focused: true } : {}),
+    };
+    return { own, page, after };
+  };
+  let now;
+  try {
+    for (const end = Date.now() + ms; ;) {
+      now = await read();
+      if (Object.keys(now.after).length || Date.now() >= end) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally {
+    entry.watch = undefined;
+    await Promise.all([onArmed(tabId, watching.own, 'stop'), onArmed(tabId, watching.page, 'stop')]);
+    for (const armed of [watching.own, watching.page]) if (armed) void send(tabId, 'Runtime.releaseObject', { objectId: armed.objectId }, armed.session).catch(() => {});
+    await Promise.all(watching.sessions.map((at) => send(tabId, 'Network.disable', {}, at).catch(() => {})));
+  }
+  // Its frame gone (it navigated away, or was replaced): the press did its work. Else it reached the element, or not.
+  const reached = !now.own || now.own.reached;
+  const landed = now.own?.landed || now.page?.landed || '';
+  return { reached, ...(!reached && landed ? { landed } : {}), after: now.after };
 }

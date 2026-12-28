@@ -81,11 +81,27 @@ const PAGES: Record<string, string> = {
     <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
     <label>Note <input id="note" aria-label="Note" oninput="document.title='Note: ' + this.value"></label>`,
   'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
+  // #1840: a page its person uses from Show tab's live view: a button that changes what it paints, a field, room to scroll.
+  'shop.example/verify': `<!doctype html><title>Verify it's you</title><style>body{margin:0;font:16px sans-serif}#go{position:absolute;left:40px;top:40px;width:200px;height:60px}
+    #code{position:absolute;left:40px;top:140px;width:200px;height:30px}#tall{height:3000px}</style>
+    <button id="go" onclick="document.body.style.background='rgb(0, 160, 0)'; document.title='Confirmed'">It's me</button>
+    <input id="code" aria-label="Code"><div id="tall"></div>`,
+  // tavya-error 6d3025f74d9cbea9: Tello's checkout, reduced. Its Finalize Order goes on in the page's next frame, as checkout
+  // scripts do (a framework's render, a payment provider's tokenizing); a tab behind another one draws no frame.
+  'shop.example/finalize': `<!doctype html><title>Checkout</title><h1>Your order summary</h1>
+    <button onclick="requestAnimationFrame(() => { document.title = 'Ordered (' + document.visibilityState + ')'; })">Finalize Order</button>`,
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
-  // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true.
-  'whoami.example/': `<!doctype html><title>Who am I</title><p id="seen"></p>
-    <script>seen.textContent = 'webdriver: ' + navigator.webdriver;</script>`,
+  // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true. In the
+  // page, another site's frame (its own process), a popup it opens and a worker (which has no navigator.webdriver at all).
+  'whoami.example/': `<!doctype html><title>Who am I</title><p id="seen"></p><p id="worker"></p>
+    <iframe title="Other site" src="http://pay.example:PORT/whoami" width="300" height="60"></iframe>
+    <button onclick="window.open('/popup', 'whoami', 'popup,width=420,height=300')">Open popup</button>
+    <script>seen.textContent = 'webdriver: ' + navigator.webdriver;
+    new Worker(URL.createObjectURL(new Blob(["postMessage('webdriver' in navigator ? 'worker webdriver: ' + navigator.webdriver : 'worker has no webdriver')"],
+      { type: 'text/javascript' }))).onmessage = (e) => { worker.textContent = e.data; };</script>`,
+  'pay.example/whoami': `<!doctype html><title>Frame</title><p id="seen"></p><script>seen.textContent = 'frame webdriver: ' + navigator.webdriver;</script>`,
+  'whoami.example/popup': `<!doctype html><title>Popup</title><p id="seen"></p><script>seen.textContent = 'popup webdriver: ' + navigator.webdriver;</script>`,
   // tavya-error 1e384b0e56bc63fa: a checkout whose payment form is another site's frame (its own process), which opens
   // its card check in a popup window: Google's "Complete your purchase" and "Verify it's you", reduced.
   'shop.example/checkout': `<!doctype html><title>Developer Agreement</title><h1>Pay the registration fee</h1>
@@ -164,6 +180,33 @@ const SECURE: Record<string, string> = {
     <label>Card number <input id="num" autocomplete="cc-number"></label> <input id="mm" maxlength="2" placeholder="MM" aria-label="MM">
     <input id="yy" maxlength="2" placeholder="YY" aria-label="YY"> <label>CVC <input id="cvc"></label><p id="state"></p>
     <script>for (const box of [num, mm, yy, cvc]) box.addEventListener('input', () => { state.textContent = 'month ' + mm.value + ' year ' + yy.value; });</script>`,
+  // Tello's checkout (tavya-error 94a3a037240a7e17): the expiry is two native dropdowns, Month 01…12 and Year 2026…2046.
+  'checkout.shop.example/selects': `<!doctype html><title>Checkout</title><p>Order total: $6.85</p>
+    <label>Card number <input id="num" autocomplete="cc-number"></label>
+    <select id="mm" aria-label="Month"><option value="">Month</option>${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}">${String(i + 1).padStart(2, '0')}</option>`).join('')}</select>
+    <select id="yy" aria-label="Year"><option value="">Year</option>${Array.from({ length: 21 }, (_, i) => `<option>${2026 + i}</option>`).join('')}</select>
+    <label>CVC <input id="cvc"></label><p id="state"></p>
+    <script>for (const box of [mm, yy]) box.addEventListener('change', () => { state.textContent = 'chose month ' + mm.value + ' year ' + yy.value; });</script>`,
+  // admin-docs #12: Tello's checkout, reduced. Its card fields are a payment provider's frame (Braintree-style hosted
+  // fields) that checks the card when its last field loses focus and tells the page so; until then Finalize Order does
+  // nothing at all (no error, no request). A person's click blurs the CVC field first, so theirs went through.
+  'checkout.shop.example/hosted': `<!doctype html><title>Checkout</title><h1>Checkout</h1><p>Order total: $6.85</p>
+    <iframe title="Card details" src="https://js.pay.example:PORT/hosted" width="520" height="160"></iframe>
+    <p><button id="finalize">Finalize Order</button> <button id="coupon">Apply coupon</button></p>
+    <div style="position:relative;width:260px"><button id="gift">Gift options</button>
+      <div role="dialog" aria-label="Cookie banner" style="position:absolute;inset:0;background:#fff">We use cookies</div></div>
+    <p id="state">card not checked</p>
+    <script>
+      let ready = false;
+      addEventListener('message', (e) => { if (e.origin === 'https://js.pay.example:PORT' && e.data === 'card-ok') { ready = true; state.textContent = 'card checked'; } });
+      finalize.addEventListener('click', () => { if (!ready) return; fetch('/order', { method: 'POST' }).catch(() => {}); document.title = 'Order placed'; state.textContent = 'Order 100042 placed'; });
+      gift.addEventListener('click', () => { document.title = 'Gift options'; });
+    </script>`,
+  'js.pay.example/hosted': `<!doctype html><title>Card</title>
+    <label>Card number <input id="num" autocomplete="cc-number"></label>
+    <label>MM / YY <input id="exp" autocomplete="cc-exp"></label>
+    <label>CVC <input id="cvc" autocomplete="cc-csc"></label><p id="seen"></p>
+    <script>cvc.addEventListener('blur', () => { seen.textContent = 'cvc blurred'; if (num.value.replace(/\\D/g, '').length >= 15 && cvc.value.length >= 3) parent.postMessage('card-ok', '*'); });</script>`,
   'login.acme.example/': `<!doctype html><title>Sign in</title><h1>Sign in to Acme</h1>
     <form><label>Email <input id="email" autocomplete="username"></label>
     <label>Password <input id="pw" type="password" autocomplete="current-password"></label></form>
@@ -233,6 +276,12 @@ async function personBrowser(token: string, args: Record<string, unknown>) {
   return await response.json() as any;
 }
 const elicitations = () => (gateway as any).elicitations();
+/**
+ * Show tab for Abhimanyu, as the gateway serves it (its BrowserPages, wired to this hub and its person devices). Not
+ * through the route: this harness's sessions read no task through the engine; the route is tests/browser-pages.test.ts's.
+ */
+const showTab = () => (gateway as any).personBrowserRoutes.deps.pages;
+const view = (taskId: string, page: number, last = false) => showTab().view(ABHI, taskId, page, { last });
 const uidOf = (snapshot: string, name: RegExp) => snapshot.split('\n').find((line) => name.test(line))?.match(/uid=(\S+)/)?.[1];
 const shot = (name: string, png: string) => {
   if (!SHOTS) return;
@@ -407,6 +456,9 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(chrome.length).toBeGreaterThan(0);
     const args = fs.readFileSync(`/proc/${chrome[0]}/cmdline`, 'utf8').split('\0');
     expect(args).toContain('--remote-debugging-pipe');
+    // Its window is opened by a launch of its own (windowArgs): Chrome itself has no startup window and no --test-type.
+    expect(args).toContain('--no-startup-window');
+    expect(args).not.toContain('--test-type');
     expect(args.some((arg) => arg.startsWith('--remote-debugging-port') || arg.startsWith('--remote-debugging-address'))).toBe(false);
     expect(args.some((arg) => arg === '--enable-automation')).toBe(false);
     expect(listening(pids)).toEqual([]);
@@ -423,14 +475,28 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
   // tavya-error 4bfde3fb1a535f1c: `--remote-debugging-pipe` alone turns on Blink's AutomationControlled, as
   // `--enable-automation` does, and Google's sign-in then answers /v3/signin/rejected ("This browser or app may not be
   // secure") whoever types: the agent or the person in that window. A site must see an ordinary browser.
-  it('a site sees an ordinary browser: navigator.webdriver is false in its pages (Google’s sign-in refuses true)', async () => {
+  it('a site sees an ordinary browser: navigator.webdriver is false in its pages, another site’s frame and a popup (Google’s sign-in refuses true)', async () => {
     const own = await task(ABHI);
     const token = await agentToken(own.id, ABHI);
     const opened = await personBrowser(token, { action: 'new_page', url: `http://whoami.example:${sitePort}/` });
     expect(opened).toMatchObject({ status: 'done' });
-    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: opened.data?.page_id ?? opened.page_id });
-    const text = snapshot.data?.snapshot ?? snapshot.snapshot ?? JSON.stringify(snapshot);
+    const pageId = opened.page_id;
+    let text = '';
+    await until(async () => {
+      const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+      text = snapshot.snapshot ?? JSON.stringify(snapshot);
+      return /worker /.test(text) && /frame webdriver/.test(text);
+    }, 10_000, 'the page, its frame and its worker to say what they see');
     expect(text).toContain('webdriver: false');
+    expect(text).toContain('frame webdriver: false');
+    // As in every Chrome: a worker's navigator has no webdriver (Blink exposes it to windows only).
+    expect(text).toContain('worker has no webdriver');
+    const pressed = await personBrowser(token, { action: 'click', uid: uidOf(text, /button "Open popup"/), page_id: pageId });
+    expect(pressed, JSON.stringify(pressed)).toMatchObject({ status: 'done' });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Popup'), 5_000, 'the popup in list_pages');
+    const popup = (await personBrowser(token, { action: 'list_pages' })).pages.find((page: any) => page.title === 'Popup');
+    const seen = await personBrowser(token, { action: 'take_snapshot', page_id: popup.page_id });
+    expect(seen.snapshot).toContain('popup webdriver: false');
   });
 
   it('an agent drives it: opens a page, clicks, types, takes a snapshot and a screenshot; a purchase goes without asking', async () => {
@@ -464,6 +530,25 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(relayOutput).toMatch(/#\d+  browser  click  shop\.example\n/);
     expect(relayOutput).not.toMatch(/browser  click  shop\.example  asked/);
     expect(relayOutput).not.toContain('gift wrap');
+  });
+
+  // tavya-error 6d3025f74d9cbea9: admin-docs #12's clicks on Tello took 5.7 s and did nothing whenever its tab was not
+  // the window's front one (it had opened another since, or the window was minimised): Chrome renders no hidden tab,
+  // so a click waits out its 5 s hit test and the page's next frame, where its order goes on, never comes.
+  it('a tab behind another is driven like the front one: a click lands at once and the page goes on', async () => {
+    const own = await task(ABHI, 'Buy a SIM');
+    const token = await agentToken(own.id, ABHI);
+    const checkout = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/finalize` });
+    expect(checkout).toMatchObject({ status: 'done' });
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: checkout.page_id });
+    const finalize = uidOf(snapshot.snapshot, /button "Finalize Order"/);
+    // The tab the person sees now: the next page the task opened.
+    const front = await personBrowser(token, { action: 'new_page', url: `http://mybank.example:${sitePort}/` });
+    expect(front).toMatchObject({ status: 'done', page_id: checkout.page_id + 1 });
+    const started = Date.now();
+    expect(await personBrowser(token, { action: 'click', uid: finalize, page_id: checkout.page_id })).toMatchObject({ status: 'done' });
+    expect(Date.now() - started).toBeLessThan(2_500);
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Ordered (visible)'), 3_000, 'the order to go on');
   });
 
   // tavya-error 1e384b0e56bc63fa (#1519): Google's payment form is a frame of another site, so a process of its own that
@@ -784,8 +869,139 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: pageId, fields: uidsOf(before.snapshot) }) });
       expect(response.status).toBe(409);
       expect(await response.text()).toMatch(/attempt limit/);
+
+      // Tello's Month and Year dropdowns get the card's 12 and 2031, chosen as a person would (the page hears the change).
+      const again = await new BudgetService(store, payments).request({ projectId: shop.id, taskId: own.id, organizationId: org, capabilities: ['use-card:*'] },
+        { amount: 1_000, cardId: card.id, merchant: 'checkout.shop.example', why: 'Tello SIM top-up' });
+      expect(again.requestId).not.toBe(spend.requestId);
+      const tello = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/selects` });
+      const telloPage = tello.data?.page_id ?? tello.page_id;
+      const form = (await personBrowser(token, { action: 'take_snapshot', page_id: telloPage })).snapshot;
+      // Chrome's real tree, as the snapshot shows it: Month and Year are dropdowns, the number a text field (a browser
+      // too old for dropdowns is told to update before anything is typed).
+      const service = (gateway as any).personBrowser;
+      expect([uidOf(form, /combobox "Month"/), uidOf(form, /combobox "Year"/), uidOf(form, /textbox "Card number"/)].map((uid) => service.isDropdown(own.id, uid)), form)
+        .toEqual([true, true, false]);
+      const chosen = await fetch(`${server.url}/api/payments/requests/${again.requestId}/fill`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: telloPage,
+          fields: { number: uidOf(form, /textbox "Card number"/), expMonth: uidOf(form, /combobox "Month"/), expYear: uidOf(form, /combobox "Year"/), cvc: uidOf(form, /textbox "CVC"/) } }) });
+      const selected = await chosen.json();
+      expect(selected, JSON.stringify(selected)).toMatchObject({ status: 'done', fields: ['number', 'exp_month', 'exp_year', 'cvc'] });
+      expect((await personBrowser(token, { action: 'take_snapshot', page_id: telloPage })).snapshot).toContain('chose month 12 year 2031');
+      shot('computer-browser-card-dropdowns', (await personBrowser(token, { action: 'take_screenshot', page_id: telloPage })).png);
     } finally {
       await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+    }
+  });
+
+  // admin-docs #12 (28 Dec 2026): the card typed into Tello's checkout, then Finalize Order clicked: "done", and nothing
+  // happened. The checkout was a tab behind the task's later pages, which Chrome neither draws nor gives focus: each mouse
+  // event waited 5 s and reached nothing, and its card frame never lost focus. The person's own click went through.
+  it('works in a tab behind others as in a focused window: the card frame blurs, Finalize Order goes through, and the click says what followed', async () => {
+    const own = await task(ABHI, 'Activate the Tello SIM');
+    await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'superadmin' });
+    try {
+      const token = await agentToken(own.id, ABHI);
+      await store.setSettings(shop.id, 'payments', { budget: null });
+      const card = await cards.provisionCard({ scope: 'project', scopeId: shop.id, label: 'Tello card', cap: 50_000, details: CARD } as any);
+      const spend = await new BudgetService(store, payments).request({ projectId: shop.id, taskId: own.id, organizationId: org, capabilities: ['use-card:*'] },
+        { amount: 685, cardId: card.id, merchant: 'checkout.shop.example', why: 'Tello plan' });
+      const checkout = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/hosted` });
+      const pageId = checkout.page_id;
+      // A later page of the task: the checkout is now a tab behind it, as Tello's page 4 was.
+      const later = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+      expect(later.page_id).toBe(pageId + 1);
+      const form = (await personBrowser(token, { action: 'take_snapshot', page_id: pageId })).snapshot;
+      const filled = await (await fetch(`${server.url}/api/payments/requests/${spend.requestId}/fill`, { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: pageId,
+          fields: { number: uidOf(form, /textbox "Card number"/), expiry: uidOf(form, /textbox "MM \/ YY"/), cvc: uidOf(form, /textbox "CVC"/) } }) })).json();
+      expect(filled, JSON.stringify(filled)).toMatchObject({ status: 'done', fields: ['number', 'expiry', 'cvc'] });
+
+      // Finalize Order, pressed once: its press blurs the CVC field in the card frame, the frame checks the card and
+      // tells the page, and the click goes through: a request and a change on the page, said in the answer.
+      const pressed = Date.now();
+      const finalize = await personBrowser(token, { action: 'click', uid: uidOf(form, /button "Finalize Order"/), page_id: pageId });
+      expect(finalize, `${JSON.stringify(finalize)} after ${Date.now() - pressed} ms`).toMatchObject({ status: 'done', reached: true, title: 'Order placed' });
+      // Its mouse events answered at once (in a tab Chrome did not draw, each waited 5 s for nothing).
+      expect(Date.now() - pressed).toBeLessThan(3000);
+      expect(finalize.after.requests).toContain(`POST checkout.shop.example:${securePort}/order`);
+      expect(finalize.after.changed).toBeTruthy();
+      const after = (await personBrowser(token, { action: 'take_snapshot', page_id: pageId })).snapshot;
+      expect(after).toContain('Order 100042 placed');
+      expect(after).toContain('cvc blurred');
+      // A button that does nothing: not "done". Nothing followed, and the agent is told not to press again blind.
+      const started = Date.now();
+      const coupon = await personBrowser(token, { action: 'click', uid: uidOf(after, /button "Apply coupon"/), page_id: pageId });
+      expect(coupon, JSON.stringify(coupon)).toMatchObject({ status: 'no_effect', reached: true, after: {} });
+      expect(coupon.note).toMatch(/Nothing followed the click on “Apply coupon” within 2 s/);
+      expect(coupon.note).toMatch(/Never press a pay, order or send button again/);
+      // Each mouse event answered at once (they waited 5 s apiece in a tab not drawn): about the 2 s it watched.
+      expect(Date.now() - started).toBeLessThan(4500);
+      // A button under a banner: the click landed on the banner, and says so.
+      const gift = await personBrowser(token, { action: 'click', uid: uidOf(after, /button "Gift options"/), page_id: pageId });
+      expect(gift, JSON.stringify(gift)).toMatchObject({ status: 'no_effect', reached: false });
+      expect(gift.note).toMatch(/did not reach “Gift options”: it landed on div “Cookie banner”/);
+
+      // The browser's log says which click did nothing.
+      expect(relayOutput).toMatch(/browser  click  shop\.example  no effect\n/);
+      // A screenshot of a tab not drawn comes from where it is (nothing brought forward).
+      const picture = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+      expect(Buffer.from(picture.png, 'base64').subarray(1, 4).toString()).toBe('PNG');
+      shot('computer-browser-behind', picture.png);
+      const full = await personBrowser(token, { action: 'take_screenshot', page_id: pageId, full_page: true });
+      expect(Buffer.from(full.png, 'base64').subarray(1, 4).toString()).toBe('PNG');
+    } finally {
+      await authorization.grant('system:test', { principalId: `user:${ABHI}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+    }
+  });
+
+  // The person's own window keeps the front while agents work (a window manager on this screen, as on theirs). Before,
+  // every new_page and take_screenshot brought tavya's window forward, and so did a click in the tab it showed.
+  const wm = LINUX && !process.env.DISPLAY && ['openbox', 'xdotool'].every((tool) => spawnSync('which', [tool]).status === 0);
+  (wm ? it : it.skip)('never brings tavya’s window in front of the person’s: new_page, click, fill, keys, drag, a card, screenshots', async () => {
+    const openbox = spawn('openbox', [], { env: { ...process.env, DISPLAY: display }, stdio: 'ignore' });
+    const theirs = await chromium.launch({ headless: false, executablePath: CHROMIUM, args: ['--no-sandbox', '--window-size=1280,900'], env: { ...process.env, DISPLAY: display } });
+    try {
+      await new Promise((r) => setTimeout(r, 800));
+      const page = await theirs.newPage();
+      await page.setContent('<title>The person’s own window</title><input autofocus>');
+      const x = (...args: string[]) => spawnSync('xdotool', args, { env: { ...process.env, DISPLAY: display }, encoding: 'utf8' }).stdout.trim();
+      const front = () => x('getactivewindow', 'getwindowname');
+      const mine = x('search', '--sync', '--name', 'The person’s own window').split('\n')[0]!;
+      x('windowactivate', mine);
+      await until(() => /The person’s own window/.test(front()), 5000, 'the person’s window in front');
+      const own = await task(ABHI, 'Keep out of the way');
+      const token = await agentToken(own.id, ABHI);
+      const steps: Array<[string, () => Promise<any>]> = [];
+      let pageId = 0;
+      let snapshot = '';
+      steps.push(['new_page', async () => { const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` }); pageId = opened.page_id; return opened; }]);
+      steps.push(['take_snapshot', async () => { const read = await personBrowser(token, { action: 'take_snapshot', page_id: pageId }); snapshot = read.snapshot; return read; }]);
+      steps.push(['click', () => personBrowser(token, { action: 'click', uid: uidOf(snapshot, /button "Add to cart"/), page_id: pageId })]);
+      steps.push(['fill', () => personBrowser(token, { action: 'fill', uid: uidOf(snapshot, /textbox "Note"/), value: 'gift wrap', page_id: pageId })]);
+      steps.push(['type_text', () => personBrowser(token, { action: 'type_text', text: ' please', page_id: pageId })]);
+      steps.push(['press_key', () => personBrowser(token, { action: 'press_key', key: 'Tab', page_id: pageId })]);
+      steps.push(['drag', () => personBrowser(token, { action: 'drag', from_uid: uidOf(snapshot, /button "Add to cart"/), to_uid: uidOf(snapshot, /textbox "Note"/), page_id: pageId })]);
+      steps.push(['fill_credential', async () => {
+        const login = await personBrowser(token, { action: 'new_page', url: `https://login.acme.example:${securePort}/` });
+        const form = (await personBrowser(token, { action: 'take_snapshot', page_id: login.page_id })).snapshot;
+        const response = await fetch(`${server.url}/api/vault/fill`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ itemId: loginItem, field: 'password', uid: uidOf(form, /textbox "Password"/), page_id: login.page_id, browser: 'computer' }) });
+        return await response.json();
+      }]);
+      steps.push(['take_screenshot', () => personBrowser(token, { action: 'take_screenshot', page_id: pageId })]);
+      steps.push(['click again', () => personBrowser(token, { action: 'click', uid: uidOf(snapshot, /button "Place order"/), page_id: pageId })]);
+      for (const [name, step] of steps) {
+        const answer = await step();
+        expect(['done', 'no_effect'], `${name}: ${JSON.stringify(answer).slice(0, 300)}`).toContain(answer.status);
+        await new Promise((r) => setTimeout(r, 300));
+        expect(front(), `after ${name}`).toMatch(/The person’s own window/);
+      }
+      // And what it did, it did: the note took the typing, the order went.
+      expect(JSON.stringify(await personBrowser(token, { action: 'list_pages' }))).toContain('Ordered');
+    } finally {
+      await theirs.close().catch(() => {});
+      openbox.kill();
     }
   });
 
@@ -842,6 +1058,103 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(computers(ABHI)).toHaveLength(1);
   });
 
+  // #1833: the owner looked from his phone at a tab in tavya's browser on his ThinkPad and saw only "Loading…".
+  it('Show tab’s live view from another device: the page as its window shows it, where it is, and the last picture at once', async () => {
+    const own = await task(ABHI, 'Clear BILL’s incomplete transactions');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+    const pageId = opened.data?.page_id ?? opened.page_id;
+    // Before any picture: where it is, and nothing to paint yet (never a bare "Loading…").
+    const first = await view(own.id, pageId, true);
+    expect(first).toMatchObject({ shown: false, code: 'pending', kind: 'computer', online: true, page: pageId, site: 'shop.example', title: 'Shop',
+      computer: os.hostname(),
+      browser: computers(ABHI)[0].device.browser, reason: expect.stringMatching(/^Asking .+ for the page…$/) });
+    expect(first).not.toHaveProperty('last');
+    // An agent's screenshot is the last picture; the live one is the page as its window paints it now.
+    const agents = await personBrowser(token, { action: 'take_screenshot', page_id: pageId });
+    expect((await view(own.id, pageId, true)).last).toEqual({ image: `data:image/png;base64,${agents.png}`, at: expect.any(Number) });
+    const logged = relayOutput.length;
+    const live = await view(own.id, pageId);
+    expect(live).toMatchObject({ shown: true, page: pageId, kind: 'computer', online: true, title: 'Shop', site: 'shop.example' });
+    const png = Buffer.from(String(live.image).replace(/^data:image\/png;base64,/, ''), 'base64');
+    expect(png.subarray(1, 4).toString()).toBe('PNG');
+    shot('show-tab-live-view', png.toString('base64'));
+    // The person's look is not an agent's action: the relay logs nothing for it.
+    expect(relayOutput.slice(logged)).not.toMatch(/take_screenshot/);
+    // Its Chrome paints a window behind others (Show tab's live view, from a phone).
+    const chrome = descendants(relayChild!.pid!).find((pid) => { try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('--remote-debugging-pipe'); } catch { return false; } })!;
+    expect(fs.readFileSync(`/proc/${chrome}/cmdline`, 'utf8').split('\0')).toContain('--disable-backgrounding-occluded-windows');
+  });
+
+  // #1840: the owner, at the ThinkPad itself, got a picture he could not use, and the agent had asked him to click there.
+  it('Show tab’s live view is the tab itself: its frames stream, and the person’s click, typing (IME too) and scrolling happen there', async () => {
+    const own = await task(ABHI, 'Verify the sign-in');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/verify` });
+    const pageId = opened.data?.page_id ?? opened.page_id;
+    const read = async (fn: string) => JSON.parse((await personBrowser(token, { action: 'evaluate_script', page_id: pageId, function: fn })).result ?? 'null');
+    const logged = relayOutput.length; // the relay's log from here on: earlier tests' agents clicked and typed
+    const frames: Array<{ seq: number; data: string; w: number; h: number; at: number }> = [];
+    const ended: unknown[] = [];
+    const sink = { frame: (f: { seq: number; data: string; w: number; h: number }) => frames.push({ ...f, at: Date.now() }), ended: (why: unknown) => ended.push(why) };
+    const driven = await showTab().drive(ABHI, own.id, pageId, sink, { maxWidth: 800 });
+    expect(driven).toMatchObject({ live: true, page: pageId, kind: 'computer', computer: os.hostname(), width: expect.any(Number), height: expect.any(Number) });
+    // The page as it is now at once (a JPEG), however still it is.
+    await until(() => frames.length > 0, 5_000, 'the first frame');
+    expect(Buffer.from(frames[0]!.data, 'base64').subarray(0, 3).toString('hex')).toBe('ffd8ff');
+    expect(frames[0]).toMatchObject({ w: driven.width, h: driven.height });
+    const ack = () => hub().viewAck(driven.view, frames.at(-1)!.seq);
+    ack();
+    // A click where the button is: it happens in that tab, and a frame showing what it did (the page turned green)
+    // arrives within 300 ms. Frames are read as the console reads them: decoded by a browser.
+    const viewer = await chromium.launch({ executablePath: CHROMIUM, args: ['--no-sandbox'] });
+    const decoder = await viewer.newPage();
+    const green = (data: string) => decoder.evaluate(async (src) => {
+      const page = globalThis as any; // runs in the decoding page (this file has no DOM types)
+      const img = new page.Image(); img.src = src; await img.decode();
+      const canvas = page.document.createElement('canvas'); canvas.width = img.width; canvas.height = img.height;
+      const context = canvas.getContext('2d'); context.drawImage(img, 0, 0);
+      const [r, g, b] = context.getImageData(4, 4, 1, 1).data as number[];
+      return g! > 120 && r! < 80 && b! < 80;
+    }, `data:image/jpeg;base64,${data}`);
+    try {
+      expect(await green(frames[0]!.data)).toBe(false);
+      const before = frames.length;
+      const clicked = Date.now();
+      hub().viewInput(driven.view, [{ t: 'mouse', type: 'down', x: 140, y: 70, button: 'left', clicks: 1 }, { t: 'mouse', type: 'up', x: 140, y: 70, button: 'left', clicks: 1 }]);
+      let shown: (typeof frames)[number] | undefined;
+      await until(async () => {
+        for (const frame of frames.slice(before)) if (!shown && await green(frame.data)) shown = frame;
+        if (frames.length) ack();
+        return !!shown;
+      }, 3_000, 'a frame showing the click');
+      const latency = shown!.at - clicked;
+      process.stderr.write(`[computer-browser] live view: the click's result showed ${latency} ms after it\n`);
+      expect(latency).toBeLessThan(process.env.CI ? 1_000 : 300);
+    } finally { await viewer.close(); }
+    expect(await read('() => document.title')).toBe('Confirmed');
+    shot('show-tab-driven', frames.at(-1)!.data);
+    ack();
+    // Typing: a click into the field, keys (their key events too), a paste, and an IME's composition committed.
+    hub().viewInput(driven.view, [{ t: 'mouse', type: 'down', x: 100, y: 155, button: 'left', clicks: 1 }, { t: 'mouse', type: 'up', x: 100, y: 155, button: 'left', clicks: 1 },
+      { t: 'key', type: 'down', key: '4', code: 'Digit4', keyCode: 52 }, { t: 'key', type: 'up', key: '4', code: 'Digit4', keyCode: 52 },
+      { t: 'text', text: '82' }, { t: 'compose', text: 'にほ' }, { t: 'compose', text: '日本' }, { t: 'text', text: '日本' },
+      { t: 'key', type: 'down', key: 'Backspace', code: 'Backspace', keyCode: 8 }, { t: 'key', type: 'up', key: 'Backspace', code: 'Backspace', keyCode: 8 }]);
+    await until(async () => await read('() => document.querySelector("#code").value') === '482日', 3_000, 'the typing to land');
+    // Scrolling the page with the wheel.
+    hub().viewInput(driven.view, [{ t: 'wheel', x: 300, y: 300, dx: 0, dy: 600 }]);
+    await until(async () => Number(await read('() => scrollY')) > 0, 3_000, 'the page to scroll');
+    // Nothing the person did is an agent's action: the relay logged none of it.
+    expect(relayOutput.slice(logged)).not.toMatch(/browser\s+(click|type_text|fill|press_key)/);
+    expect(relayOutput.slice(logged)).toMatch(/browser\s+evaluate_script\s+shop\.example/); // the log is read: the test’s own reads (an agent token) are in it
+    hub().stopView(driven.view);
+    expect(ended).toEqual([]);
+    // Show tab at that computer: the tab comes to the front in its window, the window as far as this desktop allows
+    // (Xvfb runs no window manager and has no wmctrl or xdotool: not raised), and the answer names the window.
+    const shown = await showTab().show(ABHI, own.id, pageId);
+    expect(shown).toMatchObject({ shown: true, page: pageId, raised: false, window: 'tavya — Abhimanyu' });
+  });
+
   it('a drop (sleep, a network change) heals by itself: a command sent meanwhile runs once it is back', async () => {
     const own = await task(ABHI);
     const token = await agentToken(own.id, ABHI);
@@ -873,10 +1186,126 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(answer.reason).toContain('person_browser {action: "ask_person", browser: "computer"');
     // The relay itself keeps running (browsing through this computer goes on).
     expect(relayChild!.exitCode).toBeNull();
+    // Show tab's live view from his phone says so in one line, how to open it again (the exact command), and shows the last picture.
+    const pages = await showTab().forPerson(ABHI) as Record<string, Array<{ page: number; online: boolean }>>;
+    const [viewed, [kept]] = Object.entries(pages).find(([, list]) => list.some((p) => !p.online))!;
+    const away = await view(viewed!, kept!.page);
+    expect(away).toMatchObject({ shown: false, code: 'offline', online: false, seenAt: expect.any(Number), reason: expect.stringMatching(/^tavya’s browser on .+ is offline\.$/),
+      fix: { title: 'Open tavya’s browser on your computer', command: 'tavya relay --account abhi@example.test' } });
     // Started again, it is back, and the task waiting on it is woken by the one mechanism.
     await stopRelay();
     startRelay();
     await until(() => computers(ABHI).length === 1, 40_000, 'it to open again');
     expect(await personBrowser(token, { action: 'list_pages' })).toMatchObject({ status: 'done' });
   });
+});
+
+/**
+ * Its window, as the person sees it, in the Chrome people run when this computer has it (google-chrome-stable; CI's
+ * Ubuntu image does). `--disable-blink-features=AutomationControlled` keeps `navigator.webdriver` false (above), and
+ * Chrome warns about that flag in a bar ("You are using an unsupported command-line flag … Stability and security will
+ * suffer.") on the first tab of the window it opens at startup. tavya's browser opens none at startup and opens its
+ * window through windowArgs(): no bar, and still its title. The control: a Chrome started the old way (a startup window)
+ * shows the bar, and the check sees it (that tab's page is shorter than another tab's in the same window).
+ */
+const STABLE = ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'].find((file) => fs.existsSync(file));
+describeIf('tavya’s browser’s window: no warning bar, still titled', () => {
+  let dir = '';
+  let screen: ChildProcess | undefined;
+  let shown = process.env.DISPLAY ?? '';
+  const chrome = STABLE ?? CHROMIUM;
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-window-'));
+    if (LINUX && !shown) {
+      for (let n = 140; n < 160 && !screen; n++) {
+        if (fs.existsSync(`/tmp/.X11-unix/X${n}`)) continue;
+        screen = spawn('Xvfb', [`:${n}`, '-screen', '0', '1280x900x24'], { stdio: 'ignore' });
+        shown = `:${n}`;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  });
+  afterAll(() => {
+    screen?.kill();
+    try { if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* a Chrome killed mid-write */ }
+  });
+
+  /** A Chrome driven over its own pipe (fds 3 and 4), as local-browser.mjs drives it. */
+  function piped(args: string[]) {
+    const child = spawn(chrome, ['--no-sandbox', ...args], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, DISPLAY: shown } });
+    const write = child.stdio[3] as NodeJS.WritableStream, read = child.stdio[4] as NodeJS.ReadableStream;
+    const waiting = new Map<number, (value: any) => void>();
+    let next = 1, buffer = '';
+    read.setEncoding('utf8');
+    read.on('data', (chunk: string) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf('\0'); end >= 0; end = buffer.indexOf('\0')) {
+        const message = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        waiting.get(message.id)?.(message.result ?? message);
+        waiting.delete(message.id);
+      }
+    });
+    const send = (method: string, params: object = {}, sessionId?: string) => new Promise<any>((resolve) => {
+      const id = next++;
+      waiting.set(id, resolve);
+      write.write(`${JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })}\0`);
+    });
+    return { child, send };
+  }
+  /** How much of the window above the page is Chrome's own (tab strip, toolbar, and any bar on that tab). */
+  async function chromeAbove(send: (method: string, params?: object, sessionId?: string) => Promise<any>, targetId: string) {
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+    const { result } = await send('Runtime.evaluate', { expression: 'outerHeight - innerHeight', returnByValue: true }, sessionId);
+    return result.value as number;
+  }
+  /** The first tab of its window against a tab opened later in the same window (which never has a startup bar). */
+  async function barOnFirstTab(send: (method: string, params?: object, sessionId?: string) => Promise<any>) {
+    let pages: any[] = [];
+    await until(async () => { pages = (await send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page'); return pages.length === 1; }, 15_000, 'its window');
+    await new Promise((r) => setTimeout(r, 1000));
+    const first = await chromeAbove(send, pages[0].targetId);
+    // The tab opened later is the active one while it is measured (a tab behind another one is not laid out).
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+    await new Promise((r) => setTimeout(r, 500));
+    return { first, later: await chromeAbove(send, targetId) };
+  }
+  /** The titles of the windows on this X screen (none known without xwininfo). */
+  const titles = () => {
+    const tree = spawnSync('xwininfo', ['-root', '-tree'], { env: { ...process.env, DISPLAY: shown, LC_ALL: 'C.UTF-8' }, encoding: 'utf8' });
+    // In a UTF-8 locale it writes names as they are (else — comes out as an error or octal escapes).
+    return tree.status === 0 ? [...tree.stdout.matchAll(/0x[0-9a-f]+ "([^"]*)"/g)].map((m) => m[1]!) : undefined;
+  };
+
+  (LINUX ? it : it.skip)(`no bar on its window, and its title (${STABLE ? 'Chrome stable' : 'Playwright’s Chromium'})`, async () => {
+    const { LocalBrowser, chromeArgs } = await import('../src/relay/local-browser.mjs');
+    // The control: the old way (a startup window) shows the flag's bar on its first tab, and the check sees it.
+    const old = piped([...chromeArgs(path.join(dir, 'old')).filter((arg) => arg !== '--no-startup-window'), '--window-name=old way', 'about:blank']);
+    try {
+      const { first, later } = await barOnFirstTab(old.send);
+      expect(first, 'the startup tab’s bar').toBeGreaterThan(later + 20);
+      expect(titles() ?? ['old way']).toContain('old way');
+    } finally { await Promise.race([old.send('Browser.close'), new Promise((r) => setTimeout(r, 2000))]); old.child.kill('SIGKILL'); }
+
+    const wrapperFile = path.join(dir, 'chrome.sh');
+    fs.writeFileSync(wrapperFile, `#!/bin/sh\nexec ${JSON.stringify(chrome)} --no-sandbox "$@"\n`, { mode: 0o755 });
+    const statuses: string[] = [];
+    const browser = new LocalBrowser({ server: 'http://127.0.0.1:9', profile: path.join(dir, 'profile'), chrome: wrapperFile, title: 'tavya — Abhimanyu',
+      token: async () => { throw new Error('offline in this test'); }, onEvent: (event: any) => { if (event.type === 'status') statuses.push(event.status); } } as any);
+    const env = process.env.DISPLAY;
+    process.env.DISPLAY = shown;
+    try {
+      await browser.start();
+      const send = (method: string, params?: object, sessionId?: string) => (browser as any).cdp.send(method, params, sessionId);
+      const { first, later } = await barOnFirstTab(send);
+      expect(first, 'its window’s first tab has no bar').toBe(later);
+      expect(browser.titled, 'its window came from Chrome’s own launch, not CDP’s fallback').toBe(true);
+      const seen = titles();
+      if (seen) expect(seen, JSON.stringify(seen)).toContain('tavya — Abhimanyu');
+    } finally {
+      await browser.stop();
+      if (env === undefined) delete process.env.DISPLAY; else process.env.DISPLAY = env;
+    }
+    expect(statuses[0]).toBe('opening');
+  }, 90_000);
 });

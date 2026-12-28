@@ -165,8 +165,15 @@ it('forks at a message into a draft that keeps its point', async () => {
     // item, arrows move, Esc gives focus back, Enter picks.
     await open(source.num);
     const button = row('First answer.').locator('.msg-fork');
-    await button.focus();
-    await page.keyboard.press('Enter');
+    // The thread may still redraw as it settles, replacing a button focused a
+    // moment before (CI #5481): press Enter on the button as it is now, again if
+    // that one was replaced before its menu opened.
+    let pressed = 0;
+    await expect.poll(async () => {
+      if (await menu.count()) return true;
+      if (pressed++ % 4 === 0) await button.press('Enter');
+      return false;
+    }, { timeout: 15_000 }).toBe(true);
     await expect.poll(() => menu.getByRole('menuitem').allInnerTexts()).toEqual(['New task', 'New attempt']);
     expect(await button.getAttribute('aria-expanded')).toBe('true');
     await expect.poll(() => menu.locator(':focus').innerText()).toBe('New task');

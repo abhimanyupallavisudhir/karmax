@@ -2,6 +2,34 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.10.0
+
+**The app's browser stays behind your windows.** New agent pages open in a tab behind the one you are looking at, and the window no longer jumps in front of your own windows when an agent opens a page. Checkouts whose card fields check themselves when you leave them (as many payment forms do) are ready when the agent presses Pay, even while you work in another window.
+
+**A click says what happened.** After an agent clicks, tavya tells it what followed within two seconds: a new page, a new tab, a download, a request, or a change on the page. When nothing followed, or something covered the button, the click shows as "no effect" in the browser log and the agent is told not to press a Pay or Order button again blindly.
+
+## 1.9.0
+
+**Use a task's tab from anywhere.** Show tab (and every tab link an agent sends you) now opens the page live in tavya, and you can use it there: click, scroll, type, paste, enter a code. It works the same from your phone. On this computer the app's browser window also comes to the front where your desktop allows it (Windows, the Mac, X11, Sway, Hyprland, KDE); on GNOME under Wayland, which lets no app raise its own window, tavya names the window to switch to: *tavya — your name*.
+
+## 1.8.1
+
+**No more warning bar in tavya’s browser.** Its window no longer opens with Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still see the ordinary Chrome it is, so Google’s sign-in still works there, and the window still has its “tavya — <account>” title.
+
+**Agents' clicks work in every tab of the app's browser.** A click in a tab you were not looking at (one behind another tab, or in a minimised window) used to take five seconds and sometimes do nothing: a checkout's Finalize Order, for one. The app now keeps the pages agents work in drawn, without switching your tab or bringing the window forward.
+
+## 1.8.0
+
+**Let agents use this screen on Windows (early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this PC, as on Linux and the Mac: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, the administrator and sign-in prompts and password fields stay off limits, and so does any window running as administrator; Outlook, Teams, WhatsApp, password managers, banking apps and the Terminal (with the Run box, Start’s search, Task Manager and File Explorer’s address bar, which run commands as you) ask you once first. The main display only, for now.
+
+**Show tab works from your phone.** When you open a task's tab from another device, the app's browser now restores its window if it was minimised and keeps painting it when other windows cover it, so you see the page instead of waiting. When it still can't send a picture, for example because the screen is locked, it says so within five seconds.
+
+## 1.7.0
+
+**Let agents use this screen on the Mac (early access).** On macOS 14 or later, tick **Let agents use this screen** in the tavya menu and allow tavya in System Settings → Privacy & Security under **Screen Recording** and **Accessibility** (macOS asks once). Your agents then see and use your Mac’s apps as on Linux: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, password and Touch ID prompts and password fields stay off limits; Mail, Messages, password managers, banking apps and Terminal (with Spotlight, Script Editor and Shortcuts, which run commands as you) ask you once first. The main display only, for now.
+
+**Agents can pay at checkouts whose expiry is a dropdown.** When an agent fills your card into a checkout in the app’s browser, a Month, Year or Country dropdown now gets the right choice (Tello’s, for one, used to stop the payment at the month). The card is still typed without the agent seeing it.
+
 ## 1.6.0
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in the app’s browser asks you any more: no question before a purchase, a download or a click. What is signed in there is what you or the vault put there for agents.

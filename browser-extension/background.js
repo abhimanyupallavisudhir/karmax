@@ -6,6 +6,7 @@
 // with Google/GitHub… into one) until they lend it to their agents.
 import { refusedSignIn, signInCookies, NOT_SIGN_IN_COOKIES } from './lib/policy.js';
 import { agentCommands, openedNote, refuse } from './lib/commands.js';
+import { liveViews } from './lib/live-view.js';
 import * as cdp from './driver.js';
 import { MAX_SESSION_BYTES, fitSession, fromChromeCookies, sessionInPage, storageOf } from './lib/session.js';
 import { seal } from './lib/seal.js';
@@ -173,6 +174,8 @@ function drop(ws, code, why, again = true) {
   socket = undefined;
   ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
   try { ws.close(code, why); } catch {}
+  // Show tab's live views were tavya's to show: they end with the socket (tavya starts them again on the next).
+  void views.stopAll();
   for (const [id, waiting] of asked) { clearTimeout(waiting.timer); waiting.reject(new Error('Not connected to tavya')); asked.delete(id); }
   void linkState(false, why);
   void badge();
@@ -228,7 +231,9 @@ async function connect(now = false) {
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
         // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).
         // `files`: upload_file gives files through any door (a button's chooser, showOpenFilePicker, a drop zone), several at once.
-        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1 },
+        // `drive`: Show tab's live view streams a tab and takes its person's clicks and typing there (lib/live-view.js).
+        // `focused`: its tabs act as in a focused window, and a click says what followed it (driver.js § A focused window).
+        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, drive: 1, focused: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {
@@ -300,6 +305,16 @@ async function onMessage(ws, data) {
     }
     return reply(ws, answer);
   }
+  // Show tab's live view (its person's own look and input, never an agent's command: no receipt, nothing the policy judges).
+  if (message.type === 'view-start') {
+    let answer;
+    try { answer = { type: 'result', id: message.id, ok: true, data: await views.start(message) }; }
+    catch (error) { answer = { type: 'result', id: message.id, ok: false, error: String(error?.message ?? error), ...error?.extra }; }
+    return reply(ws, answer);
+  }
+  if (message.type === 'view-input') return views.input(String(message.view ?? ''), message.events);
+  if (message.type === 'view-ack') return views.ack(String(message.view ?? ''), Number(message.seq));
+  if (message.type === 'view-stop') return views.stop(String(message.view ?? ''));
   if (message.type === 'command') {
     const started = Date.now();
     const kept = typeof message.id === 'string' && !READS.has(message.name) && message.task?.id;
@@ -361,6 +376,12 @@ async function receiptOf(id) {
 // ── sign-in data (whether agents would borrow the person's identity on a site) ──
 /** How long a site's answer is kept. */
 const SIGNED_IN_MS = 60_000;
+/**
+ * How long localStorage is looked at. The tab's renderer answers DOMStorage, and it holds every answer while the page's
+ * navigation waits in Fetch, which waits on this very look (a click on a link to a site not looked at yet): it never
+ * answered, and every later command on the tab waited behind it (found releasing 1.7.0; fixed in 1.7.1). No answer: nothing stored.
+ */
+const LOCAL_STORAGE_MS = 500;
 const signInSeen = new Map();
 
 /**
@@ -385,8 +406,12 @@ async function storedSignIn(url, origin, tabId) {
   if (signInCookies(cookies).length) return true;
   const { usage = 0 } = await cdp.send(tabId, 'Storage.getUsageAndQuota', { origin });
   if (usage > 0) return true;
-  // localStorage is not in the quota's usage. Best effort: a page never opened has none to read.
-  const { entries = [] } = await cdp.send(tabId, 'DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: true } }).catch(() => ({}));
+  // localStorage is not in the quota's usage. Best effort: a page never opened has none to read, and a renderer that
+  // holds its answer (LOCAL_STORAGE_MS) has none to give.
+  const { entries = [] } = await Promise.race([
+    cdp.send(tabId, 'DOMStorage.getDOMStorageItems', { storageId: { securityOrigin: origin, isLocalStorage: true } }),
+    new Promise((resolve) => setTimeout(() => resolve({}), LOCAL_STORAGE_MS)),
+  ]).catch(() => ({}));
   return entries.some(([key]) => !NOT_SIGN_IN_COOKIES.test(String(key)));
 }
 
@@ -416,12 +441,18 @@ const commands = agentCommands({
       await chrome.tabs.remove(tabId).catch(() => {});
       await forget(tabId);
     },
-    // Activated in the agents' window (the person's own window keeps its focus).
-    show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
   },
   taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
 });
 const { access, run } = commands;
+// Show tab's live view (lib/live-view.js): the tab's frames to tavya, its person's input to the tab.
+const views = liveViews({ cdp, pages: { get: page, show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
+  unhide: async (tabId) => {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    const window = tab ? await chrome.windows.get(tab.windowId).catch(() => undefined) : undefined;
+    if (window?.state === 'minimized') await chrome.windows.update(window.id, { state: 'normal' }).catch(() => {});
+  } },
+post: (message) => { if (live()) socket.send(JSON.stringify(message)); } });
 
 // ── tabs, groups and the agents' window ────────────────────────────────────
 async function agentWindow() {
@@ -454,7 +485,9 @@ async function groupTab(task, tabId, windowId) {
 
 async function openPage(task) {
   const { windowId, firstTab } = await agentWindow();
-  const tabId = firstTab ?? (await chrome.tabs.create({ windowId, url: 'about:blank', active: true })).id;
+  // Behind the tab the agents' window shows (driver.js § A focused window): agents work there as in a focused window, and
+  // a mouse press there never brings the agents' window in front of the person's.
+  const tabId = firstTab ?? (await chrome.tabs.create({ windowId, url: 'about:blank', active: false })).id;
   const groupId = await groupTab(task, tabId, windowId);
   const pageId = await changeAgents((value) => {
     const entry = value.tasks[task.id] ??= { num: task.num, title: task.title, next: 1 };
@@ -486,6 +519,7 @@ async function page(task, pageId) {
 }
 
 async function forget(tabId) {
+  views.tabGone(tabId);
   cdp.tabs.delete(tabId);
   const gone = await changeAgents((value) => { const entry = value.tabs[tabId]; delete value.tabs[tabId]; return entry; });
   // tavya stops offering to show it (Show tab).
@@ -512,8 +546,11 @@ async function reveal(taskId, pageId) {
   await chrome.tabs.update(tabId, { active: true });
   const shown = await chrome.windows.get(tab.windowId).catch(() => undefined);
   await chrome.windows.update(tab.windowId, { focused: true, ...(shown?.state === 'minimized' ? { state: 'normal' } : {}) });
+  // Whether the desktop let Chrome take the focus (Wayland and Windows' foreground lock may not): tavya names the group if not.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const raised = !!(await chrome.windows.get(tab.windowId).catch(() => undefined))?.focused;
   await record({ taskId, num: task?.num, action: 'show_tab', outcome: 'done' });
-  return { page_id: found[1].pageId };
+  return { page_id: found[1].pageId, raised, ...(task ? { group: groupTitle(task) } : {}) };
 }
 /** Give a tab back: detach, forget. */
 async function release(tabId) { await cdp.detach(tabId); await forget(tabId); }
@@ -559,7 +596,10 @@ async function badge() {
 
 // ── what happens in the agents' tabs ──────────────────────────────────────
 // `source.sessionId`: one of the tab's other sites' frames (driver.js § Other sites' frames; Chrome 125+).
-chrome.debugger.onEvent.addListener((source, method, params) => commands.onEvent(source.tabId, method, params, source.sessionId));
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  commands.onEvent(source.tabId, method, params, source.sessionId);
+  views.onEvent(source.tabId, method, params, source.sessionId);
+});
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;

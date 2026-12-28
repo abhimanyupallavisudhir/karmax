@@ -13,6 +13,14 @@ const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** How long a click upload_file makes waits for the file chooser it should open. */
 const CHOOSER_MS = 3000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** How long Show tab's live view waits for Chrome to paint the page before saying it is not being painted. */
+const VIEW_PAINT_MS = 5000;
+/** `promise`, or `error()` thrown after `ms` (the promise's own late answer or failure is dropped). */
+function within(promise, ms, error) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(error()), ms); })])
+    .finally(() => { clearTimeout(timer); promise.catch(() => {}); });
+}
 /** The largest file a download brings back to the agent (it crosses tavya's socket in one answer). */
 export const DOWNLOAD_MAX_BYTES = 15 * 1024 * 1024;
 
@@ -87,8 +95,8 @@ export function openedNote(pageId, url) {
  *   not analytics, stored data)? `tabId`: an agents' tab to ask through. Absent: never (tavya's own browser);
  * - `stopped()`: the person stopped agents in this browser;
  * - `record(entry)`: the browser's own log (which task did what where; no page contents);
- * - `pages`: `open(task)` → {tabId, pageId}; `get(task, pageId?)` → {tabId, pageId} of the task's own page (else refuse
- *   with code `no_page`); `list(task)` → [{tabId, pageId, selected}]; `close(tabId)`; `show(tabId)` (painted for a screenshot);
+ * - `pages`: `open(task)` → {tabId, pageId} (a tab behind the window's own: driver.js § A focused window); `get(task, pageId?)`
+ *   → {tabId, pageId} of the task's own page (else refuse with code `no_page`); `list(task)` → [{tabId, pageId, selected}]; `close(tabId)`;
  * - `taskOf(tabId)`: the id of the task a tab agents drive belongs to.
  * - `files` (tavya's browser on a person's computer only: src/relay/transfers.mjs): `receive(files, {taskId})` streams
  *   large files from tavya to this computer; `path(file, {taskId, tabId})` is where one received is, for upload_file.
@@ -452,10 +460,14 @@ export function agentCommands(host) {
         if (described?.tag === 'input' && described.inputType === 'file') throw refuse('That is a file input: use upload_file with this uid.', { code: 'bad_request' });
         // A file chooser it opens is closed (nothing chosen), and its note names this uid for upload_file.
         cdp.state(tabId).clicked = String(args.uid);
-        await cdp.click(tabId, target, args.dbl_click ? 2 : 1);
+        // What followed it (driver.js § What followed a click): watched from before the press.
+        const watching = await cdp.watch(tabId, target);
+        try { await cdp.click(tabId, target, args.dbl_click ? 2 : 1); } catch (error) { await cdp.followed(tabId, watching, 0).catch(() => {}); throw error; }
+        const after = await cdp.followed(tabId, watching);
         const result = await outcome(tabId, pageId);
-        await logged(site);
-        return { ...result, clicked: described?.label || described?.tag };
+        const nothing = !Object.keys(after.after).length;
+        await logged(site, nothing || !after.reached ? 'no effect' : 'done');
+        return { ...result, clicked: described?.label || described?.tag, reached: after.reached, ...(after.landed ? { landed_on: after.landed } : {}), after: after.after };
       }
       case 'fill': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
@@ -482,13 +494,14 @@ export function agentCommands(host) {
         const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
+        if (written?.error === 'no_option') throw refuse('That dropdown has no option with the value tavya sent.', { code: 'bad_request' });
         if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin });
         if (written?.error || !written?.origin) {
           throw refuse(`Refused: the field is on ${written?.origin ?? 'another page'}, which is not one of the credential's sites (${domains.join(', ')}).`,
             { code: 'origin_mismatch', origin: written?.origin ?? '' });
         }
-        if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin };
-        if (args.secret === true) await cdp.remember(tabId, target, value);
+        if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin, ...(written.options ? { options: written.options } : {}) };
+        if (args.secret === true && !written.chosen) await cdp.remember(tabId, target, value);
         await logged(site);
         return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}) };
       }
@@ -508,10 +521,11 @@ export function agentCommands(host) {
       case 'take_screenshot': {
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
         const { site } = await checkPage(tabId);
-        // Only the active tab of a window is painted: shown in the agents' window (the person's own window keeps its focus).
-        await host.pages.show(tabId);
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        const png = await cdp.screenshot(tabId, args.full_page === true);
+        // Painted where it is (driver.js § A focused window): never brought forward. A view answers within VIEW_PAINT_MS:
+        // a screen that is locked or off paints nothing, and the person is told so at once.
+        const notPainted = () => refuse('The page is not being painted (the screen may be locked or off).', { code: 'timeout' });
+        const png = args.view === true ? await within(cdp.screenshot(tabId, false), VIEW_PAINT_MS, notPainted)
+          : await cdp.screenshot(tabId, args.full_page === true).catch(() => { throw notPainted(); });
         // `view`: its person looking at the page from tavya (Show tab's live view), not an agent's action.
         if (args.view !== true) await logged(site);
         return { ...(await pageInfo(tabId, pageId)), site, png };
@@ -595,7 +609,10 @@ export function agentCommands(host) {
     const entry = cdp.state(tabId);
     if (method === 'Target.attachedToTarget') return cdp.frameAttached(tabId, params, session);
     if (method === 'Target.detachedFromTarget') return cdp.frameDetached(tabId, params.sessionId);
+    // A click being watched hears every frame's requests (driver.js § What followed a click).
+    if (entry.watch) cdp.watched(tabId, method, params, session);
     if (session && !['Page.windowOpen', 'Page.downloadWillBegin', 'Page.fileChooserOpened', 'Page.javascriptDialogOpening', 'Page.javascriptDialogClosed'].includes(method)) return;
+    if (method === 'Page.screencastFrame') return cdp.screencastFrame(tabId, params);
     if (method === 'Page.javascriptDialogOpening') {
       // On the session of the frame that opened it (another site's frame too): answered there.
       entry.dialog = { type: params.type, message: String(params.message ?? '').slice(0, 500), defaultPrompt: String(params.defaultPrompt ?? '').slice(0, 500),

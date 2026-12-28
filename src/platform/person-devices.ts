@@ -23,10 +23,19 @@ import type { Store } from '../store/db.js';
 import { markPersonDeviceUse } from '../scheduling/live-flow.js';
 import { randomUUID } from 'node:crypto';
 import {
-  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
+  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, capabilityVersion, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
   deviceGaveUpText, devicePutAsideText, deviceStepShowAt, deviceStepText, deviceTooOldText, endedBlocked, satisfies, selfHealing, versionAtLeast,
   type DeviceCause, type DeviceKind, type DeviceNeed, type DeviceSeen, type DeviceStepText, type DeviceWaiter, type RelayApp,
 } from '../domain/person-devices.js';
+
+/** What a step's device must be: online, and new enough (a version, or what its hello says it can). */
+type Need = Pick<DeviceNeed, 'user' | 'kind' | 'minVersion' | 'capabilities'>;
+const needOf = (user: string, kind: DeviceKind, of: Pick<DeviceNeed, 'minVersion' | 'capabilities'>): Need =>
+  ({ user, kind, ...(of.minVersion ? { minVersion: of.minVersion } : {}), ...(of.capabilities?.length ? { capabilities: of.capabilities } : {}) });
+const union = (...lists: Array<readonly string[] | undefined>): string[] | undefined => {
+  const all = [...new Set(lists.flatMap((list) => list ?? []))].sort();
+  return all.length ? all : undefined;
+};
 
 type DevicesStore = Pick<Store, 'kvGet' | 'kvSet' | 'kvDelete' | 'kvEntries' | 'kvCompareAndSet' | 'getTask' | 'userDisplayName'>
   & Partial<Pick<Store, 'getProject' | 'findPerson' | 'linkedAccounts' | 'syncDeviceInbox' | 'eventsOfType'>>;
@@ -55,7 +64,7 @@ const ENDED = new Set(['done', 'cancelled', 'failed']);
 export interface WaiterRow extends DeviceWaiter { user: string; kind: DeviceKind; taskId: string; key: string; raw: string; legacy?: boolean }
 
 /** When a device of this kind was last connected (kept per person and kind). */
-export interface DeviceLastSeen { at: number; version: string; label?: string; app?: RelayApp }
+export interface DeviceLastSeen { at: number; version: string; label?: string; app?: RelayApp; service?: boolean }
 
 /** The person said "Not now" to their step for a kind: when, and to what. */
 export interface DeviceAside { at: number; title: string }
@@ -67,6 +76,10 @@ export interface DeviceAsk {
   /** The step's title as last said (a waiting task's words). */
   title: string;
   minVersion?: string;
+  /** What the device must say it can (every waiting task's, together): when any, these tick it, not a version. */
+  capabilities?: string[];
+  /** What it said when last shown (title and how): a step whose words changed is shown again in place, unrung. */
+  shown?: string;
   /** Where its row is listed: the organization of the first task that asked. */
   organizationId: string;
   openedAt: number;
@@ -91,6 +104,9 @@ export interface PersonDevicesDeps {
   nudge?(taskId: string): Promise<void>;
   now?: () => number;
 }
+
+/** What a step said, to tell whether its words changed since it was shown. */
+const stepShown = (step: DeviceStepText): string => JSON.stringify([step.title, step.how, step.command ?? '']);
 
 function parseAsk(raw: string): DeviceAsk | undefined {
   try {
@@ -135,7 +151,8 @@ export async function deletePersonDeviceData(store: Pick<Store, 'kvDelete' | 'kv
 }
 
 const seenOf = (device: DeviceSeen, at: number): DeviceLastSeen =>
-  ({ at, version: device.version, ...(device.label ? { label: device.label } : {}), ...(device.app ? { app: device.app } : {}) });
+  ({ at, version: device.version, ...(device.label ? { label: device.label } : {}), ...(device.app ? { app: device.app } : {}),
+    ...(device.service ? { service: true } : {}) });
 
 export class PersonDevices {
   private presence = new Map<DeviceKind, (user: string) => DeviceSeen[]>();
@@ -147,15 +164,20 @@ export class PersonDevices {
   setPresence(kind: DeviceKind, online: (user: string) => DeviceSeen[]): void { this.presence.set(kind, online); }
 
   /** A device of this person and kind that is online now and satisfies the need, if any. */
-  onlineNow(need: Pick<DeviceNeed, 'user' | 'kind' | 'minVersion'>): DeviceSeen | undefined {
+  onlineNow(need: Need): DeviceSeen | undefined {
     return (this.presence.get(need.kind)?.(need.user) ?? []).find((device) => satisfies(device, need));
   }
 
+  /** A device of this person and kind that is connected now, whatever its version (the registry's answer: Profile → Browser & computer). */
+  connectedNow(user: string, kind: DeviceKind): DeviceSeen | undefined {
+    return (this.presence.get(kind)?.(user) ?? [])[0];
+  }
+
   /** Why the device a need names is not there now (from presence and last seen). */
-  async cause(need: Pick<DeviceNeed, 'user' | 'kind' | 'minVersion'>): Promise<DeviceCause> {
-    const online = (this.presence.get(need.kind)?.(need.user) ?? [])[0];
+  async cause(need: Need): Promise<DeviceCause> {
+    const online = this.connectedNow(need.user, need.kind);
     const lastSeen = await this.lastSeen(need.user, need.kind);
-    return deviceCause({ ...(lastSeen ? { lastSeen } : {}), ...(online ? { online } : {}), ...(need.minVersion ? { minVersion: need.minVersion } : {}), now: this.now() });
+    return deviceCause({ ...(lastSeen ? { lastSeen } : {}), ...(online ? { online } : {}), ...needOf(need.user, need.kind, need), now: this.now() });
   }
 
   /**
@@ -172,7 +194,7 @@ export class PersonDevices {
     const cause = this.presence.has(need.kind) ? await this.cause(need) : prior?.cause;
     const now = this.now();
     const waiter: DeviceWaiter = { at: prior?.at ?? now, lastAt: now, ...(need.minVersion ? { minVersion: need.minVersion } : {}),
-      ...(need.feature ? { feature: need.feature } : {}), ...(cause ? { cause } : {}) };
+      ...(need.capabilities?.length ? { capabilities: need.capabilities } : {}), ...(need.feature ? { feature: need.feature } : {}), ...(cause ? { cause } : {}) };
     const raw = JSON.stringify(waiter);
     await store.kvSet(key, raw);
     await store.kvSet(taskKey(taskId, need.user, need.kind), '1');
@@ -265,7 +287,7 @@ export class PersonDevices {
         if (await this.wakeClaimed(row, deviceGaveUpText({ kind: row.kind, ...(ownerName ? { ownerName } : {}), at: row.at }))) counts.gaveUp++;
         continue;
       }
-      const device = this.onlineNow({ user: row.user, kind: row.kind, ...(row.minVersion ? { minVersion: row.minVersion } : {}) });
+      const device = this.onlineNow(needOf(row.user, row.kind, row));
       if (device && await this.claim(row)) {
         const ownerName = (await this.deps.store.userDisplayName(row.user)) ?? undefined;
         if (await this.wakeClaimed(row, deviceBackText({ kind: row.kind, ...(ownerName ? { ownerName } : {}), ...(device.label ? { label: device.label } : {}),
@@ -336,21 +358,24 @@ export class PersonDevices {
       joined = !!prior;
       const minVersion = [prior?.minVersion, need.minVersion].filter((v): v is string => !!v)
         .reduce<string | undefined>((max, v) => !max || versionAtLeast(v, max) ? v : max, undefined);
+      const capabilities = union(prior?.capabilities, need.capabilities);
       // A cause that cannot heal by itself is the step's (what the person must do), else the latest.
       const stepCause = prior && !selfHealing(prior.cause) && selfHealing(cause) ? prior.cause : cause;
       const next: DeviceAsk = prior
-        ? { ...prior, ...(opts.quiet && prior.shownAt === undefined ? { quiet: true } : {}), cause: stepCause, ...(minVersion ? { minVersion } : {}), showAt: Math.min(prior.showAt, showAt),
+        ? { ...prior, ...(opts.quiet && prior.shownAt === undefined ? { quiet: true } : {}), cause: stepCause, ...(minVersion ? { minVersion } : {}),
+          ...(capabilities ? { capabilities } : {}), showAt: Math.min(prior.showAt, showAt),
           tasks: [...prior.tasks.filter((t) => t.taskId !== taskId), { taskId, at: now, ...(need.why ? { why: need.why } : {}) }] }
-        : { id: `dev_${randomUUID().slice(0, 12)}`, cause, title: '', ...(minVersion ? { minVersion } : {}), ...(opts.quiet ? { quiet: true } : {}), organizationId, openedAt: now, showAt,
+        : { id: `dev_${randomUUID().slice(0, 12)}`, cause, title: '', ...(minVersion ? { minVersion } : {}), ...(capabilities ? { capabilities } : {}), ...(opts.quiet ? { quiet: true } : {}), organizationId, openedAt: now, showAt,
           tasks: [{ taskId, at: now, ...(need.why ? { why: need.why } : {}) }] };
       next.title = (await this.stepText(need.user, need.kind, next)).title;
       if (await store.kvCompareAndSet(askKey(need.user, need.kind), raw, JSON.stringify(next))) ask = next;
     }
     if (!ask) throw new Error('could not open the step: try again');
     await store.kvSet(askedKey(taskId, need.user, need.kind), ask.id);
-    if (ask.showAt <= now) await this.show(need.user, need.kind);
+    // Shown now, or (shown already) said again in place when its words changed: a task needing more than the step said.
+    if (ask.showAt <= now || ask.shownAt !== undefined) await this.show(need.user, need.kind, { ring: ask.shownAt === undefined });
     return { status: 'asked', ask, text: deviceAskedText({ kind: need.kind, ...(ownerName ? { ownerName } : {}), title: ask.title,
-      showAt: ask.shownAt ?? ask.showAt, now, joined: joined && ask.shownAt !== undefined }) };
+      showAt: ask.shownAt ?? ask.showAt, now, joined: joined && ask.shownAt !== undefined, cause: ask.cause }) };
   }
 
   /** The steps a task waits on (its wait's words; a turn that ends on one parks). */
@@ -432,8 +457,7 @@ export class PersonDevices {
     for (const row of rows) {
       if (!endedBlocked(row.lastAt ?? row.at, steps)) continue;
       if ((await this.asksFor(taskId)).some((a) => a.user === row.user && a.kind === row.kind)) continue;
-      const answer = await this.ask({ user: row.user, kind: row.kind, ...(row.minVersion ? { minVersion: row.minVersion } : {}),
-        ...(row.feature ? { feature: row.feature } : {}) }, taskId, { cause: row.cause });
+      const answer = await this.ask({ ...needOf(row.user, row.kind, row), ...(row.feature ? { feature: row.feature } : {}) }, taskId, { cause: row.cause });
       asked ||= answer.status === 'asked';
     }
     return asked;
@@ -463,12 +487,13 @@ export class PersonDevices {
   async check(user: string, kind: DeviceKind): Promise<{ done: boolean; text?: string }> {
     const ask = await this.openAsk(user, kind);
     if (!ask) return { done: true };
-    const device = this.onlineNow({ user, kind, ...(ask.minVersion ? { minVersion: ask.minVersion } : {}) });
+    const device = this.onlineNow(needOf(user, kind, ask));
     if (device) { await this.online(device); return { done: true }; }
     const name = (await this.deps.store.userDisplayName(user)) ?? 'your account';
-    const any = (this.presence.get(kind)?.(user) ?? [])[0];
-    return { done: false, text: any && ask.minVersion
-      ? `It is connected, but runs ${any.version || 'an unknown version'}: this needs ${ask.minVersion} or later.`
+    const any = this.connectedNow(user, kind);
+    const needed = capabilityVersion(ask.capabilities, kind === 'browser' ? 'extension' : any?.app ?? 'cli') ?? ask.minVersion;
+    return { done: false, text: any && (ask.minVersion || ask.capabilities?.length)
+      ? `It is connected, but runs ${any.version || 'an unknown version'}: this needs ${needed ? `${needed} or later` : 'a newer one'}.`
       : `Not connected to tavya as ${name} yet. ${kind === 'browser' ? 'Open the tavya extension and check it is signed in as you.'
         : kind === 'computer-browser' ? 'Open it on your computer as the step says.' : 'Run the command in the step, or turn on the tavya app’s switch.'}` };
   }
@@ -506,7 +531,7 @@ export class PersonDevices {
       const [user, kind] = key.slice(ASK.length).split(':') as [string, DeviceKind];
       const ask = parseAsk(value);
       if (!user || !DEVICE_KINDS.includes(kind) || !ask) continue;
-      const device = this.onlineNow({ user, kind, ...(ask.minVersion ? { minVersion: ask.minVersion } : {}) });
+      const device = this.onlineNow(needOf(user, kind, ask));
       if (device) { await this.online(device); counts.closed++; continue; }
       const live: DeviceAsk['tasks'] = [];
       for (const task of ask.tasks) if (!(await this.ended(task.taskId))) live.push(task);
@@ -516,13 +541,16 @@ export class PersonDevices {
       }
       if (live.length !== ask.tasks.length && !(await store.kvCompareAndSet(key, value, JSON.stringify({ ...ask, tasks: live })))) continue;
       if (ask.shownAt === undefined && ask.showAt <= now && await this.show(user, kind)) counts.shown++;
-      else if (live.length !== ask.tasks.length && ask.shownAt !== undefined) await this.show(user, kind);
+      // Shown already: said again in place (never rung) when its tasks or its words changed — a step an earlier
+      // release worded otherwise ("Open" for a browser that needs an update) updates itself after a deploy.
+      else if (ask.shownAt !== undefined && (live.length !== ask.tasks.length || ask.shown !== stepShown(await this.stepText(user, kind, ask))))
+        await this.show(user, kind, { ring: false });
     }
     return counts;
   }
 
   /** The step's words for its person: the exact command for their own account (src/domain/person-devices.ts deviceStepText). */
-  async stepText(user: string, kind: DeviceKind, ask: Pick<DeviceAsk, 'cause' | 'minVersion'>): Promise<DeviceStepText> {
+  async stepText(user: string, kind: DeviceKind, ask: Pick<DeviceAsk, 'cause' | 'minVersion' | 'capabilities'>): Promise<DeviceStepText> {
     const { store } = this.deps;
     const found = await store.findPerson?.({ id: user });
     const self: { id: string; name?: string; email?: string } = found
@@ -544,11 +572,16 @@ export class PersonDevices {
       : kind !== 'computer-browser' || app !== 'desktop' ? undefined
       : browserSeen?.version || (relay ? parseRelayVersion(relay.version).version : '') || undefined;
     const version = online?.version ?? lastSeen?.version;
+    // What it needs, as the person's own program numbers it (the CLI and the app number their releases apart).
+    const program = kind === 'browser' ? 'extension' as const : kind === 'computer-browser' ? app : undefined;
+    const minVersion = capabilityVersion(ask.capabilities, program) ?? ask.minVersion;
+    // Their CLI relay runs as a service (`tavya relay --install`): its update restarts the service.
+    const relaySeen = kind === 'computer-browser' && app === 'cli' ? (this.presence.get('computer')?.(user) ?? [])[0] ?? await this.lastSeen(user, 'computer') : undefined;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },
       linked.map((a) => ({ id: a.id, ...('name' in a && a.name ? { name: a.name } : {}), ...('email' in a && a.email ? { email: a.email } : {}) }))),
       ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}), severalAccounts: linked.length > 0,
-      ...(cliVersion ? { cliVersion } : {}), ...(version ? { version } : {}), ...(ask.minVersion ? { minVersion: ask.minVersion } : {}),
-      ...(app ? { app } : {}), ...(appVersion ? { appVersion } : {}) });
+      ...(cliVersion ? { cliVersion } : {}), ...(version ? { version } : {}), ...(minVersion ? { minVersion } : {}),
+      ...(app ? { app } : {}), ...(appVersion ? { appVersion } : {}), ...(relaySeen?.service && relaySeen.app === 'cli' ? { service: true } : {}) });
   }
 
   /** Show the step: its one row for the person (rung once, when it is first shown). Whether it was newly shown. */
@@ -568,7 +601,9 @@ export class PersonDevices {
       how: step.how, ...(step.command ? { command: step.command } : {}), tasks }, this.now(), { ring: opts.ring !== false && !ask.quiet })
       .catch((error) => { console.warn(`[devices] could not show ${ask.id}:`, (error as Error)?.message ?? error); return undefined; });
     if (fresh === undefined) return false;
-    if (ask.shownAt === undefined) await store.kvCompareAndSet(askKey(user, kind), raw!, JSON.stringify({ ...ask, title: step.title, shownAt: this.now() }));
+    const shown = stepShown(step);
+    if (ask.shownAt === undefined || ask.title !== step.title || ask.shown !== shown)
+      await store.kvCompareAndSet(askKey(user, kind), raw!, JSON.stringify({ ...ask, title: step.title, shown, shownAt: ask.shownAt ?? this.now() }));
     return fresh;
   }
 
@@ -674,7 +709,9 @@ export class PersonDevices {
     if (told.toldOld === device.version) return;
     if (!(await this.deps.store.kvCompareAndSet(row.key, row.raw, JSON.stringify({ ...told, toldOld: device.version })))) return;
     if (await this.ended(row.taskId)) return;
-    await this.deps.wake(row.taskId, deviceTooOldText({ kind: row.kind, ...(ownerName ? { ownerName } : {}), version: device.version, minVersion: row.minVersion }))
+    const needed = capabilityVersion(row.capabilities, row.kind === 'browser' ? 'extension' : device.app ?? 'cli') ?? row.minVersion;
+    await this.deps.wake(row.taskId, deviceTooOldText({ kind: row.kind, ...(ownerName ? { ownerName } : {}), version: device.version, minVersion: needed,
+      ...(device.app ? { app: device.app } : {}) }))
       .catch(() => undefined);
   }
 }

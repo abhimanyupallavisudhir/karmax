@@ -225,9 +225,12 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     expect(answer.body.reason).toMatch(/Ada’s tavya extension \(1\.2\.0\) is too old .*version 1\.3\.0.*own browser/);
     // #1648: the refusal names the one step (ask_person), and the task waits for an updated extension.
     expect(answer.body.reason).toMatch(/ask_person.*resumes by itself once it is updated.*Do not ask them in a message/);
+    // It names the extension: a task holding pages in tavya's browser on the computer would otherwise ask for that one.
+    expect(answer.body.reason).toContain('person_browser {action: "ask_person", browser: "extension"');
     const waits = await f.store.kvEntries(`person-device:wait:ada:browser:${own.id}`);
     expect(waits).toHaveLength(1);
-    expect(JSON.stringify(waits[0])).toContain('1.3.0');
+    // It waits for an extension that types vault values (its hello says so), 1.3.0 being the first.
+    expect(JSON.parse(waits[0]!.value)).toMatchObject({ minVersion: '1.3.0', capabilities: ['credentials'] });
     expect(f.sent).toEqual([]);
   });
 

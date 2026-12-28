@@ -147,7 +147,8 @@ const SPOT = { title: 'Checkout', fields: [{ name: 'tax', label: 'Click where th
     await page.waitForFunction(() => document.querySelectorAll('#ck-thread .msg.user').length > 1, null, { timeout: 15000 });
     const answer = answers().at(-1);
     assert.equal(uploads.at(-1).accept, 'audio');
-    assert.match(answer.text, /^> Re: Question · form:ask-3:0\n\n/);
+    // What was said is marked for the agent (features/push-and-voice § Marked for agents), after the head.
+    assert.match(answer.text, /^> Re: Question · form:ask-3:0\n\n\[narrated:\] /);
     assert.match(answer.text, /The box was crushed/, 'the transcript is the answer');
     assert.equal(answer.files.length, 1);
     assert.equal(answer.files[0].answer, 'ask-3-0', 'the recording goes to the ask’s folder');
@@ -193,7 +194,9 @@ const SPOT = { title: 'Checkout', fields: [{ name: 'tax', label: 'Click where th
     const answer = answers().at(-1);
     assert.equal(uploads.at(-1).accept, 'audio');
     assert.match(answer.text, /- Photo of the box: \.karmax-injection\/answers\/ask-3-0\/photo\.png/);
-    assert.match(answer.text, /- What happened\?: “The box was crushed” \(\.karmax-injection\/answers\/ask-3-0\/note\.webm, 0:0\d\)/);
+    // The transcript, as dictation wrote it, is marked as said; the photo is not.
+    assert.match(answer.text, /- What happened\?: \[narrated:\] “The box was crushed” \(\.karmax-injection\/answers\/ask-3-0\/note\.webm, 0:0\d\)/);
+    assert.match(answer.text, /- Photo of the box: \.karmax-injection/);
     assert.deepEqual(answer.files.map((file) => [file.name, file.answer]), [['photo.png', 'ask-3-0'], ['note.webm', 'ask-3-0']]);
     assert.deepEqual(errors, []);
     await context.close();

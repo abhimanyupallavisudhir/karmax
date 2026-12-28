@@ -101,7 +101,8 @@ it('a photo and a voice note reach the agent: at the paths the answer names, wit
     const sent = signals[0]!;
     expect(sent.text).toMatch(/^> Re: Question · form:ask-3:0 · asked /);
     expect(sent.text).toContain('- Photo of the box: .karmax-injection/answers/ask-3-0/photo.png');
-    expect(sent.text).toMatch(/- What happened\?: “The corner was crushed” \(\.karmax-injection\/answers\/ask-3-0\/note\.webm, 0:0\d\)/);
+    // Its transcript came through dictation: marked as said for the agent (wiki features/push-and-voice § Marked for agents).
+    expect(sent.text).toMatch(/- What happened\?: \[narrated:\] “The corner was crushed” \(\.karmax-injection\/answers\/ask-3-0\/note\.webm, 0:0\d\)/);
     expect(sent.files!.map((file) => [file.name, file.mediaType, file.answer])).toEqual([
       ['photo.png', 'image/png', 'ask-3-0'], ['note.webm', 'audio/webm', 'ask-3-0']]);
     // As a turn assembles its prompt: each file written where the answer said.

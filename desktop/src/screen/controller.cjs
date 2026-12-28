@@ -1,5 +1,5 @@
 // One action of an agent on the person's screen (wiki features/person-computer-use), whatever the OS: the backend
-// (linux-x11.cjs, linux-gnome.cjs, later Mac and Windows) gives pixels, windows and input; this decides, on the
+// (linux-x11.cjs, linux-gnome.cjs, mac.cjs, windows.cjs) gives pixels, windows and input; this decides, on the
 // computer, what is never done, and keeps the person in charge:
 //   - before each action, the window it lands on (the one under the pointer, or the focused one for keys) is judged
 //     (apps.cjs): tavya's own windows and system prompts are blocked, browsers refused, identity apps need lending;
@@ -23,7 +23,7 @@ const PAUSE_MS = 5000;
 const SETTLE_MS = 500;
 const MAX_TEXT = 4000;
 /** Chords that only move the focus between windows (or close a menu): allowed with no focused window. */
-const FOCUS_CHORDS = ['alt+tab', 'alt+shift+tab', 'super+tab', 'super+shift+tab', 'alt+`', 'alt+escape', 'super', 'escape']
+const FOCUS_CHORDS = ['alt+tab', 'alt+shift+tab', 'super+tab', 'super+shift+tab', 'alt+`', 'super+`', 'super+shift+`', 'alt+escape', 'super', 'escape']
   .map((chord) => parseChord(chord).sort((a, b) => a - b).join(','));
 const NO_FOCUS = 'No window has the keyboard focus (the desktop’s run dialog or search, a launcher, or the desktop itself): '
   + 'agents type only into a window. Click the window to type into first';
@@ -99,7 +99,7 @@ class ScreenController {
 
   judge(window, lent) {
     if (!window) return { kind: 'ordinary', name: 'the desktop' };
-    const judged = judgeWindow({ ids: window.ids, name: window.name, title: window.title, own: window.own, prompt: window.prompt });
+    const judged = judgeWindow({ ids: window.ids, name: window.name, title: window.title, own: window.own, prompt: window.prompt, elevated: window.elevated });
     if (judged.kind === 'identity' && lent.has(appSite(judged.key))) return { ...judged, kind: 'ordinary', lent: true };
     return judged;
   }

@@ -40,6 +40,7 @@ import type { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import { taskAddress, type BrowserPages } from '../platform/browser-pages.js';
 import { UploadRefused } from '../platform/person-browser-uploads.js';
 import { PERSON_BROWSER_UPLOAD_CHUNK_BYTES } from '../domain/person-browser-tool.js';
+import { inputBudget, tabInputEvents } from '../domain/tab-input.js';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
@@ -56,6 +57,14 @@ async function rawBody(req: http.IncomingMessage, limit: number): Promise<Buffer
 }
 
 export const BROWSER_SOCKET_PATH = '/ws/browser';
+/** Show tab's live view, for the person's console (tabView). */
+export const TAB_VIEW_SOCKET_PATH = '/ws/tab-view';
+/** A frame waiting to reach a console that slow is dropped: the browser sends the next once the console catches up. */
+const TAB_VIEW_BUFFER_BYTES = 4 * 1024 * 1024;
+/** A browser that only sends pictures is asked for one this often while its live view is open. */
+const TAB_VIEW_PICTURE_MS = 2_500;
+/** An offline browser, or one that ended its view (a drop), is asked again this often. */
+const TAB_VIEW_RETRY_MS = 4_000;
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 
 /** Route → capability, for the gateway's table. */
@@ -146,6 +155,97 @@ export class PersonBrowserRoutes {
     this.deps.hub.accept(ws, grant);
   }
 
+  /**
+   * Show tab's live view (wiki features/browser-extension § Show tab), the console's socket `/ws/tab-view?task=&page=`:
+   * the person themself only (their own session; the gateway admits nobody else, `interactive`), about a task acting
+   * for them that they may read. It says where the page is and paints the last picture tavya has at once (`view`, as
+   * GET …/pages/view answers), then streams the page (`live`, then `frame`s) and sends the person's input (`input`,
+   * checked by src/domain/tab-input.ts) and painted frames (`ack`) to their browser. A browser too old to be driven
+   * sends a picture every few seconds instead (`view`, saying so); an offline one is asked again until it is back.
+   */
+  async tabView(ws: WebSocket, who: { userId: string; token: string; interactive: boolean; taskId: string; page?: number;
+    maxWidth?: number; maxHeight?: number }): Promise<void> {
+    const { pages, hub, store } = this.deps;
+    const send = (message: Record<string, unknown>) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
+    const { userId, taskId, page } = who;
+    if (!who.interactive) { ws.close(4403, 'Only the person can see or use the tabs open in their browser.'); return; }
+    if (!pages || !taskId || (page !== undefined && !Number.isInteger(page))) { ws.close(4400, 'task (its id) and page (a number, optional)'); return; }
+    let open = true;
+    let viewId: string | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let audited = false;
+    const budget = inputBudget();
+    ws.on('close', () => {
+      open = false;
+      clearTimeout(timer);
+      if (viewId) hub.stopView(viewId);
+      viewId = undefined;
+    });
+    ws.on('message', (raw) => {
+      let message: Record<string, unknown>;
+      try { message = JSON.parse(String(raw)); } catch { return; }
+      if (!viewId) return;
+      if (message.type === 'input') {
+        const events = tabInputEvents(message.events);
+        const allowed = budget.take(events.length);
+        if (allowed) hub.viewInput(viewId, events.slice(0, allowed));
+      } else if (message.type === 'ack' && Number.isInteger(message.seq)) hub.viewAck(viewId, message.seq as number);
+    });
+    const readable = !this.deps.mayReadTask || await this.deps.mayReadTask(who.token, taskId).catch(() => false);
+    if (!readable) { send({ type: 'view', shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }); ws.close(1000); return; }
+    const first = await pages.view(userId, taskId, page, { last: true });
+    if (!open) return;
+    send({ type: 'view', ...first });
+    if (!first.shown && (first.code === 'closed' || first.code === 'not_found')) { ws.close(1000); return; }
+    const later = (fn: () => Promise<void>, ms: number) => { clearTimeout(timer); if (open) timer = setTimeout(() => void fn().catch(() => undefined), ms); };
+    /** Pictures, for a browser that cannot be driven. */
+    const pictures = async (note: { reason: string; fix?: unknown; detail?: string }) => {
+      if (!open) return;
+      const answer = await pages.view(userId, taskId, page);
+      if (!open) return;
+      // Each picture says it is only one, and what to update (its `note`).
+      send({ type: 'view', ...answer, ...(answer.shown ? { note } : {}) });
+      if (!answer.shown && (answer.code === 'closed' || answer.code === 'not_found')) { ws.close(1000); return; }
+      later(() => pictures(note), TAB_VIEW_PICTURE_MS);
+    };
+    const begin = async () => {
+      if (!open) return;
+      const sink = {
+        frame: (frame: { seq: number; data: string; w: number; h: number }) => {
+          // A console that cannot keep up gets fewer frames, never a queue (the browser waits for its acks).
+          if (ws.bufferedAmount > TAB_VIEW_BUFFER_BYTES) return;
+          send({ type: 'frame', seq: frame.seq, image: `data:image/jpeg;base64,${frame.data}`, w: frame.w, h: frame.h, at: Date.now() });
+        },
+        ended: (why: { code: string; reason: string }) => {
+          viewId = undefined;
+          if (!open) return;
+          send({ type: 'ended', ...why });
+          // Closed, or taken over by the person's other device (asking again would take it back, and back again).
+          if (why.code === 'closed' || why.code === 'replaced') { ws.close(1000); return; }
+          later(begin, TAB_VIEW_RETRY_MS);
+        },
+      };
+      const answer = await pages.drive(userId, taskId, page, sink, { ...(who.maxWidth ? { maxWidth: who.maxWidth } : {}), ...(who.maxHeight ? { maxHeight: who.maxHeight } : {}) });
+      if (!open) { if (answer.live) hub.stopView(answer.view); return; }
+      if (answer.live) {
+        viewId = answer.view;
+        const { view: _view, live: _live, ...rest } = answer;
+        send({ type: 'live', ...rest });
+        if (!audited) {
+          audited = true;
+          await store.appendAudit({ principalId: `user:${userId}`, action: 'person-browser.drive-tab', detail: { owner: userId, taskId, page: answer.page } }).catch(() => undefined);
+        }
+        return;
+      }
+      const { live: _live, ...said } = answer;
+      if (answer.code === 'update') return void await pictures({ reason: answer.reason, ...(answer.fix ? { fix: answer.fix } : {}), ...(answer.detail ? { detail: answer.detail } : {}) });
+      send({ type: 'view', shown: false, ...said });
+      if (answer.code === 'closed' || answer.code === 'not_found') { ws.close(1000); return; }
+      later(begin, TAB_VIEW_RETRY_MS);
+    };
+    await begin();
+  }
+
   /** Hub events: tell a new extension who and what; take the person's changes from it. */
   hubEvents() {
     const { service, store, grants } = this.deps;
@@ -160,6 +260,8 @@ export class PersonBrowserRoutes {
         void this.deps.pages?.reconcile(connection).catch((error) => console.warn('[browser] pages not reconciled:', error?.message ?? error));
       },
       pagesChanged: async (connection: BrowserConnection, taskId: string) => { await this.deps.pages?.remember(connection, taskId); },
+      // The last picture of each page: Show tab's live view on another device paints it at once (and when no live one comes).
+      pictured: (connection: BrowserConnection, taskId: string, pageId: number, png: string) => { this.deps.pages?.pictured(connection.userId, taskId, pageId, png); },
       // Its quota turns are a live flow now (src/scheduling/live-flow.ts): the person's page is open on it.
       used: (connection: BrowserConnection, taskId: string) =>
         markPersonDeviceUse(store, taskId, connection.kind === 'extension' ? 'browser' : 'computer-browser'),
@@ -380,14 +482,15 @@ export class PersonBrowserRoutes {
           return json(res, 200, { tasks, paths }), true;
         }
         if (p === '/api/user/browser/pages/view') {
-          // Show tab's live view: a picture of the page now (GET ?task=&page=); the console asks again every few seconds while it is open.
+          // Show tab's live view: a picture of the page now (GET ?task=&page=&last=1?); the console asks again every few seconds while it is open.
           if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/browser/pages/view?task=<id>&page=<n>' }), true;
           const taskId = url.searchParams.get('task') ?? '';
           const raw = url.searchParams.get('page');
           const page = raw === null || raw === '' ? undefined : Number(raw);
           if (!taskId || (page !== undefined && !Number.isInteger(page))) return json(res, 400, { error: 'task (its id) and page (a number, optional)' }), true;
           if (!(await readable(taskId))) return json(res, 200, { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }), true;
-          return json(res, 200, await pages.view(userId, taskId, page)), true;
+          // `last=1`: where it is and the last picture tavya has, at once (the viewer's first paint), without asking the browser.
+          return json(res, 200, await pages.view(userId, taskId, page, { last: url.searchParams.get('last') === '1' })), true;
         }
         if (method !== 'POST') return json(res, 405, { error: 'POST {task, page?}' }), true;
         const b = await ctx.body(req);

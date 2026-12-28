@@ -3,6 +3,51 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.19.0
+
+**tavya's browser stays behind your windows.** New agent pages open in a tab
+behind the one you are looking at, and tavya's window no longer jumps in front
+of your own windows when an agent opens a page. Checkouts whose card fields
+check themselves when you leave them (as many payment forms do) are ready
+when the agent presses Pay, even while you work in another window.
+
+**A click says what happened.** After an agent clicks, tavya tells it what
+followed within two seconds: a new page, a new tab, a download, a request, or
+a change on the page. When nothing followed, or something covered the button,
+the click shows as "no effect" in your browser's log and the agent is told
+not to press a Pay or Order button again blindly.
+
+## 1.18.0
+
+**Use a task's tab from anywhere.** Show tab (and every tab link an agent
+sends you) now opens the page live in tavya, and you can use it there: click,
+scroll, type, paste, enter a code. It works the same from your phone. On the
+computer where tavya's browser runs, its window also comes to the front where
+your desktop allows it (X11, Sway, Hyprland, KDE); elsewhere tavya names the
+window to switch to: *tavya — your account*.
+
+## 1.17.0
+
+**No more warning bar in tavya’s browser.** Its window no longer opens with
+Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still
+see the ordinary Chrome it is, so Google’s sign-in still works there, and the
+window still has its “tavya — <account>” title.
+
+## 1.16.0
+
+**Show tab works from your phone.** When you open a task's tab from another
+device, tavya's browser now restores its window if it was minimised and keeps
+painting it when other windows cover it, so you see the page instead of
+waiting. When it still can't send a picture, for example because the screen is
+locked, it says so within five seconds.
+
+## 1.15.0
+
+**Agents can pay at checkouts whose expiry is a dropdown.** When an agent
+fills your card into a checkout in tavya’s browser, a Month, Year or Country
+dropdown now gets the right choice (Tello’s, for one, used to stop the
+payment at the month). The card is still typed without the agent seeing it.
+
 ## 1.14.0
 
 **Agents act freely in tavya’s browser.** Nothing an agent does in tavya’s

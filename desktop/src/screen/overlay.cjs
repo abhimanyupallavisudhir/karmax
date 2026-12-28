@@ -9,6 +9,8 @@
 const EDGE = 4;
 const PILL = { width: 460, height: 40 };
 const AMBER = '#f5a524';
+/** On every Space and over full-screen apps; on a Mac without hiding the app's Dock icon to get there. */
+const ALL_SPACES = { visibleOnFullScreen: true, skipTransformProcessType: true };
 
 const pillHtml = () => `<!doctype html><meta charset="utf-8"><style>
   html,body{margin:0;height:100%;background:transparent;font:13px system-ui,sans-serif;overflow:hidden;user-select:none}
@@ -27,7 +29,8 @@ const pillHtml = () => `<!doctype html><meta charset="utf-8"><style>
     document.getElementById('words').textContent = state.words;
     document.getElementById('pill').className = 'pill' + (state.paused || state.stopped ? ' paused' : '');
     act.dataset.do = state.stopped ? 'resume' : 'stop';
-    act.innerHTML = state.stopped ? 'Resume' : 'Stop<kbd>Esc</kbd>';
+    act.innerHTML = state.stopped ? 'Resume' : state.escOff ? 'Stop<kbd>Esc off</kbd>' : 'Stop<kbd>Esc</kbd>';
+    act.title = !state.stopped && state.escOff ? 'The app in front keeps Esc from tavya. Use Stop.' : '';
   };
 </script>`;
 
@@ -49,7 +52,9 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
   let state = { words: '', task: undefined, paused: false, stopped: false };
   let edge = 'top';
   const common = { frame: false, transparent: false, resizable: false, movable: false, minimizable: false, maximizable: false, focusable: false,
-    skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false, webPreferences: { sandbox: true, contextIsolation: true } };
+    skipTaskbar: true, alwaysOnTop: true, hasShadow: false, show: false, webPreferences: { sandbox: true, contextIsolation: true },
+    // On a Mac, else macOS moves the frame's edges off the menu bar and the Dock.
+    enableLargerThanScreen: true };
 
   function build() {
     if (pill && !pill.isDestroyed()) return;
@@ -61,13 +66,13 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
         const edge = new BrowserWindow({ ...common, ...r, backgroundColor: AMBER });
         edge.setIgnoreMouseEvents(true);
         edge.setAlwaysOnTop(true, 'screen-saver');
-        edge.setVisibleOnAllWorkspaces?.(true);
+        edge.setVisibleOnAllWorkspaces?.(true, ALL_SPACES);
         frame.push(edge);
       }
     }
     pill = new BrowserWindow({ ...common, transparent: true, backgroundColor: '#00000000', ...PILL, ...pillAt('top') });
     pill.setAlwaysOnTop(true, 'screen-saver');
-    pill.setVisibleOnAllWorkspaces?.(true);
+    pill.setVisibleOnAllWorkspaces?.(true, ALL_SPACES);
     // The pill's button says what it was pressed for in the page's title (no preload, no IPC to the page).
     pill.webContents.on('page-title-updated', (event, title) => {
       event.preventDefault();
@@ -102,11 +107,13 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
     hideTimer.unref?.();
   }
 
-  /** The X window ids of the frame and the pill (not windows to agents). */
+  /** The window ids (X11's, or the Mac window server's) of the frame and the pill (not windows to agents). */
   function frameIds() {
     const ids = new Set();
     for (const w of [...frame, ...(pill ? [pill] : [])]) {
       if (w.isDestroyed()) continue;
+      // A Mac's native handle is a view, not the window server's number: the media source id ("window:<n>:0") names it.
+      if (process.platform === 'darwin') { const n = Number(/^window:(\d+):/.exec(w.getMediaSourceId?.() ?? '')?.[1]); if (n) ids.add(n); continue; }
       const handle = w.getNativeWindowHandle();
       ids.add(handle.length >= 8 ? Number(handle.readBigUInt64LE(0)) : handle.readUInt32LE(0));
     }
@@ -117,11 +124,15 @@ function createOverlay({ BrowserWindow, screen, onStop, onResume, lingerMs = 800
     /** An agent acts: shown, and kept up a while after its last action. */
     acting({ task, words }) { state = { ...state, task, words, paused: false }; showAll(); hideLater(); },
     paused(on) { if (state.paused === on) return; state = { ...state, paused: on }; if (!pill?.isVisible?.()) return; paint(); if (!on) hideLater(); },
+    /** The Mac's secure keyboard entry, or a Windows app run as administrator, hides the person's Esc from tavya: the pill offers Stop alone. */
+    escapeHidden(on) { if (!!state.escOff === on) return; state = { ...state, escOff: on }; paint(); },
     stopped(on) { state = { ...state, stopped: on, paused: false }; if (on) showAll(); else { paint(); hideLater(1500); } },
     passThrough: (window) => { const ids = frameIds(); return ids.has(window.id) || (window.client != null && ids.has(window.client)); },
     /** An agent's pointer goes to (x, y) (screen pixels): the pill moves to the other edge first if it is there. */
-    dodge(x, y) {
+    dodge(px, py) {
       if (!pill || pill.isDestroyed() || !pill.isVisible()) return;
+      // Windows' helper speaks in pixels, Electron in points scaled by the display's DPI.
+      const { x, y } = process.platform === 'win32' && screen.screenToDipPoint ? screen.screenToDipPoint({ x: px, y: py }) : { x: px, y: py };
       const b = pill.getBounds();
       const m = 24;
       if (x < b.x - m || x > b.x + b.width + m || y < b.y - m || y > b.y + b.height + m) return;

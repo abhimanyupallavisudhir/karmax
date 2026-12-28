@@ -99,8 +99,8 @@ interface Pair { task: TaskConn; taskSid: number; relay: RelayConn; relaySid: nu
  * apart and its version alone (`cli 1.5.0 service` → cli, 1.5.0), so it compares.
  */
 export function relayDevice(conn: Pick<RelayConn, 'userId' | 'version' | 'label'>): DeviceSeen {
-  const { app, version } = parseRelayVersion(conn.version);
-  return { user: conn.userId, kind: 'computer', version, ...(app ? { app } : {}), ...(conn.label ? { label: conn.label } : {}) };
+  const { app, version, service } = parseRelayVersion(conn.version);
+  return { user: conn.userId, kind: 'computer', version, ...(app ? { app } : {}), ...(service ? { service } : {}), ...(conn.label ? { label: conn.label } : {}) };
 }
 
 /** What the hub tells tasks' agents (the gateway's KarmaxApi): notes, never wakes — waking is the one mechanism's (PersonDevices). */

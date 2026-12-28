@@ -11,7 +11,7 @@ import { DEPLOY_EVENT_TYPE, ERROR_EVENT_SOURCE, ERROR_EVENT_TYPE, ERROR_REPORTS_
   normalizeErrorMessage, ownFrame, ownFrames, recordDeploy, rememberTaskFailure, reportError, reportFromPerson, ReportsOffError, scrubSecrets } from '../src/platform/error-reports.js';
 import { buildHistory, buildRevision } from '../src/util/build-revision.js';
 import { outOfDiskMessage } from '../src/world/disk.js';
-import { ERROR_FIXER_NAME, ERROR_FIXER_PROMPT, ERROR_FIXER_TEMPLATE_ID, ERROR_FIXER_TITLE, ERROR_FIXER_TRIGGER, errorFixerKey, errorReportSettings, saveErrorReportSettings,
+import { ERROR_FIXER_NAME, ERROR_FIXER_PROMPT, ERROR_FIXER_TEMPLATE_ID, ERROR_FIXER_TITLE, ERROR_FIXER_TRIGGER, errorFixerKey, errorReportSettings, promptDigest, saveErrorReportSettings,
   upgradeErrorFixer } from '../src/platform/error-fixer.js';
 import { STORE_TASKS } from '../src/domain/task-store.js';
 import { BRAND } from '../src/domain/brand.js';
@@ -361,6 +361,40 @@ describe('the fixer', () => {
     // One a person gave another trigger stays theirs.
     await store.updateTaskParams(fixer.id, { ...after.params, triggers: [{ ...before, concurrency: { key: '{{where}}', mode: 'tell' } }] } as any);
     expect(await upgradeErrorFixer(store, async () => undefined)).toBe(false);
+  });
+});
+
+// tavya-error 337d04d85061eaf3: the fixer's duty to answer reporters is in its
+// prompt, but a series keeps the prompt it was saved with: tavya.io's still said
+// "the project wiki's" months after the code said "the project's Memory pages".
+describe('a fixer still in an earlier release\'s words', () => {
+  // tavya.io's series as saved until 2026-12-28, word for word.
+  const LIVE_UNTIL_2026_12 = '## Fix an error tavya could not recover from\ntavya reported an unexpected error of its own (the event below): a task stopped for a person by a failure, a request answered 500, a rejection nothing caught, a failed lifecycle sweep step, or an error a person reported from the console. It names the error\'s fingerprint, message, stack, where it happened, the task and project involved, the revision that was running, and how often and for whom it has happened.\n\n1. **Gather the evidence first.** Production\'s logs, database and the task\'s events are the ground truth: the project wiki\'s `ops/production-tavya` and `ops/diagnostics` say how to reach them (SSH included: fetch the key as that page says, never print it). Look at production read-only; change it only through a reviewed pull request and the deploy pipeline, or a runbook in the wiki that allows a direct step.\n2. **Decide whose it is.** If the cause is outside tavya (a customer\'s own code, a credential only they can renew, a provider outage that has passed and that tavya already rode out correctly), say so in a few lines and finish without a change.\n3. **Fix the class of failure, not this occurrence.** Find the root cause and the most robust and clean fix: what an expert would do, in full generality. Read `incidents/lessons` for earlier fixes of the same kind and why they were not general enough.\n4. **Prove it.** Write a test that fails for this error first, then make it pass; run the related suites; verify end to end.\n5. **Leave it known.** Add a row to `incidents/lessons` (symptom, cause, fix, how to diagnose) and open the pull request.\n\nYou are the one task for this error, for good. Repeats are counted on its event (`platform_request GET /api/project-events/<eventId>`: `count`, `lastSeenAt`, `recent`, `distinct`) and reach you as messages: now and then while you work, and again if it comes back after your fix is out, which means the fix did not hold. Then carry on from what you know instead of starting over.\nErrors are grouped by where they were thrown, which is sometimes wrong, and you are the one who finds out. `GET /api/tasks/<series>/keys` lists every error\'s key and its task (your series is this task\'s `runOf`). An error with another key but your cause: take it with `PUT /api/tasks/<series>/keys {"key": "<its key>", "taskId": "<your task id>"}` and tell its task, if it has one, to stop. An occurrence under your key that has another cause: `DELETE /api/tasks/<series>/keys?key=<key>` frees a key, so its next occurrence gets a task of its own.\nYour fix is out once a `tavya.deployed` event lists your commit: only occurrences after that count against it.';
+
+  it('gets today\'s prompt at boot, once, and keeps its trigger; one with other words stays as it is', async () => {
+    const { store, ops } = await fixture();
+    expect(ERROR_FIXER_PROMPT).toContain('POST /api/error-reports/<reportId>/answer');
+    expect(ERROR_FIXER_PROMPT).toContain('GET /api/error-reports?key=<fingerprint>');
+    const fixer = await store.createTask({ projectId: ops.id, title: ERROR_FIXER_NAME, workflow: 'software-dev', workflowVersion: '1.30.0',
+      params: { prompt: LIVE_UNTIL_2026_12, repeatable: true, triggers: [ERROR_FIXER_TRIGGER], template: 'fix-errors', triggerState: 'armed',
+        confirm: { layers: [{ kind: 'agent', maxRevisions: 3 }] } } as any });
+    await store.kvSet(ERROR_REPORTS_KEY, JSON.stringify({ projectId: ops.id }));
+    await store.kvSet(errorFixerKey(ops.id), fixer.id);
+    const rearmed: string[] = [];
+    expect(await upgradeErrorFixer(store, async (id) => { rearmed.push(id); })).toBe(true);
+    const after = (await store.getTask(fixer.id))!;
+    expect(after.params.prompt).toBe(ERROR_FIXER_PROMPT);
+    expect(after.params.triggers).toEqual([ERROR_FIXER_TRIGGER]);
+    expect(after.params.confirm).toEqual({ layers: [{ kind: 'agent', maxRevisions: 3 }] });
+    expect(rearmed).toEqual([]);
+    expect(await upgradeErrorFixer(store, async () => undefined)).toBe(false);
+    // A tripwire: today's words must become a previous version when they change, or fixers saved with them never move on.
+    expect(promptDigest(ERROR_FIXER_PROMPT), 'Changed the fixer prompt? Add this digest to PREVIOUS_FIXER_PROMPTS, then put the new one here.')
+      .toBe('3df3d6e616222c04407f9a6a339b7d66c83a605c78efd93fc772ac2f816b6fa3');
+    // Someone's own words are theirs.
+    await store.updateTaskParams(fixer.id, { ...after.params, prompt: `${LIVE_UNTIL_2026_12}\nAlso page the on-call.` } as any);
+    expect(await upgradeErrorFixer(store, async () => undefined)).toBe(false);
+    expect((await store.getTask(fixer.id))!.params.prompt).toBe(`${LIVE_UNTIL_2026_12}\nAlso page the on-call.`);
   });
 });
 

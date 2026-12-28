@@ -37,7 +37,7 @@ const shoot = async (page: Page, name: string) => {
 const go = async (page: Page, url: string) => { await page.goto(url); await page.addStyleTag({ content: '.verify-banner { display: none !important; }' }); };
 
 const TITLE = 'Raise ••8390’s limit by $1.91 to pay $6.85 at tello.com';
-const LINE = 'Approved by Ada · $4.94 left of $250.00';
+const LINE = 'Approved by Ada · waiting for ••8390’s limit ($4.94 left)';
 
 it('says which card’s limit to raise and by how much, that it is approved, and raises it and pays in one click', async () => {
   const { user: ada, organization } = await g.owner({ name: 'Ada', email: 'ada@example.test', password: PASSWORD, organization: 'Acme' });
@@ -78,7 +78,7 @@ it('says which card’s limit to raise and by how much, that it is approved, and
       await shoot(page, `card-limit-for-you-${suffix}`);
       expect((await row.locator('.row-ask-q').innerText()).replace(/\s+/g, ' ').trim()).toBe(`${TITLE} ${LINE}`);
       const buttons = row.locator('.row-ask-actions button');
-      expect(await buttons.allInnerTexts()).toEqual(['Raise limit and pay', 'Deny']);
+      expect(await buttons.allInnerTexts()).toEqual(['Raise limit and pay']);
       expect(await buttons.nth(0).getAttribute('title')).toBe('tavya’s limit for ••8390: $250.00 → $251.91');
     });
     await step(`Status card (${suffix})`, async () => {

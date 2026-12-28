@@ -2124,6 +2124,9 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .msg .role { font-size: var(--fs-12h); font-weight: 600; color: var(--ink-2); }
 /* The speaker's name never breaks; its recipients (.msg-to) shorten first. */
 .msg-meta > .role { flex-shrink: 0; white-space: nowrap; }
+/* A dictated message (marked [narrated:] for agents): a small mic by who said it. */
+.msg-meta > .narrated-mark { display: inline-flex; flex: none; margin-left: -4px; color: var(--ink-3); }
+.msg-meta > .narrated-mark svg { width: 12px; height: 12px; }
 .msg.user .role { color: var(--ink-3); font-weight: 500; }
 /* The conversation pane and the public shared page read at body size. */
 .ck-thread > .thread, .shared-thread { gap: 22px; font-size: 16px; line-height: 1.6; }
@@ -7673,11 +7676,31 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 /* Show tab's live view: the task's page as its browser paints it (web/app.js openTabView). */
 .tab-view { width: min(960px, calc(100vw - 28px)); padding: 12px; }
 .tab-view .mcp-dialog-header { display: flex; align-items: center; gap: 8px; }
-.tab-view-title { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: var(--fs-14); }
+.tab-view .tab-view-title { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: var(--fs-14); font-weight: 600; flex: 1 1 auto; }
 .tab-view-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tab-view-where { margin-left: auto; color: var(--ink-2); font-size: var(--fs-12); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
-.tab-view-title { flex: 1 1 auto; }
-@media (max-width: 600px) { .tab-view-where { display: none; } }
-.tab-view-body { margin-top: 8px; display: grid; place-items: center; min-height: 120px; }
-.tab-view-image { display: block; max-width: 100%; max-height: calc(100vh - 140px); border: 1px solid var(--line, #ddd); border-radius: 6px; }
+/* Where the page is: on every device (on a phone it is the whole point). */
+.tab-view-where { margin: 2px 0 0; color: var(--ink-2); font-size: var(--fs-12); overflow-wrap: anywhere; }
+.tab-view-body { margin-top: 8px; display: grid; gap: 8px; place-items: center; min-height: 72px; }
+.tab-view-figure { position: relative; margin: 0; }
+.tab-view-image { display: block; max-width: 100%; max-height: calc(100vh - 170px); border: 1px solid var(--line, #ddd); border-radius: 6px; }
+.tab-view-figure.stale .tab-view-image { opacity: .55; filter: grayscale(.5); }
+.tab-view-age { position: absolute; top: 6px; left: 6px; white-space: nowrap; padding: 1px 6px; border-radius: 4px; background: var(--surface, #fff); color: var(--ink-2); font-size: var(--fs-12); }
+.tab-view-said { display: grid; gap: 6px; justify-items: center; text-align: center; max-width: 100%; }
+.tab-view-said:has(.tab-view-message:empty) { display: none; }
+.tab-view-fix { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 6px; font-size: var(--fs-12); max-width: 100%; text-align: left; }
+.tab-view-fix[hidden] { display: none; }
+.tab-view-fix-title { grid-column: 1 / -1; color: var(--ink-2); text-align: center; }
+.tab-view-fix code { min-width: 0; }
 .tab-view-message { margin: 0; color: var(--ink-2); font-size: var(--fs-13, 13px); }
+/* Live and usable: the page takes the mouse, a finger (one scrolls the page, two zoom the picture) and the keyboard. */
+.tab-view-live { flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: var(--fs-12); font-weight: 600;
+  color: var(--ok, #15803d); background: color-mix(in srgb, var(--ok, #15803d) 12%, transparent); cursor: help; }
+.tab-view-live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: tab-view-pulse 2s ease-in-out infinite; }
+.tab-view-live[hidden], .tab-view-type[hidden], .tab-view-hint[hidden] { display: none; }
+@keyframes tab-view-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .tab-view-live::before { animation: none; } }
+.tab-view-figure.driven .tab-view-image { cursor: default; touch-action: pinch-zoom; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.tab-view-figure:has(.tab-view-keys:focus) .tab-view-image { outline: 2px solid color-mix(in srgb, var(--accent, #2563eb) 55%, transparent); outline-offset: 1px; }
+/* The field that takes keys and the phone's keyboard: there, never seen. */
+.tab-view-keys { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; font-size: 16px; caret-color: transparent; pointer-events: none; }
+.tab-view-hint { margin: 0; color: var(--ink-2); font-size: var(--fs-12); text-align: center; overflow-wrap: anywhere; }

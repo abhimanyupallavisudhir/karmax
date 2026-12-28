@@ -28,6 +28,12 @@ describe('derivedTitle (one function for the console and the server)', () => {
     expect(long.endsWith('word…')).toBe(true);
   });
 
+  it('names a dictated prompt by what was said, not its mark for agents', () => {
+    expect(derivedTitle({ prompt: '[narrated:] Fix the log in page\nand its footer' })).toBe('Fix the log in page');
+    expect(derivedTitle({ prompt: '[narrated:] \nFix it' })).toBe('Fix it');
+    expect(derivedTaskTitle({ prompt: '[narrated:] Fix the log in page' })).toBe('Fix the log in page');
+  });
+
   it('names a fork with nothing asked yet after the task it forks, readably, however deep', () => {
     expect(derivedTitle({ prompt: '' }, { forkOf: { num: 3, title: 'Dark mode' } })).toBe('Fork of #3: Dark mode');
     // What a person asks names it, a fork (a Continue) too.

@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AutonomyScope, ProjectAutonomy } from '../domain/autonomous-projects.js';
 import { fillReportAsk, fillReportKey } from '../domain/fill-reports.js';
 import type { DeviceKind } from '../domain/person-devices.js';
-import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent } from '../domain/card-shortfall.js';
+import { fundingRail, raisesInOneStep, raiseTip, shortfallAsk, shortfallForAgent, shortfallForDecider } from '../domain/card-shortfall.js';
 import { BudgetService, PaymentRegistry, fillReportOf, resolvePaymentPolicy, samePaymentPolicy, validatePaymentPolicy, withPolicyCurrency, type PaymentPolicy } from '../autonomy/payments.js';
 import { money, shortfallText, type ApprovalShortfall } from '../autonomy/approval-budgets.js';
 import { randomUUID } from 'node:crypto';
@@ -194,6 +194,8 @@ import { DECIDE_IN_BROWSER, DECIDE_IN_BROWSER_TEXT, confirmsOwnTask, refusedForP
 import { onlyYouText } from './identity.js';
 import { slug } from '../cli/ref-syntax.js';
 import { isTaskReference, namesNoAttempt, resolveTaskRef, taskRefLabel, taskRefMissing, taskRefPlace, taskSenderLabel, type TaskRefPlace } from './task-ref.js';
+import { noteTaskWrote } from './task-answers.js';
+import type { AnswerTask } from './authz/rules/answer-task.js';
 import { decidedText, decidersText, decidingPrincipal, decisionMaker, makerWords, principalTaskId, requestRef, withDecisionMaker } from './decision-maker.js';
 import { DECIDER_RULES, requestDecider, routeWhy, type RequestDecider } from './request-decider.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY } from './owner-authority.js';
@@ -1168,6 +1170,7 @@ export class KarmaxApi {
     try {
       await (await this.workflowHandle(parent.id)).signal(SIG.followUp, message);
       (await this.publishConversationMessage(parent.id, MAIN_AGENT, message));
+      await noteTaskWrote(this.deps.store, parent.id, task.id).catch(() => undefined);
     } catch { /* the parent is gone: nobody is left to tell */ }
   }
 
@@ -1568,8 +1571,10 @@ export class KarmaxApi {
   }
 
   /** taskByRef for an id too: a task the caller may not see (get_task) is refused exactly as a missing one. */
-  async visibleTaskByRef(token: string, ref: string, options: { projectId?: string; attempt?: number } = {}): Promise<TaskRecord> {
-    return this.resolveVisible(token, ref, options, true);
+  async visibleTaskByRef(token: string, ref: string, options: { projectId?: string; attempt?: number; answering?: boolean } = {}): Promise<TaskRecord> {
+    const { answering, ...place } = options;
+    // A message may also name the task that wrote to the caller's (`answer-task`).
+    return this.resolveVisible(token, ref, place, true, answering ? (task) => this.mayAnswer(token, task) : undefined);
   }
 
   /**
@@ -1594,11 +1599,40 @@ export class KarmaxApi {
   /** A number or `<project>#n` naming a task the caller may not see answers as a
    * missing one (#1102): otherwise the tool's or route's own refusal would tell a
    * stranger that the numbered task exists. */
-  private async resolveVisible(token: string, ref: string, options: { projectId?: string; attempt?: number }, check: boolean): Promise<TaskRecord> {
+  private async resolveVisible(token: string, ref: string, options: { projectId?: string; attempt?: number }, check: boolean,
+    /** A task the caller may name although it cannot read it (one that wrote to its task: `answer-task`). */
+    alsoNamed?: (task: TaskRecord) => Promise<boolean>): Promise<TaskRecord> {
     const place = await this.taskRefPlace(token, options.projectId);
     const task = await resolveTaskRef(this.deps.store, ref, place, options.attempt);
-    if (check && !(await this.sees(token, 'get_task', task))) throw await taskRefMissing(this.deps.store, ref, place);
+    if (check && !(await this.sees(token, 'get_task', task)) && !(await alsoNamed?.(task))) throw await taskRefMissing(this.deps.store, ref, place);
     return task;
+  }
+
+  /**
+   * A task the caller of `token` may message, by any reference: one it may read, or one that wrote to its task
+   * (`answer-task`, wiki features/collaboration-model § Answering a task that wrote to you).
+   */
+  private messageableByRef(token: string, ref: string): Promise<TaskRecord> {
+    return this.resolveVisible(token, ref, {}, isTaskReference(String(ref ?? '').trim()), (task) => this.mayAnswer(token, task));
+  }
+
+  /** Whether the caller of `token` (a task's agent) may answer `task`, which wrote to its task (rules/answer-task.ts). */
+  private async mayAnswer(token: string, task: Pick<TaskRecord, 'id'>): Promise<boolean> {
+    return (await this.authz.authorize(token, { kind: 'answer-task', taskId: task.id } as AnswerTask)).allow;
+  }
+
+  /**
+   * `message_agent`'s check on `task`, with its one way past a refusal: a task's agent answering a task that wrote to
+   * its task, of another project of its organization (tavya-error 98e52be33b8bfc42). The refusal otherwise stands.
+   */
+  private async requireMessage(token: string, task: Pick<TaskRecord, 'id' | 'projectId'>): Promise<ScopedToken> {
+    try { return await this.require(token, 'message_agent', { projectId: task.projectId, taskId: task.id }); }
+    catch (error) {
+      if (!(error instanceof CapabilityError) || !(await this.mayAnswer(token, task))) throw error;
+      const verified = await this.deps.tokens.verify(token);
+      if (!verified) throw error;
+      return verified;
+    }
   }
 
   /** Where the caller of `token` reads a task reference from, knowing which projects it may read. */
@@ -6076,11 +6110,11 @@ export class KarmaxApi {
   }
 
   /** A payment its organization's or project's card is short for, as a list row says it: its ask, and the reader's one click if theirs. */
-  async spendShortfallAsk(token: string, request: { amount: number; currency: string; merchant?: string | null; resolvedBy?: string | null; organizationId: string },
+  async spendShortfallAsk(token: string, request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; resolvedBy?: string | null; organizationId: string },
     card: import('../autonomy/payments.js').Card): Promise<{ ask: { title: string; line: string }; shortfall: number; mayRaiseLimit?: true; raiseTip?: string; raisers?: string }> {
     const shortfall = request.amount - card.available;
     const ask = shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant, shortfall,
-      approvedBy: await approverName(this.deps.store, request.resolvedBy) });
+      approvedBy: await approverName(this.deps.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id }) });
     if (shortfall <= 0) return { ask, shortfall };
     if (raisesInOneStep(fundingRail(card.provider)) && await this.mayRaiseCardLimit(token, card, request.organizationId))
       return { ask, shortfall, mayRaiseLimit: true, raiseTip: raiseTip({ card, currency: request.currency, shortfall }) };
@@ -6100,21 +6134,24 @@ export class KarmaxApi {
     await this.deps.store.kvSet(key, String(Date.now()));
     const audience = await this.cardRaisers(card, request.organizationId);
     const { title } = shortfallAsk({ card, amount: request.amount, currency: request.currency, merchant: request.merchant,
-      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy) });
+      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id }) });
     return this.announceSpend(request, card, undefined, audience, [], { ask: title, funding: fundingRail(card.provider) });
   }
 
   /**
-   * A payment its card is short for, in words its agent (or the decider whose approval left it short) can act on:
-   * which card, by how much, who may raise it (wiki features/payments § A card's limit too low).
+   * A payment its card is short for, in words (wiki features/payments § A card's limit too low): for the decider whose
+   * approval left it short, which card, by how much and who may raise it; for the asking agent, that it is approved and
+   * activates by itself, so it asks nobody.
    */
-  async spendShortfallWords(request: { id: string; amount: number; currency: string; merchant?: string | null; cardId?: string | null;
-    resolvedBy?: string | null; organizationId: string }): Promise<string | undefined> {
+  async spendShortfallWords(request: { id: string; taskId: string; amount: number; currency: string; merchant?: string | null; cardId?: string | null;
+    resolvedBy?: string | null; organizationId: string }, to: 'decider' | 'agent'): Promise<string | undefined> {
     const card = request.cardId ? (await this.deps.store.getCard(request.cardId).catch(() => undefined)) as import('../autonomy/payments.js').Card | undefined : undefined;
     if (!card) return undefined;
-    return shortfallForAgent({ card, cardId: card.id, requestId: request.id, amount: request.amount, currency: request.currency, merchant: request.merchant,
-      shortfall: request.amount - card.available, approvedBy: await approverName(this.deps.store, request.resolvedBy),
-      raisers: await this.cardRaisersText(card, request.organizationId) });
+    const approvedBy = await approverName(this.deps.store, request.resolvedBy, { taskId: request.taskId, requestId: request.id });
+    const words = { card, cardId: card.id, requestId: request.id, amount: request.amount, currency: request.currency, merchant: request.merchant,
+      shortfall: request.amount - card.available, ...(approvedBy ? { approvedBy } : {}),
+      ...(card.scope !== 'user' ? { raisers: await this.cardRaisersText(card, request.organizationId) } : {}) };
+    return to === 'agent' ? shortfallForAgent(words) : shortfallForDecider(words);
   }
 
   async spendDecision(token: string, caller: ScopedToken,
@@ -6316,18 +6353,17 @@ export class KarmaxApi {
             route: { method: 'POST' as const, path: `${route}/approve`, body: {} }, ...(tip ? { tip } : {}) });
           const stripe = shortfall > 0 && rail === 'balance'
             ? await this.budgets().fundingUrl({ ...raw.request, organizationId }).then((href) => href ? [{ label: 'Add funds in Stripe', href }] : [], () => []) : [];
+          // Approved, or within its budget: on a card whose funds tavya keeps it pays by itself once the card has room
+          // (BudgetService.grantHeld), so its only action is the one that makes room now; a Pay would read as a new decision.
           const actions = !decide.allow ? undefined
             : shortfall <= 0 ? [pay(true), deny]
             : raise ? [{ label: rail === 'test' ? 'Add funds and pay' : 'Raise limit and pay', primary: true,
               route: { method: 'POST' as const, path: `${route}/approve`, body: { raiseLimit: true } },
-              tip: raiseTip({ card, currency: raw.request.currency, shortfall }) }, deny]
+              tip: raiseTip({ card, currency: raw.request.currency, shortfall }) }]
             : rail === 'balance' ? [...stripe, pay(false, 'Once the Stripe balance covers it'), deny]
-            : [deny];
-          if (!decide.allow) return { mayDecide: false, ...(raisers ?? waitingOn ? { waitingOn: raisers ?? waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}) };
-          // Someone who may approve it but not raise the limit: who may, on its line.
-          const line = raisers && rail !== 'balance' ? `${shortfallAsk({ card, amount: raw.request.amount, currency: raw.request.currency,
-            shortfall, approvedBy: await approverName(this.deps.store, (raw.request as { resolvedBy?: string }).resolvedBy) }).line} · ${raisers} can raise it` : undefined;
-          return { mayDecide: true, dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions, ...(line ? { line } : {}) };
+            : [];
+          if (!decide.allow || !actions?.length) return { mayDecide: false, ...(raisers ?? waitingOn ? { waitingOn: raisers ?? waitingOn } : {}), ...(linked ? { linkedDecider: linked } : {}) };
+          return { mayDecide: true, dismissRoute: notNowRoute(`spend:${raw.request.id}`), actions };
         }
         // A card the task may not use yet (wiki features/payments § Asking for a card): how far to let it.
         const cardAsk = !funding && raw.request.cardId && await this.deps.store.kvGet(`spend-card-ask:${raw.request.id}`);
@@ -10848,6 +10884,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           authorLabel: await taskSenderLabel(this.deps.store, from, target.projectId), text, ts: Date.now() };
         await (await this.workflowHandle(target.id)).signal(SIG.followUp, message);
         await this.publishConversationMessage(target.id, MAIN_AGENT, message);
+        await noteTaskWrote(this.deps.store, target.id, from.id).catch(() => undefined);
       } else await this.deliverWorkflowMessage(target.id, text);
     } catch (error) {
       const failed = { taskId: from.id, type: failure.type, ts: Date.now(),
@@ -13389,7 +13426,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }): Promise<{ message?: SentMessage; notified: string[]; continuedIn?: TaskLink; reached?: string[]; note?: string }> {
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
-    const caller = (await this.require(token, 'message_agent', { projectId: task.projectId, taskId }));
+    const caller = (await this.requireMessage(token, task));
     input = { ...input, to: canonicalSelectors(input.to) };
     const text = String(input.text ?? '');
     if (!text.trim() && !input.images?.length && !input.files?.length) throw new ValidationError('a message needs text or an attachment');
@@ -13562,9 +13599,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   }
 
   async messageAgent(token: string, ref: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
-    const task = await this.taskByRef(token, ref);
+    const task = await this.messageableByRef(token, ref);
     const taskId = task.id;
-    const caller = task ? (await this.require(token, 'message_agent', { projectId: task.projectId, taskId })) : undefined;
+    const caller = task ? (await this.requireMessage(token, task)) : undefined;
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
     // Another task's agent or a person says it as themselves. One of the
@@ -13889,7 +13926,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     receivedAt ??= (await timingEnabled(this.deps.store)) ? { monoMs: performance.now(), wallMs: Date.now() } : undefined;
     // Any reference (wiki features/task-references); a missing task is refused after the capability check, as before.
     let scopedTask: TaskRecord | undefined, missing: unknown;
-    try { scopedTask = await this.taskByRef(token, taskId); } catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
+    try { scopedTask = tool === 'message_agent' && signal === SIG.followUp ? await this.messageableByRef(token, taskId) : await this.taskByRef(token, taskId); }
+    catch (error) { if (!(error instanceof NotFoundError)) throw error; missing = error; }
     // A Confirm naming its task by number alone is for the attempt in Review, never the
     // principal by default (SPEC §13.1); with several in Review it names them, after the check.
     let unnamedAttempt: ConflictError | undefined;
@@ -13899,7 +13937,12 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         if (chosen !== scopedTask.id) scopedTask = (await this.deps.store.getTask(chosen)) ?? scopedTask;
       } catch (error) { if (!(error instanceof ConflictError)) throw error; unnamedAttempt = error; }
     }
-    const checked = await this.checkTool(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId });
+    let checked = await this.checkTool(token, tool, { projectId: scopedTask?.projectId, taskId: scopedTask?.id ?? taskId });
+    // A message to a task that wrote to the caller's task: its answer (rules/answer-task.ts).
+    if (!checked.ok && tool === 'message_agent' && signal === SIG.followUp && scopedTask && await this.mayAnswer(token, scopedTask)) {
+      const verified = await this.deps.tokens.verify(token);
+      if (verified) checked = { ok: true, record: verified };
+    }
     if (checked.ok && unnamedAttempt) throw unnamedAttempt;
     if (!checked.ok) {
       // Confirm or Open PR on a wait on people, refused: what is missing and who can, in plain words (the
@@ -13951,7 +13994,10 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         ...(images?.length ? { images } : {}), ...(files?.length ? { files } : {}), ...addressed };
       // A person's (or a task's) answer to a form names the question it answers; an agent's own words are as said.
       if (message.role === 'user' && (role ?? MAIN_AGENT) === MAIN_AGENT) message.text = await this.withFormAnswerRef(scopedTask, message);
-      return this.sendOrQueueFollowUp(scopedTask, role, message, caller, receivedAt);
+      const sent = await this.sendOrQueueFollowUp(scopedTask, role, message, caller, receivedAt);
+      // Said as another task: its agents may answer that task from now on, wherever it is in the organization.
+      if (message.author?.startsWith('task:')) await noteTaskWrote(this.deps.store, scopedTask.id, message.author.slice(5)).catch(() => undefined);
+      return sent;
     }
     const heldView = scopedTask?.lastView;
     // The same decision again, before the workflow has acted on the first one
