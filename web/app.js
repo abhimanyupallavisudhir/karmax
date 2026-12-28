@@ -10921,25 +10921,14 @@ function noteRowAskEvent(ev) {
 }
 /** Whether the signed-in person can connect an account for this request (connectionRows' rule). */
 function rowCanConnect(c, userId) { return typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? c.canManage === true : c.ownerId === userId; }
-function rowDecisionId(row) { return row.dataset.vreq || row.dataset.preq || row.dataset.areq || row.dataset.raccess || row.dataset.ask; }
-// The requests a row answers from its task's Status asks (their `actions`, each the request's own route; wiki
-// features/task-status § Answers on the item): browser cards and apps' questions, spends, browsing through a
-// person's computer, environment changes. The other kinds have their own row answers above.
-const ROW_STATUS_ASK_KINDS = new Set(['elicitation', 'spend', 'relay', 'environment']);
+function rowDecisionId(row) { return row.dataset.ask || row.dataset.vreq || row.dataset.connection; }
+/** One of an ask's one-tap answers (`inlineAnswers`), through the one call rows and notifications make: {outcome: answered|already}. */
+function answerAsk(taskId, itemId, answerId, reason) {
+  return api(`/api/tasks/${encodeURIComponent(taskId)}/asks/${encodeURIComponent(itemId)}/answer`, { method: 'POST',
+    body: JSON.stringify({ answer: answerId, ...(reason ? { reason: reason.trim() } : {}) }) });
+}
 function rowOrganizationId(t) {
   return projectById(t.projectId)?.organizationId || S.searchResult?.projects?.find((p) => p.id === t.projectId)?.organizationId || S.organizationId;
-}
-/** The quick question a row's task is waiting on, if its last question has one-click answers. */
-function rowQuickQuestion(t) {
-  const v = t.lastView || {};
-  const text = v.waitingFor?.detail || (v.lastMessage?.role === 'agent' ? v.lastMessage.text : '');
-  const blocks = [...String(text || '').matchAll(/```form[ \t]*\n([\s\S]*?)```/gi)];
-  if (!blocks.length) return null;
-  const { form } = KarmaxMarkdown.parseForm(blocks.at(-1)[1]);
-  if (!form?.quick || form.save) return null;
-  const field = form.fields[0];
-  const before = String(text).slice(0, blocks.at(-1).index).trim().split('\n').filter(Boolean).at(-1) || '';
-  return { field, question: field.label || before.replace(/[*_`#>]/g, '').trim() };
 }
 // One answer on a Status ask: a call through its request's route, or a page it
 // opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
@@ -10978,7 +10967,8 @@ async function actOnRowStep(taskId, stepId, ignoring) {
   const drop = () => { if (S.searchResult?.statusSteps?.[taskId]) S.searchResult.statusSteps[taskId] = steps().filter((candidate) => candidate.id !== stepId); };
   try {
     if (ignore) await api(ignore.path, { method: ignore.method || 'POST', body: JSON.stringify(ignore.body ?? {}) });
-    else await api(`/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(stepId)}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
+    // Its Done: the one answer call rows and notifications make (a step gone already answers `already`).
+    else await answerAsk(taskId, stepId, 'done');
   } catch (error) {
     if (error?.status !== 404) throw error;
   }
@@ -10987,13 +10977,12 @@ async function actOnRowStep(taskId, stepId, ignoring) {
 }
 /** A step's how as a tooltip: its words, without markdown. */
 function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
-// One row per task draws everything it asks of the reader: the agent's quick
-// question, the requests they decide (cards, approvals) and, after them, its
-// steps. A question asked while a card is open hides neither (pramana#292).
+// One row per task draws everything it asks of the reader: the requests they
+// decide, the agent's quick question, its Review and, after them, its steps.
+// A question asked while a card is open hides neither (pramana#292).
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
-  // A question or Review shows the evidence it was asked with (read from the task's Status asks).
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '');
+  return rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '';
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
 // A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
@@ -11003,41 +10992,33 @@ function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.need
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
 function rowAskView(t) { return { taskId: t.id, num: t.num, projectId: t.projectId, todos: { items: rowDecisions.get(t.id)?.asks || [] } }; }
-function rowQuickHtml(t) {
-  const quick = rowQuickQuestion(t);
-  if (!quick) return '';
-  // Options shown as media carry a thumbnail of their saved copy (read through the task's Status ask).
-  const ask = quick.field.options.some((option) => option.media)
-    && (rowDecisions.get(t.id)?.asks || []).find((item) => item.form && item.open);
-  return `<div class="row-ask" data-row-quick="${esc(t.id)}"${ask ? ` data-media-src="${esc(ask.id)}"` : ''}>
-      ${quick.question ? `<span class="row-ask-q">${esc(quick.question)}</span>` : ''}
-      <span class="row-ask-actions">${quick.field.options.map((option) =>
-        `<button type="button" class="btn sm${option.media ? ' row-media-answer' : ''}${option.recommended ? ' rec' : ''}" data-row-answer="${esc(option.value)}" title="${esc([option.recommended ? 'Recommended' : '', option.hint || ''].filter(Boolean).join(' · '))}">${option.media && ask ? `<span class="ask-media" data-media-ref="${esc(option.media)}" data-kind="${KarmaxMarkdown.formMediaKind(option.media)}" aria-hidden="true"></span>` : ''}${esc(option.label)}</button>`).join('')}</span>
-    </div>`;
+// An ask's one-tap answers (`inlineAnswers`: the server's one list, src/domain/ask-answers.ts, the same a
+// notification offers): its buttons, each answered by POST /api/tasks/:id/asks/:item/answer. An option with a
+// picture carries a thumbnail of its saved copy.
+function rowAnswerButtons(item) {
+  return (item.inlineAnswers || []).map((answer) => {
+    const tip = [answer.recommended ? 'Recommended' : '', answer.tip || ''].filter(Boolean).join(' · ');
+    return `<button type="button" class="btn sm${answer.primary ? ' primary' : ''}${answer.recommended ? ' rec' : ''}${answer.media ? ' row-media-answer' : ''}" data-ask-answer="${esc(answer.id)}"${tip ? ` title="${esc(tip)}"` : ''}>${answer.media
+      ? `<span class="ask-media" data-media-ref="${esc(answer.media)}" data-kind="${KarmaxMarkdown.formMediaKind(answer.media)}" aria-hidden="true"></span>` : ''}${esc(answer.label)}</button>`;
+  }).join('');
+}
+const CONNECTION_KINDS = new Set(['connection', 'account', 'project-account']);
+// Which of a task's Status asks its row shows: what the reader decides or answers there (an answer, a fill-in
+// card), a question or Review with its evidence, and a request of theirs that opens on the task.
+function rowShowsAsk(loaded, item) {
+  if (!item.open || rowAnswered.has(item.id) || rowAnswered.has(item.requestId) || item.mayDecide !== true) return false;
+  if (CONNECTION_KINDS.has(item.kind) && !item.inlineAnswers?.length) return false; // its own row: signing in
+  if (item.inlineAnswers?.length || (item.fill && item.fillRoute)) return true;
+  if (item.kind === 'question' || todoIsReview(item)) return !!item.attachments?.length || rowReviewArtifacts(loaded, item).length > 0;
+  return todoIsDerived(item);
 }
 function rowRequestsHtml(t) {
   const loaded = rowDecisions.get(t.id);
   if (!loaded) return `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-loading></div>`;
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
-  const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
-  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
+  const asks = (loaded.asks || []).filter((item) => rowShowsAsk(loaded, item));
   const decisions = [
-    ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
-      const item = loaded.items.find((candidate) => candidate.id === request.itemId);
-      const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work` : request.ask
-        || (request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`);
-      // Choosing a credential, or fixing one, happens on the task page.
-      const answers = (request.itemId || request.site) && request.kind !== 'reset'
-        ? credentialChoices(request, item).filter(([act]) => act !== 'always' || request.owner || request.site)
-          .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}"${act === 'once' ? ' data-ask-once' : ''} title="${esc(tip)}">${label}</button>`).join('')
-        : '';
-      // Not in the vault: filled in on the row itself.
-      const fill = !request.itemId && request.fill ? credentialFillHtml(request.fill, request.id, credentialFillPath(request)) : '';
-      const asked = request.itemId || request.site ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
-      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"><span class="row-ask-q"${request.site?.note || request.why ? ` title="${esc(request.site?.note || request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers ? answers : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
-    }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
       const reusable = c.status === 'requested' ? c.reusable || [] : [];
@@ -11046,29 +11027,16 @@ function rowRequestsHtml(t) {
       <span class="row-ask-actions">${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected ${esc(connectionAccountNames(reusable)[0])} account">Allow</button>` : ''}<button type="button" class="btn sm${reusable.length ? '' : ' primary'}" data-connection-action="connect"${reusable.length ? ' title="Sign in with another account"' : ''}>${reusable.length ? 'Other account' : 'Connect'}</button></span>
       <span data-connection-result hidden></span></div>`;
     }),
-    // Anyone who may decide answers here, routed or not (task #1093).
-    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
-      ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
-      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
-      <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
-    // Answered with its Status item's own answers; an app's form or page is answered on the task page.
-    // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
-    ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length || rowReviewArtifacts(loaded, item).length)).map((item) => {
+    // Every other ask, with the server's answers for this reader; a credential not in the vault is filled in here.
+    ...asks.map((item) => {
       const artifacts = rowReviewArtifacts(loaded, item);
       const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
         : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
-      if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
-        return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
+      const fill = item.fill && item.fillRoute ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
-      const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
-      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
-        <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
+      const answers = rowAnswerButtons(item);
+      return `<div class="row-decision${evidence ? ' has-evidence' : ''}${fill ? ' has-fill' : ''}" data-ask="${esc(item.id)}"${fill ? ` data-vreq="${esc(item.requestId)}"` : ''}><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
+        <span class="row-ask-actions">${answers || (evidence || fill ? '' : '<span class="task-sub">Open to answer</span>')}</span>${fill}${evidence}</div>`;
     }),
   ];
   // Out of date and with nothing to show, it still holds its place: the reload
@@ -11076,10 +11044,11 @@ function rowRequestsHtml(t) {
   if (!decisions.length) return stale ? `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-stale></div>` : '';
   // An answer on its way keeps its buttons pressed through a repaint.
   const shown = decisions.slice(0, 2).map((html) => {
-    const id = html.match(/data-(?:vreq|preq|areq|raccess|ask)="([^"]*)"/)?.[1];
+    const id = html.match(/data-(?:ask|connection)="([^"]*)"/)?.[1];
     return id && rowAnswering.has(id) ? html.replace(/<button /g, '<button disabled ') : html;
   });
-  return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${stale ? ' data-stale' : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
+  const media = asks.find((item) => item.inlineAnswers?.some((answer) => answer.media));
+  return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${stale ? ' data-stale' : ''}${media ? ` data-media-src="${esc(media.id)}"` : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub row-more">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
 }
 async function loadRowDecisions(t) {
   const key = rowDecisionKey(t);
@@ -11088,22 +11057,15 @@ async function loadRowDecisions(t) {
   const query = `taskId=${encodeURIComponent(t.id)}&organizationId=${encodeURIComponent(organizationId || '')}`;
   const load = { key };
   const promise = (async () => {
-    // A row asking only a question or a Review reads only its Status asks (their evidence).
+    // Every ask with its answers comes from the task's Status (one read); app connections, signed into on their own.
     const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested') || rowNeedsRequests(t);
-    const none = async () => [];
-    const [credential, permission, authorization, repository, connections, status] = await Promise.all([
-      requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
-      requests ? api(`/api/authorization-requests?${query}`).catch(() => []) : none(), requests ? api(`/api/repository-access-requests?${query}`).catch(() => []) : none(),
-      requests ? api(`/api/connections?${query}`).catch(() => []) : none(), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
-    const items = credential.some((request) => request.status === 'pending')
-      || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
-      ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
+    const [connections, status] = await Promise.all([requests ? api(`/api/connections?${query}`).catch(() => []) : [],
+      api(`/api/tasks/${encodeURIComponent(t.id)}/status?answers=1`).catch(() => ({}))]);
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
-    // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
-      || todoIsReview(item) || isArtifact(item));
-    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
+    // Its asks, and the task's artifacts (what a Review is reviewed on).
+    const asks = (status?.items || []).filter((item) => todoIsDerived(item) || isArtifact(item));
+    rowDecisions.set(t.id, { key, connections: (connections || []).filter((c) => c.taskId === t.id), asks });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
   rowDecisionLoads.set(t.id, load);
@@ -11180,26 +11142,23 @@ function wireRowAsks(root = $('#main')) {
       redraw(taskId);
       await resolved();
     };
-    wireCredentialRequestActions(box, organizationId, done, failed);
-    wirePermissionRequestActions(box, organizationId, done, failed);
-    wireAuthorizationRequestActions(box, organizationId, done, failed);
-    wireRepositoryAccessRequestActions(box, organizationId, done, failed);
     // A connection settles when its sign-in does: its own events reload the row.
     wireConnectionActions(box, organizationId, resolved);
-    // A Status ask's answer: exactly the call its item makes (answerTodo).
-    box.querySelectorAll('[data-ask] [data-ask-act]').forEach((button) => button.addEventListener('click', async () => {
+    // An ask's answer: the one call a notification's button makes too (src/domain/ask-answers.ts); an answer
+    // given elsewhere meanwhile says so. One that asks why first (a payment's No charge) asks here.
+    box.querySelectorAll('[data-ask] [data-ask-answer]').forEach((button) => button.addEventListener('click', async () => {
       const row = button.closest('[data-ask]');
-      const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
-      if (!action?.route?.path) return failed(row);
-      const reason = action.reason ? await promptText(action.reason, action.reasonInitial || '') : undefined;
-      if (action.reason && !reason?.trim()) return;
+      const answer = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.inlineAnswers?.find((a) => a.id === button.dataset.askAnswer);
+      if (!answer) return failed(row);
+      const reason = answer.reason ? await promptText(answer.reason, answer.reasonInitial || '') : undefined;
+      if (answer.reason && !reason?.trim()) return failed(row);
       button.disabled = true;
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
-        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify({ ...action.route.body, ...(reason ? { reason: reason.trim() } : {}) }) });
+        const result = await answerAsk(taskId, row.dataset.ask, answer.id, reason);
         ok = true;
-        toast(answeredText(action));
+        toast(result?.outcome === 'already' ? 'Already answered' : answeredText(answer));
         await done(undefined, row);
       } catch (error) {
         failed(row);
@@ -11207,31 +11166,9 @@ function wireRowAsks(root = $('#main')) {
       } finally { finishActionFeedback(feedback, ok); }
     }));
   });
-  root.querySelectorAll('[data-row-quick][data-media-src]').forEach((box) => {
-    const t = taskOf(box.dataset.rowQuick);
+  root.querySelectorAll('[data-row-decisions][data-media-src]').forEach((box) => {
+    const t = taskOf(box.dataset.rowDecisions);
     if (t) loadFormMedia(box.parentElement, rowAskView(t));
-  });
-  root.querySelectorAll('[data-row-quick]:not([data-wired])').forEach((box) => {
-    box.dataset.wired = '1';
-    box.querySelectorAll('[data-row-answer]').forEach((button) => button.addEventListener('click', async () => {
-      const t = taskOf(box.dataset.rowQuick);
-      const quick = t && rowQuickQuestion(t);
-      if (!quick) return;
-      const option = quick.field.options.find((o) => o.value === button.dataset.rowAnswer);
-      const text = !option || option.label === option.value ? button.dataset.rowAnswer : `${option.label} (${option.value})`;
-      box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-      const feedback = beginActionFeedback(button);
-      let ok = false;
-      try {
-        await postReply({ taskId: t.id, participants: t.lastView?.participants }, 'do', { text, to: ['agent:do'] });
-        ok = true;
-        toast(`Answered #${t.num ?? ''} — ${text}`);
-        await resolved();
-      } catch (error) {
-        box.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-        toast(plainError(error), true);
-      } finally { finishActionFeedback(feedback, ok); }
-    }));
   });
   // A Needs-you step ticked from the list: the same tick as on the task's card;
   // one that ticks itself is put aside with its own call (its Ignore on the card).
@@ -24916,7 +24853,9 @@ async function dismissTodo(v, item) {
 // What an answer did, in a word: Denied, Declined, Applied, Approved — else Allowed.
 function answeredText(action) {
   const label = String(action?.label || '');
-  return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
+  // A question's option: what was said.
+  if (action?.agentWords) return `Answered: ${label}`;
+  return /^Confirm\b/.test(label) ? 'Confirmed' : /^Done\b/.test(label) ? 'Done' : /^Resend|^Send again/.test(label) ? 'Sent again' : /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
     : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }

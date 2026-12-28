@@ -37,6 +37,8 @@ export interface AskAnswer {
   agentWords?: true;
   /** The option it chooses was marked recommended. */
   recommended?: true;
+  /** The option's picture (its form's media reference): a row shows its thumbnail. */
+  media?: string;
   tip?: string;
   /** Ask why first (a row's box; never on a notification): the words go as the body's `reason`. */
   reason?: string;
@@ -96,6 +98,7 @@ export function quickAnswers(taskId: string, item: Pick<TodoItemView, 'id' | 'fo
   return (form.fields[0]!.options ?? []).map((option, index) => {
     const text = option.label === option.value ? option.value : `${option.label} (${option.value})`;
     return { id: `o${index}`, label: option.label, agentWords: true as const, ...(option.recommended ? { recommended: true as const } : {}),
+      ...(option.media ? { media: option.media } : {}),
       ...(option.hint ? { tip: option.hint } : {}),
       route: { method: 'POST' as const, path: `/api/tasks/${encodeURIComponent(taskId)}/messages`,
         body: { text: `> Re: Question · ${item.id}\n\n${text}` } } };
