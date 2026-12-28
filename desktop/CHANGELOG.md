@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.10.1
+
+**Agents tick boxes where you would.** Many sites hide a checkbox itself and show its label instead (Gmail's filter options do). An agent's click now lands on that label, so the box is ticked and the panel it is in stays open; before, the click fell outside the page and Gmail closed its panel. A button covered by something else (a cookie banner, a dialog) is no longer pressed through it: the agent is told what is in the way. And when an agent sets a checkbox or picks from a site's own dropdown (a birthday's Month, say), tavya checks the page took it instead of reporting it done.
+
 ## 1.10.0
 
 **The app's browser stays behind your windows.** New agent pages open in a tab behind the one you are looking at, and the window no longer jumps in front of your own windows when an agent opens a page. Checkouts whose card fields check themselves when you leave them (as many payment forms do) are ready when the agent presses Pay, even while you work in another window.
