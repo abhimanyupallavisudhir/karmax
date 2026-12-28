@@ -316,6 +316,10 @@ export class PersonBrowser {
     let top = '';
     let last: Record<string, unknown> | undefined;
     const done: string[] = [];
+    // The agent's last snapshot of the checkout shows a dropdown among the card's fields (Tello's Month and Year): a
+    // browser that cannot write one is told to update before anything is typed, not after the number, which would hold
+    // the spend until a person checked the statement (admin-docs #12).
+    const dropdown = card.fields.some((field) => this.isDropdown(input.taskId, field.uid));
     for (const field of card.fields) {
       let domains = [card.merchant];
       let answered: BrowserAnswer;
@@ -333,7 +337,7 @@ export class PersonBrowser {
             });
             values.push(value);
             return value;
-          }, dropdowns: true };
+          }, dropdowns: true, ...(dropdown ? { dropdownShown: true } : {}) };
         answered = await this.runCommand({ ...input, action: 'fill_credential', args: { ...input.args, uid: field.uid } }, { credential });
         // The field is in another site's frame (a payment form): checked again against that frame's own origin.
         const origin = answered.status === 'refused' && answered.code === 'origin_mismatch' ? httpsOrigin(answered.origin) : undefined;
@@ -373,6 +377,25 @@ export class PersonBrowser {
     if (!text || !uid) return undefined;
     const line = text.split('\n').find((row) => row.trimStart().startsWith(`uid=${uid} `));
     return line?.match(/^\s*uid=\S+ \S+ "([^"]*)"/)?.[1];
+  }
+
+  /**
+   * Is the field `uid` a dropdown (a <select>) in the agent's last snapshot of this task? Chrome's tree shows one as a
+   * combobox whose first child is its MenuListPopup of options (or a listbox, a <select> that shows several rows); a
+   * text field that suggests as you type is a combobox too, with no popup, and is not one.
+   */
+  isDropdown(taskId: string, uid: string): boolean {
+    const text = this.snapshots.get(taskId)?.text;
+    if (!text || !uid) return false;
+    const lines = text.split('\n');
+    const at = lines.findIndex((row) => row.trimStart().startsWith(`uid=${uid} `));
+    if (at < 0) return false;
+    const role = lines[at]!.trimStart().split(' ')[1];
+    if (role === 'listbox') return true;
+    if (role !== 'combobox') return false;
+    const indent = (row: string) => row.length - row.trimStart().length;
+    const next = lines[at + 1];
+    return !!next && indent(next) > indent(lines[at]!) && next.trimStart().split(' ')[1] === 'MenuListPopup';
   }
 
   async run(input: RunInput): Promise<BrowserAnswer> {
@@ -501,6 +524,9 @@ export class PersonBrowser {
             + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Or fill it in your own browser instead (fill_credential with a selector). `
             + 'Do not ask them in a message.');
         }
+        // A card whose checkout shows a dropdown, in a browser that writes text fields only: updated first, nothing typed.
+        if (credential.dropdownShown && !connection.selects)
+          throw await this.olderBrowser(context, connection, 'fill a dropdown (this checkout’s card form has one)', 'selects', 'fill_payment_card');
         // The vault's own policy, as for every fill: its answer when not granted now.
         const vault = await credential.access();
         if (vault) throw new Answered(vault);
@@ -1048,6 +1074,8 @@ export interface CredentialFill {
   resolve(checked?: Record<string, unknown>): Promise<string>;
   /** A card's field, which may be a dropdown (an older browser that refuses one is told to update). */
   dropdowns?: boolean;
+  /** The agent's last snapshot shows a dropdown among the card's fields: a browser that cannot write one is refused before anything is typed. */
+  dropdownShown?: boolean;
 }
 
 /** A card to type into a person's browser: fill_payment_card with uids (the gateway's POST /api/payments/requests/:id/fill). */
