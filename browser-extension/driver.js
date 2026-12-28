@@ -137,6 +137,12 @@ export async function attach(tabId) {
   await send(tabId, 'Page.setLifecycleEventsEnabled', { enabled: true });
   await send(tabId, 'Runtime.enable');
   await send(tabId, 'DOM.enable');
+  // The page is drawn as a shown tab's is while tavya drives it, even behind another tab or in a minimised window,
+  // so a person sees nothing change. Chrome draws no hidden tab: a click there waits out its 5 s hit test, and
+  // the page never gets the next frame its own script waits for. Tello's Finalize Order did nothing that way
+  // (tavya-error 6d3025f74d9cbea9). Focus emulation keeps the page drawn (Chrome counts it as captured) while this
+  // debugger is attached. It also makes document.hasFocus() true, as in the tab a person types in.
+  await send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   // A file input opens no dialog on the person's screen: upload_file sets files instead.
   await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
   // Every document request of the page pauses here first, so a blocked site never loads in it; and its response, so
