@@ -141,6 +141,16 @@ const SHOTS = process.env.SCREEN_SHOTS_DIR;
 const powershell = (file) => execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { timeout: 60_000 });
 const startApp = (command, args) => spawn(command, args, { detached: true, stdio: 'ignore' }).unref();
 const center = (r, scale) => ({ x: Math.floor((r.x + r.width / 2) * scale), y: Math.floor((r.y + r.height / 2) * scale) });
+const inside = (r, x, y) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+// A point of the window no window above it covers (windows() lists them bottom to top): Windows 10's foreground lock
+// can open a window behind the one in front.
+const visible = (win, windows, scale) => {
+  const above = windows.slice(windows.findIndex((w) => w.id === win.id) + 1);
+  const r = win.rect;
+  const points = [[0.5, 0.5], [0.1, 0.9], [0.9, 0.9], [0.1, 0.5], [0.9, 0.5], [0.5, 0.9], [0.1, 0.15], [0.9, 0.15]].map(([fx, fy]) => [Math.floor(r.x + r.width * fx), Math.floor(r.y + r.height * fy)]);
+  const [x, y] = points.find(([px, py]) => !above.some((w) => inside(w.rect, px, py))) ?? points[0];
+  return { x: Math.floor(x * scale), y: Math.floor(y * scale) };
+};
 
 describe('tavya-screen.exe on this Windows', { skip: !onWindows && 'needs Windows with desktop/sync/target/release/tavya-screen.exe (cargo build --release -p tavya-screen)' }, () => {
   test('the frame is the screen’s size in pixels, and the pointer lands on the very pixel asked', { timeout: 60_000 }, async () => {
@@ -194,7 +204,7 @@ describe('tavya-screen.exe on this Windows', { skip: !onWindows && 'needs Window
       startApp('cmd.exe', ['/c', 'start', '', 'msedge', '--no-first-run', '--no-default-browser-check', '--new-window', 'about:blank']);
       const edge = await find((w) => w.ids.includes('msedge.exe') && w.rect.width > 300 && w.rect.height > 200, 'Edge’s window');
       await new Promise((r) => setTimeout(r, 2000));
-      const refused = await controller.run({ args: { action: 'click', ...center(edge.rect, scale) } }).catch((e) => e.extra);
+      const refused = await controller.run({ args: { action: 'click', ...visible(edge, await screen.windows(), scale) } }).catch((e) => e.extra);
       assert.equal(refused?.code, 'browser', JSON.stringify(refused));
       const hidden = await controller.run({ args: { action: 'screenshot' } });
       keep(hidden, 'edge-hidden');
@@ -227,7 +237,7 @@ describe('tavya-screen.exe on this Windows', { skip: !onWindows && 'needs Window
       // File Explorer: ordinary; its address bar (ctrl+l) runs what is typed, so it is the Terminal.
       startApp('explorer.exe', ['C:\\Windows']);
       const explorer = await find((w) => w.class === 'CabinetWClass', 'File Explorer’s window');
-      await controller.run({ args: { action: 'click', ...center(explorer.rect, scale), screenshot: false } });
+      await controller.run({ args: { action: 'click', ...visible(explorer, await screen.windows(), scale), screenshot: false } });
       // ctrl+l, then alt+d (both move the focus to the address bar), until it is there: Explorer may still be loading.
       const foci = [];
       let role;
