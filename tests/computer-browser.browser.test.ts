@@ -805,6 +805,11 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       const tello = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/selects` });
       const telloPage = tello.data?.page_id ?? tello.page_id;
       const form = (await personBrowser(token, { action: 'take_snapshot', page_id: telloPage })).snapshot;
+      // Chrome's real tree, as the snapshot shows it: Month and Year are dropdowns, the number a text field (a browser
+      // too old for dropdowns is told to update before anything is typed).
+      const service = (gateway as any).personBrowser;
+      expect([uidOf(form, /combobox "Month"/), uidOf(form, /combobox "Year"/), uidOf(form, /textbox "Card number"/)].map((uid) => service.isDropdown(own.id, uid)), form)
+        .toEqual([true, true, false]);
       const chosen = await fetch(`${server.url}/api/payments/requests/${again.requestId}/fill`, { method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: telloPage,
           fields: { number: uidOf(form, /textbox "Card number"/), expMonth: uidOf(form, /combobox "Month"/), expYear: uidOf(form, /combobox "Year"/), cvc: uidOf(form, /textbox "CVC"/) } }) });

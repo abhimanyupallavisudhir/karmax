@@ -88,6 +88,11 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
       yy: [{ value: '', text: 'Year' }, ...Array.from({ length: 21 }, (_, i) => ({ value: String(2026 + i), text: String(2026 + i) }))],
     };
     let top = 'https://checkout.shop.example.com/pay';
+    // Tello's checkout as take_snapshot reads it (Chrome's tree): a native <select> is a combobox with a MenuListPopup
+    // of options; a text field that suggests as you type is a combobox too, with none.
+    const snapshotText = ['uid=1 RootWebArea "Checkout"', '  uid=n combobox "Card number"', '  uid=mm combobox "Month"', '    uid=3 MenuListPopup',
+      '      uid=4 option "Month" selected', '      uid=5 option "01"', '  uid=yy combobox "Year"', '    uid=7 MenuListPopup', '      uid=8 option "2026"',
+      '  uid=c textbox "CVV"', '  uid=e textbox "MM/YY"'].join('\n');
     const written: Record<string, string> = {};
     const browsers = new Map<string, any>();
     const browser = (userId: string, credentials = true, selects = true) => {
@@ -108,6 +113,8 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
       commandOn: async (connection: any, command: Command) => {
         sent.push({ name: command.name, args: { ...command.args }, ...(command.approved ? { approved: command.approved } : {}) });
         const page = { page_id: 1, url: top, title: 'Checkout', site: new URL(top).hostname };
+        // Tello's checkout as take_snapshot reads it: Month and Year are dropdowns (comboboxes).
+        if (command.name === 'take_snapshot') return { ok: true, data: { ...page, snapshot: snapshotText } };
         if (command.name !== 'fill_credential') return { ok: true, data: page };
         // A card box asks as a purchase until it is approved (classify.js: a payment card field).
         if (!command.approved) return { ok: false, error: 'asks', code: 'needs_approval', kind: 'purchase', label: 'Card number', site: page.site, error_why: 'a payment card field' };
@@ -141,7 +148,12 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
       const text = await response.text();
       return { status: response.status, text, body: JSON.parse(text) };
     };
-    return { store, gateway, sent, written, browser, task, spend, pay, retrieved, setTop: (url: string) => { top = url; },
+    const snapshot = async (taskId: string) => {
+      const response = await fetch(`${running.url}/api/person-browser`, { method: 'POST',
+        headers: { authorization: `Bearer ${await tokenFor(taskId)}`, 'content-type': 'application/json' }, body: JSON.stringify({ action: 'take_snapshot' }) });
+      expect(response.status).toBe(200);
+    };
+    return { store, gateway, sent, written, browser, task, spend, pay, snapshot, retrieved, setTop: (url: string) => { top = url; },
       setYears: (from: number) => { dropdowns.yy = Array.from({ length: 5 }, (_, i) => ({ value: String(from + i), text: String(from + i) })); } };
   }
 
@@ -207,6 +219,42 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
     expect(none.body.reason).toBe('None of that dropdown’s options is the card’s expiry year.');
     expect(f.written).toEqual({ n: CARD.number, mm: '3' });
     await nowhere(f, [old.text, none.text]);
+  });
+
+  it('a browser too old for dropdowns, on a checkout whose snapshot shows them: refused before anything is typed', async () => {
+    // tavya-error via admin-docs #12: Tello's number was typed, then the Month dropdown refused, and that typed number
+    // held the spend until a person checked the statement. The agent's snapshot already said Month and Year are dropdowns.
+    const f = await setup();
+    f.browser('boss', true, false);
+    const own = await f.task('boss');
+    await f.snapshot(own.id);
+    const old = await f.pay(own.id, await f.spend(own.id), { fields: { number: 'n', expMonth: 'mm', expYear: 'yy', cvc: 'c' } });
+    expect(old.body).toMatchObject({ status: 'refused', code: 'update_browser' });
+    expect(old.body.filled_fields).toBeUndefined();
+    expect(old.body.reason).toMatch(/too old to fill a dropdown.*1\.15\.0/);
+    // Nothing typed, nothing even checked: the card was never read.
+    expect(f.written).toEqual({});
+    expect(f.sent.filter((s) => s.name === 'fill_credential')).toEqual([]);
+    expect(f.retrieved).not.toHaveBeenCalled();
+    const waits = await f.store.kvEntries(`person-device:wait:boss:computer-browser:${own.id}`);
+    expect(waits.map((row) => JSON.parse(row.value))).toEqual([expect.objectContaining({ minVersion: '1.15.0', capabilities: ['selects'], feature: 'fill_payment_card' })]);
+    // Updated, the same fill goes through.
+    f.browser('boss');
+    const paid = await f.pay(own.id, await f.spend(own.id), { fields: { number: 'n', expMonth: 'mm', expYear: 'yy', cvc: 'c' } });
+    expect(paid.body).toMatchObject({ status: 'done', fields: ['number', 'exp_month', 'exp_year', 'cvc'] });
+    expect(f.written).toEqual({ n: CARD.number, mm: '3', yy: '2032', c: CARD.cvc });
+    await nowhere(f, [old.text, paid.text]);
+  });
+
+  it('a text field the snapshot calls a combobox (it suggests as you type) is no dropdown: an older browser still types the card', async () => {
+    const f = await setup();
+    f.browser('boss', true, false);
+    const own = await f.task('boss');
+    await f.snapshot(own.id);
+    const answer = await f.pay(own.id, await f.spend(own.id), FIELDS);
+    expect(answer.body).toMatchObject({ status: 'done', fields: ['number', 'expiry', 'cvc'] });
+    expect(f.written).toEqual({ n: CARD.number, e: '03/32', c: CARD.cvc });
+    await nowhere(f, [answer.text]);
   });
 
   it('refuses a checkout tab that is not on the spend’s merchant: nothing typed, the card not even read', async () => {
