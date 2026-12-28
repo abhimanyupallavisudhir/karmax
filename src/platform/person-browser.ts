@@ -524,6 +524,10 @@ export class PersonBrowser {
             + `${ownerName} gets one step to update it, and this task resumes by itself once it is updated. Or fill it in your own browser instead (fill_credential with a selector). `
             + 'Do not ask them in a message.');
         }
+        // Some characters of a saved value: a browser that would look for one character all over the page, and show it
+        // in a dropdown, is updated first; nothing is typed.
+        if (credential.only && !connection.characters)
+          throw await this.olderBrowser(context, connection, 'type some characters of a saved value (a PIN’s digits, one box each)', 'characters', 'fill_credential');
         // A card whose checkout shows a dropdown, in a browser that writes text fields only: updated first, nothing typed.
         if (credential.dropdownShown && !connection.selects)
           throw await this.olderBrowser(context, connection, 'fill a dropdown (this checkout’s card form has one)', 'selects', 'fill_payment_card');
@@ -532,6 +536,7 @@ export class PersonBrowser {
         if (vault) throw new Answered(vault);
         args.domains = credential.domains;
         args.secret = credential.secret;
+        if (credential.only) args.only = true;
       }
       // Large files (wiki features/browser-capabilities § Large files): staged in tavya, they reach the person's computer
       // first; the command then names them there, and the page gets them from disk.
@@ -597,7 +602,11 @@ export class PersonBrowser {
             return refused('origin_mismatch', `Refused: the field is on ${String(result.data.origin || 'another page')}, which is not one of the credential's sites (${credential.domains.join(', ')}).`,
               { origin: String(result.data.origin ?? '') });
           }
-          command = { name: command.name, args: { ...command.args, domains: [host], value: await credential.resolve(result.data) } };
+          // A secret's choice in a dropdown shows unless the browser guards it alone (`characters`): updated first, nothing chosen.
+          if (credential.secret && Array.isArray(result.data.options) && !connection.characters && !credential.dropdowns)
+            throw await this.olderBrowser(context, connection, 'choose a saved value in a dropdown without showing it', 'characters', 'fill_credential');
+          command = { name: command.name, args: { ...command.args, domains: [host], value: await credential.resolve(result.data),
+            ...(credential.secret && Array.isArray(result.data.options) ? { only: true } : {}) } };
           continue;
         }
         if (result.ok) {
@@ -947,16 +956,16 @@ type BrowserVersions = { extension: string; cli: string; desktop: string };
 /** What an older browser lacks: `files` (#1786: files through any door, dialogs, hover, drag), `transfers` (#1815: large files) or
  *  `selects` (fill_credential writes a dropdown, tavya-error 94a3a037240a7e17) or `focused` (its tabs act as in a focused
  *  window, and a click says what followed: #1839). */
-type BrowserCapability = 'files' | 'transfers' | 'selects' | 'focused';
+type BrowserCapability = 'files' | 'transfers' | 'selects' | 'focused' | 'characters';
 const versionsOf = (capability: BrowserCapability): BrowserVersions =>
   ({ extension: CAPABILITY_FROM[capability]?.extension ?? '', cli: CAPABILITY_FROM[capability]!.cli!, desktop: CAPABILITY_FROM[capability]!.desktop! });
 /** The first versions of each program with each capability (src/domain/person-devices.ts CAPABILITY_FROM); the extension never takes large files. */
 const BROWSER_VERSIONS: Record<BrowserCapability, BrowserVersions> = { files: versionsOf('files'), transfers: versionsOf('transfers'), selects: versionsOf('selects'),
-  focused: versionsOf('focused') };
+  focused: versionsOf('focused'), characters: versionsOf('characters') };
 
 /** What a browser's hello said it can, by the capability names it uses (what a person-device waiter waits for). */
-export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects' | 'focused'>): string[] {
-  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers', 'selects', 'focused'] as const).filter((name) => connection[name] === true);
+export function browserCapabilities(connection: Pick<BrowserConnection, 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects' | 'focused' | 'characters'>): string[] {
+  return (['credentials', 'receipts', 'reveal', 'ordinary', 'files', 'transfers', 'selects', 'focused', 'characters'] as const).filter((name) => connection[name] === true);
 }
 
 /** Why the extension takes no large file, and the way that does. */
@@ -1095,6 +1104,9 @@ export interface CredentialFill {
   dropdowns?: boolean;
   /** The agent's last snapshot shows a dropdown among the card's fields: a browser that cannot write one is refused before anything is typed. */
   dropdownShown?: boolean;
+  /** With `secret`: guard the field alone (keep-masked.js `only`): some characters of a value, one box or dropdown each
+   *  (wiki features/blind-use § Bank sign-ins). A dropdown a secret chooses is always guarded so. Needs `characters`. */
+  only?: boolean;
 }
 
 /** A card to type into a person's browser: fill_payment_card with uids (the gateway's POST /api/payments/requests/:id/fill). */

@@ -498,7 +498,7 @@ export function agentCommands(host) {
         const described = await describe(tabId, target).catch(() => undefined);
         if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         const value = typeof args.value === 'string' ? args.value : null;
-        const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
+        const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true, args.only === true);
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
         if (written?.error === 'no_option') throw refuse('That dropdown has no option with the value tavya sent.', { code: 'bad_request' });
@@ -508,7 +508,8 @@ export function agentCommands(host) {
             { code: 'origin_mismatch', origin: written?.origin ?? '' });
         }
         if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin, ...(written.options ? { options: written.options } : {}) };
-        if (args.secret === true && !written.chosen) await cdp.remember(tabId, target, value);
+        // A character in a box (or a dropdown) of its own is remembered too: snapshots mask it, scripts are refused.
+        if (args.secret === true && (!written.chosen || args.only === true)) await cdp.remember(tabId, target, value);
         await logged(site);
         return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}) };
       }

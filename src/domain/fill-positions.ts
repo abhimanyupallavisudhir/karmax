@@ -1,0 +1,61 @@
+/**
+ * Some characters of a vault value, for sign-ins that ask for them ("enter the 2nd, 4th and 6th digit of your PIN",
+ * "the last four digits of your card"): wiki features/blind-use § Bank sign-ins. Pure: the gateway resolves the value,
+ * takes these characters and types them; the agent names positions and never gets a character back.
+ */
+
+/** A position as fill_credential takes it: 1-based from the start, or `last` / `last-N` from the end. */
+export type FillPosition = number | 'last' | `last-${number}`;
+
+/** At most this many positions in one fill (a card number has at most 19 digits). */
+export const MAX_POSITIONS = 32;
+
+/** One position: its index from the start (0-based) or from the end (0 = the last). */
+export interface Place { fromEnd: boolean; index: number; said: string }
+
+/** The positions an agent gave, checked: 1-based integers, "last" or "last-N"; an error says what is wrong. */
+export function parsePositions(given: unknown): Place[] {
+  if (!Array.isArray(given) || !given.length) throw new Error('positions is a list such as [2, 4, 6] or ["last-3", "last-2", "last-1", "last"]');
+  if (given.length > MAX_POSITIONS) throw new Error(`at most ${MAX_POSITIONS} positions`);
+  return given.map((position) => {
+    const said = String(position).trim().toLowerCase();
+    if (/^\d+$/.test(said) && Number(said) >= 1) return { fromEnd: false, index: Number(said) - 1, said };
+    const last = /^last(?:\s*-\s*(\d+))?$/.exec(said);
+    if (last) return { fromEnd: true, index: Number(last[1] ?? 0), said: last[1] ? `last-${last[1]}` : 'last' };
+    throw new Error(`position ${JSON.stringify(position)} is not 1, 2, 3… (counted from 1) nor "last" or "last-N"`);
+  });
+}
+
+/**
+ * The characters of `value` at those positions, in the order given, counted as a person counts them: every character,
+ * except that a number written in groups (a sort code `12-34-56`, a card number `4111 1111 …`) counts its digits only.
+ * Refused when one falls outside the value: that it does, never the value, is in the error.
+ */
+export function charactersAt(value: string, places: Place[], what: string): string[] {
+  const chars = Array.from(/^[\d\s-]+$/.test(value) && /\d/.test(value) ? value.replace(/[\s-]/g, '') : value);
+  return places.map((place) => {
+    const at = place.fromEnd ? chars.length - 1 - place.index : place.index;
+    if (at < 0 || at >= chars.length) throw new Error(`the ${what} has no character at position ${place.said}: check which characters the page asks for`);
+    return chars[at]!;
+  });
+}
+
+/** A dropdown's option as a fill's check reads it. */
+export interface CharacterOption { value: string; text: string; disabled?: boolean }
+
+/**
+ * The option of a dropdown that stands for `text` (a digit or a letter, or a few): its value or its words exactly, else
+ * the same letters in any case, else the same number ("07" for 7). Its value, which is what the write sets; undefined
+ * when none does (the error never says which character).
+ */
+export function characterOption(options: CharacterOption[], text: string): string | undefined {
+  const usable = options.filter((option) => !option.disabled);
+  const wanted = text.trim();
+  const plain = (s: string) => s.trim().toLowerCase();
+  const number = (s: string) => /^\d+$/.test(s.trim()) ? Number(s.trim()) : undefined;
+  const pick = (test: (s: string) => boolean) => usable.find((option) => test(option.value) || test(option.text))?.value;
+  return pick((s) => s === text)
+    ?? pick((s) => s.trim() === wanted)
+    ?? pick((s) => !!wanted && plain(s) === plain(wanted))
+    ?? (number(wanted) !== undefined ? pick((s) => number(s) === number(wanted)) : undefined);
+}

@@ -233,7 +233,8 @@ async function connect(now = false) {
         // `files`: upload_file gives files through any door (a button's chooser, showOpenFilePicker, a drop zone), several at once.
         // `drive`: Show tab's live view streams a tab and takes its person's clicks and typing there (lib/live-view.js).
         // `focused`: its tabs act as in a focused window, and a click says what followed it (driver.js § A focused window).
-        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, drive: 1, focused: 1 },
+        // `characters`: fill_credential `only` guards one field alone, a dropdown included (some characters of a PIN).
+        capabilities: { credentials: 1, receipts: 1, reveal: 1, files: 1, selects: 1, drive: 1, focused: 1, characters: 1 },
         pages: Object.values(map.tabs).map(({ taskId, pageId }) => ({ taskId, pageId })) }));
     };
     ws.onmessage = (event) => {

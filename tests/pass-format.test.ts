@@ -12,7 +12,8 @@ describe('pass and gopass formats', () => {
   });
   it('recognizes appended tokens and preserves notes verbatim', () => {
     expect(updatePassSecret(`pw\n${uri}\n`, 'totp', next)).toBe(`pw\n${next}\n`);
-    expect(passSecrets(`pw\nusername: alice\n${uri}\n`)).toEqual({ password: 'pw', totp: uri, note: `username: alice\n${uri}\n` });
+    // The username line is the login's username (parsePassItem), not part of its note.
+    expect(passSecrets(`pw\nusername: alice\n${uri}\n`)).toEqual({ password: 'pw', totp: uri, note: `${uri}\n` });
   });
   it('reads gopass YAML TOTP and preserves unrelated structured fields', () => {
     const body = `pw\n---\n# keep comment\ntotp: ${seed}\nusername: alice\nextra:\n  nested: true\n`;
@@ -71,8 +72,8 @@ it('keeps a login’s username beside its note', () => {
   expect(createPassBody({ password: 'pw', note: 'username: bob\nkeep\n' }, 'alice')).toBe('pw\nusername: bob\nkeep\n');
   expect(createPassBody({ password: 'pw', note: '---\nusername: 42\n' }, 'alice')).toBe('pw\n---\nusername: 42\n');
   expect(createPassBody({ password: 'pw', note: '---\nurl: x\n', totp: uri }, 'alice')).toBe(`pw\n${uri}\n---\nurl: x\nusername: alice\n`);
-  // A note written over an entry is the entry's text: it says the username or not.
-  expect(updatePassSecret('pw\nusername: alice\nkeep\n', 'note', 'Username: admin\n')).toBe('pw\nUsername: admin\n');
+  // A note written over an entry replaces its note, never its field lines: the username stays its own line.
+  expect(updatePassSecret('pw\nusername: alice\nkeep\n', 'note', 'Username: admin\nnew\n')).toBe('pw\nusername: alice\nnew\n');
 });
 
 it('uses the same token precedence as gopass when several representations coexist', () => {
@@ -145,4 +146,79 @@ it('rejects multiline password rotations instead of silently changing the pass f
 it('reads typed entries edited with CRLF line endings without changing the secret bytes', () => {
   const item={type:'note' as const,label:'note',secrets:{note:'one\ntwo\r\n'}};
   expect(parsePassItem(createPassItem(item).replaceAll('\n','\r\n'))).toEqual(item);
+});
+
+describe('named fields: `Key: value` lines (wiki features/blind-use § Bank sign-ins)', () => {
+  const bank = 'hunter2\nusername: alice\nPIN: 482910\nMemorable word: kingfisher\nurl: https://online.bank.example/login\nCustomer number: 12345678\n'
+    + 'Call 0800 if locked out\nhttps://bank.example/help\nlogin: 99887766\n';
+  it('reads every later Key: value line as a named field, secret unless url/login/user/email', () => {
+    expect(parsePassItem(bank)).toEqual({
+      type: 'login',
+      username: 'alice',
+      domains: ['online.bank.example'],
+      named: [
+        { name: 'PIN', value: '482910', secret: true },
+        { name: 'Memorable word', value: 'kingfisher', secret: true },
+        { name: 'url', value: 'https://online.bank.example/login', secret: false },
+        { name: 'Customer number', value: '12345678', secret: true },
+        { name: 'login', value: '99887766', secret: false },
+      ],
+      secrets: { password: 'hunter2', note: 'Call 0800 if locked out\nhttps://bank.example/help\n' },
+    });
+  });
+  it('keys are case-insensitive, the first of each wins, and lines that do not parse stay in the note', () => {
+    const body = 'pw\npin: 1111\nPIN: 2222\n  indented: no\n# comment: no\nempty:\n- item: no\nUrl://odd\n';
+    const parsed = parsePassItem(body);
+    expect(parsed.named).toEqual([{ name: 'pin', value: '1111', secret: true }]);
+    expect(parsed.secrets.note).toBe('PIN: 2222\n  indented: no\n# comment: no\nempty:\n- item: no\nUrl://odd\n');
+  });
+  it('takes the username from login/user/email when no username line says it', () => {
+    expect(parsePassItem('pw\nemail: a@b.example\nlogin: 42\n').username).toBe('42');
+    expect(parsePassItem('pw\nEmail: a@b.example\n').username).toBe('a@b.example');
+  });
+  it('leaves OTP lines and built-in names to what reads them', () => {
+    const parsed = parsePassItem(`pw\ntotp: ${seed}\npassword: other\nPIN: 1\n`);
+    expect(parsed.named).toEqual([{ name: 'PIN', value: '1', secret: true }]);
+    expect(parsed.secrets.totp).toBe(seed);
+    expect(parsed.secrets.note).toBe(`totp: ${seed}\npassword: other\n`);
+  });
+  it('rewrites a field in place, byte for byte otherwise (CRLF, spacing, no final newline)', () => {
+    expect(updatePassSecret(bank, 'named:pin', '000111')).toBe(bank.replace('PIN: 482910', 'PIN: 000111'));
+    expect(updatePassSecret(bank, 'named:memorable word', 'heron')).toBe(bank.replace('kingfisher', 'heron'));
+    const crlf = 'pw\r\nPIN:\t1234\r\nnote line\r\nSort code:   12-34-56';
+    expect(updatePassSecret(crlf, 'named:sort code', '65-43-21')).toBe('pw\r\nPIN:\t1234\r\nnote line\r\nSort code:   65-43-21');
+    expect(updatePassSecret(crlf, 'named:pin', '9')).toBe('pw\r\nPIN:\t9\r\nnote line\r\nSort code:   12-34-56');
+  });
+  it('adds a new field after the others, and refuses a value of several lines', () => {
+    expect(updatePassSecret('pw\nPIN: 1\nnote\n', 'named:memorable word', 'heron')).toBe('pw\nPIN: 1\nmemorable word: heron\nnote\n');
+    expect(updatePassSecret('pw\nnote', 'named:pin', '1')).toBe('pw\nnote\npin: 1\n');
+    expect(updatePassSecret('pw', 'named:pin', '1')).toBe('pw\npin: 1\n');
+    expect(() => updatePassSecret('pw\nPIN: 1\n', 'named:pin', 'a\nb')).toThrow(/one line/);
+  });
+  it('a note write keeps the field lines where they are', () => {
+    expect(updatePassSecret(bank, 'note', 'New note\n')).toBe(
+      'hunter2\nusername: alice\nPIN: 482910\nMemorable word: kingfisher\nurl: https://online.bank.example/login\nCustomer number: 12345678\nNew note\nlogin: 99887766\n');
+    expect(parsePassItem(updatePassSecret(bank, 'note', 'New note\n')).secrets.note).toBe('New note\n');
+  });
+  it('a password or TOTP write leaves the fields alone', () => {
+    expect(updatePassSecret(bank, 'password', 'new')).toBe(bank.replace('hunter2', 'new'));
+    const withTotp = updatePassSecret(bank, 'totp', uri);
+    expect(withTotp.startsWith(bank)).toBe(true);
+    expect(parsePassItem(withTotp).named).toEqual(parsePassItem(bank).named);
+  });
+  it('gopass YAML: quoted values are unquoted and stay quoted when rewritten; blocks are no fields', () => {
+    const body = 'pw\n---\npin: "0123"\nword: plain\nblock: |\n  text\nlist: [1, 2]\n';
+    const parsed = parsePassItem(body);
+    expect(parsed.named).toEqual([{ name: 'pin', value: '0123', secret: true }, { name: 'word', value: 'plain', secret: true }]);
+    expect(updatePassSecret(body, 'named:pin', '0456')).toBe(body.replace('"0123"', '"0456"'));
+    expect(updatePassSecret(body, 'named:word', 'a: b')).toBe(body.replace('word: plain', 'word: "a: b"'));
+    expect(parsePassItem(updatePassSecret(body, 'named:word', 'a: b')).named?.[1]?.value).toBe('a: b');
+  });
+  it('exports a login with its named fields, which read back the same', () => {
+    const body = createPassItem({ type: 'login', username: 'alice', secrets: { password: 'pw', note: 'keep\n' },
+      named: [{ name: 'PIN', value: '1234', secret: true }, { name: 'Customer number', value: '42', secret: true }] });
+    expect(body).toBe('pw\nusername: alice\nPIN: 1234\nCustomer number: 42\nkeep\n');
+    expect(parsePassItem(body)).toMatchObject({ username: 'alice', named: [{ name: 'PIN', value: '1234' }, { name: 'Customer number', value: '42' }],
+      secrets: { password: 'pw', note: 'keep\n' } });
+  });
 });
