@@ -13,6 +13,9 @@ import { activityDrain, inWorkerDrain, isDrainFailure, WorkerDrain, DEPLOY_DRAIN
 import { DeployDrain, END_WAIT_MS, SHUTDOWN_BACKSTOP_MS, START_BUDGET_MS, type DrainHooks } from '../src/runtime/deploy-drain.js';
 import { DRAIN_END_WAIT_MS, STOP_DEADLINE_MS } from '../src/temporal/worker-process-server.js';
 import { acquireFileLock } from '../src/util/file-lock.js';
+import { refuseWhileDraining } from '../src/temporal/worker.js';
+import { attemptRestart } from '../src/activities/attempt-process.js';
+import { Store } from '../src/store/db.js';
 
 /** Start an activity of `drain` that makes `make()` and runs until `end()`. */
 function running<T>(drain: WorkerDrain, make: () => T): { value: T; end: () => Promise<void> } {
@@ -84,6 +87,27 @@ describe('activity drain signals', () => {
     expect(activity.value.signal.aborted).toBe(true);
     expect(listeners(drain)).toEqual([0, 0]);
     await activity.end();
+  });
+});
+
+describe('an activity a draining worker refuses at its start', () => {
+  // #1825: the refusal ran before runAgentTurn recorded its process, so the attempt on the new worker found no
+  // record and its restart had no cause ("unknown") instead of `deploy`.
+  it('serves while the worker serves; once it drains, refuses, and a refused turn counts as the deploy\'s on the new worker', async () => {
+    const store = await Store.create(':memory:');
+    const drain = new WorkerDrain();
+    const oldRelease = { id: 'old-app', revision: '77177729' }, newRelease = { id: 'new-app', revision: '5b30d277' };
+    const info = { activityType: 'runAgentTurn', activityId: '116', workflowExecution: { runId: 'run-1' } };
+    const args = [{ agentTurnId: 'task_x:run-1#8' }];
+    try {
+      await expect(refuseWhileDraining(drain, store, info, args, oldRelease)).resolves.toBeUndefined();
+      expect(await store.kvGet('turnsession:task_x:run-1#8:process')).toBeUndefined();
+      drain.begin();
+      const refusal = await refuseWhileDraining(drain, store, info, args, oldRelease).catch((error: unknown) => error);
+      expect(isDrainFailure(refusal)).toBe(true);
+      expect((refusal as ApplicationFailure).nextRetryDelay).toBe('1 second');
+      expect(await attemptRestart(store, 'task_x:run-1#8', 2, newRelease)).toEqual({ cause: 'deploy' });
+    } finally { await store.close(); }
   });
 });
 
