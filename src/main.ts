@@ -1185,10 +1185,11 @@ async function main() {
   startupJobs.push(async () => {
     if (shuttingDown) return;
     // Error reports (wiki features/error-reports): the fixer saved before bugs
-    // had a task each gets today's trigger, and a new revision says what it shipped.
+    // had a task each gets today's trigger, one still in an earlier release's
+    // words today's prompt, and a new revision says what it shipped.
     const { upgradeErrorFixer } = await import('./platform/error-fixer.js');
     const { recordDeploy } = await import('./platform/error-reports.js');
-    await upgradeErrorFixer(store, async () => undefined).then((upgraded) => { if (upgraded) console.log('  • error reports: the fixer now keeps one task per bug'); })
+    await upgradeErrorFixer(store, async () => undefined).then((upgraded) => { if (upgraded) console.log('  • error reports: the fixer has today\'s trigger and prompt'); })
       .catch((error) => console.warn('  • error reports: could not upgrade the fixer:', error instanceof Error ? error.message : String(error)));
     await triggerScheduler.start();
     fileEvents.start();
