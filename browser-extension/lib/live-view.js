@@ -94,12 +94,17 @@ export function inputCommands(event) {
  */
 export function liveViews({ cdp, pages, post, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const views = new Map();
+  // The driver's screenshots leave a viewed tab's screencast and its pacing to this (#1839's driver.viewing: an agent's
+  // take_screenshot meanwhile uses Page.captureScreenshot, the tab being shown). Optional: older drivers have none.
+  const viewing = (tabId, on) => { try { cdp.viewing?.(tabId, on); } catch {} };
+  const viewed = (tabId) => { for (const other of views.values()) if (other.tabId === tabId) return true; return false; };
 
-  const ended = (entry, code, reason) => {
+  const ended = (entry, code, reason, stillViewed = false) => {
     if (views.get(entry.view) !== entry) return;
     views.delete(entry.view);
     clearTimer(entry.timer);
     for (const timer of entry.acks.values()) clearTimer(timer.timer);
+    if (!stillViewed && !viewed(entry.tabId)) viewing(entry.tabId, false);
     post({ type: 'view-ended', view: entry.view, code, reason });
   };
 
@@ -147,13 +152,14 @@ export function liveViews({ cdp, pages, post, setTimer = setTimeout, clearTimer 
     if (typeof view !== 'string' || !view) throw Object.assign(new Error('no view'), { extra: { code: 'bad_request' } });
     const { tabId, pageId: page } = await pages.get(task, pageId);
     // One view per tab: a newer one (the person's other device) takes it over.
-    for (const other of views.values()) if (other.tabId === tabId) ended(other, 'replaced', 'Opened on another device.');
+    for (const other of views.values()) if (other.tabId === tabId) ended(other, 'replaced', 'Opened on another device.', true);
     await pages.unhide?.(tabId);
     await pages.show(tabId);
     const { w, h } = await viewport(tabId);
     const entry = { view, tabId, page, seq: 0, w, h, measured: Date.now(), acks: new Map(), timer: undefined, picturing: false,
       quality: number(quality, 20, 90) ?? DEFAULT_QUALITY, maxWidth: number(maxWidth, 200, 4000), maxHeight: number(maxHeight, 200, 4000) };
     views.set(view, entry);
+    viewing(tabId, true);
     await cdp.send(tabId, 'Page.startScreencast', { format: 'jpeg', quality: entry.quality, everyNthFrame: 1,
       ...(entry.maxWidth ? { maxWidth: Math.round(entry.maxWidth) } : {}), ...(entry.maxHeight ? { maxHeight: Math.round(entry.maxHeight) } : {}) }).catch(() => {});
     // The screencast sends a frame only once something paints: the page as it is now, first.
@@ -190,7 +196,10 @@ export function liveViews({ cdp, pages, post, setTimer = setTimeout, clearTimer 
     views.delete(view);
     clearTimer(entry.timer);
     for (const pending of entry.acks.values()) clearTimer(pending.timer);
-    if (![...views.values()].some((other) => other.tabId === entry.tabId)) await cdp.send(entry.tabId, 'Page.stopScreencast').catch(() => {});
+    if (!viewed(entry.tabId)) {
+      viewing(entry.tabId, false);
+      await cdp.send(entry.tabId, 'Page.stopScreencast').catch(() => {});
+    }
   }
 
   return {
@@ -204,7 +213,8 @@ export function liveViews({ cdp, pages, post, setTimer = setTimeout, clearTimer 
     onEvent(tabId, method, params, session) {
       if (session || method !== 'Page.screencastFrame') return;
       const entry = [...views.values()].find((candidate) => candidate.tabId === tabId);
-      if (!entry) { void cdp.send(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {}); return; }
+      // A tab nobody views: not this one's frame (the driver's screenshot acks its own; a stray one after stop needs none).
+      if (!entry) return;
       const seq = entry.seq + 1;
       // Acknowledged once tavya painted it (back-pressure end to end: a slow phone gets fewer frames, never a queue),
       // or after ACK_WITHIN_MS whatever happened to tavya's answer.

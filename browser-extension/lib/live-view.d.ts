@@ -17,7 +17,7 @@ export interface LiveViews {
 }
 
 export function liveViews(host: {
-  cdp: { send(tabId: any, method: string, params?: Record<string, unknown>): Promise<any> };
+  cdp: { send(tabId: any, method: string, params?: Record<string, unknown>): Promise<any>; viewing?(tabId: any, on: boolean): void };
   pages: { get(task: any, pageId?: number): any; show(tabId: any): unknown; unhide?(tabId: any): unknown };
   post: (message: Record<string, unknown>) => void;
   setTimer?: (fn: () => void, ms: number) => any;

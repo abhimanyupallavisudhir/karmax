@@ -453,7 +453,7 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
 
   it('streams the page and sends the person’s input, checked, to that tab; frames go to the console, acks back', async () => {
     const f = await fixture();
-    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true, version: '1.17.0' });
+    const { ws, connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true, version: '1.18.0' });
     await f.opened(connection);
     ws.viewStart = () => ({ ok: true, data: { page_id: 2, width: 1200, height: 800 } });
     const console = new ConsoleSocket();

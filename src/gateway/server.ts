@@ -1723,7 +1723,6 @@ export class Gateway {
     }
   }
 
-  /** The live event stream (`/ws`): every durable event the caller may read. */
   /**
    * Show tab's live view (`/ws/tab-view?task=&page=&w=&h=`, PersonBrowserRoutes.tabView): the person's own session,
    * present (an agent's token, a CLI's or any token standing for them may not drive their browser), about one task's page.
@@ -1744,6 +1743,7 @@ export class Gateway {
       ...(maxWidth ? { maxWidth } : {}), ...(maxHeight ? { maxHeight } : {}) });
   }
 
+  /** The live event stream (`/ws`): every durable event the caller may read. */
   private async eventStream(ws: import('ws').WebSocket, req: http.IncomingMessage): Promise<void> {
     const lifetime = socketLifetime(ws);
     // What a console sends as its socket opens (its watch, the desktop app's

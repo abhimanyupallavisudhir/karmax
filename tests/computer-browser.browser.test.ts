@@ -88,9 +88,16 @@ const PAGES: Record<string, string> = {
     <input id="code" aria-label="Code"><div id="tall"></div>`,
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
-  // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true.
-  'whoami.example/': `<!doctype html><title>Who am I</title><p id="seen"></p>
-    <script>seen.textContent = 'webdriver: ' + navigator.webdriver;</script>`,
+  // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true. In the
+  // page, another site's frame (its own process), a popup it opens and a worker (which has no navigator.webdriver at all).
+  'whoami.example/': `<!doctype html><title>Who am I</title><p id="seen"></p><p id="worker"></p>
+    <iframe title="Other site" src="http://pay.example:PORT/whoami" width="300" height="60"></iframe>
+    <button onclick="window.open('/popup', 'whoami', 'popup,width=420,height=300')">Open popup</button>
+    <script>seen.textContent = 'webdriver: ' + navigator.webdriver;
+    new Worker(URL.createObjectURL(new Blob(["postMessage('webdriver' in navigator ? 'worker webdriver: ' + navigator.webdriver : 'worker has no webdriver')"],
+      { type: 'text/javascript' }))).onmessage = (e) => { worker.textContent = e.data; };</script>`,
+  'pay.example/whoami': `<!doctype html><title>Frame</title><p id="seen"></p><script>seen.textContent = 'frame webdriver: ' + navigator.webdriver;</script>`,
+  'whoami.example/popup': `<!doctype html><title>Popup</title><p id="seen"></p><script>seen.textContent = 'popup webdriver: ' + navigator.webdriver;</script>`,
   // tavya-error 1e384b0e56bc63fa: a checkout whose payment form is another site's frame (its own process), which opens
   // its card check in a popup window: Google's "Complete your purchase" and "Verify it's you", reduced.
   'shop.example/checkout': `<!doctype html><title>Developer Agreement</title><h1>Pay the registration fee</h1>
@@ -425,6 +432,9 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(chrome.length).toBeGreaterThan(0);
     const args = fs.readFileSync(`/proc/${chrome[0]}/cmdline`, 'utf8').split('\0');
     expect(args).toContain('--remote-debugging-pipe');
+    // Its window is opened by a launch of its own (windowArgs): Chrome itself has no startup window and no --test-type.
+    expect(args).toContain('--no-startup-window');
+    expect(args).not.toContain('--test-type');
     expect(args.some((arg) => arg.startsWith('--remote-debugging-port') || arg.startsWith('--remote-debugging-address'))).toBe(false);
     expect(args.some((arg) => arg === '--enable-automation')).toBe(false);
     expect(listening(pids)).toEqual([]);
@@ -441,14 +451,28 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
   // tavya-error 4bfde3fb1a535f1c: `--remote-debugging-pipe` alone turns on Blink's AutomationControlled, as
   // `--enable-automation` does, and Google's sign-in then answers /v3/signin/rejected ("This browser or app may not be
   // secure") whoever types: the agent or the person in that window. A site must see an ordinary browser.
-  it('a site sees an ordinary browser: navigator.webdriver is false in its pages (Google’s sign-in refuses true)', async () => {
+  it('a site sees an ordinary browser: navigator.webdriver is false in its pages, another site’s frame and a popup (Google’s sign-in refuses true)', async () => {
     const own = await task(ABHI);
     const token = await agentToken(own.id, ABHI);
     const opened = await personBrowser(token, { action: 'new_page', url: `http://whoami.example:${sitePort}/` });
     expect(opened).toMatchObject({ status: 'done' });
-    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: opened.data?.page_id ?? opened.page_id });
-    const text = snapshot.data?.snapshot ?? snapshot.snapshot ?? JSON.stringify(snapshot);
+    const pageId = opened.page_id;
+    let text = '';
+    await until(async () => {
+      const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: pageId });
+      text = snapshot.snapshot ?? JSON.stringify(snapshot);
+      return /worker /.test(text) && /frame webdriver/.test(text);
+    }, 10_000, 'the page, its frame and its worker to say what they see');
     expect(text).toContain('webdriver: false');
+    expect(text).toContain('frame webdriver: false');
+    // As in every Chrome: a worker's navigator has no webdriver (Blink exposes it to windows only).
+    expect(text).toContain('worker has no webdriver');
+    const pressed = await personBrowser(token, { action: 'click', uid: uidOf(text, /button "Open popup"/), page_id: pageId });
+    expect(pressed, JSON.stringify(pressed)).toMatchObject({ status: 'done' });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Popup'), 5_000, 'the popup in list_pages');
+    const popup = (await personBrowser(token, { action: 'list_pages' })).pages.find((page: any) => page.title === 'Popup');
+    const seen = await personBrowser(token, { action: 'take_snapshot', page_id: popup.page_id });
+    expect(seen.snapshot).toContain('popup webdriver: false');
   });
 
   it('an agent drives it: opens a page, clicks, types, takes a snapshot and a screenshot; a purchase goes without asking', async () => {
@@ -810,6 +834,11 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       const tello = await personBrowser(token, { action: 'new_page', url: `https://checkout.shop.example:${securePort}/selects` });
       const telloPage = tello.data?.page_id ?? tello.page_id;
       const form = (await personBrowser(token, { action: 'take_snapshot', page_id: telloPage })).snapshot;
+      // Chrome's real tree, as the snapshot shows it: Month and Year are dropdowns, the number a text field (a browser
+      // too old for dropdowns is told to update before anything is typed).
+      const service = (gateway as any).personBrowser;
+      expect([uidOf(form, /combobox "Month"/), uidOf(form, /combobox "Year"/), uidOf(form, /textbox "Card number"/)].map((uid) => service.isDropdown(own.id, uid)), form)
+        .toEqual([true, true, false]);
       const chosen = await fetch(`${server.url}/api/payments/requests/${again.requestId}/fill`, { method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ browser: 'computer', page_id: telloPage,
           fields: { number: uidOf(form, /textbox "Card number"/), expMonth: uidOf(form, /combobox "Month"/), expYear: uidOf(form, /combobox "Year"/), cvc: uidOf(form, /textbox "CVC"/) } }) });
@@ -1015,4 +1044,114 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     await until(() => computers(ABHI).length === 1, 40_000, 'it to open again');
     expect(await personBrowser(token, { action: 'list_pages' })).toMatchObject({ status: 'done' });
   });
+});
+
+/**
+ * Its window, as the person sees it, in the Chrome people run when this computer has it (google-chrome-stable; CI's
+ * Ubuntu image does). `--disable-blink-features=AutomationControlled` keeps `navigator.webdriver` false (above), and
+ * Chrome warns about that flag in a bar ("You are using an unsupported command-line flag … Stability and security will
+ * suffer.") on the first tab of the window it opens at startup. tavya's browser opens none at startup and opens its
+ * window through windowArgs(): no bar, and still its title. The control: a Chrome started the old way (a startup window)
+ * shows the bar, and the check sees it (that tab's page is shorter than another tab's in the same window).
+ */
+const STABLE = ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'].find((file) => fs.existsSync(file));
+describeIf('tavya’s browser’s window: no warning bar, still titled', () => {
+  let dir = '';
+  let screen: ChildProcess | undefined;
+  let shown = process.env.DISPLAY ?? '';
+  const chrome = STABLE ?? CHROMIUM;
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-window-'));
+    if (LINUX && !shown) {
+      for (let n = 140; n < 160 && !screen; n++) {
+        if (fs.existsSync(`/tmp/.X11-unix/X${n}`)) continue;
+        screen = spawn('Xvfb', [`:${n}`, '-screen', '0', '1280x900x24'], { stdio: 'ignore' });
+        shown = `:${n}`;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+  });
+  afterAll(() => {
+    screen?.kill();
+    try { if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* a Chrome killed mid-write */ }
+  });
+
+  /** A Chrome driven over its own pipe (fds 3 and 4), as local-browser.mjs drives it. */
+  function piped(args: string[]) {
+    const child = spawn(chrome, ['--no-sandbox', ...args], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, DISPLAY: shown } });
+    const write = child.stdio[3] as NodeJS.WritableStream, read = child.stdio[4] as NodeJS.ReadableStream;
+    const waiting = new Map<number, (value: any) => void>();
+    let next = 1, buffer = '';
+    read.setEncoding('utf8');
+    read.on('data', (chunk: string) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf('\0'); end >= 0; end = buffer.indexOf('\0')) {
+        const message = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        waiting.get(message.id)?.(message.result ?? message);
+        waiting.delete(message.id);
+      }
+    });
+    const send = (method: string, params: object = {}, sessionId?: string) => new Promise<any>((resolve) => {
+      const id = next++;
+      waiting.set(id, resolve);
+      write.write(`${JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })}\0`);
+    });
+    return { child, send };
+  }
+  /** How much of the window above the page is Chrome's own (tab strip, toolbar, and any bar on that tab). */
+  async function chromeAbove(send: (method: string, params?: object, sessionId?: string) => Promise<any>, targetId: string) {
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+    const { result } = await send('Runtime.evaluate', { expression: 'outerHeight - innerHeight', returnByValue: true }, sessionId);
+    return result.value as number;
+  }
+  /** The first tab of its window against a tab opened later in the same window (which never has a startup bar). */
+  async function barOnFirstTab(send: (method: string, params?: object, sessionId?: string) => Promise<any>) {
+    let pages: any[] = [];
+    await until(async () => { pages = (await send('Target.getTargets')).targetInfos.filter((t: any) => t.type === 'page'); return pages.length === 1; }, 15_000, 'its window');
+    await new Promise((r) => setTimeout(r, 1000));
+    const first = await chromeAbove(send, pages[0].targetId);
+    // The tab opened later is the active one while it is measured (a tab behind another one is not laid out).
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+    await new Promise((r) => setTimeout(r, 500));
+    return { first, later: await chromeAbove(send, targetId) };
+  }
+  /** The titles of the windows on this X screen (none known without xwininfo). */
+  const titles = () => {
+    const tree = spawnSync('xwininfo', ['-root', '-tree'], { env: { ...process.env, DISPLAY: shown, LC_ALL: 'C.UTF-8' }, encoding: 'utf8' });
+    // In a UTF-8 locale it writes names as they are (else — comes out as an error or octal escapes).
+    return tree.status === 0 ? [...tree.stdout.matchAll(/0x[0-9a-f]+ "([^"]*)"/g)].map((m) => m[1]!) : undefined;
+  };
+
+  (LINUX ? it : it.skip)(`no bar on its window, and its title (${STABLE ? 'Chrome stable' : 'Playwright’s Chromium'})`, async () => {
+    const { LocalBrowser, chromeArgs } = await import('../src/relay/local-browser.mjs');
+    // The control: the old way (a startup window) shows the flag's bar on its first tab, and the check sees it.
+    const old = piped([...chromeArgs(path.join(dir, 'old')).filter((arg) => arg !== '--no-startup-window'), '--window-name=old way', 'about:blank']);
+    try {
+      const { first, later } = await barOnFirstTab(old.send);
+      expect(first, 'the startup tab’s bar').toBeGreaterThan(later + 20);
+      expect(titles() ?? ['old way']).toContain('old way');
+    } finally { await Promise.race([old.send('Browser.close'), new Promise((r) => setTimeout(r, 2000))]); old.child.kill('SIGKILL'); }
+
+    const wrapperFile = path.join(dir, 'chrome.sh');
+    fs.writeFileSync(wrapperFile, `#!/bin/sh\nexec ${JSON.stringify(chrome)} --no-sandbox "$@"\n`, { mode: 0o755 });
+    const statuses: string[] = [];
+    const browser = new LocalBrowser({ server: 'http://127.0.0.1:9', profile: path.join(dir, 'profile'), chrome: wrapperFile, title: 'tavya — Abhimanyu',
+      token: async () => { throw new Error('offline in this test'); }, onEvent: (event: any) => { if (event.type === 'status') statuses.push(event.status); } } as any);
+    const env = process.env.DISPLAY;
+    process.env.DISPLAY = shown;
+    try {
+      await browser.start();
+      const send = (method: string, params?: object, sessionId?: string) => (browser as any).cdp.send(method, params, sessionId);
+      const { first, later } = await barOnFirstTab(send);
+      expect(first, 'its window’s first tab has no bar').toBe(later);
+      expect(browser.titled, 'its window came from Chrome’s own launch, not CDP’s fallback').toBe(true);
+      const seen = titles();
+      if (seen) expect(seen, JSON.stringify(seen)).toContain('tavya — Abhimanyu');
+    } finally {
+      await browser.stop();
+      if (env === undefined) delete process.env.DISPLAY; else process.env.DISPLAY = env;
+    }
+    expect(statuses[0]).toBe('opening');
+  }, 90_000);
 });

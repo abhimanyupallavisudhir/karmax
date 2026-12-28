@@ -25,7 +25,8 @@ export function onPath(name, env = process.env) {
 }
 
 /**
- * What to run to raise the window titled `title` of Chrome's process `pid`, in order (the first that succeeds wins):
+ * What to run to raise the window titled `title` (starting with it; none: by process only) of Chrome's process `pid`,
+ * in order (the first that succeeds wins):
  * [{program, args, ok?(stdout)}]. Empty: this desktop offers nothing.
  */
 export function raiseCommands({ title, pid, platform = process.platform, env = process.env, has = (name) => onPath(name, env) }) {
@@ -47,10 +48,10 @@ export function raiseCommands({ title, pid, platform = process.platform, env = p
   if (wayland) {
     if (env.SWAYSOCK && id && has('swaymsg')) out.push({ program: 'swaymsg', args: [`[pid=${id}] focus`] });
     if (env.HYPRLAND_INSTANCE_SIGNATURE && id && has('hyprctl')) out.push({ program: 'hyprctl', args: ['dispatch', 'focuswindow', `pid:${id}`], ok: (stdout) => !/error|no such/i.test(stdout) });
-    if (/kde/i.test(env.XDG_CURRENT_DESKTOP ?? '') && has('kdotool')) out.push({ program: 'kdotool', args: ['search', '--name', escapeRegex(title), 'windowactivate'] });
+    if (title && /kde/i.test(env.XDG_CURRENT_DESKTOP ?? '') && has('kdotool')) out.push({ program: 'kdotool', args: ['search', '--name', escapeRegex(title), 'windowactivate'] });
   }
   // X11, or a Chrome under XWayland (its windows are X11 windows there).
-  if (env.DISPLAY) {
+  if (env.DISPLAY && title) {
     if (has('wmctrl')) out.push({ program: 'wmctrl', args: ['-a', title] });
     if (has('xdotool')) out.push({ program: 'xdotool', args: ['search', '--name', `^${escapeRegex(title)}`, 'windowactivate'] });
   }

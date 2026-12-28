@@ -3,7 +3,7 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
-## 1.17.0
+## 1.18.0
 
 **Use a task's tab from anywhere.** Show tab (and every tab link an agent
 sends you) now opens the page live in tavya, and you can use it there: click,
@@ -11,6 +11,13 @@ scroll, type, paste, enter a code. It works the same from your phone. On the
 computer where tavya's browser runs, its window also comes to the front where
 your desktop allows it (X11, Sway, Hyprland, KDE); elsewhere tavya names the
 window to switch to: *tavya — your account*.
+
+## 1.17.0
+
+**No more warning bar in tavya’s browser.** Its window no longer opens with
+Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still
+see the ordinary Chrome it is, so Google’s sign-in still works there, and the
+window still has its “tavya — <account>” title.
 
 ## 1.16.0
 

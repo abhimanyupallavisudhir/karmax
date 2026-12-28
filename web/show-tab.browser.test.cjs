@@ -581,7 +581,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
 
       // A browser too old to be driven: its pictures, saying so in one line with the exact update command; clicks go nowhere.
       {
-        const note = { reason: 'Picture only: update the tavya CLI to use it here.', fix: { title: 'Update the tavya CLI', command: UPDATE }, detail: '1.16.0 sends pictures only; 1.17.0 or later takes your clicks and typing.' };
+        const note = { reason: 'Picture only: update the tavya CLI to use it here.', fix: { title: 'Update the tavya CLI', command: UPDATE }, detail: '1.17.0 sends pictures only; 1.18.0 or later takes your clicks and typing.' };
         const { context, page, errors, said } = await open({ pages: [AMAZON], viewOf: pending,
           drive: async (ws) => ws.send(JSON.stringify({ type: 'view', shown: true, ...AMAZON, image: frameImage, at: Date.now(), note })) });
         await page.locator('#ck-thread .msg-show-tab .show-tab').click();

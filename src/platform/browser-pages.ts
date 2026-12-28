@@ -26,7 +26,7 @@ import { versionAtLeast } from '../domain/person-devices.js';
 /** The versions that bring a tab to the front (`capabilities: {reveal: 1}`): older ones are asked to update. */
 export const REVEAL_VERSIONS = { extension: '1.4.0', cli: '1.11.0', desktop: '1.3.0' } as const;
 /** The versions whose live view the person can use (`capabilities: {drive: 1}`): older ones only send pictures. */
-export const DRIVE_VERSIONS = { extension: '1.6.0', cli: '1.17.0', desktop: '1.9.0' } as const;
+export const DRIVE_VERSIONS = { extension: '1.6.0', cli: '1.18.0', desktop: '1.9.0' } as const;
 /** How long a browser has to start streaming a page (it activates the tab and measures it). */
 const DRIVE_MS = 8_000;
 /** How long a browser has to answer (it focuses a window and a tab: instant when it is there). */

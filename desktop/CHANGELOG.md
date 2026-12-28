@@ -6,6 +6,10 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Use a task's tab from anywhere.** Show tab (and every tab link an agent sends you) now opens the page live in tavya, and you can use it there: click, scroll, type, paste, enter a code. It works the same from your phone. On this computer the app's browser window also comes to the front where your desktop allows it (Windows, the Mac, X11, Sway, Hyprland, KDE); on GNOME under Wayland, which lets no app raise its own window, tavya names the window to switch to: *tavya — your name*.
 
+## 1.8.1
+
+**No more warning bar in tavya’s browser.** Its window no longer opens with Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still see the ordinary Chrome it is, so Google’s sign-in still works there, and the window still has its “tavya — <account>” title.
+
 ## 1.8.0
 
 **Let agents use this screen on Windows (early access).** Tick **Let agents use this screen** in the tavya menu and your agents can see and use the apps on this PC, as on Linux and the Mac: the amber frame and pill show when one is at work, your own mouse or keys make it wait, and **Esc** stops it. Browsers, tavya’s own windows, the administrator and sign-in prompts and password fields stay off limits, and so does any window running as administrator; Outlook, Teams, WhatsApp, password managers, banking apps and the Terminal (with the Run box, Start’s search, Task Manager and File Explorer’s address bar, which run commands as you) ask you once first. The main display only, for now.

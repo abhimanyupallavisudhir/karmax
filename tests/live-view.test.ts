@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { inputCommands, liveViews } from '../browser-extension/lib/live-view.js';
 import { inputBudget, tabInputEvents } from '../src/domain/tab-input.js';
 import { raiseCommands, raiseWindow } from '../src/relay/raise-window.mjs';
+import { windowTitle } from '../src/relay/local-browser.mjs';
 
 /**
  * Show tab's live view, driven (#1840; wiki features/browser-extension § Show tab): the browser's side
@@ -69,7 +70,7 @@ function fakeTab() {
     if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 1200, clientHeight: 800 } };
     if (method === 'Page.captureScreenshot') return { data: 'JPEG' };
     return {};
-  }) };
+  }), viewing: vi.fn() };
   const pages = { get: vi.fn(async (_task: unknown, pageId: number) => { if (pageId !== 2) throw Object.assign(new Error('That tab was closed.'), { extra: { code: 'no_page' } }); return { tabId: 7, pageId: 2 }; }),
     show: vi.fn(async () => undefined), unhide: vi.fn(async () => undefined) };
   const views = liveViews({ cdp, pages, post: (message: Record<string, any>) => posted.push(message) });
@@ -92,7 +93,7 @@ describe('the browser’s side of the live view', () => {
     await t.views.stopAll();
   });
 
-  it('frames: each sent on, acknowledged to Chrome only once tavya painted it (or after 2 s); other tabs’ frames are let go', async () => {
+  it('frames: each sent on, acknowledged to Chrome only once tavya painted it (or after 2 s); other tabs’ frames are left alone', async () => {
     vi.useFakeTimers();
     try {
       const t = fakeTab();
@@ -112,7 +113,8 @@ describe('the browser’s side of the live view', () => {
       t.views.onEvent(7, 'Page.screencastFrame', { data: 'X', sessionId: 43 }, 'frame-session');
       t.views.onEvent(9, 'Page.screencastFrame', { data: 'X', sessionId: 44 });
       expect(t.posted).toHaveLength(before);
-      expect(t.sent.filter(([m]) => m === 'Page.screencastFrameAck').at(-1)).toEqual(['Page.screencastFrameAck', { sessionId: 44 }]);
+      // …and is never acked here: an unviewed tab's frames are the driver's screenshot, which acks its own (#1839).
+      expect(t.sent.filter(([m]) => m === 'Page.screencastFrameAck').at(-1)).toEqual(['Page.screencastFrameAck', { sessionId: 42 }]);
       await t.views.stopAll();
     } finally { vi.useRealTimers(); }
   });
@@ -141,6 +143,24 @@ describe('the browser’s side of the live view', () => {
       expect(shots()).toBe(before + 2);
       await t.views.stopAll();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('tells the driver its tab is viewed while a view lasts, so an agent’s screenshot leaves the screencast alone (#1839)', async () => {
+    const t = fakeTab();
+    await t.views.start({ view: 'v1', task: { id: 't' }, page_id: 2 });
+    expect(t.cdp.viewing.mock.calls).toEqual([[7, true]]);
+    // Taken over by another device: still viewed, never a gap the driver could start its own screencast in.
+    await t.views.start({ view: 'v2', task: { id: 't' }, page_id: 2 });
+    expect(t.cdp.viewing.mock.calls).toEqual([[7, true], [7, true]]);
+    await t.views.stop('v2');
+    expect(t.cdp.viewing.mock.calls.at(-1)).toEqual([7, false]);
+    await t.views.start({ view: 'v3', task: { id: 't' }, page_id: 2 });
+    t.views.tabGone(7);
+    expect(t.cdp.viewing.mock.calls.at(-1)).toEqual([7, false]);
+    // A driver without it (before #1839): nothing breaks.
+    const bare = liveViews({ cdp: { send: async () => ({}) }, pages: { get: async () => ({ tabId: 1, pageId: 1 }), show: async () => undefined }, post: () => {} });
+    await expect(bare.start({ view: 'b', task: 't', page_id: 1 })).resolves.toMatchObject({ page_id: 1 });
+    await bare.stopAll();
   });
 
   it('ends: stopped (the screencast with it), the tab closed, or taken over by the person’s other device', async () => {
@@ -179,6 +199,20 @@ describe('raising the real window on its computer (what each desktop allows)', (
     expect(programs({ WAYLAND_DISPLAY: 'wayland-0', XDG_CURRENT_DESKTOP: 'ubuntu:GNOME', XDG_SESSION_TYPE: 'wayland' }, 'wmctrl', 'xdotool')).toEqual([]);
     // …unless Chrome runs under XWayland there (its DISPLAY too).
     expect(programs({ WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0', XDG_CURRENT_DESKTOP: 'GNOME' }, 'wmctrl')).toEqual(['wmctrl']);
+  });
+
+  it('the window’s title: its own when Chrome’s launch titled it (#1837), else the shown tab’s, else by process only', () => {
+    expect(windowTitle({ titled: true, title: 'tavya — Ada' })).toBe('tavya — Ada');
+    // CDP opened the window (the titled launch never came): Chrome titles it by its active tab, which reveal just chose.
+    expect(windowTitle({ titled: false, title: 'tavya — Ada', pageTitle: ' Choose a Profile ' })).toBe('Choose a Profile');
+    expect(windowTitle({ titled: false, title: 'tavya — Ada', pageTitle: 'about:blank' })).toBeUndefined();
+    expect(windowTitle({ titled: false, title: 'tavya — Ada', pageTitle: 'x'.repeat(300) })).toHaveLength(100);
+    // No title: only what raises by process (sway, Hyprland), never a title search that might pick another window.
+    const programs = (env: Record<string, string>) => raiseCommands({ title: undefined, pid: 42, platform: 'linux', env, has: has('wmctrl', 'xdotool', 'kdotool', 'swaymsg') }).map((c) => c.program);
+    expect(programs({ DISPLAY: ':0' })).toEqual([]);
+    expect(programs({ WAYLAND_DISPLAY: 'w', SWAYSOCK: 's', XDG_CURRENT_DESKTOP: 'KDE' })).toEqual(['swaymsg']);
+    // An untitled window is matched by its start: Chrome's own title is "<page title> - Chromium".
+    expect(raiseCommands({ title: 'Choose a Profile', pid: 42, platform: 'linux', env: { DISPLAY: ':0' }, has: has('xdotool') })[0]!.args).toEqual(['search', '--name', '^Choose a Profile', 'windowactivate']);
   });
 
   it('macOS and Windows: that Chrome’s own process, activated', () => {
