@@ -2,6 +2,12 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.10.0
+
+**The app's browser stays behind your windows.** New agent pages open in a tab behind the one you are looking at, and the window no longer jumps in front of your own windows when an agent opens a page. Checkouts whose card fields check themselves when you leave them (as many payment forms do) are ready when the agent presses Pay, even while you work in another window.
+
+**A click says what happened.** After an agent clicks, tavya tells it what followed within two seconds: a new page, a new tab, a download, a request, or a change on the page. When nothing followed, or something covered the button, the click shows as "no effect" in the browser log and the agent is told not to press a Pay or Order button again blindly.
+
 ## 1.9.0
 
 **Use a task's tab from anywhere.** Show tab (and every tab link an agent sends you) now opens the page live in tavya, and you can use it there: click, scroll, type, paste, enter a code. It works the same from your phone. On this computer the app's browser window also comes to the front where your desktop allows it (Windows, the Mac, X11, Sway, Hyprland, KDE); on GNOME under Wayland, which lets no app raise its own window, tavya names the window to switch to: *tavya — your name*.

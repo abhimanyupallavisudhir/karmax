@@ -161,6 +161,9 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
     async attach(tabId: number) { return cdp.state(tabId); },
     async snapshot(tabId: number) { for (const node of described.keys()) cdp.state(tabId).uids.set(String(node), node); return 'snapshot'; },
     async click(tabId: number, node: number) { const to = clickTo.get(node); if (to) await navigate(tabId, to); },
+    // What followed a click (driver.js § What followed a click): here, the navigation it started.
+    async watch(tabId: number) { return { from: pages.get(tabId)!.url }; },
+    async followed(tabId: number, watching: { from: string }) { const url = pages.get(tabId)?.url; return { reached: true, after: url && url !== watching.from ? { navigated: url } : {} }; },
     async fill() {},
     async writeSecret(tabId: number) { return { origin: new URL(pages.get(tabId)!.url).origin }; },
     async remember() {},

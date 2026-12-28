@@ -58,6 +58,10 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** fill_credential writes a dropdown too: its check answers a <select>'s options, its write chooses one (`capabilities:
    *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.7.0). */
   selects?: boolean;
+  /** Its agent tabs act as in a focused window (driver.js § A focused window: a tab behind others takes clicks, a field's
+   *  blur fires) and a click says what followed (`after`) (`capabilities: {focused: 1}`, #1839, admin-docs #12: Tello's
+   *  Finalize Order did nothing; extension 1.7.0, CLI 1.19.0, app 1.10.0). */
+  focused?: boolean;
   /** Sites tavya named to it as open after it refused them (tavya's browser on a computer only): one from before simple
    *  permissions (CLI ≤ 1.11.x, app ≤ 1.3.x) judges payments, banking, government and password sites by its own categories
    *  and opens one only when its policy names it (tavya-error df96fe87b088163d). Kept for this connection. */
@@ -139,6 +143,7 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.transfers = Number(message.capabilities?.transfers) >= 1;
         connection.selects = Number(message.capabilities?.selects) >= 1;
         connection.drive = Number(message.capabilities?.drive) >= 1;
+        connection.focused = Number(message.capabilities?.focused) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);

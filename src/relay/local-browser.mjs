@@ -336,13 +336,10 @@ export class LocalBrowser {
           const tab = routes.get(tabId);
           await cdp.detach(tabId);
           // Its window's last tab: a blank one is left, so an agent never closes the window (which says the person closed it).
-          if (tab && this.pageTargets.size <= 1) await this.cdp.send('Target.createTarget', { url: 'about:blank' }).catch(() => {});
+          if (tab && this.pageTargets.size <= 1) await this.cdp.send('Target.createTarget', { url: 'about:blank', background: true }).catch(() => {});
           if (tab) await this.cdp.send('Target.closeTarget', { targetId: tab.targetId }).catch(() => {});
           this.forget(tabId);
         },
-        show: async (tabId) => { await cdp.send(tabId, 'Page.bringToFront').catch(() => {}); },
-        // Its person looks at it from tavya (Show tab's live view): a minimised window is restored, as Show tab does here.
-        unhide: async (tabId) => { const tab = routes.get(tabId); if (tab) await this.restore(tab.targetId); },
       },
       taskOf: async (tabId) => routes.get(tabId)?.taskId,
       files: { receive: (files, asked) => this.transfers.receive(files, asked), path: (file, asked) => this.transfers.path(file, asked) },
@@ -560,8 +557,14 @@ export class LocalBrowser {
     if (shown?.bounds?.windowState === 'minimized') await this.cdp.send('Browser.setWindowBounds', { windowId: shown.windowId, bounds: { windowState: 'normal' } }).catch(() => {});
   }
 
+  /**
+   * A new tab of the task's, behind the one its window shows: opening it never brings tavya's window in front of the
+   * person's (a foreground tab would, and the mouse press of a click in the tab a window shows activates that window,
+   * on Linux at least). Agents work there as in a focused window all the same (driver.js § A focused window), and the
+   * person sees it with Show tab, or by picking its tab.
+   */
   async openPage(task) {
-    const { targetId } = await this.cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { targetId } = await this.cdp.send('Target.createTarget', { url: 'about:blank', background: true });
     const tabId = this.adopt(targetId, task);
     await cdp.attach(tabId);
     return { tabId, pageId: routes.get(tabId).pageId };
@@ -682,7 +685,7 @@ export class LocalBrowser {
       ws.onopen = () => {
         this.lastHeard = Date.now();
         this.send(ws, { type: 'hello', device: { id: this.deviceId, browser: this.label, version: this.options.version ?? '' }, stopped: false,
-          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1, selects: 1, drive: 1 },
+          policy: { free: 1 }, capabilities: { credentials: 1, receipts: 1, reveal: 1, ordinary: 1, files: 1, transfers: 1, selects: 1, drive: 1, focused: 1 },
           pages: [...routes.values()].filter((tab) => tab.browser === this).map(({ taskId, pageId }) => ({ taskId, pageId })) });
       };
       ws.onmessage = (event) => {
