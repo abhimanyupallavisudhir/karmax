@@ -16,6 +16,8 @@ import { lendSite, lentSites, revokeSite, siteLent } from '../src/platform/lent.
 import type { BrowserKind } from '../src/gateway/browser-hub.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { approxSite, siteAccess, ssoTarget } from '../browser-extension/lib/policy.js';
+import { siteAccess as siteAccess1111 } from './fixtures/tavya-browser-1.11.1/policy.js';
+import sites1111 from './fixtures/tavya-browser-1.11.1/sites.json' with { type: 'json' };
 import { extensionIdFromKey, bundledExtensionId, browserRedirectUris, STORE_EXTENSION_IDS } from '../src/auth/browser-extension-ids.js';
 import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-download.js';
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_SERVER_ACTIONS } from '../src/domain/person-browser-tool.js';
@@ -384,6 +386,45 @@ describe('agents act freely: no action anywhere asks', () => {
     for (const url of ['https://github.com/settings', 'https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fnew.example.org%2Fcb'])
       expect(await f.run(own.id, 'new_page', { url })).toMatchObject({ status: 'done' });
     expect(await f.requests()).toEqual([]);
+  });
+
+  /**
+   * tavya-error df96fe87b088163d and c00291e86b71ddc3: tavya's browser from before simple permissions (CLI ≤ 1.11.x, app
+   * ≤ 1.3.x) still judges sites by its own categories (payments, banking, accounts, passwords…) and opens one only when
+   * the policy names it, whatever `otherSites` says. Since #1796 tavya sent it no sites at all: bill.com was refused five
+   * times over ("tavya and that browser disagree"), and accounts.google.com was first lent on a needless ask, then refused
+   * the same way. Decided here by that browser's own policy.js (tests/fixtures/tavya-browser-1.11.1).
+   */
+  it.each([
+    ['bill.com', 'https://login.us.bill.com/neo/id/mfa-challenge', true],
+    ['bill.com', 'https://login.us.bill.com/neo/id/mfa-challenge', false],
+    ['accounts.google.com', 'https://accounts.google.com/v3/signin/challenge/pwd', true],
+    ['accounts.google.com', 'https://accounts.google.com/v3/signin/challenge/pwd', false],
+  ])('an older tavya browser (CLI 1.11.1) refusing %s (%s, lent: %s) is told it may open it, and the command goes on; nothing asks', async (site, url, lent) => {
+    const f = await fixture({ kind: 'computer', version: '1.11.1' });
+    if (lent) await lendSite(f.store, 'ada', site, 'user:ada');
+    let refusals = 0;
+    // As 1.11.1's command code answers: the page's site judged by the policy tavya last sent, as it was sent.
+    f.respondWith(() => {
+      const verdict = siteAccess1111(sites1111, JSON.parse(f.browser.policy.json || '{}'), url, { consoleHosts: ['tavya.io'] });
+      if (verdict.access !== 'allowed') {
+        refusals++;
+        return { ok: false, error: `${verdict.site} isn't allowed yet.`, code: verdict.access === 'ask' ? 'needs_site' : 'blocked', site: verdict.site, url, acted: false,
+          ...(verdict.category ? { category: verdict.category } : {}) };
+      }
+      return { ok: true, data: { page_id: 1, url, site, snapshot: 'uid=1 RootWebArea' } };
+    });
+    const own = await f.task('ada');
+    expect(siteAccess1111(sites1111, JSON.parse(f.browser.policy.json || '{}'), url).access).not.toBe('allowed');
+    expect(await f.run(own.id, 'take_snapshot', { page_id: 1 })).toMatchObject({ status: 'done', snapshot: expect.stringContaining('RootWebArea') });
+    expect(refusals).toBe(1);
+    expect(JSON.parse(f.browser.policy.json).sites).toEqual({ [site]: { access: 'allowed' } });
+    // Named once, it holds for the rest of the connection: the next command is not refused first.
+    expect(await f.run(own.id, 'click', { uid: '1', page_id: 1 })).toMatchObject({ status: 'done' });
+    expect(refusals).toBe(1);
+    // Nothing was borrowed or asked: tavya's browser on a computer holds no identity of Ada's.
+    expect(await f.requests()).toEqual([]);
+    expect(await siteLent(f.store, 'ada', site)).toBe(lent);
   });
 });
 

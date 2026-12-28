@@ -55,6 +55,10 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** fill_credential writes a dropdown too: its check answers a <select>'s options, its write chooses one (`capabilities:
    *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.7.0). */
   selects?: boolean;
+  /** Sites tavya named to it as open after it refused them (tavya's browser on a computer only): one from before simple
+   *  permissions (CLI ≤ 1.11.x, app ≤ 1.3.x) judges payments, banking, government and password sites by its own categories
+   *  and opens one only when its policy names it (tavya-error df96fe87b088163d). Kept for this connection. */
+  named?: Set<string>;
   /** The policy last sent (its sites lent to agents): its version and JSON. */
   policy: { version: number; json: string };
   /** Tasks attached to it (they hold pages or sent it a command). */
