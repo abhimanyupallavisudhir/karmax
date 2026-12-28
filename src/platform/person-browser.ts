@@ -295,7 +295,10 @@ export class PersonBrowser {
    */
   async fillCredential(input: Omit<RunInput, 'action'>, fill: CredentialFill): Promise<Record<string, unknown>> {
     let value: string | undefined;
-    const credential: CredentialFill = { ...fill, resolve: async (checked) => value ??= await fill.resolve(checked) };
+    // A value the field cannot take (a dropdown with no option for it, a position past its end) is the agent's answer.
+    const credential: CredentialFill = { ...fill, resolve: async (checked) => value ??= await fill.resolve(checked).catch((error: unknown) => {
+      throw error instanceof Refused ? error : new Refused('bad_request', error instanceof Error ? error.message : String(error));
+    }) };
     const answered = scrubSignInCodes(await this.runCommand({ ...input, action: 'fill_credential' }, { credential }));
     return value ? withoutValue(answered, value) : answered;
   }

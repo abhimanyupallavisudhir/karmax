@@ -59,3 +59,12 @@ export function characterOption(options: CharacterOption[], text: string): strin
     ?? pick((s) => !!wanted && plain(s) === plain(wanted))
     ?? (number(wanted) !== undefined ? pick((s) => number(s) === number(wanted)) : undefined);
 }
+
+/** fill_credential's words on a bank sign-in, the same in every agent's tool list (wiki features/blind-use § Bank sign-ins). */
+export const BANK_SIGN_IN_STEPS = 'A bank sign-in, step by step: (1) list_credentials shows the item\'s field names, never their values (e.g. "PIN", "Memorable word", "Customer number", or "card number" and "card expiry" from the card the login names); (2) type the identifier and each whole value with field: "<name>"; (3) when the page asks for some characters ("the 2nd, 4th and 6th digits of your PIN", "the last 4 digits of your card"), read which from the page (that text is not secret) and add positions: [2, 4, 6], with one selector/uid for them all (typed in that order) or one per position (a box or a dropdown each: a dropdown gets the option for its character); (4) press the page\'s own button. You never get characters back, and an error names a position, never a value. Reveal (get_credential) is the last resort.';
+
+/** The `field` parameter of fill_credential. */
+export const FILL_FIELD_HELP = 'Default: the item\'s secret (password, secret or privateKey). username; totp types the current one-time code; or any field name list_credentials shows for the item (a PIN, a memorable word, a customer number, "card number", "card expiry"), case-insensitive.';
+
+/** The `positions` parameter of fill_credential. */
+export const FILL_POSITIONS_HELP = 'Only these characters of the value, 1-based in the order the page asks: [2, 4, 6]; "last", "last-1"… count from the end (the last 4 digits: ["last-3", "last-2", "last-1", "last"]). In a grouped number (a card number, a sort code) only digits count. Give one selector/uid for them all or one per position.';

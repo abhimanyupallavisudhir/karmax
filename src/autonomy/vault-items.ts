@@ -118,12 +118,12 @@ export function hasFieldKey(item: Pick<VaultItem, 'fields' | 'named'>, key: Item
   return isNamedKey(key) ? !!item.named?.some((field) => namedKey(field.name) === key) : item.fields.includes(key);
 }
 
-/** Every field an agent may name for this item, by name only: the built-in ones it holds, its named fields, and a
- *  linked card's (wiki features/blind-use § Bank sign-ins). */
-export function fieldNames(item: Pick<VaultItem, 'type' | 'fields' | 'named' | 'username' | 'card'>): string[] {
+/** The fields an item holds, by name only: the built-in ones, its named fields, and a linked card's (wiki
+ *  features/blind-use § Bank sign-ins). Its username is metadata, said beside them. */
+export function fieldNames(item: Pick<VaultItem, 'fields' | 'named' | 'card'>): string[] {
   const own = item.named?.map((field) => field.name) ?? [];
   const card = item.card ? CARD_SIGN_IN_FIELDS.filter((name) => !own.some((field) => field.toLowerCase() === name)) : [];
-  return [...(item.type === 'login' && item.username ? ['username'] : []), ...item.fields, ...own, ...card];
+  return [...item.fields, ...own, ...card];
 }
 
 /** The field `asked` names on this item: a built-in field of its type, else one of its named fields (any case;
