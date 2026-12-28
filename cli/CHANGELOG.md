@@ -3,6 +3,13 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.17.0
+
+**No more warning bar in tavya’s browser.** Its window no longer opens with
+Chrome’s grey “You are using an unsupported command-line flag” bar. Sites still
+see the ordinary Chrome it is, so Google’s sign-in still works there, and the
+window still has its “tavya — <account>” title.
+
 ## 1.16.0
 
 **Show tab works from your phone.** When you open a task's tab from another
