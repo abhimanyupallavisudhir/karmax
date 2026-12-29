@@ -1159,9 +1159,14 @@ export function clickFollowed(data: Record<string, unknown>): string | undefined
   const after = data.after;
   if (!after || typeof after !== 'object') return undefined;
   const what = typeof data.clicked === 'string' && data.clicked ? `“${data.clicked.slice(0, 80)}”` : 'the element';
+  if (data.pressed === false) {
+    const over = typeof data.landed_on === 'string' && data.landed_on ? data.landed_on.slice(0, 120) : 'something';
+    return `Not pressed: ${over} is over ${what} (a banner, a dialog, an overlay), so nothing was clicked. `
+      + 'take_snapshot, close or move what is in the way, and click it again.';
+  }
   if (data.reached === false) {
     const landed = typeof data.landed_on === 'string' && data.landed_on ? data.landed_on.slice(0, 120) : '';
-    return `The click did not reach ${what}${landed ? `: it landed on ${landed}, which covers it (a banner, a dialog, an overlay)` : ''}. `
+    return `The click did not reach ${what}${landed ? `: it landed on ${landed} instead (the page moved, or something came over it)` : ''}. `
       + 'take_snapshot, clear what is in the way, and click it again.';
   }
   if (Object.keys(after).length) return undefined;
