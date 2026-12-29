@@ -219,11 +219,11 @@ describe('autonomous project', () => {
       await f.api.routeCredentialRequest(agent, { id: 'vreq_1', taskId: task.id, itemId: shared.id, mode: 'use', status: 'pending',
         why: 'to refund order 42', createdAt: Date.now() });
       if (scope === 'project') expect(await deciders()).toEqual([]);
-      else expect(String((await deciders())[0]!.params.prompt)).toMatch(/may use "Stripe dashboard" \(stripe\.com\)/);
+      else expect(String((await deciders())[0]!.params.prompt)).toMatch(/may use “Stripe dashboard” \(stripe\.com\)/);
       await f.api.routeCredentialRequest(agent, { id: 'vreq_2', taskId: task.id, itemId: own.id, mode: 'reveal', status: 'pending',
         why: 'to read the admin password', createdAt: Date.now() });
       const decider = (await deciders()).find((candidate) => String(candidate.params.prompt).includes('vreq_2'))!;
-      expect(String(decider.params.prompt)).toMatch(/may see the plaintext of "Shop admin" \(shop\.example\)/);
+      expect(String(decider.params.prompt)).toMatch(/may see the plaintext of “Shop admin” \(shop\.example\)/);
       expect(String(decider.params.prompt)).toMatch(/POST \/api\/vault\/requests\/vreq_2\/resolve/);
     }
   });

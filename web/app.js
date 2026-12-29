@@ -11021,12 +11021,13 @@ function rowRequestsHtml(t) {
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
-  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
   const decisions = [
     ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
-      const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work` : request.ask
-        || (request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`);
+      // Named, never by its id (src/domain/vault-ask.ts): the server's question, else the reader's copy of the item.
+      const what = vaultItemPhrase(item || (request.label ? { label: request.label } : undefined));
+      const question = request.kind === 'reset' ? `${what.charAt(0).toUpperCase()}${what.slice(1)} didn’t work` : request.ask
+        || (request.mode === 'reveal' ? `Show ${what} to the agent?` : `Use ${what} without seeing it?`);
       // Choosing a credential, or fixing one, happens on the task page.
       const answers = (request.itemId || request.site) && request.kind !== 'reset'
         ? credentialChoices(request, item).filter(([act]) => act !== 'always' || request.owner || request.site)
@@ -17267,7 +17268,7 @@ function authorizerDecidedRows(v) {
     ...(S.permissionRequests || []).filter(fresh).map((request) => line('data-preq', request, permissionAskHtml(request, 'approval-request-ask'))),
     ...(S.authorizationRequests || []).filter(fresh).map((request) => line('data-areq', request, authorizationAskHtml(request, S.approvalItems, 'approval-request-ask'))),
     ...(S.approvalRequests || []).filter(fresh).map((request) => line('data-vreq', request,
-      `<span class="approval-request-ask">${esc(request.ask || (S.approvalItems || []).find((item) => item.id === request.itemId)?.label || 'A vault item')}</span>`)),
+      `<span class="approval-request-ask">${esc(request.ask || vaultItemPhrase((S.approvalItems || []).find((item) => item.id === request.itemId)))}</span>`)),
   ].join('');
 }
 
@@ -40055,6 +40056,26 @@ function blindUseNote(request, item) {
 // A credential request's answers, each named by what it allows: [action, label,
 // what it does (its tooltip), class]. Least to most, then Deny; the usual one
 // (for the task that asked) is the primary button.
+// A vault item as a sentence names it (src/domain/vault-ask.ts keeps the same rule): a password-store path by its site
+// segment, else its last segment (“finances/banks/wise.com/me@x.com” → “wise.com”); never an id; gone or hidden, by its type.
+function vaultItemName(label) {
+  const text = String(label ?? '').trim();
+  if (!text.includes('/')) return text;
+  const parts = text.split('/').map((part) => part.trim()).filter(Boolean);
+  return parts.find((part) => !part.includes('@') && /^(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(part)) ?? parts.at(-1) ?? text;
+}
+function unnamedVaultItem(type) {
+  const kind = String(type ?? '').toLowerCase();
+  return kind === 'login' || kind === 'passkey' ? 'a saved login' : kind === 'ssh-key' ? 'a saved SSH key' : kind === 'api-key' || kind === 'env' ? 'a saved key'
+    : kind === 'session' ? 'a saved session' : kind === 'note' ? 'a saved note' : 'a saved credential';
+}
+function vaultItemPhrase(item) {
+  const name = vaultItemName(item?.label);
+  if (!name || /^vi_[a-z0-9]+$/i.test(name)) return unnamedVaultItem(item?.type);
+  const site = (item?.domains || []).find(Boolean);
+  const same = site && name.toLowerCase().replace(/^www\./, '') === site.toLowerCase().replace(/^www\./, '');
+  return `“${name}”${site && !same ? ` (${site})` : ''}`;
+}
 function credentialChoices(request, item) {
   const what = item ? `“${item.label}”` : 'it';
   const once = ({
@@ -40078,7 +40099,8 @@ function credentialChoices(request, item) {
 }
 
 function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = true, inTask = false } = {}) {
-  const itemLabel = (id) => items.find((item) => item.id === id)?.label || requests.find((request) => request.itemId === id)?.label || id;
+  // Named, never by its id (src/domain/vault-ask.ts): the reader's own copy of the item, else the label the server sent.
+  const itemPhrase = (request) => vaultItemPhrase(items.find((item) => item.id === request.itemId) || (request.label ? { label: request.label } : undefined));
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.length
@@ -40089,7 +40111,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const choices = credentialChoices(request, item);
       // Not in the vault: filled in right here (its fields), unless the person picked one of the vault's.
       const fill = request.fill && mayApproveRequest(request) ? request.fill : null;
-      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : request.fill?.type ? `“${esc(request.fill.label)}”`
+      const name = request.itemId ? esc(itemPhrase(request)) : request.fill?.type ? `“${esc(request.fill.label)}”`
         : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
       // A person's own item says whose it is (wiki features/personal-items).
@@ -40129,7 +40151,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
   const history = recent.length
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
-        <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.label || request.site?.site || request.domain || request.name || '?')}</span>
+        <span>${esc(request.itemId ? itemPhrase(request) : request.label || request.site?.site || request.domain || (String(request.name || '').startsWith('vi_') ? '' : request.name) || unnamedVaultItem())}</span>
         <span class="task-sub">${esc(request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
           : ({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
         ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
