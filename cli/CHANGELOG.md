@@ -3,6 +3,14 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.20.0
+
+**Bank sign-ins in tavya's browser.** When a bank asks for "the 2nd, 4th and
+6th digits of your PIN" or a letter of your memorable word, an agent types
+just those characters from your vault, one box or dropdown each, without
+seeing them. Each box stays blank in screenshots and in what the agent reads
+of the page.
+
 ## 1.19.1
 
 **Agents tick boxes where you would.** Many sites hide a checkbox itself and

@@ -4,6 +4,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 ## 1.11.0
 
+**Bank sign-ins in the app's browser.** When a bank asks for "the 2nd, 4th and 6th digits of your PIN" or a letter of your memorable word, an agent types just those characters from your vault, one box or dropdown each, without seeing them. Each box stays blank in screenshots and in what the agent reads of the page.
+
 **Answer from the notification.** On the Mac, a notification asking you something now has its answers as buttons (Allow / Deny, Approve, Confirm, Done…): press one and it's answered, without opening the task. Asked again or answered elsewhere, it says so; anything that needs more than a press still opens the task.
 
 ## 1.10.1

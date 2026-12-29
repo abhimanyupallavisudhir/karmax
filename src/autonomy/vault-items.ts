@@ -71,6 +71,77 @@ export const ITEM_FIELDS: Record<VaultItemType, VaultFieldName[]> = {
   note: ['note'],
 };
 
+/**
+ * A value a login holds under a name of its own: a bank's PIN, memorable word, security answer, customer number…
+ * (wiki features/blind-use § Bank sign-ins). `secret` ones are typed masked and kept from the agent like a password;
+ * plain ones (a customer number, an email) are typed as they are. Their values live in the vault under
+ * `itemHandle(id, namedKey(name))`; the item lists names only.
+ */
+export interface NamedField { name: string; secret: boolean }
+
+/** How a field of an item is addressed below the item: a built-in field, or a named one by its lower-cased name. */
+export type ItemFieldKey = VaultFieldName | `named:${string}`;
+export const namedKey = (name: string): `named:${string}` => `named:${name.trim().toLowerCase()}`;
+export const isNamedKey = (key: string): key is `named:${string}` => key.startsWith('named:');
+
+/** What fill_credential calls the built-in fields, which no named field may be called. */
+export const BUILT_IN_FIELD_NAMES = ['username', 'password', 'totp', 'otpauth', 'note', 'notes', 'secret', 'privatekey', 'env', 'passkey', 'session'];
+
+/** A login that names the payment card it signs in with (a bank that asks for a card number): what its fields are
+ *  called. The values are the card's, typed only on the login's sites and never revealed. */
+export const CARD_SIGN_IN_FIELDS = ['card number', 'card expiry'] as const;
+export type CardSignInField = (typeof CARD_SIGN_IN_FIELDS)[number];
+
+/** At most this many named fields on one item, each name at most this long. */
+export const MAX_NAMED_FIELDS = 50;
+export const MAX_FIELD_NAME = 64;
+
+/** A named field's name as given, or why it cannot be one. */
+export function namedFieldError(name: string): string | undefined {
+  const trimmed = name.trim();
+  if (!trimmed) return 'a named field needs a name';
+  if (trimmed.length > MAX_FIELD_NAME) return `a field name is at most ${MAX_FIELD_NAME} characters`;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return 'a field name is one line of text';
+  if (BUILT_IN_FIELD_NAMES.includes(trimmed.toLowerCase()) || trimmed.toLowerCase().replace(/\s+/g, '') === 'privatekey')
+    return `"${trimmed}" is a built-in field: use that field instead`;
+  return undefined;
+}
+
+/** The item's named field called `name` (any case), if it has one. */
+export function namedField(item: Pick<VaultItem, 'named'>, name: string): NamedField | undefined {
+  const wanted = name.trim().toLowerCase();
+  return item.named?.find((field) => field.name.toLowerCase() === wanted);
+}
+
+/** Does the item hold a value for this field key? */
+export function hasFieldKey(item: Pick<VaultItem, 'fields' | 'named'>, key: ItemFieldKey): boolean {
+  return isNamedKey(key) ? !!item.named?.some((field) => namedKey(field.name) === key) : item.fields.includes(key);
+}
+
+/** The fields an item holds, by name only: the built-in ones, its named fields, and a linked card's (wiki
+ *  features/blind-use § Bank sign-ins). Its username is metadata, said beside them. */
+export function fieldNames(item: Pick<VaultItem, 'fields' | 'named' | 'card'>): string[] {
+  const own = item.named?.map((field) => field.name) ?? [];
+  const card = item.card ? CARD_SIGN_IN_FIELDS.filter((name) => !own.some((field) => field.toLowerCase() === name)) : [];
+  return [...item.fields, ...own, ...card];
+}
+
+/** The field `asked` names on this item: a built-in field of its type, else one of its named fields (any case;
+ *  `named:<name>` too). Undefined when it has neither. */
+export function fieldKeyOf(item: Pick<VaultItem, 'type' | 'named'>, asked: string): ItemFieldKey | undefined {
+  const name = asked.trim();
+  if ((ITEM_FIELDS[item.type] as string[]).includes(name)) return name as VaultFieldName;
+  const field = namedField(item, isNamedKey(name) ? name.slice('named:'.length) : name);
+  return field ? namedKey(field.name) : undefined;
+}
+
+/** A linked card's field `asked` names (`card number`, `card expiry`), unless the login has its own field of that name. */
+export function cardFieldOf(item: Pick<VaultItem, 'card' | 'named'>, asked: string): CardSignInField | undefined {
+  const name = asked.trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  if (!item.card || namedField(item, name)) return undefined;
+  return CARD_SIGN_IN_FIELDS.find((field) => field === name);
+}
+
 export interface VaultItemPolicy {
   /** Non-revealing use (browser fill, spawn-time injection). */
   use: 'auto' | 'ask';
@@ -143,6 +214,11 @@ export interface VaultItem {
   /** Which secret fields currently have stored values (never the values); a
    * reference's: the fields its manager supplies. */
   fields: VaultFieldName[];
+  /** A login's own named values (PIN, memorable word…), names only: `NamedField`. */
+  named?: NamedField[];
+  /** A login that signs in with a payment card's number or expiry: that card's id (a person links it, never an
+   *  agent). Its `CARD_SIGN_IN_FIELDS` are typed only on this login's sites. */
+  card?: string;
   policy: VaultItemPolicy;
   /** `source`: manual | connector:<name> | task:<id>. `externalId` identifies
    *  an imported connector item (and remains the legacy single write-back
@@ -383,7 +459,7 @@ export function onceView(item: Pick<VaultItem, 'type' | 'envVar'>, pass: { mode:
  *  it covers this turn, or the next one to start. */
 export type TurnPassState = 'this_turn' | 'next_turn';
 
-export function itemHandle(itemId: string, field: VaultFieldName): string {
+export function itemHandle(itemId: string, field: ItemFieldKey): string {
   return `item:${itemId}:${field}`;
 }
 
@@ -819,8 +895,8 @@ export class VaultItems {
   /** Internal: read a stored secret WITHOUT the capability/policy gate — for
    *  trusted host-side machinery only (connector write-back, passkey load).
    *  Never expose the result to an agent; the gated path is `resolveField`. */
-  async readSecret(item: VaultItem, field: VaultFieldName): Promise<string | undefined> {
-    if (!item.fields.includes(field)) return undefined;
+  async readSecret(item: VaultItem, field: ItemFieldKey): Promise<string | undefined> {
+    if (!hasFieldKey(item, field)) return undefined;
     // Never past the gate: a reference is fetched only by resolveField, audited.
     if (item.reference) throw new ValidationError(`“${item.label}” is read live from its password manager and is never copied into another store`);
     return this.requireBroker().resolve(itemHandle(item.id, field), { taskId: item.provenance.taskId, caps: [`use-credential:item:${item.id}:${field}`, `use-credential:*`] });
@@ -862,6 +938,11 @@ export class VaultItems {
     handover?: SignInHandover;
     policy?: Partial<VaultItemPolicy>;
     secrets?: Partial<Record<VaultFieldName, string>>;
+    /** A login's named fields (`NamedField`): a value sets one (made secret unless `secret: false`), `secret` alone
+     *  changes how it is typed, `remove` deletes it; any not named stay, except under `replaceSecrets`. */
+    named?: Array<{ name: string; value?: string; secret?: boolean; remove?: boolean }>;
+    /** The payment card a login signs in with (`VaultItem.card`); null unlinks it. Who may link one is the gateway's to check. */
+    card?: string | null;
     /** Internal connector snapshot: remove fields absent from the source. */
     replaceSecrets?: boolean;
     provenance?: { source: string; taskId?: string; externalId?: string; passNotesVersion?: number; connectorFormatVersion?: number; syncedAt?: number; sourceRevision?: string };
@@ -871,7 +952,8 @@ export class VaultItems {
     if (!this.person && args.id && !(await this.index()).some((item) => item.id === args.id)) {
       const owner = await this.store.kvGet(kvPersonalOwner(args.id));
       if (owner) return VaultItems.personal(this.store, this.broker, owner, this.home)
-        .save({ id: args.id, ...(args.type ? { type: args.type } : {}), ...(args.secrets ? { secrets: args.secrets } : {}) });
+        .save({ id: args.id, ...(args.type ? { type: args.type } : {}), ...(args.secrets ? { secrets: args.secrets } : {}),
+          ...(args.named ? { named: args.named.filter((field) => field.value !== undefined).map(({ name, value }) => ({ name, value })) } : {}) });
     }
     // A reference is checked against its manager before anything is written:
     // the manager must be the item's owner's and supply what the type needs.
@@ -889,7 +971,7 @@ export class VaultItems {
     if (prior && args.reference && (args.reference.managerId !== prior.reference?.managerId || args.reference.ref.trim() !== prior.reference?.ref))
       throw new ConflictError(`“${prior.label}”’s reference cannot change: delete it and add the new one`);
     const reference = prior ? prior.reference : described?.reference;
-    if (reference && Object.values(args.secrets ?? {}).some((value) => value?.trim()))
+    if (reference && (Object.values(args.secrets ?? {}).some((value) => value?.trim()) || args.named?.some((field) => field.value?.trim())))
       throw new ValidationError(`“${args.label?.trim() || prior?.label || described?.title}” is read live from its password manager and holds no secret: change it there`);
     const type = args.type ?? prior?.type ?? described?.type;
     if (!type) throw new ValidationError(`a new vault item needs a type (one of ${Object.keys(ITEM_FIELDS).join(', ')})`);
@@ -944,6 +1026,11 @@ export class VaultItems {
         fields.add(field);
       }
     }
+    const named = this.saveNamed(id, type, prior, args.named, !!args.replaceSecrets && !reference);
+    for (const write of named.writes) (await this.requireBroker().registerHandle(itemHandle(id, namedKey(write.name)), write.value, this.secretScope));
+    for (const gone of named.removed) (await this.requireBroker().deleteHandle(itemHandle(id, namedKey(gone))));
+    if (args.card !== undefined && args.card !== null && type !== 'login') throw new ValidationError('only a login signs in with a card');
+    const card = args.card === null ? undefined : args.card?.trim() || prior?.card;
     const list = (v?: string[]) => v?.map((s) => s.trim()).filter(Boolean);
     const username = args.username !== undefined ? args.username.trim() : prior?.username ?? described?.username;
     const tags = args.tags !== undefined ? list(args.tags) : prior?.tags;
@@ -963,6 +1050,8 @@ export class VaultItems {
       ...(reference ? { reference } : {}),
       ...(handover ? { handover } : {}),
       fields: [...fields],
+      ...(named.fields.length ? { named: named.fields } : {}),
+      ...(card ? { card } : {}),
       policy: {
         // A person's own tasks always use it (they put it there for agents); its reveal is theirs to set.
         use: this.person ? 'auto' : args.policy?.use ?? prior?.policy.use ?? 'auto',
@@ -987,6 +1076,52 @@ export class VaultItems {
 
     });
     return saved;
+  }
+
+  /**
+   * The named fields a save leaves (`save`'s `named`): which values to write and which to delete. A connector's
+   * snapshot (`replace`) lists all of them, so any it does not give a value is deleted; a person's or an agent's
+   * save changes only those it names.
+   */
+  private saveNamed(id: string, type: VaultItemType, prior: VaultItem | undefined,
+    given: Array<{ name: string; value?: string; secret?: boolean; remove?: boolean }> | undefined, replace: boolean):
+    { fields: NamedField[]; writes: Array<{ name: string; value: string }>; removed: string[] } {
+    const fields = new Map((prior?.named ?? []).map((field) => [field.name.toLowerCase(), { ...field }]));
+    const writes: Array<{ name: string; value: string }> = [];
+    const removed: string[] = [];
+    const list = Array.isArray(given) ? given : [];
+    if (given !== undefined && !Array.isArray(given)) throw new ValidationError('named must be a list of {name, value?, secret?, remove?}');
+    if (list.some((field) => !field.remove) && type !== 'login') throw new ValidationError('only a login holds named fields (a PIN, a memorable word…)');
+    const seen = new Set<string>();
+    for (const field of list) {
+      if (!field || typeof field.name !== 'string') throw new ValidationError('each named field needs a name');
+      const error = namedFieldError(field.name);
+      if (error) throw new ValidationError(error);
+      const key = field.name.trim().toLowerCase();
+      if (seen.has(key)) throw new ValidationError(`the field "${field.name.trim()}" is named twice`);
+      seen.add(key);
+      if (field.value !== undefined && typeof field.value !== 'string') throw new ValidationError(`the value of "${field.name.trim()}" must be text`);
+      if (field.secret !== undefined && typeof field.secret !== 'boolean') throw new ValidationError(`"secret" of "${field.name.trim()}" is true or false`);
+    }
+    const valued = (field: { value?: string }) => typeof field.value === 'string' && field.value.trim() !== '';
+    if (replace) for (const key of fields.keys()) {
+      if (list.some((field) => field.name.trim().toLowerCase() === key && valued(field) && !field.remove)) continue;
+      removed.push(fields.get(key)!.name);
+      fields.delete(key);
+    }
+    for (const field of list) {
+      const key = field.name.trim().toLowerCase();
+      const before = fields.get(key);
+      if (field.remove) { if (before) { removed.push(before.name); fields.delete(key); } continue; }
+      if (valued(field)) {
+        writes.push({ name: field.name.trim(), value: field.value! });
+        // A connector's snapshot says how its store types it; a person's edit keeps what they chose before unless they say.
+        fields.set(key, { name: field.name.trim(), secret: field.secret ?? (replace ? true : before?.secret ?? true) });
+      } else if (before && field.secret !== undefined) fields.set(key, { ...before, secret: field.secret });
+    }
+    if (fields.size > MAX_NAMED_FIELDS) throw new ValidationError(`an item holds at most ${MAX_NAMED_FIELDS} named fields`);
+    void id;
+    return { fields: [...fields.values()], writes, removed };
   }
 
   /** Bind an item to a connector's external id (write-back round-trips, §9).
@@ -1058,6 +1193,7 @@ export class VaultItems {
     if (this.person) (await this.store.kvDelete?.(kvPersonalOwner(id)));
     else (await deleteItemConnectorWrites(this.store, this.broker, this.organizationId, id));
     for (const field of item?.reference ? [] : item?.fields ?? []) (await this.broker?.deleteHandle(itemHandle(id, field)));
+    for (const field of item?.reference ? [] : item?.named ?? []) (await this.broker?.deleteHandle(itemHandle(id, namedKey(field.name))));
     fs.rmSync(this.keyDir(id), { recursive: true, force: true });
     (await this.store.kvSet(this.itemsKey, JSON.stringify((await this.index()).filter((i) => i.id !== id))));
     (await this.store.kvDelete?.(this.usagePrefix + id));
@@ -1528,15 +1664,16 @@ export class VaultItems {
 
   /** Resolve a secret field AFTER an access decision granted it. Audited. A
    * reference's is fetched from its password manager now and kept nowhere. */
-  async resolveField(item: VaultItem, field: VaultFieldName, ctx: { taskId?: string; principal?: string; mode: AccessMode }): Promise<string> {
-    if (!item.fields.includes(field)) throw new Error(`item "${item.label}" has no ${field}`);
+  async resolveField(item: VaultItem, field: ItemFieldKey, ctx: { taskId?: string; principal?: string; mode: AccessMode }): Promise<string> {
+    if (!hasFieldKey(item, field)) throw new Error(`item "${item.label}" has no ${isNamedKey(field) ? `field "${field.slice('named:'.length)}"` : field}`);
     const handle = itemHandle(item.id, field);
     // Resolved (and audited by the broker) once, outside the re-runnable transaction.
-    const secret = item.reference ? await this.fetchReference(item, field)
+    if (item.reference && isNamedKey(field)) throw new Error(`“${item.label}” is read live from its password manager, which supplies no named fields`);
+    const secret = item.reference ? await this.fetchReference(item, field as VaultFieldName)
       : await this.requireBroker().resolve(handle, { taskId: ctx.taskId, caps: [`use-credential:${handle}`] });
     // What scrubbing reads back: the item's handle, or the task's own copy of a
     // value fetched from a password manager (which may not answer again).
-    const secretRef = item.reference ? (ctx.taskId ? handleRef(await this.keepForTask(item, field, secret, ctx.taskId)) : undefined) : handleRef(handle);
+    const secretRef = item.reference ? (ctx.taskId ? handleRef(await this.keepForTask(item, field as VaultFieldName, secret, ctx.taskId)) : undefined) : handleRef(handle);
     return this.store.transaction(async () => {
     // Read fresh usage: callers may reuse an item across several fields. An item
     // without its own usage key yet reads the index, which also migrates legacy

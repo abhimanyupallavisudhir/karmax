@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- A bank-style sign-in (tests/bank-sign-in.browser.test.ts; wiki features/blind-use § Bank sign-ins): a customer
+     number, some digits of a PIN in a password box each, some characters of a memorable word in a dropdown each, a
+     passcode's digits in plain text boxes, and the last four digits of a card in one box. Like many banks' pages, each
+     one-character box moves focus on to the next once it is filled. -->
+<html lang="en"><head><meta charset="utf-8"><title>Northwind Bank · Log on</title>
+<style>
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 24px; color: #1b2a3a; background: #f4f6f8; }
+  main { max-width: 520px; background: #fff; padding: 20px 24px; border-radius: 8px; box-shadow: 0 1px 3px #0002; }
+  h1 { font-size: 20px; margin: 0 0 12px; color: #0b4f6c; }
+  fieldset { border: 0; padding: 0; margin: 14px 0; }
+  legend { font-weight: 600; margin-bottom: 6px; }
+  .chars { display: flex; gap: 8px; align-items: end; }
+  .chars label { display: flex; flex-direction: column; font-size: 12px; color: #567; gap: 2px; align-items: center; }
+  .chars input, .chars select { width: 38px; height: 34px; font: 18px monospace; text-align: center; }
+  #customer, #card4 { width: 200px; height: 30px; font: 16px monospace; }
+  button { margin-top: 12px; background: #0b4f6c; color: #fff; border: 0; padding: 8px 18px; border-radius: 4px; font-size: 15px; }
+</style></head>
+<body><main>
+  <h1>Northwind Bank — Log on</h1>
+  <form id="logon" method="post" action="/logon">
+    <fieldset><legend>Customer number</legend><input id="customer" name="customer" autocomplete="off"></fieldset>
+    <fieldset><legend>Enter the 2nd, 4th and 6th digits of your PIN</legend>
+      <div class="chars">
+        <label>2nd<input id="pin-2" class="char" type="password" maxlength="1" inputmode="numeric"></label>
+        <label>4th<input id="pin-4" class="char" type="password" maxlength="1" inputmode="numeric"></label>
+        <label>6th<input id="pin-6" class="char" type="password" maxlength="1" inputmode="numeric"></label>
+      </div></fieldset>
+    <fieldset><legend>Choose characters 1, 3 and the last of your memorable word</legend>
+      <div class="chars" id="memorable"></div></fieldset>
+    <fieldset><legend>Enter digits 1 and 3 of your passcode</legend>
+      <div class="chars">
+        <label>1st<input id="pass-1" class="char" type="text" maxlength="1" inputmode="numeric" autocomplete="off"></label>
+        <label>3rd<input id="pass-3" class="char" type="text" maxlength="1" inputmode="numeric" autocomplete="off"></label>
+      </div></fieldset>
+    <fieldset><legend>Last 4 digits of your card</legend><input id="card4" maxlength="4" inputmode="numeric" autocomplete="off"></fieldset>
+    <button type="submit">Log on</button>
+  </form>
+</main>
+<script>
+  // One dropdown per character asked, "-" first, then a to z (lower case, as many banks list them).
+  for (const [id, said] of [['mw-1', '1st'], ['mw-3', '3rd'], ['mw-last', 'Last']]) {
+    const label = document.createElement('label');
+    label.append(said);
+    const select = document.createElement('select');
+    select.id = id; select.className = 'char';
+    select.append(new Option('-', ''), ...'abcdefghijklmnopqrstuvwxyz'.split('').map((letter) => new Option(letter, letter)));
+    label.append(select);
+    document.getElementById('memorable').append(label);
+  }
+  // A filled one-character box moves focus on, as banks' pages do.
+  const boxes = [...document.querySelectorAll('.char')];
+  boxes.forEach((box, i) => box.addEventListener(box.tagName === 'SELECT' ? 'change' : 'input', () => {
+    if (box.value && boxes[i + 1]) boxes[i + 1].focus();
+  }));
+  document.getElementById('logon').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const sent = Object.fromEntries([...document.querySelectorAll('input, select')].map((field) => [field.id, field.value]));
+    fetch('/report', { method: 'POST', body: JSON.stringify(sent) });
+    document.querySelector('main').innerHTML = '<h1>Welcome back</h1>';
+  });
+</script>
+</body></html>
