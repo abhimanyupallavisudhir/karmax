@@ -4,6 +4,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 ## 1.11.0
 
+**Agents sign in to your desktop apps without seeing the password.** When an agent uses your screen and needs to sign in to an app (Zoom, a VPN client…), tavya types the saved login from your vault itself: the password goes from tavya to this app and is typed into the app's password field, never through the agent. It is typed only into the app the login is for (its own site, such as zoom.us for Zoom, or the app named in the login's sites), only into a real password field, and never into a browser, a terminal or tavya. Afterwards the field stays covered in what the agent sees, and copying out of that window is refused for ten minutes.
+
 **Bank sign-ins in the app's browser.** When a bank asks for "the 2nd, 4th and 6th digits of your PIN" or a letter of your memorable word, an agent types just those characters from your vault, one box or dropdown each, without seeing them. Each box stays blank in screenshots and in what the agent reads of the page.
 
 **Answer from the notification.** On the Mac, a notification asking you something now has its answers as buttons (Allow / Deny, Approve, Confirm, Done…): press one and it's answered, without opening the task. Asked again or answered elsewhere, it says so; anything that needs more than a press still opens the task.

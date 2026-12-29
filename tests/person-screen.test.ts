@@ -14,7 +14,7 @@ import { PersonScreenRoutes, screenAdmission } from '../src/gateway/person-scree
 import { personDeviceUseKey, readDeviceUse } from '../src/scheduling/live-flow.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { deviceAskCall, deviceStepText } from '../src/domain/person-devices.js';
-import { PERSON_ONLY_APPS, PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
+import { PERSON_ONLY_APPS, PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, appSignInSites, loginFitsApp, screenFillField, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
 import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopActionTitle, desktopToolSchema, forWorld, personScreenHandler } from '../src/agent/desktop-tool.js';
 import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../src/auth/oauth-server.js';
 
@@ -94,6 +94,56 @@ describe('the desktop tool', () => {
     expect(out.text).toContain(PERSON_SCREEN_MARK);
     const refused = personScreenHandler(async () => ({ status: 'refused', code: 'browser', reason: 'use person_browser' }));
     expect(JSON.parse(await refused({ screen: 'person', action: 'click' }) as string)).toEqual({ status: 'refused', code: 'browser', reason: 'use person_browser' });
+  });
+});
+
+describe('a saved login on the person’s screen: which app it is for', () => {
+  it('every field but the user name and a one-time code is a secret, named by its own name (a PIN, a memorable word)', () => {
+    expect(screenFillField('username')).toEqual({ secret: false, what: 'username' });
+    expect(screenFillField('totp')).toEqual({ secret: false, what: 'one-time code' });
+    expect(screenFillField('password')).toEqual({ secret: true, what: 'password' });
+    expect(screenFillField('key')).toEqual({ secret: true, what: 'key' });
+    expect(screenFillField('pin')).toEqual({ secret: true, what: 'pin' });
+    expect(screenFillField('memorable_word')).toEqual({ secret: true, what: 'memorable word' });
+    expect(screenFillField('Card number')).toEqual({ secret: true, what: 'Card number' });
+    expect(screenFillField('__')).toEqual({ secret: true, what: 'secret' });
+    // A field of the item's own (#1849): secret as the item says, by its own name.
+    expect(screenFillField('pin', { name: 'PIN', secret: true })).toEqual({ secret: true, what: 'PIN' });
+    expect(screenFillField('customer number', { name: 'Customer number', secret: false })).toEqual({ secret: false, what: 'Customer number' });
+    expect(screenFillField('card number', { name: 'card number', secret: true })).toEqual({ secret: true, what: 'card number' });
+  });
+  it('an app named in its sites (any of the app’s names), or the app’s own sign-in site; never another', () => {
+    const slack = { key: 'slack', name: 'Slack', ids: ['com.tinyspeck.slackmacgap'] };
+    expect(appSignInSites(slack)).toEqual(['slack.com']);
+    expect(loginFitsApp(['slack.com'], slack)).toEqual({ ok: true, by: 'slack.com' });
+    expect(loginFitsApp(['acme.slack.com'], slack)).toEqual({ ok: true, by: 'acme.slack.com' });
+    expect(loginFitsApp(['app:slack'], slack)).toEqual({ ok: true, by: 'app:slack' });
+    expect(loginFitsApp(['App:com.tinyspeck.slackmacgap'], slack)).toMatchObject({ ok: true });
+    // The same app on Windows (its executable) and Linux (its Flatpak id).
+    expect(loginFitsApp(['slack.com'], { key: 'slack.exe', name: 'Slack', ids: ['slack.exe', 'slack'] })).toMatchObject({ ok: true });
+    expect(loginFitsApp(['slack.com'], { key: 'com.slack.slack', name: 'com.slack.Slack' })).toMatchObject({ ok: true });
+    // Not another app's site, nor a look-alike, nor a site many people's sites share.
+    expect(loginFitsApp(['zoom.us'], slack)).toEqual({ ok: false, site: 'app:slack', signIn: ['slack.com'] });
+    expect(loginFitsApp(['slack.com.evil.example', 'notslack.com'], slack)).toMatchObject({ ok: false });
+    expect(loginFitsApp(['app:slack'], { key: 'gedit', name: 'Text Editor', ids: ['org.gnome.texteditor'] })).toMatchObject({ ok: false, site: 'app:text-editor', signIn: [] });
+    // An app with no site of its own: only by name.
+    const vpn = { key: 'com.fortinet.forticlient', name: 'FortiClient' };
+    expect(loginFitsApp(['fortinet.com'], vpn)).toMatchObject({ ok: false, site: 'app:forticlient' });
+    expect(loginFitsApp(['app:forticlient'], vpn)).toEqual({ ok: true, by: 'app:forticlient' });
+    expect(appSite('FortiClient')).toBe('app:forticlient');
+  });
+  it('fill_credential says screen "person" only where the person’s screen is offered', () => {
+    const fill = { name: 'fill_credential', description: 'Type a vault credential.', parameters: { type: 'object', properties: { item_id: { type: 'string' } } } };
+    const headless = { handle: { meta: {} } } as any;
+    expect(forWorld(headless, [fill])).toEqual([fill]);
+    const offered = forWorld(headless, [fill], { personScreen: true })[0] as any;
+    expect(Object.keys(offered.parameters.properties)).toEqual(['item_id', 'screen', 'x', 'y']);
+    expect(offered.parameters.properties.screen.enum).toEqual(['person']);
+    expect(offered.description).toMatch(/^Type a vault credential\. screen: "person".*app:<name>.*painted over/);
+    const messages = forWorld(headless, [{ name: 'fill_credential', description: '', input_schema: { type: 'object', properties: {} } }], { personScreen: true })[0] as any;
+    expect(messages.input_schema.properties.screen).toBeDefined();
+    // The desktop tool points there, and never types into a password field itself.
+    expect(desktopToolSchema({ own: false, person: true }).description).toContain('fill_credential {screen: "person"');
   });
 });
 

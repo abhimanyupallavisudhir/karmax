@@ -363,6 +363,12 @@ unsafe fn focused(processes: &mut Processes, automation: &mut Automation, elemen
             out.insert("controlType".into(), json!(focus.CurrentControlType().map(|t| t.0).unwrap_or(0)));
             out.insert("framework".into(), json!(focus.CurrentFrameworkId().map(|s| s.display().to_string()).unwrap_or_default()));
             out.insert("elementPid".into(), json!(focus.CurrentProcessId().unwrap_or(0)));
+            // Where the field is (a filled password stays painted over in agents' screenshots, whatever it shows).
+            if let Ok(r) = focus.CurrentBoundingRectangle() {
+                if r.right > r.left && r.bottom > r.top {
+                    out.insert("elementRect".into(), rect_json(r));
+                }
+            }
             // What holds it (an address bar's edit sits inside the bar): class and automation id, nearest first.
             let mut around = Vec::new();
             if let Ok(walker) = automation.get().unwrap().ControlViewWalker() {
