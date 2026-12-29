@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.11.0
+
+**Answer from the notification.** On the Mac, a notification asking you something now has its answers as buttons (Allow / Deny, Approve, Confirm, Done…): press one and it's answered, without opening the task. Asked again or answered elsewhere, it says so; anything that needs more than a press still opens the task.
+
 ## 1.10.0
 
 **The app's browser stays behind your windows.** New agent pages open in a tab behind the one you are looking at, and the window no longer jumps in front of your own windows when an agent opens a page. Checkouts whose card fields check themselves when you leave them (as many payment forms do) are ready when the agent presses Pay, even while you work in another window.

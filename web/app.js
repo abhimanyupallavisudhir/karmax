@@ -44154,17 +44154,34 @@ function announceDesktopPush() {
 // again only when the server says (`renotify`). {close: tag} takes it away once
 // it was answered anywhere. Not shown for the page already in front of the person.
 const desktopNotifications = new Map();
+// An ask's notification the app shows with its answers as buttons (#1852: macOS), by tag: what a press answers.
+const desktopAsks = new Map();
 function showDesktopPush(push) {
   if (typeof push.close === 'string') {
     const shown = desktopNotifications.get(push.close);
     desktopNotifications.delete(push.close);
     if (shown) { shown.closedHere = true; shown.close(); }
+    if (desktopAsks.delete(push.close)) desktopShell()?.closeAsk?.({ tag: push.close }).catch(() => {});
     return;
   }
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   let path = '';
   try { const url = new URL(push.url || '/', location.origin); if (url.origin === location.origin) path = url.pathname; } catch {}
   if (path && path === location.pathname && document.visibilityState === 'visible' && document.hasFocus()) return;
+  // With its answers as buttons, where the app can show them (src/domain/ask-answers.ts; macOS); else as below.
+  const shell = desktopShell();
+  if (push.answers?.length && push.ask && push.tag && shell?.notifyAsk) {
+    const again = desktopAsks.has(push.tag) || desktopNotifications.has(push.tag);
+    shell.notifyAsk({ title: push.title || siteName(), body: push.body || '', tag: push.tag, answers: push.answers,
+      silent: again ? push.renotify !== true : !['high', 'critical'].includes(push.urgency) })
+      .then(({ shown } = {}) => {
+        if (!shown) return showDesktopPush({ ...push, answers: undefined });
+        const page = desktopNotifications.get(push.tag);
+        if (page) { page.closedHere = true; page.close(); }
+        desktopAsks.set(push.tag, push);
+      }, () => showDesktopPush({ ...push, answers: undefined }));
+    return;
+  }
   try {
     const replacing = push.tag && desktopNotifications.get(push.tag);
     if (replacing) replacing.closedHere = true;
@@ -44183,6 +44200,26 @@ function showDesktopPush(push) {
       if (desktopNotifications.get(push.tag) === notification) desktopNotifications.delete(push.tag);
       if (!notification.closedHere) reportPushEvent(push.id, 'dismissed');
     };
+  } catch {}
+}
+// A press of one of its buttons (or a click) on the app's own notification of an ask: the answer, from this console,
+// the person's own window (only it decides, #1816), as a browser's service worker gives it. Answered: the task's
+// next ask takes its place; already answered, or it failed: a notification says so, and a click opens the task.
+async function answerDesktopAsk({ tag, answer } = {}) {
+  const push = desktopAsks.get(tag);
+  desktopAsks.delete(tag);
+  if (!push) return;
+  reportPushEvent(push.id, 'opened');
+  if (!answer) { desktopShell()?.show?.().catch?.(() => {}); window.focus(); openPushedUrl(push.url); return; }
+  let result = null;
+  try {
+    result = await api(`/api/inbox/${encodeURIComponent(push.ask)}/answer`, { method: 'POST',
+      body: JSON.stringify({ answer, ...(push.item ? { item: push.item } : {}), surface: 'push' }) });
+  } catch {}
+  if (result?.outcome === 'answered') { if (result.next) showDesktopPush({ ...result.next, renotify: false }); return; }
+  try {
+    const said = new Notification(result?.outcome === 'already' ? 'Already answered' : 'Didn\u2019t go through', { body: push.body || '', tag, silent: true });
+    said.onclick = () => { said.close(); desktopShell()?.show?.().catch?.(() => {}); window.focus(); openPushedUrl(push.url); };
   } catch {}
 }
 // Taps and swipes go on the push log (Profile → Notifications' devices; Chrome weighs engagement too).
@@ -44363,6 +44400,8 @@ async function wireNativeApp() {
   }
   await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
   await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
+  // An app that shows an ask's answers as buttons (from 1.11.0): a press comes back here.
+  if (desktopShell()?.notifyAsk) await desktopShell().addListener('notificationAction', (press) => answerDesktopAsk(press)).catch(() => {});
   // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
   await nativePlugin('App')?.addListener('appUrlOpen', ({ url }) => consoleReady.then(() => openAppLink({ url })));
   // A share the shell could not announce (iOS's Share Extension may be unable to
