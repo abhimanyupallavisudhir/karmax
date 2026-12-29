@@ -7529,7 +7529,8 @@ Inspect the complete current diff and specifically compare its delta from the re
         questionSaid = true;
         const caughtUp = !mainUnread();
         msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true,
-          ...(needsInput.attachments?.length ? { attachments: needsInput.attachments } : {}) });
+          ...(needsInput.attachments?.length ? { attachments: needsInput.attachments } : {}),
+          ...(needsInput.expiresInMinutes ? { expiresInMinutes: needsInput.expiresInMinutes } : {}) });
         if (caughtUp) seen = msgs.length;
       };
       const routed = !!needsInput && !needsInput.audience?.length;
@@ -7566,7 +7567,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         pendingReroute = undefined;
         if (needsInput && patched(ASK_IN_CONVERSATION)) sayQuestion();
         // The question stays open after the wait: marked as one, its items named if nobody answers in time.
-        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question, needsInput.attachments) : [];
+        const askItems = needsInput ? markAsked(msgs, needsInput.message ?? question, needsInput.attachments, needsInput.expiresInMinutes) : [];
         // A Responder that answered the question by a message, or anyone who
         // answered while it worked: the asking agent reads it now (ASKER_WAKES).
         if (needsInput && route?.kind === 'agent' && mainUnread() && patched(ASKER_WAKES)) { responded = true; break; }

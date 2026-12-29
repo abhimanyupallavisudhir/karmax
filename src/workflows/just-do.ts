@@ -521,11 +521,12 @@ async function justDoImpl(
       if (needsInput?.message && needsInput.message.trim() !== turn.output?.trim() && patched('needs-input-asked-in-conversation-v1')) {
         const caughtUp = msgs.length <= seen;
         msgs.push({ id: `ask-${msgs.length}`, role: 'agent', text: needsInput.message, ts: Date.now(), asks: true,
-          ...(needsInput.attachments?.length ? { attachments: needsInput.attachments } : {}) });
+          ...(needsInput.attachments?.length ? { attachments: needsInput.attachments } : {}),
+          ...(needsInput.expiresInMinutes ? { expiresInMinutes: needsInput.expiresInMinutes } : {}) });
         if (caughtUp) seen = msgs.length;
       }
       // The question stays open after the wait: marked as one, its items named if nobody answers in time.
-      const askItems = needsInput ? markAsked(msgs, needsInput.message ?? turn.output ?? '', needsInput.attachments) : [];
+      const askItems = needsInput ? markAsked(msgs, needsInput.message ?? turn.output ?? '', needsInput.attachments, needsInput.expiresInMinutes) : [];
       const note = await waitForAgent(turn.wait, {
         world,
         ...(needsInput ? { ask: {

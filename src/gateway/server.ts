@@ -841,6 +841,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // A task's ask taken back (withdraw_ask: the API decides who may), or the evidence for one saved (pause's attachments).
   if (/^\/api\/agent\/asks\/[^/]+\/withdraw$/.test(p) || /^\/api\/tasks\/[^/]+\/asks\/[^/]+\/withdraw$/.test(p)
     || p === '/api/agent/ask-attachments') return 'task:escalate';
+  // A time-limited ask's built-in Resend: a reply to the task, as answering it is (KarmaxApi.resendAsk).
+  if (/^\/api\/tasks\/[^/]+\/asks\/[^/]+\/resend$/.test(p)) return 'task:conversation:message';
   // A task's own tabs in its person's browser, and its links to them resolved (wiki features/browser-extension § Tab links).
   if (p === '/api/agent/tabs' || p === '/api/agent/tab-links') return 'task:read';
   if (p === '/api/permission-requests' || /^\/api\/permission-requests\/[^/]+\/resolve$/.test(p)) return 'task:read';
@@ -8980,6 +8982,12 @@ export class Gateway {
         const b = await this.body(req);
         return this.json(res, 200, await api.withdrawAsk(token, decodeURIComponent(withdrawMatch[onTask ? 2 : 1]!),
           { reason: b.reason, replaced: b.replaced, task: onTask ? decodeURIComponent(withdrawMatch[1]!) : b.taskId }));
+      }
+      // A time-limited ask's built-in "send it again" (wiki features/time-limited-asks § Resend): the ask stays open.
+      const resendMatch = p.match(/^\/api\/tasks\/([^/]+)\/asks\/([^/]+)\/resend$/);
+      if (resendMatch) {
+        if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/tasks/:id/asks/:itemId/resend' });
+        return this.json(res, 200, await api.resendAsk(token, decodeURIComponent(resendMatch[1]!), decodeURIComponent(resendMatch[2]!)));
       }
       // An attachment of a Status item (wiki features/task-status § Attachments): open a
       // file (its copy saved when attached) or a page, for whoever reads the task; run a
