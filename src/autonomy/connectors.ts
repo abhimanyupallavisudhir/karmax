@@ -19,7 +19,7 @@ import { ITEM_FIELDS, VaultItems, VaultItemType, VaultFieldName, VaultItemPolicy
 import { ConflictError, ValidationError } from '../platform/errors.js';
 import { unlockAgeIdentity, validateNativeAgeIdentity } from './age-identity.js';
 import { hostOf, passEntryMetadata } from './pass-path.js';
-import { passSecrets, updatePassSecret, createPassItem, parsePassItem, passFieldValue, withUsername, type PassItem } from './pass-format.js';
+import { updatePassSecret, createPassItem, parsePassItem, passFieldValue, withUsername, type PassItem } from './pass-format.js';
 import { BRAND } from '../domain/brand.js';
 export { passSecrets } from './pass-format.js';
 

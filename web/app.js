@@ -17701,19 +17701,19 @@ function vaultFieldsDialog(item, { save, reveal, cards = [] }) {
     host.innerHTML = `<div class="palette-scrim secret-prompt-scrim"><div class="palette picker vault-fields" role="dialog" aria-label="Fields of ${esc(item.label)}" style="max-width:520px">
       <div class="fp-head">${esc(item.label)} <span class="q-spacer"></span><button type="button" class="icon-btn vf-close" aria-label="Close">✕</button></div>
       <div class="vf-rows">${named.map((field) => `<div class="vf-row" data-vf="${esc(field.name)}">
-        <span class="vf-name mono">${esc(field.name)}</span>
+        <span class="vf-name">${esc(field.name)}</span>
         <label class="vf-secret-label" title="${esc(SECRET_TIP)}"><input type="checkbox" class="vf-secret" ${field.secret ? 'checked' : ''}>Secret</label>
         ${reveal ? `<button type="button" class="btn sm vf-copy">Copy</button>` : ''}
         <button type="button" class="btn sm vf-set">New value</button>
         <button type="button" class="icon-btn danger vf-remove" aria-label="Remove ${esc(field.name)}" title="Remove">✕</button>
       </div>`).join('')}</div>
-      <form class="inline-form vf-add" style="margin-top:8px">
-        <input class="vf-add-name" placeholder="Field, e.g. PIN" aria-label="Field name" maxlength="64" style="flex:1;min-width:0">
-        <input class="vf-add-value" type="password" autocomplete="new-password" placeholder="Value" aria-label="Value" style="flex:1;min-width:0">
+      <form class="vf-add">
+        <input class="vf-add-name" placeholder="Field, e.g. PIN" aria-label="Field name" maxlength="64">
+        <input class="vf-add-value" type="password" autocomplete="new-password" placeholder="Value" aria-label="Value">
         <label class="vf-secret-label" title="${esc(SECRET_TIP)}"><input type="checkbox" class="vf-add-secret" checked>Secret</label>
-        <button type="submit" class="btn sm primary">Add</button>
+        <button type="submit" class="btn sm">Add</button>
       </form>
-      ${item.type === 'login' && (usable.length || item.card) ? `<label class="inline-form" style="margin-top:10px" title="${esc(CARD_TIP)}">Sign-in card
+      ${item.type === 'login' && (usable.length || item.card) ? `<label class="vf-card-row" title="${esc(CARD_TIP)}">Sign-in card
         <select class="vf-card" aria-label="Sign-in card"><option value="">None</option>${usable.map((card) => `<option value="${esc(card.id)}" ${card.id === item.card ? 'selected' : ''}>${esc(card.label)}${card.last4 ? ` ··${esc(card.last4)}` : ''}</option>`).join('')}
           ${item.card && !usable.some((card) => card.id === item.card) ? `<option value="${esc(item.card)}" selected>A card you can’t see</option>` : ''}</select></label>` : ''}
     </div></div>`;

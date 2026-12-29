@@ -1104,7 +1104,7 @@ export class VaultItems {
       if (field.secret !== undefined && typeof field.secret !== 'boolean') throw new ValidationError(`"secret" of "${field.name.trim()}" is true or false`);
     }
     const valued = (field: { value?: string }) => typeof field.value === 'string' && field.value.trim() !== '';
-    if (replace) for (const key of [...fields.keys()]) {
+    if (replace) for (const key of fields.keys()) {
       if (list.some((field) => field.name.trim().toLowerCase() === key && valued(field) && !field.remove)) continue;
       removed.push(fields.get(key)!.name);
       fields.delete(key);

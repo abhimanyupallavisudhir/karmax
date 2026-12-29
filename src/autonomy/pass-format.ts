@@ -66,7 +66,7 @@ function passFieldLines(body: string): PassField[] {
   const seen = new Set<string>();
   for (let part = 2; part < parts.length; part += 2) {
     const line = parts[part]!;
-    const match = /^([^\s:#\-][^:]{0,63}?)[ \t]*:(.*)$/.exec(line);
+    const match = /^([^\s:#-][^:]{0,63}?)[ \t]*:(.*)$/.exec(line);
     if (!match) continue;
     const name = match[1]!.trim();
     const key = name.toLowerCase();
@@ -163,7 +163,7 @@ function replaceNoteKeepingFields(body: string, note: string): string {
   // A field is its own line: the note cannot say it again (a note tavya writes for a login of its own says the username).
   const keys = new Set(fields.map((field) => field.name.toLowerCase()));
   note = note.split(/(?<=\n)/).filter((line) => {
-    const key = /^([^\s:#\-][^:]{0,63}?)[ \t]*:/.exec(line)?.[1]?.trim().toLowerCase();
+    const key = /^([^\s:#-][^:]{0,63}?)[ \t]*:/.exec(line)?.[1]?.trim().toLowerCase();
     return !key || !keys.has(key);
   }).join('');
   let out = parts[0]! + (parts[1] ?? ending);

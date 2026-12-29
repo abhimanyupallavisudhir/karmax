@@ -281,7 +281,7 @@ import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGat
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy, type PolicyScope } from '../platform/credential-sources.js';
-import { ITEM_FIELDS, VaultItems, cardFieldOf, credentialUseText, fieldKeyOf, fieldNames, isNamedKey, itemHandle, namedField, namedKey, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { BUILT_IN_FIELD_NAMES, ITEM_FIELDS, VaultItems, cardFieldOf, credentialUseText, fieldKeyOf, fieldNames, isNamedKey, itemHandle, namedField, namedKey, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
@@ -12248,7 +12248,8 @@ export class Gateway {
         if (p === '/api/vault/fill' && method === 'POST') {
           const b = await this.body(req);
           const asked = b.field !== undefined && b.field !== null && String(b.field).trim() ? String(b.field).trim() : undefined;
-          const builtIn = !asked || ['username', 'password', 'totp', 'secret', 'privateKey'].includes(asked);
+          // A built-in field's name (note, env, privateKey…): never a named field's (namedFieldError).
+          const builtIn = !asked || BUILT_IN_FIELD_NAMES.includes(asked.toLowerCase().replace(/\s+/g, ''));
           const item = (await findItem(b, asked === 'username' || !builtIn ? undefined : asked ?? 'password'));
           if (!item) return this.json(res, 200, (await missing(b, (asked && builtIn && asked !== 'username' ? asked : 'password') as VaultFieldName)));
           // A key is pasted into a page as often as a password is typed (a CI
@@ -12356,7 +12357,7 @@ export class Gateway {
             try {
               // A username is not secret, and a one-time code is spent within the minute: redacting
               // either from the browser's answers would hide ordinary text and protect nothing.
-              origin = await this.fillCredential(callerTaskId, { selector, expectDomains: item.domains, resolveText: (checked) => textFor(index, checked.options),
+              origin = await this.fillCredential(callerTaskId, { selector, expectDomains: item.domains, resolveText: (checked) => textFor(index, checked?.options),
                 secret: secret && field !== 'totp', only });
             } catch (e) {
               return this.json(res, 400, { error: e instanceof Error ? e.message : String(e),
