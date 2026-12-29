@@ -11103,7 +11103,8 @@ async function loadRowDecisions(t) {
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
     // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
+    // A time-limited ask's Resend is one tap too (wiki features/time-limited-asks § Resend).
+    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || ((item.attachments?.length || item.resend) && todoIsDerived(item))
       || todoIsReview(item) || isArtifact(item));
     rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
@@ -17690,6 +17691,75 @@ function promptSecret(title, hint) {
   });
 }
 
+// A login's named fields (a PIN, a memorable word, a customer number…) and the card it signs in with (wiki
+// features/blind-use § Bank sign-ins): names only; a value is shown by Copy, set by typing a new one. `save(body)`
+// posts {named} or {card} for this item and answers the saved item; `reveal(field)` answers {value}.
+function vaultFieldsDialog(item, { save, reveal, cards = [] }) {
+  const host = document.createElement('div'); $('#modal-root').appendChild(host);
+  const SECRET_TIP = 'Secret: masked once typed, and agents type it without seeing it. Off: an ordinary value, such as a customer number.';
+  const CARD_TIP = 'A bank that signs you in with your card number or expiry: agents type them from this card on this login’s sites, never seeing them.';
+  const paint = () => {
+    const named = item.named || [];
+    const usable = cards.filter((card) => !card.status || card.status === 'active');
+    host.innerHTML = `<div class="palette-scrim secret-prompt-scrim"><div class="palette picker vault-fields" role="dialog" aria-label="Fields of ${esc(item.label)}" style="max-width:520px">
+      <div class="fp-head">${esc(item.label)} <span class="q-spacer"></span><button type="button" class="icon-btn vf-close" aria-label="Close">✕</button></div>
+      <div class="vf-rows">${named.map((field) => `<div class="vf-row" data-vf="${esc(field.name)}">
+        <span class="vf-name">${esc(field.name)}</span>
+        <label class="vf-secret-label" title="${esc(SECRET_TIP)}"><input type="checkbox" class="vf-secret" ${field.secret ? 'checked' : ''}>Secret</label>
+        ${reveal ? `<button type="button" class="btn sm vf-copy">Copy</button>` : ''}
+        <button type="button" class="btn sm vf-set">New value</button>
+        <button type="button" class="icon-btn danger vf-remove" aria-label="Remove ${esc(field.name)}" title="Remove">✕</button>
+      </div>`).join('')}</div>
+      <form class="vf-add">
+        <input class="vf-add-name" placeholder="Field, e.g. PIN" aria-label="Field name" maxlength="64">
+        <input class="vf-add-value" type="password" autocomplete="new-password" placeholder="Value" aria-label="Value">
+        <label class="vf-secret-label" title="${esc(SECRET_TIP)}"><input type="checkbox" class="vf-add-secret" checked>Secret</label>
+        <button type="submit" class="btn sm">Add</button>
+      </form>
+      ${item.type === 'login' && (usable.length || item.card) ? `<label class="vf-card-row" title="${esc(CARD_TIP)}">Sign-in card
+        <select class="vf-card" aria-label="Sign-in card"><option value="">None</option>${usable.map((card) => `<option value="${esc(card.id)}" ${card.id === item.card ? 'selected' : ''}>${esc(card.label)}${card.last4 ? ` ··${esc(card.last4)}` : ''}</option>`).join('')}
+          ${item.card && !usable.some((card) => card.id === item.card) ? `<option value="${esc(item.card)}" selected>A card you can’t see</option>` : ''}</select></label>` : ''}
+    </div></div>`;
+    const done = () => host.remove();
+    host.querySelector('.vf-close').addEventListener('click', done);
+    host.querySelector('.secret-prompt-scrim').addEventListener('click', (event) => { if (event.target === event.currentTarget) done(); });
+    host.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); done(); } });
+    const run = async (control, body, said) => {
+      if (control) control.disabled = true;
+      try { const saved = await save(body); if (saved) Object.assign(item, saved); toast(said); paint(); }
+      catch (error) { toast(plainError(error.message), true); if (control) control.disabled = false; }
+    };
+    host.querySelectorAll('.vf-row').forEach((row) => {
+      const name = row.dataset.vf;
+      row.querySelector('.vf-secret').addEventListener('change', (event) => run(event.target, { named: [{ name, secret: event.target.checked }] }, 'Saved'));
+      row.querySelector('.vf-set').addEventListener('click', async (event) => {
+        const value = await promptSecret(`New ${name}`, '');
+        if (value) await run(event.currentTarget, { named: [{ name, value }] }, `${name} updated`);
+      });
+      row.querySelector('.vf-remove').addEventListener('click', (event) => {
+        if (confirm(`Remove “${name}” from ${item.label}?`)) void run(event.currentTarget, { named: [{ name, remove: true }] }, `${name} removed`);
+      });
+      row.querySelector('.vf-copy')?.addEventListener('click', async () => {
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable');
+          await navigator.clipboard.writeText((await reveal(name)).value);
+          toast('Copied to the clipboard');
+        } catch (error) { toast(plainError(error.message), true); }
+      });
+    });
+    host.querySelector('.vf-add').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const name = host.querySelector('.vf-add-name').value.trim();
+      const value = host.querySelector('.vf-add-value').value;
+      if (!name || !value) return toast('A field needs a name and a value', true);
+      void run(event.submitter, { named: [{ name, value, secret: host.querySelector('.vf-add-secret').checked }] }, `${name} added`);
+    });
+    host.querySelector('.vf-card')?.addEventListener('change', (event) => run(event.target, { card: event.target.value || null }, event.target.value ? 'Sign-in card set' : 'Sign-in card removed'));
+    (host.querySelector('.vf-add-name'))?.focus();
+  };
+  paint();
+}
+
 let reviewActionWs = null;
 function artifactTextKind(contentType, target) {
   const type = contentType.split(';')[0].trim().toLowerCase();
@@ -21425,7 +21495,7 @@ function withMessageForms(html, ctx, v = S.view) {
     // typing never changes its message's markup: a repaint keeps the row, and the
     // fields in it as they are (text, caret, a phone's word being composed, height).
     const html = KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '', keys: live,
-      headless: live && !!ctx?.headless && at === 0 });
+      headless: live && !!ctx?.headless && at === 0, resend: !!askId && !S.publicView });
     // Where its media are read from: the asking message's saved copies (wiki features/form-media § Media).
     const mediaSrc = ctx?.messageId ? `question:${ctx.messageId}` : askId;
     return mediaSrc && KarmaxMarkdown.formMediaRefs(form).length ? html.replace('<form ', `<form data-media-src="${esc(mediaSrc)}" `) : html;
@@ -22109,7 +22179,10 @@ function messageFormStates(entries) {
     const said = personMessageText(entry);
     if (said != null) {
       // The form its head names (the one filled in), else the latest open one it reads as the answer to.
-      const named = formAnswerRef(said)?.id;
+      const ref = formAnswerRef(said);
+      const named = ref?.id;
+      // Asking for it again (a time-limited ask's Resend) answers nothing: the form stays open for the new code.
+      if (named && KarmaxMarkdown.asksResend(ref.rest.replace(/^\[narrated:\] ?/, ''))) return;
       const match = (named && open.find((item) => item.id === named)) || open.findLast(({ form }) => answersForm(form, said));
       if (match) { match.state.answered.add(match.index); open.splice(open.indexOf(match), 1); }
       return;
@@ -22128,12 +22201,12 @@ function messageFormStates(entries) {
 //   > Re: Question · form:a1160:0 · asked 16 Dec 08:01 UTC — Hosting: what next?
 // The console sends its first part; the server writes it whole for the agent.
 function formAnswerRef(text) {
-  const match = /^> Re: Question · (form:[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/.exec(String(text || ''));
+  const match = /^> Re: Question · ((?:form|question):[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/.exec(String(text || ''));
   return match ? { id: match[1], asked: match[2] || '', subject: match[3] || '', rest: String(text).slice(match[0].length) } : null;
 }
 // The head as a person's message shows it: Re: and what it asks, opening the question; when it was asked on hover.
 function formAnswerRefHtml(ref, linked) {
-  const messageId = /^form:(.+):\d+$/.exec(ref.id)?.[1];
+  const messageId = /^form:(.+):\d+$|^question:(.+)$/.exec(ref.id)?.slice(1).find(Boolean);
   const inner = `<span class="status-quote-head">${ICON.reply}<span class="status-quote-ref">Re:</span><span class="status-quote-title">${esc(ref.subject || 'your question')}</span></span>`;
   const tip = ref.asked ? `Asked ${ref.asked}` : 'The question this answers';
   return linked && messageId && messageId !== 'wait'
@@ -22249,6 +22322,28 @@ async function checkFormStillAsked(v, form, text) {
   return current.id;
 }
 
+// A time-limited ask's own "send it again" (wiki features/time-limited-asks § Resend): the agent hears, and the
+// form stays open for the new code. The same call as the button on its Status item, row and notification.
+function wireFormResend(formEl, v, form) {
+  formEl.querySelector('[data-ask-resend]')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    if (!form.askId || button.disabled) return;
+    button.disabled = true;
+    const feedback = beginActionFeedback(button);
+    let ok = false;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/asks/${encodeURIComponent(form.askId)}/resend`, { method: 'POST', body: '{}' });
+      ok = true;
+      toast(resentText(form.resend));
+    } catch (error) {
+      toast(plainError(error), true);
+    } finally {
+      finishActionFeedback(feedback, ok);
+      button.disabled = false;
+    }
+  });
+}
+
 function wireMessageForms(root, v) {
   applySmsOffers(root, v);
   loadFormMedia(root, v);
@@ -22267,6 +22362,7 @@ function wireMessageForms(root, v) {
     wireFormFiles(formEl, v, key, form);
     wireFormVoice(formEl, v, key, form);
     wireFormSpots(formEl, key, form);
+    wireFormResend(formEl, v, form);
     // A draft survives the conversation's live repaints (never a secret: that stays in the field alone).
     formEl.addEventListener('input', () => {
       const values = messageFormValues(formEl, form);
@@ -24345,7 +24441,8 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // for it, where the conversation's card was (#1592). One with a form, a
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
-  if (S.publicView || !askDecidable(item) || item.form || item.fill || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
+  // A question's answer is its form or Reply; a time-limited one asked in prose also carries its Resend here.
+  if (S.publicView || !askDecidable(item) || item.form || item.fill || (['question', 'attention'].includes(item.kind) && !item.resend) || !item.actions?.length) return '';
   return `<span class="todo-ask-actions">${item.actions.map((action, index) =>
     askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}</span>`;
 }
@@ -24917,8 +25014,15 @@ async function dismissTodo(v, item) {
 }
 
 // What an answer did, in a word: Denied, Declined, Applied, Approved — else Allowed.
+// A time-limited ask's Resend pressed (KarmaxMarkdown.RESEND_ANSWERS): what was asked.
+function resentText(label) {
+  const kind = Object.entries(KarmaxMarkdown.RESEND_ANSWERS).find(([key, answer]) => key === label || answer.label === label)?.[0];
+  return !kind ? '' : kind === 'code' ? 'Asked for a new code' : 'Asked to send it again';
+}
 function answeredText(action) {
   const label = String(action?.label || '');
+  const resent = resentText(label);
+  if (resent) return resent;
   return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
     : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
@@ -25371,7 +25475,7 @@ function statusTabItemHtml(v, item, state) {
     const fill = derived && item.fill && item.fillRoute && askDecidable(item) && !readOnly && !todoClosed(item)
       ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
     // A question's answer is its Reply (below), like any item's.
-    const act = askDecidable(item) && !form && item.kind !== 'question' && item.kind !== 'attention'
+    const act = askDecidable(item) && !form && ((item.kind !== 'question' && item.kind !== 'attention') || !!item.resend)
       // Decided right here, through the request's own routes.
       ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
         // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
@@ -39647,7 +39751,10 @@ const VAULT_ACTION_ICON = {
   view: vaultSvg('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
   rotate: vaultSvg('<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>'),
   delete: vaultSvg('<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0-1 14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2L4 6M10 11v6M14 11v6"/>'),
+  fields: vaultSvg('<path d="M4 6h16M4 12h10M4 18h7"/><path d="M18 15v6M15 18h6"/>'),
 };
+// What a person sees of a login's named fields (and its sign-in card): their names, never a value.
+const vaultFieldNames = (item) => [...(item.named || []).map((field) => field.name), ...(item.card ? ['card number', 'card expiry'].filter((name) => !(item.named || []).some((field) => field.name.toLowerCase() === name)) : [])];
 // [field, label, format placeholder] per hand-added credential type.
 const VAULT_SECRET_LABELS = {
   login: [['password', 'Password'], ['totp', 'TOTP seed', 'Base32, an otpauth:// link, or paste an image of the QR code'], ['note', 'Notes']],
@@ -41952,19 +42059,20 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
           <span class="vm-icon" title="${esc(i.type)}" aria-hidden="true">${VAULT_TYPE_ICON[i.type] || VAULT_TYPE_ICON.login}</span>
           <span class="vm-main">
             <span class="vm-label">${esc(i.label)}${ownerBadge(i)}${sourceBadge(i.provenance?.source)}</span>
-            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${vaultPlaceChips(i)}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
+            <span class="vm-meta">${esc(VAULT_TYPE_LABELS[i.type]?.replace(/s$/, '') || i.type)}${meta(i).map((part) => ` · <span class="mono">${esc(part)}</span>`).join('')}${vaultFieldNames(i).length ? ` · <span class="vm-fields" title="Fields agents type without seeing them">${esc(vaultFieldNames(i).join(', '))}</span>` : ''}${vaultPlaceChips(i)}${i.type === 'session' ? `<label class="vm-exclusive" title="${esc(SESSION_EXCLUSIVE_TIP)}"><input type="checkbox" class="vi-exclusive" ${i.exclusive ? 'checked' : ''} ${i.canManage !== true ? 'disabled' : ''}>One task at a time</label>` : ''}</span>
           </span>
           <span class="vm-cols">
             <select class="vi-pol-use" aria-label="Blind use" title="${esc(POL_USE_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask'].map((v) => `<option ${i.policy?.use === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
             <select class="vi-pol-reveal" aria-label="Agent sees" title="${esc(POL_REVEAL_TIP)}" ${i.canManage !== true ? 'disabled' : ''}>${['auto', 'ask', 'never'].map((v) => `<option ${i.policy?.reveal === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
           </span>
           <span class="vm-actions">
-            <button type="button" class="icon-btn vm-act" data-vi-reveal="${esc(i.id)}" aria-label="View" title="${i.canReveal !== true ? (i.ownerProjectId ? 'Viewing it needs this project’s maintainers' : 'Viewing it needs the organization’s Super-administrators') : 'View a stored field (audited)'}" ${(i.fields || []).length && i.canReveal === true ? '' : 'disabled'}>${VAULT_ACTION_ICON.view}</button>
+            <button type="button" class="icon-btn vm-act" data-vi-reveal="${esc(i.id)}" aria-label="View" title="${i.canReveal !== true ? (i.ownerProjectId ? 'Viewing it needs this project’s maintainers' : 'Viewing it needs the organization’s Super-administrators') : 'View a stored field (audited)'}" ${((i.fields || []).length || (i.named || []).length) && i.canReveal === true ? '' : 'disabled'}>${VAULT_ACTION_ICON.view}</button>
+            ${i.type !== 'login' || i.canManage !== true ? '' : `<button type="button" class="icon-btn vm-act" data-vi-fields="${esc(i.id)}" aria-label="Fields" title="Fields such as a PIN or memorable word, and the card it signs in with">${VAULT_ACTION_ICON.fields}</button>`}
             ${i.type === 'session' || i.canManage !== true ? '' : `<button type="button" class="icon-btn vm-act" data-vi-rotate="${esc(i.id)}" aria-label="Update secret" title="Replace the stored secret (metadata unchanged)">${VAULT_ACTION_ICON.rotate}</button>`}
             ${i.canManage !== true ? '' : `<button type="button" class="icon-btn vm-act danger" data-vi-del="${esc(i.id)}" aria-label="Delete" title="Delete">${VAULT_ACTION_ICON.delete}</button>`}
           </span>
           <div class="vault-reveal-panel" hidden>
-            <select class="vi-reveal-field" aria-label="Stored field">${(i.fields || []).map((field) => `<option value="${esc(field)}">${esc(field)}</option>`).join('')}</select>
+            <select class="vi-reveal-field" aria-label="Stored field">${[...(i.fields || []), ...(i.named || []).map((field) => field.name)].map((field) => `<option value="${esc(field)}">${esc(field)}</option>`).join('')}</select>
             <button type="button" class="btn sm primary" data-vi-reveal-load>Reveal</button>
             <span class="task-sub">Hidden again after 60 seconds</span>
             <div class="vault-reveal-value" hidden>
@@ -42069,6 +42177,22 @@ async function wireVaultCards(organizationId, { projectId } = {}) {
           if (result.propagated?.error) { toast('Saved in vault; remote write-back failed: ' + result.propagated.error + '. Retry from the connector panel.', true); await renderConnectors(); return; }
           toast(result.propagated?.connector ? `Secret updated (also pushed to ${result.propagated.connector})` : 'Secret updated');
         } catch (e) { toast(e.message, true); }
+      }));
+      list.querySelectorAll('[data-vi-fields]').forEach((button) => button.addEventListener('click', async () => {
+        const item = vaultItems.find((candidate) => candidate.id === button.dataset.viFields);
+        // The cards a person here may name: the organization's (and this project's), as the save checks.
+        const cards = await api(`/api/cards${oq}`).catch(() => []);
+        vaultFieldsDialog(item, {
+          cards: Array.isArray(cards) ? cards.filter((card) => card.scope !== 'user' && (card.scope !== 'project' || card.scopeId === item.ownerProjectId)) : [],
+          save: async (body) => {
+            const result = await api(`/api/vault/items${oq}`, { method: 'POST', body: JSON.stringify({ id: item.id, type: item.type, ...body }) });
+            if (result.propagated?.error) toast('Saved in vault; remote write-back failed: ' + result.propagated.error, true);
+            Object.assign(item, result.item || result);
+            paint();
+            return item;
+          },
+          reveal: item.canReveal === true ? (field) => api(`/api/vault/items/${encodeURIComponent(item.id)}/reveal${oq}`, { method: 'POST', body: JSON.stringify({ field }) }) : undefined,
+        });
       }));
       list.querySelectorAll('[data-vi-del]').forEach((button) => button.addEventListener('click', async () => {
         const item = vaultItems.find((candidate) => candidate.id === button.dataset.viDel);
@@ -45267,6 +45391,7 @@ function personalItemRow(item) {
     value: esc(personalSharingWord(item.sharing)),
     body: `${personalSharingLine(item.sharing, attr, item.peopleNames)}<div class="fold-actions">
       ${item.fields?.length ? `<button type="button" class="btn sm" ${attr} data-pi-reveal aria-label="Copy the secret of ${esc(item.label)}">Copy secret</button>` : ''}
+      ${item.type === 'login' ? `<button type="button" class="btn sm" ${attr} data-pi-fields title="Fields such as a PIN or memorable word, and the card it signs in with">Fields${vaultFieldNames(item).length ? ` · ${vaultFieldNames(item).length}` : ''}</button>` : ''}
       <button type="button" class="btn sm danger" ${attr} data-pi-delete aria-label="Delete ${esc(item.label)}">Delete</button></div>` });
 }
 
@@ -45297,6 +45422,17 @@ async function hydratePersonalItems() {
       await navigator.clipboard?.writeText(value);
       toast('Copied to the clipboard');
     } catch (error) { toast(plainError(error.message), true); }
+  }));
+  box.querySelectorAll('[data-pi-fields]').forEach((button) => button.addEventListener('click', async () => {
+    const item = items.find((candidate) => candidate.id === button.dataset.pi);
+    const cards = await api('/api/user/cards').catch(() => []);
+    vaultFieldsDialog(item, { cards: Array.isArray(cards) ? cards : [],
+      save: async (body) => {
+        const saved = await api('/api/user/vault/items', { method: 'POST', body: JSON.stringify({ id: item.id, ...body }) });
+        void hydratePersonalItems();
+        return saved;
+      },
+      reveal: (field) => api(`/api/user/vault/items/${encodeURIComponent(item.id)}/reveal`, { method: 'POST', body: JSON.stringify({ field }) }) });
   }));
   box.querySelectorAll('[data-pi-delete]').forEach((button) => button.addEventListener('click', async () => {
     const item = items.find((candidate) => candidate.id === button.dataset.pi);

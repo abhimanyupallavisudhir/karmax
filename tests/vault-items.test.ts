@@ -25,6 +25,9 @@ import {
   deliveredAtTurnStart,
   turnKeyDirectory,
   sweepTurnKeys,
+  fieldNames,
+  fieldKeyOf,
+  cardFieldOf,
 } from '../src/autonomy/vault-items.js';
 import { fillViaCdp } from '../src/autonomy/fill.js';
 
@@ -94,6 +97,53 @@ describe('vault items: CRUD + write-only secrets', () => {
     const { items } = makeService();
     const item = (await items.save({ type: 'login', label: 'x', secrets: { totp: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' } }));
     expect((await items.totp(item, {}))).toMatch(/^\d{6}$/);
+  });
+});
+
+describe('a login’s named fields: a PIN, a memorable word, a customer number (wiki features/blind-use § Bank sign-ins)', () => {
+  it('stores each value in the vault under its own handle, the item keeping only names and whether each is secret', async () => {
+    const { items, broker } = makeService();
+    const saved = await items.save({ type: 'login', label: 'Northwind Bank', domains: ['northwind.example'], username: '20481357',
+      secrets: { password: 'pw' }, named: [{ name: 'PIN', value: '394817' }, { name: 'Memorable word', value: 'Kensington' },
+        { name: 'Customer number', value: '20481357', secret: false }] });
+    expect(saved.named).toEqual([{ name: 'PIN', secret: true }, { name: 'Memorable word', secret: true }, { name: 'Customer number', secret: false }]);
+    expect(JSON.stringify(saved)).not.toMatch(/394817|Kensington/);
+    expect(fieldNames(saved)).toEqual(['password', 'PIN', 'Memorable word', 'Customer number']);
+    // Asked for in any case, by name.
+    expect(fieldKeyOf(saved, 'pin')).toBe('named:pin');
+    expect(await items.resolveField(saved, 'named:pin', { mode: 'use' })).toBe('394817');
+    expect(await broker.hasHandle(itemHandle(saved.id, 'named:memorable word'))).toBe(true);
+    // A person's save changes only the fields it names: a new value, a flag, a removal.
+    const edited = await items.save({ id: saved.id, type: 'login', named: [{ name: 'pin', value: '111111' }, { name: 'Customer number', secret: true },
+      { name: 'Memorable word', remove: true }] });
+    expect(edited.named).toEqual([{ name: 'pin', secret: true }, { name: 'Customer number', secret: true }]);
+    expect(await items.resolveField(edited, 'named:pin', { mode: 'use' })).toBe('111111');
+    expect(await broker.hasHandle(itemHandle(saved.id, 'named:memorable word'))).toBe(false);
+    // Deleting the item deletes them.
+    await items.delete(saved.id);
+    expect(await broker.hasHandle(itemHandle(saved.id, 'named:pin'))).toBe(false);
+  });
+
+  it('a password manager’s snapshot replaces them all; names are checked; only a login holds them', async () => {
+    const { items } = makeService();
+    const saved = await items.save({ type: 'login', label: 'Bank', named: [{ name: 'PIN', value: '1234' }, { name: 'Memorable word', value: 'x' }] });
+    const synced = await items.save({ id: saved.id, type: 'login', replaceSecrets: true, secrets: { password: 'pw' },
+      named: [{ name: 'PIN', value: '5678', secret: true }, { name: 'Branch', value: 'Leeds', secret: false }] });
+    expect(synced.named).toEqual([{ name: 'PIN', secret: true }, { name: 'Branch', secret: false }]);
+    await expect(items.save({ type: 'login', label: 'b', named: [{ name: 'password', value: 'x' }] })).rejects.toThrow(/built-in field/);
+    await expect(items.save({ type: 'login', label: 'b', named: [{ name: 'PIN', value: '1' }, { name: 'pin', value: '2' }] })).rejects.toThrow(/twice/);
+    await expect(items.save({ type: 'api-key', label: 'k', secrets: { secret: 's' }, named: [{ name: 'PIN', value: '1' }] })).rejects.toThrow(/only a login/);
+  });
+
+  it('a sign-in card adds "card number" and "card expiry" by name, unless the login has its own', async () => {
+    const { items } = makeService();
+    const saved = await items.save({ type: 'login', label: 'Bank', card: 'card_1', named: [{ name: 'Card number', value: '4111111111111111' }] });
+    expect(fieldNames(saved)).toEqual(['Card number', 'card expiry']);
+    expect(cardFieldOf(saved, 'card expiry')).toBe('card expiry');
+    // Its own field wins over the card's.
+    expect(cardFieldOf(saved, 'card number')).toBeUndefined();
+    const unlinked = await items.save({ id: saved.id, type: 'login', card: null });
+    expect(fieldNames(unlinked)).toEqual(['Card number']);
   });
 });
 

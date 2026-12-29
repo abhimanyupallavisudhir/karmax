@@ -15,11 +15,11 @@ import { CredentialBroker } from './broker.js';
 import { organizationScope } from './vault-keys.js';
 import { connectorOutboxKey, readConnectorWrites, type PendingConnectorWrite } from './connector-writes.js';
 import { GitProfiles } from './git-profiles.js';
-import { ITEM_FIELDS, VaultItems, VaultItemType, VaultFieldName, VaultItemPolicy, type VaultItem } from './vault-items.js';
+import { ITEM_FIELDS, VaultItems, VaultItemType, VaultFieldName, VaultItemPolicy, hasFieldKey, isNamedKey, namedKey, namedFieldError, type ItemFieldKey, type VaultItem } from './vault-items.js';
 import { ConflictError, ValidationError } from '../platform/errors.js';
 import { unlockAgeIdentity, validateNativeAgeIdentity } from './age-identity.js';
 import { hostOf, passEntryMetadata } from './pass-path.js';
-import { passSecrets, updatePassSecret, createPassItem, parsePassItem, withUsername } from './pass-format.js';
+import { updatePassSecret, createPassItem, parsePassItem, passFieldValue, withUsername, type PassItem } from './pass-format.js';
 import { BRAND } from '../domain/brand.js';
 export { passSecrets } from './pass-format.js';
 
@@ -84,6 +84,38 @@ export interface ExternalItem {
 /** An external entry WITH its secrets, ready to write into the vault. */
 export interface ExternalSecretItem extends ExternalItem {
   secrets: Partial<Record<VaultFieldName, string>>;
+  /** A login's named fields (a PIN, a memorable word…: wiki features/blind-use § Bank sign-ins), as the store keeps
+   *  them: a pass `Key: value` line, a Bitwarden custom field, a 1Password field in a section. */
+  named?: Array<{ name: string; value: string; secret: boolean }>;
+}
+
+/** Named fields a store gives, as the vault keeps them: those it can name (not a built-in field's name), first of
+ *  each name, with a value. A store's own `password` custom field, say, stays in the store. */
+export function namedFromStore(fields: Array<{ name: string; value: string; secret: boolean }>): ExternalSecretItem['named'] {
+  const out: NonNullable<ExternalSecretItem['named']> = [];
+  for (const field of fields) {
+    const name = String(field.name ?? '').trim();
+    if (typeof field.value !== 'string' || !field.value.trim() || namedFieldError(name)) continue;
+    if (out.some((kept) => kept.name.toLowerCase() === name.toLowerCase())) continue;
+    out.push({ name, value: field.value, secret: field.secret });
+  }
+  return out.length ? out : undefined;
+}
+
+/** The key a store is told: a named field's with its own capitals (`named:PIN`), so a field the store lacks is added as
+ *  its person named it. Stores match a named key in any case. */
+function storeKey(item: { named?: Array<{ name: string }> }, field: ItemFieldKey): ItemFieldKey {
+  if (!isNamedKey(field)) return field;
+  const own = item.named?.find((candidate) => namedKey(candidate.name) === field);
+  return own ? `named:${own.name}` : field;
+}
+
+/** A pass entry as the vault takes it: its path's site and username first (as before), else what its lines say; a
+ *  typed entry tavya wrote says its own. */
+function passExternal(path: { domains?: string[]; username?: string }, parsed: PassItem): Omit<PassItem, 'domains' | 'username'> & { domains: string[]; username?: string } {
+  if (parsed.type !== 'login') return { ...parsed, domains: parsed.domains ?? path.domains ?? [], ...(parsed.username ?? path.username ? { username: parsed.username ?? path.username } : {}) };
+  const username = path.username ?? parsed.username;
+  return { ...parsed, domains: path.domains?.length ? path.domains : parsed.domains ?? [], ...(username ? { username } : {}) };
 }
 
 /**
@@ -112,7 +144,7 @@ export interface CredentialConnector {
    * else (notes, other fields). This is how a rotated password propagates back
    * without the blind-overwrite data loss that `push` avoids by only creating.
    */
-  updateSecret?(externalId: string, field: VaultFieldName, value: string): Promise<void>;
+  updateSecret?(externalId: string, field: ItemFieldKey, value: string): Promise<void>;
 }
 
 /** Injectable runner so tests can stub the CLIs. Returns {stdout} or throws. */
@@ -173,16 +205,25 @@ export class BitwardenConnector implements CredentialConnector {
       if (it.login?.password) secrets.password = it.login.password;
       if (it.login?.totp) secrets.totp = it.login.totp;
       if (it.notes) secrets.note = it.notes;
-      out.push({ ...norm, secrets });
+      const named = norm.type === 'login' ? bitwardenNamed(it.fields) : undefined;
+      out.push({ ...norm, secrets, ...(named ? { named } : {}) });
     }
     return { items: out, failures: [] };
   }
   /** Field-level edit: read the item JSON, change one field, `bw edit` it back —
    *  every other field (username, notes, uris, totp) is preserved. */
-  async updateSecret(externalId: string, field: VaultFieldName, value: string): Promise<void> {
+  async updateSecret(externalId: string, field: ItemFieldKey, value: string): Promise<void> {
     const item = JSON.parse(await this.exec('bw', ['get', 'item', externalId], { env: await this.env() }));
     item.login = item.login ?? {};
-    if (field === 'password') item.login.password = value;
+    if (isNamedKey(field)) {
+      // A custom field keeps its type (hidden stays hidden); a new one is hidden, as a secret is.
+      const name = field.slice('named:'.length);
+      const fields: any[] = Array.isArray(item.fields) ? item.fields : [];
+      const target = fields.find((candidate) => String(candidate?.name ?? '').trim().toLowerCase() === name.toLowerCase() && candidate?.type !== 3);
+      if (target) target.value = value;
+      else fields.push({ name, value, type: 1 });
+      item.fields = fields;
+    } else if (field === 'password') item.login.password = value;
     else if (field === 'totp') item.login.totp = value;
     else if (field === 'note') item.notes = value;
     else throw new Error(`Bitwarden write-back does not support the "${field}" field`);
@@ -191,6 +232,14 @@ export class BitwardenConnector implements CredentialConnector {
     const encoded = Buffer.from(JSON.stringify(item)).toString('base64');
     await this.exec('bw', ['edit', 'item', externalId], { env: await this.env(), input: encoded });
   }
+}
+
+/** Bitwarden's custom fields as named fields: text (0) and boolean (2) plain, hidden (1) secret; a linked one (3)
+ *  only points at another field of the item, so it is not one. */
+export function bitwardenNamed(fields: unknown): ExternalSecretItem['named'] {
+  if (!Array.isArray(fields)) return undefined;
+  return namedFromStore(fields.filter((field) => field && [0, 1, 2].includes(field.type) && field.value !== null && field.value !== undefined)
+    .map((field) => ({ name: String(field.name ?? ''), value: String(field.value), secret: field.type === 1 })));
 }
 
 function normalizeBitwarden(it: any, folder: string): ExternalItem | undefined {
@@ -286,6 +335,7 @@ export class OnePasswordConnector implements CredentialConnector {
       // when cleared; only older payloads fall back to the top-level property.
       const note = byId.has('notesPlain') ? val('notesPlain') : full.notesPlain;
       if ((type === 'login' || type === 'note') && typeof note === 'string') secrets.note = note;
+      const named = type === 'login' ? onePasswordCliNamed(full.fields) : undefined;
       out.push({
         externalId: id,
         type,
@@ -294,6 +344,7 @@ export class OnePasswordConnector implements CredentialConnector {
         domains: (full.urls ?? []).map((u: any) => hostOf(u?.href)).filter(Boolean),
         fields: Object.keys(secrets) as VaultFieldName[],
         secrets,
+        ...(named ? { named } : {}),
       });
     }
     return { items: out, failures };
@@ -307,7 +358,7 @@ export class OnePasswordConnector implements CredentialConnector {
    * The SDK models no passkeys either, and its edit is a get-then-put of the
    * whole item. An item that may hold one keeps the CLI's in-place assignment:
    * the value is briefly visible in argv, which is better than losing a passkey. */
-  async updateSecret(externalId: string, field: VaultFieldName, value: string): Promise<void> {
+  async updateSecret(externalId: string, field: ItemFieldKey, value: string): Promise<void> {
     const item = JSON.parse(await this.exec('op', ['item', 'get', externalId, '--format=json'], { env: await this.env() }));
     if (typeof item?.vault?.id !== 'string') throw new Error(`1Password item "${externalId}" has no vault`);
     const inPlace = () => this.assign(externalId, field, value);
@@ -315,7 +366,8 @@ export class OnePasswordConnector implements CredentialConnector {
     await this.writer.updateSecretIn(item.vault.id, externalId, field, value, inPlace);
   }
 
-  private async assign(externalId: string, field: VaultFieldName, value: string): Promise<void> {
+  private async assign(externalId: string, field: ItemFieldKey, value: string): Promise<void> {
+    if (isNamedKey(field)) throw new Error('1Password write-back of a named field on an item holding a passkey: update it in 1Password');
     const assignment =
       field === 'password' ? `password=${value}`
         : field === 'secret' ? `credential=${value}`
@@ -447,7 +499,7 @@ export class OnePasswordSdkConnector implements CredentialConnector {
     return { items, failures };
   }
 
-  async updateSecret(externalId: string, field: VaultFieldName, value: string): Promise<void> {
+  async updateSecret(externalId: string, field: ItemFieldKey, value: string): Promise<void> {
     const [vaultId, itemId] = await this.location(externalId);
     await this.updateSecretIn(vaultId, itemId, field, value);
   }
@@ -455,7 +507,7 @@ export class OnePasswordSdkConnector implements CredentialConnector {
   /** `unmodelled` edits an item holding data the SDK cannot represent (a
    * passkey comes back `Unsupported`), which a put could drop; without it
    * such an item is refused and its write goes to review. */
-  async updateSecretIn(vaultId: string, itemId: string, field: VaultFieldName, value: string,
+  async updateSecretIn(vaultId: string, itemId: string, field: ItemFieldKey, value: string,
     unmodelled?: () => Promise<void>): Promise<void> {
     const client = await this.client();
     const item = await client.items.get(vaultId, itemId);
@@ -465,6 +517,19 @@ export class OnePasswordSdkConnector implements CredentialConnector {
     }
     if (field === 'note') {
       item.notes = value;
+      await client.items.put(item);
+      return;
+    }
+    if (isNamedKey(field)) {
+      // A named field is one in a section (onePasswordSdkNamed); a new one goes in a section of its own, concealed.
+      const name = field.slice('named:'.length);
+      const existing = (item.fields ?? []).find((candidate: any) => !onePasswordSdkBuiltIn(candidate) && String(candidate.title ?? '').trim().toLowerCase() === name.toLowerCase());
+      if (existing) item.fields = item.fields.map((candidate: any) => candidate === existing ? { ...candidate, value } : candidate);
+      else {
+        const sectionId = 'tavyafields';
+        if (!(item.sections ?? []).some((section: any) => section.id === sectionId)) item.sections = [...(item.sections ?? []), { id: sectionId, title: '' }];
+        item.fields = [...(item.fields ?? []), { id: `tavya-${randomUUID()}`, title: name, sectionId, fieldType: 'Concealed', value }];
+      }
       await client.items.put(item);
       return;
     }
@@ -514,6 +579,7 @@ export function onePasswordSdkSecret(item: any, externalId: string): ExternalSec
     if (key) secrets.privateKey = key;
   }
   if ((type === 'note' || type === 'login') && item.notes) secrets.note = item.notes;
+  const named = type === 'login' ? onePasswordSdkNamed(fields) : undefined;
   return {
     externalId,
     type,
@@ -522,7 +588,27 @@ export function onePasswordSdkSecret(item: any, externalId: string): ExternalSec
     domains: (item.websites ?? []).map((website: any) => hostOf(website?.url)).filter(Boolean),
     fields: Object.keys(secrets) as VaultFieldName[],
     secrets,
+    ...(named ? { named } : {}),
   };
+}
+
+/** 1Password's own fields of a login (username, password, one-time password, notes) are the built-in ones; every other
+ *  field (one in a section: a Login's added "PIN" or "Memorable word", a Bank Account's PIN or account number) is a
+ *  named field, concealed ones secret. The SDK's field: `{id, title, sectionId?, fieldType: 'Concealed' | 'Text' | …, value}`. */
+export function onePasswordSdkNamed(fields: unknown): ExternalSecretItem['named'] {
+  if (!Array.isArray(fields)) return undefined;
+  return namedFromStore(fields.filter((field) => field && !onePasswordSdkBuiltIn(field) && typeof field.value === 'string')
+    .map((field) => ({ name: String(field.title ?? ''), value: field.value, secret: field.fieldType === 'Concealed' })));
+}
+const onePasswordSdkBuiltIn = (field: any) => (!field.sectionId && ['username', 'password', 'notesPlain'].includes(field.id))
+  || ['Totp', 'SshKey', 'Unsupported', 'Reference'].includes(field.fieldType);
+
+/** The same from the `op` CLI's JSON: `{id, label, purpose?, section?, type: 'CONCEALED' | 'STRING' | …, value}`. */
+export function onePasswordCliNamed(fields: unknown): ExternalSecretItem['named'] {
+  if (!Array.isArray(fields)) return undefined;
+  return namedFromStore(fields.filter((field) => field && !field.purpose && field.id !== 'notesPlain' && !['OTP', 'SSHKEY', 'REFERENCE'].includes(field.type)
+    && typeof field.value === 'string')
+    .map((field) => ({ name: String(field.label ?? ''), value: field.value, secret: field.type === 'CONCEALED' })));
 }
 
 /** Does the CLI's view of an item show a passkey anywhere? */
@@ -560,9 +646,18 @@ export function categoryType(category: string): VaultItemType {
     default: return 'login';
   }
 }
+/** Every field of an item a store keeps: its built-in ones and its named ones. */
+const fieldKeys = (item: VaultItem): ItemFieldKey[] => [...item.fields, ...(item.named ?? []).map((field) => namedKey(field.name))];
+
 function itemFieldsFor(type: VaultItemType): VaultFieldName[] {
   return type === 'login' ? ['password'] : [...ITEM_FIELDS[type]];
 }
+
+/** The import format an item was read with (`provenance.passNotesVersion` / `connectorFormatVersion`): an item read
+ * with an earlier one is read again by its next sync, unchanged or not. pass 2: the complete note; pass 3 and the
+ * others' 2: named fields (wiki features/blind-use § Bank sign-ins). */
+export const PASS_FORMAT_VERSION = 3;
+export const CONNECTOR_FORMAT_VERSION = 2;
 
 /** Folder of entries the vault exports into a password store. Earlier releases
  * exported under `karmax/`; those entries keep their identity. */
@@ -648,9 +743,7 @@ export class PassConnector implements CredentialConnector {
         out.push({
           externalId: id,
           label: id,
-          domains: domain ? [domain] : [],
-          ...(username ? { username } : {}),
-          ...parsed,
+          ...passExternal({ domains: domain ? [domain] : [], ...(username ? { username } : {}) }, parsed),
           fields: Object.keys(secrets) as VaultFieldName[],
           secrets,
           ...revision,
@@ -700,7 +793,7 @@ export class PassConnector implements CredentialConnector {
    * Field-level update that preserves the notes on lines 2+: read the whole
    * entry, update the password or token while preserving its format, and re-insert.
    */
-  async updateSecret(externalId: string, field: VaultFieldName, value: string): Promise<void> {
+  async updateSecret(externalId: string, field: ItemFieldKey, value: string): Promise<void> {
     return serializeGitPass(`local-pass:${this.storeDir}`, async () => {
       let body: string;
       try {
@@ -946,7 +1039,7 @@ class GitPassStoreConnector implements CredentialConnector {
             const metadata = this.metadata(store, externalId);
             const body = await this.decrypt(gpgHome, connection, this.entryFile(store, externalId));
             const parsed = parsePassItem(body);
-            items.push({ ...metadata, ...parsed, fields: Object.keys(parsed.secrets) as VaultFieldName[] });
+            items.push({ ...metadata, ...passExternal(metadata, parsed), fields: Object.keys(parsed.secrets) as VaultFieldName[] });
           } catch (e) {
             failures.push({ externalId, error: connection.crypto === 'age' ? 'Could not decrypt this entry with the supplied age identity' : gitPassGpgError(e) });
           }
@@ -956,18 +1049,18 @@ class GitPassStoreConnector implements CredentialConnector {
     });
   }
 
-  async updateSecret(externalId: string, field: VaultFieldName, value: string, expectedRevision?: string): Promise<void> {
+  async updateSecret(externalId: string, field: ItemFieldKey, value: string, expectedRevision?: string): Promise<void> {
     return this.updateSecrets(externalId, { [field]: value }, expectedRevision);
   }
 
-  async updateSecrets(externalId: string, values: Partial<Record<VaultFieldName, string>>, expectedRevision?: string): Promise<void> {
+  async updateSecrets(externalId: string, values: Partial<Record<ItemFieldKey, string>>, expectedRevision?: string): Promise<void> {
     await this.inRepository(async (connection, checkout, store, env) => {
       if (!this.entries(store).includes(externalId)) throw new Error(`pass entry "${externalId}" was not found`);
       await this.withKeyContext(connection, async (gpgHome) => {
         const file = this.entryFile(store, externalId);
         const body = await this.decrypt(gpgHome, connection, file);
-        const changes = Object.entries(values) as Array<[VaultFieldName, string]>;
-        if (changes.every(([field, value]) => parsePassItem(body).secrets[field] === value)) return;
+        const changes = Object.entries(values) as Array<[ItemFieldKey, string]>;
+        if (changes.every(([field, value]) => passFieldValue(body, field) === value)) return;
         if (expectedRevision && encryptedRevision(file) !== expectedRevision) throw new Error('Remote entry changed; import and review the remote value before retrying write-back');
         await this.encrypt(gpgHome, file, changes.reduce((text, [field, value]) => updatePassSecret(text, field, value), body), this.recipients(store, path.dirname(file)));
       });
@@ -1384,11 +1477,11 @@ export class GitPassConnector implements CredentialConnector {
     return result;
   }
 
-  async updateSecret(externalId: string, field: VaultFieldName, value: string, expectedRevision?: string): Promise<void> {
+  async updateSecret(externalId: string, field: ItemFieldKey, value: string, expectedRevision?: string): Promise<void> {
     return this.updateSecrets(externalId, { [field]: value }, expectedRevision);
   }
 
-  async updateSecrets(externalId: string, values: Partial<Record<VaultFieldName, string>>, expectedRevision?: string): Promise<void> {
+  async updateSecrets(externalId: string, values: Partial<Record<ItemFieldKey, string>>, expectedRevision?: string): Promise<void> {
     const stores = await this.stores();
     const store = stores.find(store => store.prefix && externalId.startsWith(store.prefix)) ?? stores[0]!;
     await store.connector.updateSecrets(externalId.slice(store.prefix.length), values, expectedRevision);
@@ -1861,8 +1954,9 @@ export class Connectors {
         // the two resolutions is what makes the two numbers comparable at all.
         const at = floorMs(metadata.get(id)?.changedAt);
         const item = mirrored.get(id);
-        if (isPass && item?.provenance.passNotesVersion !== 2) return true;
-        if (!isPass && item?.provenance.connectorFormatVersion !== 1) return true;
+        // An item imported by an earlier format is read once more: since format 3 (pass) and 2 (the others), named fields.
+        if (isPass && item?.provenance.passNotesVersion !== PASS_FORMAT_VERSION) return true;
+        if (!isPass && item?.provenance.connectorFormatVersion !== CONNECTOR_FORMAT_VERSION) return true;
         const revision = metadata.get(id)?.revision;
         if (revision !== undefined) return !item || item.provenance.sourceRevision !== revision;
         // Items mirrored before `syncedAt` existed fall back to `updatedAt`,
@@ -1908,13 +2002,15 @@ export class Connectors {
           // clobber a policy the user has since tuned on an existing item.
           ...(existing ? {} : { policy: opts.policy }),
           secrets: ext.secrets,
+          // The store's named fields are all of them: one it no longer has goes here too.
+          ...(ext.type === 'login' || existing?.named?.length ? { named: ext.named ?? [] } : {}),
           replaceSecrets: true,
           provenance: {
             source,
             externalId: ext.externalId,
             syncedAt,
             sourceRevision: ext.revision,
-            ...(isPass ? { passNotesVersion: 2 } : { connectorFormatVersion: 1 }),
+            ...(isPass ? { passNotesVersion: PASS_FORMAT_VERSION } : { connectorFormatVersion: CONNECTOR_FORMAT_VERSION }),
           },
         })); } catch (e) {
           if (!(e instanceof ValidationError || e instanceof ConflictError)) throw e;
@@ -1964,7 +2060,7 @@ export class Connectors {
       .update(identity ?? name)
       .digest('hex');
   }
-  private async queueWrite(name: string, itemId: string, externalId: string, field?: VaultFieldName): Promise<PendingConnectorWrite> {
+  private async queueWrite(name: string, itemId: string, externalId: string, field?: ItemFieldKey): Promise<PendingConnectorWrite> {
     // Chosen once: a re-run transaction must reuse the same snapshot handle.
     const writeId = randomUUID();
     return this.store.transaction(async () => {
@@ -1993,6 +2089,11 @@ export class Connectors {
           const value = await this.items.readSecret(item, field);
           if (value !== undefined) secrets[field] = value;
         }
+        const named: NonNullable<ExternalSecretItem['named']> = [];
+        for (const field of item.named ?? []) {
+          const value = await this.items.readSecret(item, namedKey(field.name));
+          if (value !== undefined) named.push({ ...field, value });
+        }
         (await this.broker.registerHandle(
           write.snapshotHandle,
           JSON.stringify({
@@ -2003,6 +2104,7 @@ export class Connectors {
             domains: item.domains,
             fields: item.fields,
             secrets,
+            ...(named.length ? { named } : {}),
           }),
           organizationScope(this.organizationId),
         ));
@@ -2018,7 +2120,7 @@ export class Connectors {
    * and tavya keeps a login's username apart from its note: the note it writes
    * to a pass store for a login it keeps says the username too (as gopass reads
    * it). An entry mirrored in from that store is its own text, written as is. */
-  private storeValue(item: VaultItem, connector: string, field: VaultFieldName, value: string): string {
+  private storeValue(item: VaultItem, connector: string, field: ItemFieldKey, value: string): string {
     return field === 'note' && item.type === 'login' && (connector === 'pass' || connector === 'pass-git')
       && item.provenance.source !== `connector:${connector}` ? withUsername(value, item.username) : value;
   }
@@ -2047,7 +2149,7 @@ export class Connectors {
             throw new Error('The item binding changed; the pending write requires review');
           if (!connector.updateSecret) throw new Error('Connector cannot update existing items');
           const value = await this.items.readSecret(item, write.field);
-          if (value !== undefined) await connector.updateSecret(externalId, write.field, this.storeValue(item, write.connector, write.field, value));
+          if (value !== undefined) await connector.updateSecret(externalId, storeKey(item, write.field), this.storeValue(item, write.connector, write.field, value));
         } else {
           if (!connector.push) throw new Error('Connector cannot create external items');
           if (item.provenance.source.startsWith('connector:') || item.provenance.source.startsWith('import:'))
@@ -2055,9 +2157,9 @@ export class Connectors {
           const bound = item.provenance.externalIds?.[write.connector];
           if (bound) {
             if (!connector.updateSecret) throw new Error('Connector cannot update an existing export');
-            for (const field of item.fields) {
+            for (const field of fieldKeys(item)) {
               const value = await this.items.readSecret(item, field);
-              if (value !== undefined) await connector.updateSecret(bound, field, this.storeValue(item, write.connector, field, value));
+              if (value !== undefined) await connector.updateSecret(bound, storeKey(item, field), this.storeValue(item, write.connector, field, value));
             }
             (await this.saveWrite(write, true));
             return { externalId: bound };
@@ -2073,11 +2175,12 @@ export class Connectors {
           // distinguishable from a collision. Reconcile any later rotation only
           // after that exact external entry has been acknowledged and bound.
           const current = (await this.items.get(item.id))!;
-          for (const field of current.fields) {
+          for (const field of fieldKeys(current)) {
             const value = await this.items.readSecret(current, field);
-            if (value !== undefined && value !== snapshot.secrets[field]) {
+            const before = isNamedKey(field) ? snapshot.named?.find((candidate) => namedKey(candidate.name) === field)?.value : snapshot.secrets[field];
+            if (value !== undefined && value !== before) {
               if (!connector.updateSecret) throw new Error('Connector cannot update an existing export');
-              await connector.updateSecret(externalId, field, this.storeValue(current, write.connector, field, value));
+              await connector.updateSecret(externalId, storeKey(current, field), this.storeValue(current, write.connector, field, value));
             }
           }
         }
@@ -2246,14 +2349,14 @@ export class Connectors {
    * roll back the already-correct karmax vault.
    */
   private pendingKey(itemId: string): string { return `pass-writeback:${this.organizationId}:${itemId}`; }
-  private async pending(itemId: string): Promise<{ binding?: string; externalId?: string; fields: Partial<Record<VaultFieldName, string>> }> {
+  private async pending(itemId: string): Promise<{ binding?: string; externalId?: string; fields: Partial<Record<ItemFieldKey, string>> }> {
     const raw = (await this.store.kvGet(this.pendingKey(itemId)));
     return raw ? JSON.parse(raw) : { fields: {} };
   }
 
   async retryWriteBack(itemId: string) {
     if (!(await this.config('pass-git')).writeBack) return undefined;
-    const fields = Object.keys((await this.pending(itemId)).fields) as VaultFieldName[];
+    const fields = Object.keys((await this.pending(itemId)).fields) as ItemFieldKey[];
     if (!fields.length) throw new Error('No pending write-back for this item');
     const pending = (await this.pending(itemId));
     return { connector: 'pass-git', fields: await this.propagateGit(itemId, fields, pending.externalId!) };
@@ -2267,7 +2370,7 @@ export class Connectors {
     return result;
   }
 
-  private async propagateGit(itemId: string, fields: VaultFieldName[], externalId: string): Promise<VaultFieldName[]> {
+  private async propagateGit(itemId: string, fields: ItemFieldKey[], externalId: string): Promise<ItemFieldKey[]> {
     return serializeGitPass(`writeback:${this.organizationId}:${itemId}`, async () => {
       const item = (await this.items.get(itemId));
       const name = 'pass-git';
@@ -2280,9 +2383,9 @@ export class Connectors {
       const pending = (await this.pending(itemId));
       const binding = gitPassRepositoryIdentity(await this.secretFor(name));
       if (Object.keys(pending.fields).length && (pending.binding !== binding || pending.externalId !== externalId)) throw new Error('Write-back connection changed; review the current connection');
-      const values: Partial<Record<VaultFieldName, string>> = {};
-      for (const field of new Set([...Object.keys(pending.fields) as VaultFieldName[], ...fields])) {
-        if (item.fields.includes(field)) {
+      const values: Partial<Record<ItemFieldKey, string>> = {};
+      for (const field of new Set([...Object.keys(pending.fields) as ItemFieldKey[], ...fields])) {
+        if (hasFieldKey(item, field)) {
           const value = await this.items.readSecret(item, field);
           if (value !== undefined) values[field] = this.storeValue(item, name, field, value);
         }
@@ -2306,21 +2409,21 @@ export class Connectors {
       if (!(await this.config(name)).writeBack) return [];
       pending.fields = Object.fromEntries(Object.keys(values).map(field => [field, revision]));
       (await this.store.kvSet(this.pendingKey(itemId), JSON.stringify(pending)));
-      await connector.updateSecrets(externalId, values, revision);
+      await connector.updateSecrets(externalId, Object.fromEntries(Object.entries(values).map(([field, value]) => [storeKey(item, field as ItemFieldKey), value])), revision);
       (await this.store.kvSet(this.pendingKey(itemId), JSON.stringify({ fields: {}, generation: randomUUID() })));
-      return Object.keys(values) as VaultFieldName[];
+      return Object.keys(values) as ItemFieldKey[];
     });
   }
 
   async propagate(
     itemId: string,
-    fields: VaultFieldName[],
+    fields: ItemFieldKey[],
   ): Promise<
     | {
         connector: string;
-        fields: VaultFieldName[];
+        fields: ItemFieldKey[];
         error?: string;
-        failures?: Array<{ connector: string; field: VaultFieldName; error: string }>;
+        failures?: Array<{ connector: string; field: ItemFieldKey; error: string }>;
       }
     | undefined
   > {
@@ -2348,9 +2451,9 @@ export class Connectors {
       if (candidates.length === 1) bindings = [[candidates[0]!, item.provenance.externalId]];
     }
 
-    const failures: Array<{ connector: string; field: VaultFieldName; error: string }> = [];
+    const failures: Array<{ connector: string; field: ItemFieldKey; error: string }> = [];
     const pushedConnectors: string[] = [];
-    const pushedFields = new Set<VaultFieldName>();
+    const pushedFields = new Set<ItemFieldKey>();
     for (const [name, externalId] of bindings) {
       if (!(await this.config(name)).writeBack) continue;
       const connector = this.get(name);
@@ -2365,7 +2468,7 @@ export class Connectors {
             error: 'External store write failed; the vault is saved and the write is pending retry' });
         }
       } else for (const field of fields) {
-        if (!item.fields.includes(field)) continue;
+        if (!hasFieldKey(item, field)) continue;
         const value = await this.items.readSecret(item, field);
         if (value === undefined) continue;
         const write = (await this.queueWrite(name, itemId, externalId, field));

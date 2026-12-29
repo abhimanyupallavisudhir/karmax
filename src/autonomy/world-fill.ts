@@ -35,8 +35,10 @@ export async function fillInWorld(world: World, args: {
   cdpUrl: string;
   /** The value is secret (not a username): no browser tool answer may carry it. */
   secret?: boolean;
-  /** Resolves the secret host-side; called once, its result goes only to stdin. */
-  resolveText: () => string | Promise<string>;
+  /** With `secret`: guard the filled field alone (fill.ts `only`; cdp-fill.mjs `--only`). */
+  only?: boolean;
+  /** Resolves the secret host-side, given the field's dropdown options when it is one; called once, its result goes only to stdin. */
+  resolveText: (field: { options?: Array<{ value: string; text: string; disabled?: boolean }> }) => string | Promise<string>;
   timeoutMs?: number;
 }): Promise<{ origin: string }> {
   if (!args.expectDomains?.length) throw new Error('browser fill requires credential domains');
@@ -54,15 +56,15 @@ export async function fillInWorld(world: World, args: {
   }
   // The helper matched by suffix (it has no Public Suffix List): the page must be inside the registrable domain an
   // item's site names (src/domain/site-domains.ts), and the value goes only to the host just checked.
-  let checked: { origin?: string } = {};
+  let checked: { origin?: string; options?: Array<{ value: string; text: string; disabled?: boolean }> } = {};
   try { checked = JSON.parse(preflight.stdout); } catch { /* refused below */ }
   let host = '';
   try { host = new URL(String(checked.origin)).hostname; } catch { /* refused below */ }
   if (!host || !args.expectDomains.some((domain) => siteMatches(host, domain)))
     throw new Error(`refusing: the page origin (${checked.origin || 'unknown'}) does not match the expected domains (${args.expectDomains.join(', ')})`);
-  const res = await world.exec('node', [HELPER_REL, args.selector, host, args.cdpUrl, ...(args.secret ? ['--secret'] : [])], {
+  const res = await world.exec('node', [HELPER_REL, args.selector, host, args.cdpUrl, ...(args.secret ? ['--secret'] : []), ...(args.secret && args.only ? ['--only'] : [])], {
     cwd: world.handle.root,
-    input: (await args.resolveText()),
+    input: (await args.resolveText(Array.isArray(checked.options) ? { options: checked.options } : {})),
     timeoutMs: args.timeoutMs ?? 30_000,
   });
   let parsed: { origin?: string; error?: string } = {};

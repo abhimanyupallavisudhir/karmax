@@ -24,8 +24,10 @@ export async function liveFlowFacts(store: Store, taskId: string, nowMs = Date.n
     const answeredAt = ask.done && person(ask.doneBy) && typeof ask.doneAt === 'number' ? ask.doneAt : undefined;
     answered(answeredAt);
     const minutes = ask.form ? parseForm(ask.form).form?.expiresInMinutes : undefined;
-    if (minutes && ask.createdAt >= since && !ask.withdrawn && !ask.replaced)
-      (facts.timeLimited ??= []).push({ askedAt: ask.createdAt, minutes, ...(answeredAt !== undefined ? { answeredAt } : {}) });
+    // Asked for again (its built-in Resend): its limit counts from then (wiki features/time-limited-asks § Resend).
+    const askedAt = Math.max(ask.createdAt, ask.resentAt ?? 0);
+    if (minutes && askedAt >= since && !ask.withdrawn && !ask.replaced)
+      (facts.timeLimited ??= []).push({ askedAt, minutes, ...(answeredAt !== undefined ? { answeredAt } : {}) });
   }
   const organizationId = (await store.taskTree(taskId).catch(() => undefined))?.organizationId;
   if (organizationId) for (const request of await taskRequests(store, organizationId, taskId, undefined, {}, { lean: true }).catch(() => []))

@@ -35,7 +35,9 @@ export interface FormBlock { at: number; markdown: string }
 export interface FormSave { method: string; path: string; body: Record<string, unknown> }
 export interface MessageForm { title?: string; fields: FormField[]; blocks?: FormBlock[]; submit: string; save?: FormSave; quick: boolean;
   /** A time-limited ask (wiki features/time-limited-asks): what it asks for lapses this many minutes after it is asked. */
-  expiresInMinutes?: number }
+  expiresInMinutes?: number;
+  /** A time-limited ask's built-in answer that asks for it again (RESEND_ANSWERS): tavya adds it, never the agent. */
+  resend?: ResendKind }
 
 const FORM_TYPES: readonly FormFieldType[] = ['text', 'paragraph', 'number', 'date', 'email', 'url', 'choice', 'toggle', 'secret', 'code', 'file', 'voice', 'spot', 'draft'];
 /**
@@ -57,6 +59,34 @@ const clip = (value: unknown, max: number = FORM_LIMITS.text) => String(value ??
 export const CODE_FIELD_MINUTES = 10;
 /** The longest time limit an ask may name: beyond an hour it is an ordinary ask. */
 export const MAX_ASK_MINUTES = 60;
+/**
+ * The built-in answer every time-limited ask carries (wiki
+ * features/time-limited-asks § Resend): "send it again" — a new code, a new
+ * prompt on the phone — without closing the ask, so the person types the new
+ * code into the same one. `label`: its button, the same wherever the ask shows
+ * (the form, the Status card, a task-list row, a notification); `reply`: what
+ * the asking agent reads under the ask's head. `code` for an ask with a
+ * one-time code field (or a prose ask for a code), else `again`.
+ */
+export const RESEND_ANSWERS = {
+  code: { label: 'Resend code', reply: 'Resend the code' },
+  again: { label: 'Send again', reply: 'Send it again' },
+} as const;
+export type ResendKind = keyof typeof RESEND_ANSWERS;
+/**
+ * Words that ask for it again: a reply typed instead of pressing the button
+ * ("resend", "send it again", "new code please"), or an option an agent added
+ * to a time-limited form, which the built-in answer replaces. A whole reply
+ * only: "I didn't get it, resend" is the person's words, read by the agent.
+ */
+export const RESEND_WORDS = /^(?:please[,\s]+)?(?:re-?send(?:\s+(?:it|that|the\s+code|(?:a\s+)?(?:new\s+)?code|(?:the\s+)?(?:sms|text|e-?mail|prompt|notification)))?(?:\s+again)?|send\s+(?:it|that|the\s+code|a\s+new\s+code|(?:the\s+)?(?:sms|text|e-?mail|prompt|notification))?\s*again|send\s+(?:me\s+)?a\s+new\s+(?:code|one)|(?:a\s+)?new\s+code)(?:[,\s]+please)?\s*[.!]?$/i;
+/** A yes/no field an agent added to a time-limited form for "it never came, send it again" (#1519's "No text arrived (I'll have Google resend it)"). */
+export const RESEND_FIELD_WORDS = /\bre-?send\b|\bsend\b.*\bagain\b|\bnew code\b|\b(?:didn'?t|did not|never)\s+(?:get|receive|arrive|come)|\bno\s+(?:text|code|sms|e-?mail|message|prompt|notification)\b.*\b(?:arrived|came|received|showed)/i;
+/** Whether a reply, or an option's label, only asks for the code (or prompt) again. */
+export const asksResend = (words: unknown): boolean => RESEND_WORDS.test(String(words ?? '').replace(/\s+/g, ' ').trim());
+/** Which built-in resend a time-limited ask gets: `code` when it asks for a one-time code. */
+export function resendKind(asksCode: boolean): ResendKind { return asksCode ? 'code' : 'again'; }
+
 /** A form's or a tool's `expiresInMinutes` → whole minutes in 1…MAX_ASK_MINUTES, else undefined. */
 export function askMinutes(value: unknown): number | undefined {
   const minutes = Math.round(Number(value));
@@ -219,10 +249,20 @@ export function parseForm(source: string): Parsed {
     return { error: 'This form asks for a secret without saying where it is kept, so it was not shown.' };
   if (save && fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot'))
     return refuse('it saves to settings but asks for a file, a recording or a mark: those come back in the answer only, so ask for them in a form without "save"');
-  const quick = !save && fields.length === 1 && fields[0]!.type === 'choice' && !fields[0]!.multiple && fields[0]!.options!.length <= 6;
   const expiresInMinutes = askMinutes(raw.expiresInMinutes) ?? (fields.some((field) => field.type === 'code') ? CODE_FIELD_MINUTES : undefined);
+  // A time-limited ask carries tavya's own Resend: an option the agent added for it goes (one stays, whatever it says).
+  const resend = expiresInMinutes ? resendKind(fields.some((field) => field.type === 'code')) : undefined;
+  if (resend) {
+    for (const field of fields) {
+      const kept = field.options?.filter((option) => !asksResend(option.label) && !asksResend(option.value));
+      if (kept?.length && kept.length < field.options!.length) field.options = kept;
+    }
+    const asked = fields.filter((field) => !(field.type === 'toggle' && RESEND_FIELD_WORDS.test(`${field.label} ${field.name}`)));
+    if (asked.length && asked.length < fields.length) fields.splice(0, fields.length, ...asked);
+  }
+  const quick = !save && fields.length === 1 && fields[0]!.type === 'choice' && !fields[0]!.multiple && fields[0]!.options!.length <= 6;
   return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, ...(blocks.length ? { blocks } : {}),
-    submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick, ...(expiresInMinutes ? { expiresInMinutes } : {}) } };
+    submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick, ...(expiresInMinutes ? { expiresInMinutes, resend } : {}) } };
 }
 
 // ── where a form may save ────────────────────────────────────────────────────

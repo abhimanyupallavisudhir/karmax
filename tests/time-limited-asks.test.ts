@@ -34,7 +34,9 @@ describe('one-time code fields', () => {
     expect(parseForm(JSON.stringify({ fields: [{ name: 'x', type: 'one-time-code' }] })).form!.fields[0]!.type).toBe('code');
     // #1519 wrote type "text": its words make it a code.
     const google = parseForm(GOOGLE_CODE_ASK.split('```form\n')[1]!.split('\n```')[0]!).form!;
-    expect(google.fields.map((field) => field.type)).toEqual(['code', 'toggle']);
+    // Its own "No text arrived (I'll have Google resend it)" toggle gives way to tavya's built-in Resend code.
+    expect(google.fields.map((field) => field.type)).toEqual(['code']);
+    expect(google.resend).toBe('code');
     expect(google.expiresInMinutes).toBe(10);
     // The form's own limit wins, clipped to an hour.
     expect(parseForm(JSON.stringify({ expiresInMinutes: 5, fields: [{ name: 'code', type: 'code' }] })).form!.expiresInMinutes).toBe(5);

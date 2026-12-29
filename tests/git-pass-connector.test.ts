@@ -93,7 +93,7 @@ describe('Git-backed unix pass connector', () => {
     const fresh = new GitPassConnector(() => fixture.secret, 'org_test', () => ({}),
       path.join(fixture.root, 'fresh-state'), { allowLocalRepository: true });
     expect((await fresh.list())[0]!.revision).toBe(first.revision);
-    expect(first.secrets).toEqual({ password: 'old-password', note: 'username: alice\nkeep this note\notpauth://totp/example?secret=OLDSEED\n', totp: 'otpauth://totp/example?secret=OLDSEED' });
+    expect(first.secrets).toEqual({ password: 'old-password', note: 'keep this note\notpauth://totp/example?secret=OLDSEED\n', totp: 'otpauth://totp/example?secret=OLDSEED' });
 
     await connector.updateSecret('sites/example.com', 'password', 'rotated-password');
     expect((await connector.list())[0]!.revision).not.toBe(first.revision);
@@ -112,10 +112,12 @@ describe('Git-backed unix pass connector', () => {
     expect(Number(run('git', ['rev-list', '--count', 'HEAD'], { cwd: audit }).trim())).toBe(3);
 
     expect(fs.readdirSync(connectorRoot).filter((name) => name.startsWith('.git-auth-'))).toEqual([]);
+    // A note never holds the entry's `Key: value` lines (they are its fields): one written into it is dropped, the
+    // field's own line kept.
     await connector.updateSecret('sites/example.com', 'note', 'Username: administrator\r\n  free text  ');
     expect(await connector.pull(['sites/example.com'])).toMatchObject({ failures: [], items: [{ secrets: {
-      password: 'rotated-password', note: 'Username: administrator\r\n  free text  \notpauth://totp/example?secret=OLDSEED\n', totp: 'otpauth://totp/example?secret=OLDSEED',
-    } }] });
+      password: 'rotated-password', note: '  free text  \notpauth://totp/example?secret=OLDSEED\n', totp: 'otpauth://totp/example?secret=OLDSEED',
+    }, username: 'alice' }] });
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }, 30_000);
 
