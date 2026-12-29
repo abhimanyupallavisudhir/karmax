@@ -59,7 +59,7 @@ const cdp = await context.newCDPSession(page);
 const regs: Array<{ registrationId: string; isDeleted: boolean }> = [];
 cdp.on('ServiceWorker.workerRegistrationUpdated', (e: { registrations: typeof regs }) => regs.push(...e.registrations));
 await cdp.send('ServiceWorker.enable');
-await page.evaluate(async () => { await navigator.serviceWorker.register('/service-worker.js'); await navigator.serviceWorker.ready; });
+await page.evaluate(async () => { await (globalThis as any).navigator.serviceWorker.register('/service-worker.js'); await (globalThis as any).navigator.serviceWorker.ready; });
 await page.waitForTimeout(500);
 const reg = regs.find((r) => !r.isDeleted);
 const parts: string[] = [];
@@ -69,7 +69,7 @@ for (const [i, m] of ALL.entries()) {
   await page.waitForTimeout(1500);
   execSync(`import -window root ${profile}/s${i}.png && convert ${profile}/s${i}.png -crop 372x260+908+540 +repage -fuzz 5% -trim +repage -bordercolor '#e9eef3' -border 16 ${profile}/n${i}.png`);
   parts.push(`${profile}/n${i}.png`);
-  await page.evaluate(async () => { for (const n of await (await navigator.serviceWorker.ready).getNotifications()) n.close(); });
+  await page.evaluate(async () => { for (const n of await (await (globalThis as any).navigator.serviceWorker.ready).getNotifications()) n.close(); });
   await page.waitForTimeout(800);
 }
 execSync(`convert ${parts.join(' ')} -background '#e9eef3' -gravity center -append -resize 200% ${out}/push-chrome-linux.png`);

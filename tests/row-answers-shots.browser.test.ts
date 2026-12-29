@@ -88,7 +88,7 @@ async function openList(page: Page, theme: 'light' | 'dark') {
   await page.locator('[data-ask="review:task_review"] [data-ask-answer="confirm"]').waitFor();
   await page.locator('[data-ask="form:msg_1:0"] [data-ask-answer="o0"]').waitFor();
   await page.locator('[data-ask="review:task_review"] .status-att-media img').first().waitFor();
-  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(() => (globalThis as any).document.fonts.ready);
   return answered;
 }
 
@@ -109,7 +109,7 @@ it('draws each ask’s answers on its row: Confirm beside the Review’s artifac
     if (SHOTS) {
       fs.mkdirSync(SHOTS, { recursive: true });
       for (const theme of ['light', 'dark'] as const) {
-        await page.evaluate((t) => document.documentElement.setAttribute('data-theme', t), theme);
+        await page.evaluate((t) => (globalThis as any).document.documentElement.setAttribute('data-theme', t), theme);
         for (const [name, width] of [['desktop', 1100], ['phone', 400]] as const) {
           await page.setViewportSize({ width, height: 700 });
           await page.waitForTimeout(100);
