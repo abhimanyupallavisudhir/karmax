@@ -100,6 +100,7 @@ import {
   PushSend,
   PushSendRecord,
   PushSendKind,
+  PushOpenedVia,
   Urgency,
   OrganizationIdentityPolicy,
   WorldCheckpoint,
@@ -1467,7 +1468,7 @@ export class Store {
         id TEXT PRIMARY KEY, userId TEXT NOT NULL, deviceId TEXT NOT NULL, at INTEGER NOT NULL,
         inboxId TEXT, taskId TEXT, test INTEGER NOT NULL DEFAULT 0,
         service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT,
-        tag TEXT, urgency TEXT, kind TEXT, openedAt INTEGER, dismissedAt INTEGER
+        tag TEXT, urgency TEXT, kind TEXT, openedAt INTEGER, dismissedAt INTEGER, openedVia TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
       CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
@@ -2071,7 +2072,7 @@ export class Store {
     if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
     // What each push was (#1546): its notification's tag and level, a ring or the close of one, and whether it was tapped or swiped away.
     const sendCols = await this.db.prepare('PRAGMA table_info(push_sends)').all() as { name: string }[];
-    for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER']] as const)
+    for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER'], ['openedVia', 'TEXT']] as const)
       if (!sendCols.some(column => column.name === name)) await this.db.exec(`ALTER TABLE push_sends ADD COLUMN ${name} ${type}`);
     // What a checkpoint stores, kept at write time for the quota check (task #1579; down: revertCheckpointDelta).
     await this.migrateCheckpointDelta();
@@ -7674,13 +7675,21 @@ export class Store {
 
   /**
    * A notification was tapped or swiped away on a device (the service worker
-   * reports it with the send's id, #1546): what Chrome weighs a site by, kept
-   * so we see it too. Only the person's own sends; the first of each counts.
+   * reports it with the send's id, #1546; the page a tap opened, too: `via`
+   * page): what Chrome weighs a site by, kept so we see it too. Only the
+   * person's own sends; the first of each counts. A tap is also its ask's
+   * `opened` receipt (src/domain/alert-receipts.ts), written here once, so the
+   * push log and the receipts never disagree about it.
    */
-  async recordPushInteraction(userId: string, sendId: string, event: 'opened' | 'dismissed', at = Date.now()): Promise<boolean> {
-    const column = event === 'opened' ? 'openedAt' : 'dismissedAt';
-    return Number((await this.db.prepare(`UPDATE push_sends SET ${column}=? WHERE id=? AND userId=? AND ${column} IS NULL`)
-      .run(at, sendId, userId)).changes) > 0;
+  async recordPushInteraction(userId: string, sendId: string, event: 'opened' | 'dismissed', at = Date.now(), via?: PushOpenedVia): Promise<boolean> {
+    if (event === 'dismissed')
+      return Number((await this.db.prepare('UPDATE push_sends SET dismissedAt=? WHERE id=? AND userId=? AND dismissedAt IS NULL')
+        .run(at, sendId, userId)).changes) > 0;
+    if (!Number((await this.db.prepare('UPDATE push_sends SET openedAt=?, openedVia=? WHERE id=? AND userId=? AND openedAt IS NULL')
+      .run(at, via ?? null, sendId, userId)).changes)) return false;
+    const send = (await this.db.prepare('SELECT inboxId FROM push_sends WHERE id=?').get(sendId)) as { inboxId?: string | null } | undefined;
+    if (send?.inboxId) await this.recordAlertReceipts(userId, [{ inboxId: send.inboxId, surface: 'push', outcome: 'opened' }], at);
+    return true;
   }
 
   // ── alert receipts and linked accounts (#1596, wiki features/push-and-voice) ──
@@ -7922,13 +7931,14 @@ export class Store {
     const rows = (await this.db.prepare(`SELECT * FROM push_sends WHERE userId=? AND at>=?${opts.deviceId ? ' AND deviceId=?' : ''} ORDER BY at DESC, id DESC LIMIT ?`)
       .all(userId, Date.now() - Store.PUSH_LOG_MS, ...(opts.deviceId ? [opts.deviceId] : []), Math.max(1, Math.min(opts.limit ?? 50, 500)))) as
       Array<Record<'id' | 'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test'
-        | 'tag' | 'urgency' | 'kind' | 'openedAt' | 'dismissedAt', string | number | null>>;
+        | 'tag' | 'urgency' | 'kind' | 'openedAt' | 'openedVia' | 'dismissedAt', string | number | null>>;
     return rows.map((row) => ({ id: String(row.id), deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
       ...(row.status != null ? { status: Number(row.status) } : {}), ...(row.detail ? { detail: String(row.detail) } : {}),
       ...(row.inboxId ? { inboxId: String(row.inboxId) } : {}), ...(row.taskId ? { taskId: String(row.taskId) } : {}),
       ...(Number(row.test) ? { test: true } : {}), ...(row.tag ? { tag: String(row.tag) } : {}),
       ...(row.urgency ? { urgency: normalizeUrgency(row.urgency) } : {}), ...(row.kind ? { kind: String(row.kind) as PushSendKind } : {}),
-      ...(row.openedAt != null ? { openedAt: Number(row.openedAt) } : {}), ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}) }));
+      ...(row.openedAt != null ? { openedAt: Number(row.openedAt) } : {}), ...(row.openedVia ? { openedVia: String(row.openedVia) as PushOpenedVia } : {}),
+      ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}) }));
   }
 
   /** Each of a person's devices with its last alert (the push log): a ring or a test, never a close. */

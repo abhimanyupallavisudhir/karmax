@@ -149,7 +149,7 @@ import { SIG as WORKFLOW_SIG } from '../workflows/names.js';
 import { findFreePortFrom } from '../util/ports.js';
 import { expandPath } from '../util/expand.js';
 import { withTimeout } from '../util/timeout.js';
-import { AgentAuthority, AgentSpec, AuthorizationSelection, Provider, Project, ProjectConfig, PrincipalRef, ProjectPrincipalRef, ResourceAttachment, ResourceRevision, ResourceTarget, WorldLocation, normalizeUrgency } from '../domain/types.js';
+import { AgentAuthority, AgentSpec, AuthorizationSelection, Provider, Project, ProjectConfig, PrincipalRef, ProjectPrincipalRef, ResourceAttachment, ResourceRevision, ResourceTarget, WorldLocation, normalizeUrgency, PUSH_OPENED_VIA, type PushOpenedVia } from '../domain/types.js';
 import { dotenvFile, dotenvSecretName, parseDotenv } from '../domain/dotenv.js';
 import { CLOUD_WORLD_PROVIDERS } from '../domain/computer.js';
 import { accountUse } from '../world/account-room.js';
@@ -6398,9 +6398,11 @@ export class Gateway {
       if (p === '/api/push/events' && method === 'POST') {
         const subject = requireHumanSubject(callerIdentity);
         const b = await this.body(req).catch(() => ({} as Record<string, unknown>));
-        if (typeof b.id !== 'string' || b.id.length > 64 || !['opened', 'dismissed'].includes(String(b.event)))
-          return this.json(res, 400, { error: 'Pass {id, event: opened|dismissed}' });
-        return this.json(res, 200, { recorded: await store.recordPushInteraction(subject.userId, b.id, b.event as 'opened' | 'dismissed') });
+        if (typeof b.id !== 'string' || b.id.length > 64 || !['opened', 'dismissed'].includes(String(b.event))
+          || (b.via !== undefined && !(PUSH_OPENED_VIA as readonly unknown[]).includes(b.via)))
+          return this.json(res, 400, { error: 'Pass {id, event: opened|dismissed, via?: worker|page}' });
+        return this.json(res, 200, { recorded: await store.recordPushInteraction(subject.userId, b.id, b.event as 'opened' | 'dismissed', Date.now(),
+          b.via as PushOpenedVia | undefined) });
       }
       // The push log (7 days): each push to each of the person's devices and what its push service answered.
       if (p === '/api/user/push-sends' && method === 'GET') {

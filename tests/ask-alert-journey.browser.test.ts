@@ -150,7 +150,7 @@ it('a critical ask from an agent-created task reaches its owner: Inbox, push and
       const message = decrypt(pushed[0]!.body, phone);
       // What is wanted, then the task; one notification per task (#1546).
       expect(message).toMatchObject({ title: 'Send the Google SMS code', body: `#${num} · Verify the Google account`, urgency: 'critical',
-        tag: `tavya:${task.id}`, url: `/acme/website/tasks/${num}/status` });
+        tag: `tavya:${task.id}`, url: `/acme/website/tasks/${num}/status?push=${message.id}` });
       // Never the ask's own words, nor the form: no code, field, placeholder or fence.
       expect(JSON.stringify(message)).not.toMatch(/123456|form|6-digit|texted/);
       expect(await g.store.listPushSends(user.id)).toEqual([expect.objectContaining({ service: 'fcm.googleapis.com', outcome: 'accepted', status: 201 })]);

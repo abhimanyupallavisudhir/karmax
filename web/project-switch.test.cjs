@@ -81,6 +81,7 @@ global.S = {
 };
 
 global.adoptOriginParam = () => {}; // a task page's ?back= (task-origin.browser.test.cjs)
+global.takePushOpen = () => {}; // a tapped notification's ?push= (tests/push-tap.browser.test.ts)
 eval(extractFn('applyRoute'));
 eval(extractFn('applyHomeRoute'));
 eval(extractFn('applyListRoute'));

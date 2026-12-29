@@ -1038,6 +1038,7 @@ function renderRouteLoadingPage(title, label = 'Loading…') {
 }
 
 async function applyRoute() {
+  takePushOpen();
   adoptOriginParam();
   const routeEpoch = S.routeEpoch = (S.routeEpoch || 0) + 1;
   dropStaleAutoTip();
@@ -44353,7 +44354,7 @@ function showDesktopPush(push) {
     if (push.tag) desktopNotifications.set(push.tag, notification);
     notification.onclick = () => {
       notification.closedHere = true;
-      reportPushEvent(push.id, 'opened');
+      // The page it opens records the tap (its `?push=`: takePushOpen).
       desktopShell()?.show?.().catch?.(() => {});
       window.focus();
       notification.close();
@@ -44367,7 +44368,18 @@ function showDesktopPush(push) {
 }
 // Taps and swipes go on the push log (Profile → Notifications' devices; Chrome weighs engagement too).
 function reportPushEvent(id, event) {
-  if (typeof id === 'string' && id) api('/api/push/events', { method: 'POST', body: JSON.stringify({ id, event }) }).catch(() => {});
+  if (typeof id === 'string' && id) api('/api/push/events', { method: 'POST', body: JSON.stringify({ id, event, via: 'page' }) }).catch(() => {});
+}
+// A tapped notification's page names its push (`?push=<push log id>`, src/collaboration/push-delivery.ts
+// withPushOpen): the page it lands on records the tap, whichever shell opened it (the service worker,
+// the phone app, the desktop app), then drops it from the address. Signed out, it waits for the sign-in.
+function takePushOpen() {
+  const params = new URLSearchParams(location.search);
+  const id = params.get('push');
+  if (!id || !S.user?.id || S.publicView) return;
+  params.delete('push');
+  history.replaceState(history.state || { kx: 1 }, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
+  reportPushEvent(id, 'opened');
 }
 
 // Presence (src/collaboration/presence.ts): whether this page is shown and

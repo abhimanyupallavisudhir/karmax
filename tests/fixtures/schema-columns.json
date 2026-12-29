@@ -1644,7 +1644,8 @@
     "urgency": {"notnull":false,"default":false,"type":"TEXT"},
     "kind": {"notnull":false,"default":false,"type":"TEXT"},
     "openedAt": {"notnull":false,"default":false,"type":"INTEGER"},
-    "dismissedAt": {"notnull":false,"default":false,"type":"INTEGER"}
+    "dismissedAt": {"notnull":false,"default":false,"type":"INTEGER"},
+    "openedVia": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(id)"],
    "checks": []
@@ -4370,7 +4371,8 @@
     "urgency": {"notnull":false,"default":false,"type":"TEXT"},
     "kind": {"notnull":false,"default":false,"type":"TEXT"},
     "openedAt": {"notnull":false,"default":false,"type":"BIGINT"},
-    "dismissedAt": {"notnull":false,"default":false,"type":"BIGINT"}
+    "dismissedAt": {"notnull":false,"default":false,"type":"BIGINT"},
+    "openedVia": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(id)"],
    "checks": [],

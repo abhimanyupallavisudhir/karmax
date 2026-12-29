@@ -156,6 +156,7 @@ function beginNavigation(ctx) {
   const start = source.indexOf('async function applyRoute()');
   const end = source.indexOf('  const routePath', start);
   ctx.adoptOriginParam ??= () => {}; // a task page's ?back= (task-origin.browser.test.cjs)
+  ctx.takePushOpen ??= () => {}; // a tapped notification's ?push= (tests/push-tap.browser.test.ts)
   vm.runInContext(source.slice(start, end) + '\n}\napplyRoute();', ctx);
 }
 

@@ -190,7 +190,7 @@ describe.each(storeBackends)('native push delivery ($name)', ({ open }) => {
         expect(send.authorization).toBe('Bearer ya29.token-1');
         // What is wanted, then the task (#1546).
         expect(send.body.message.notification).toMatchObject({ title: expect.stringMatching(/^Approve secret use for #\d+$/), body: 'Loud one' });
-        expect(send.body.message.data.url).toMatch(/^\/native\/app\/tasks\/\d+\/status$/);
+        expect(send.body.message.data.url).toMatch(/^\/native\/app\/tasks\/\d+\/status\?push=pushsend_\w+$/);
       }
       expect((await f.store.listPushSubscriptions('owner')).every((device) => device.kind === 'web' || device.lastPushedAt)).toBe(true);
     } finally { await f.store.close(); }
