@@ -17,7 +17,7 @@ data versions at their paths, secret files, and the project's install commands.
 | `tavya status` / `tavya diff` | What changed, locally and on the server |
 | `tavya run -- npm test` | Run with the project's secrets in the environment |
 | `tavya setup` | Run the project's install commands |
-| `tavya task new "Fix the login page"` | Start a task; `task list`, `show`, `logs -f`, `say`, `confirm` |
+| `tavya task new "Fix the login page"` | Start a task; `task list`, `show`, `logs -f`, `say`, `finish` |
 | `tavya attach` / `tavya exec -- cmd` | A shell, or one command, in the task's cloud world |
 | `tavya fork <task> --at <message>` | A new task whose agent is as it was at that message |
 | `tavya resume --copy` | Continue (a copy of) the task's agent here (Claude Code, Codex) |

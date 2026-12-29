@@ -51,9 +51,9 @@ test('each branch shows where its pull request is, with Approve while it waits f
   for (const name of ['api', 'web', 'cli', 'old']) assert.doesNotMatch(row(html, name), /data-approve/);
 });
 
-// The task's own proposal is approved by Confirm PR, all of it at once: its
+// The task's own proposal is approved by Finish, all of it at once: its
 // rows say where each pull request is, without an Approve of their own.
-test('at the task\'s own Review, its branches are in review, approved by Confirm PR alone', () => {
+test('at the task\'s own Review, its branches are in review, approved by Finish alone', () => {
   const checkouts = [
     { name: 'app', branch: 'tavya/t', base: 'main', head: 'a1', approved: false,
       pr: { repo: 'app', number: 7, url: 'https://github.com/o/app/pull/7', state: 'open' } },
@@ -63,7 +63,7 @@ test('at the task\'s own Review, its branches are in review, approved by Confirm
   const doing = context.checkoutsSection({ stage: 'do', actions: [], checkouts });
   assert.doesNotMatch(doing, /data-approve|In review/);
   const review = context.checkoutsSection({ stage: 'review', status: 'waiting', actions: [{ name: 'confirm' }], checkouts });
-  assert.doesNotMatch(review, /data-approve|still to review|○/, 'Confirm PR is the one approval');
+  assert.doesNotMatch(review, /data-approve|still to review|○/, 'Finish is the one approval');
   assert.match(row(review, 'docs'), /In review/);
   assert.match(row(review, 'docs'), /#8/);
   const landing = context.checkoutsSection({ stage: 'merge', status: 'active', actions: [],

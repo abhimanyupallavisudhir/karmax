@@ -141,7 +141,7 @@ const manifest = fs.existsSync(path.join(OUT, 'shots.json')) ? JSON.parse(fs.rea
   if (want('review')) {
     await go('/personal/personal-website/tasks/5');
     await scrollThread(-1); await page.waitForTimeout(600);
-    await shot('review', { tile: '.review-tile[data-idx="0"]', confirm: 'button:has-text("Confirm PR")', card: '.review-info' });
+    await shot('review', { tile: '.review-tile[data-idx="0"]', confirm: 'button:has-text("Finish")', card: '.review-info' });
     await openTile(0);
     await shot('review-viewer', {});
     await page.keyboard.press('Escape');

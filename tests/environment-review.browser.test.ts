@@ -8,7 +8,7 @@ const evaluate = (page: Page, source: string) => page.evaluate(source => (global
  * The Review of a task that proposed an environment change (wiki
  * features/project-environment): an Environment row above Data, its diff and
  * its checks (Checking… while tavya re-runs its new commands, then ✓ or ✗),
- * and Exclude, which the Confirm then leaves it out of.
+ * and Exclude, which Finish then leaves it out of.
  */
 it('shows the environment change in Review, with its diff, and Exclude saves the choice', async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });

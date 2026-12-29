@@ -590,7 +590,7 @@ async function drop(argumentsList) {
       const changed = await changes(resource, name, held.has(name) ? undefined : some);
       if (changed.length && !discard)
         throw new Refusal(`${label(resource, name)} has changes that are not saved yet (${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', …' : ''}). `
-          + 'They are saved when the task parks or is confirmed; drop it after that, or drop --discard to lose them.');
+          + 'They are saved when the task parks or its Review is finished; drop it after that, or drop --discard to lose them.');
       const freed = held.has(name) ? resource.parts[name]?.bytes ?? 0 : 0;
       const entries = name === ROOT_PART ? looseFiles(resource)
         : fs.existsSync(path.join(resource.path, name)) ? [name] : [];

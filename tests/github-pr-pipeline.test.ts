@@ -961,7 +961,7 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
   }, 120_000);
 
   it.each(['recorded checkpoint', 'unrecorded checkpoint'])(
-    'publishes an amended %s through real Git and exposes Confirm PR', async (scenario) => {
+    'publishes an amended %s through real Git and exposes Finish', async (scenario) => {
       const repo = await repoWithOrigin(`checkpoint-${scenario.split(' ')[0]}`);
       const project = (await h.store.createProject(`Checkpoint publication ${scenario}`, { repos: [repo], remote: 'pr' }));
       const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
@@ -1020,7 +1020,7 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
       }, { timeout: 30_000 }).toBe('review/1');
       const review = await view(handle);
       expect(review.status).toBe('waiting');
-      expect(review.actions).toContainEqual(expect.objectContaining({ name: 'confirm', label: 'Confirm PR', enabled: true }));
+      expect(review.actions).toContainEqual(expect.objectContaining({ name: 'confirm', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }));
       expect(turns).toBe(scenario === 'recorded checkpoint' ? 1 : 2);
       expect((await h.store.eventsOfType(task.id, 'resolve.auto'))).toHaveLength(0);
       const origin = remoteBySlug.get(SLUG)!;

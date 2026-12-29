@@ -38,8 +38,8 @@ export const TOOL_NOTES: Readonly<Record<string, ToolNote>> = {
   list_tags: reads('List tags'),
   tag_task: changes('Tag a task', { idempotent: true }),
   set_task_priority: changes('Set a task’s priority', { idempotent: true }),
-  // Confirm lands work and Cancel abandons it.
-  signal_task: removes('Act on a task (confirm, cancel, follow up)'),
+  // Finish lands work and Cancel abandons it.
+  signal_task: removes('Act on a task (finish, cancel, follow up)'),
   stop_agent: removes('Stop an agent', { idempotent: true }),
   message_agent: changes('Message a task’s agent'),
   get_conversation: reads('Read a task’s conversation'),

@@ -42,7 +42,7 @@ const agentField = (role: string, label: string, mutable?: FieldSpec['mutable'])
 // reaching Review while someone is mid-edit now simply picks up the saved route.
 // The workflows re-read the layers at every gate iteration and replay the gate
 // from its first layer when the route changes under them.
-const confirmerField = (): FieldSpec => ({ name: 'confirm', type: 'confirmer', label: 'Review route', help: 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back. Add people, teams or @all to a person’s step; no steps means auto-confirm.', scopes: ALL, bind: 'confirm', role: 'confirm', default: { layers: [{ kind: 'human', audience: ['@creator'] }] }, legacyPrompt: CONFIRM_PROMPT_DEFAULT, mutable: 'untilUsed' });
+const confirmerField = (): FieldSpec => ({ name: 'confirm', type: 'confirmer', label: 'Review route', help: 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Finish lands it; a message sends it back. Add people, teams or @all to a person’s step; no steps means it finishes by itself.', scopes: ALL, bind: 'confirm', role: 'confirm', default: { layers: [{ kind: 'human', audience: ['@creator'] }] }, legacyPrompt: CONFIRM_PROMPT_DEFAULT, mutable: 'untilUsed' });
 // Ordinary input pauses have one responder, not a chain of approval gates. The
 // control intentionally mirrors one Review-route row (human audience or agent +
 // prompt) while forbidding zero/multiple steps: a question must have an owner.
@@ -90,7 +90,7 @@ const remoteField = (): FieldSpec => ({
   name: 'remote',
   type: 'select',
   label: 'Remote policy',
-  help: 'What leaves a local machine: none — merges stay local; push — push the target after merge; pr — open the exact GitHub proposal before Review, then merge it under a confirming human’s GitHub authorization. In E2B, the SSH repository is necessarily the durable source of truth, so confirmed merges are broker-pushed even when this is none.',
+  help: 'What leaves a local machine: none — merges stay local; push — push the target after merge; pr — open the exact GitHub proposal before Review, then merge it under the GitHub authorization of the person who finishes its Review. In E2B, the SSH repository is necessarily the durable source of truth, so finished merges are broker-pushed even when this is none.',
   options: ['none', 'push', 'pr'],
   optionLabels: { none: 'Keep merges local', push: 'Push after merging', pr: 'Open a pull request' },
   default: 'none',
@@ -336,7 +336,7 @@ A turn that ends without opening a PR or asking anything also comes to you, as i
 A long check (a full test suite, a build): start_job, then pause with its id and a time limit, and end your turn; you are resumed with its result, and Review waits for your verdict. Do not skip a check because it is long.
 
 Say briefly what you found, then call confirm_decision exactly once:
-- action:"confirm" — acceptable as it stands; it proceeds.
+- action:"confirm" — acceptable as it stands; it proceeds (the Review's Finish: it lands, or goes on to the next Review step).
 - action:"revise" — it needs changes; your message (or \`text\`) goes to the agent, who continues in this conversation.
 - action:"reject" — the task should not proceed; say why (this cancels the task).
 Do not take over the work yourself.`,
@@ -485,7 +485,7 @@ export const MANIFESTS: WorkflowManifest[] = [
     ],
     commands: [
       { id: 'task.openPr', title: 'Manually send to review', keybinding: 'o' },
-      { id: 'task.confirm', title: 'Confirm PR', keybinding: 'c' },
+      { id: 'task.confirm', title: 'Finish', keybinding: 'c' },
       { id: 'task.followUp', title: 'Send follow-up', keybinding: 'f' },
       { id: 'task.cancel', title: 'Cancel task', keybinding: 'x' },
     ],

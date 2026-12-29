@@ -244,10 +244,10 @@ ok(fmtKeys('meta+k') === '⌘k', 'meta renders as ⌘ on mac');
 
 // ── fuzzyScore ──
 ok(fuzzyScore('', 'anything') === 0, 'empty query matches everything neutrally');
-ok(fuzzyScore('xyz', 'Confirm task') === -1, 'non-subsequence → -1');
-ok(fuzzyScore('ct', 'Confirm task') >= 0, 'subsequence matches');
-ok(fuzzyScore('conf', 'Confirm task') > fuzzyScore('cnf', 'Confirm task'), 'consecutive runs beat scattered letters');
-ok(fuzzyScore('task', 'Confirm task') > 0, 'word-boundary bonus applies');
+ok(fuzzyScore('xyz', 'Finish task') === -1, 'non-subsequence → -1');
+ok(fuzzyScore('ft', 'Finish task') >= 0, 'subsequence matches');
+ok(fuzzyScore('fini', 'Finish task') > fuzzyScore('fnh', 'Finish task'), 'consecutive runs beat scattered letters');
+ok(fuzzyScore('task', 'Finish task') > 0, 'word-boundary bonus applies');
 ok(fuzzyScore('gq', 'Go to queues') >= 0, 'initials-style query matches');
 
 

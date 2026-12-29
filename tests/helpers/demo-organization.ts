@@ -132,7 +132,7 @@ export async function seedDemoOrganization(g: HostedGateway, context: BrowserCon
       tasks[seed.title] = task.num!;
       const at = now - seed.ago * MINUTE;
       const actions = seed.stage === 'review'
-        ? [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true },
+        ? [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true },
           { name: 'followUp', kind: 'signal', label: 'Request changes', enabled: true, args: [{ name: 'text', type: 'text', label: 'Message', required: true }] }]
         : seed.stage === 'done' ? [] : [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text', type: 'text', label: 'Message', required: true }] }];
       await g.store.saveView(task.id, {

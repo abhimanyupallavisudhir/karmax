@@ -189,7 +189,7 @@ export const SCENARIOS = [
     title: 'One task, two pull requests: a branch\'s own and the main checkout\'s; agent Reviewers approve; both land',
     computers: 1,
     covers: ['remote policy "pr" with no GitHub origin (2026-11-14)', 'Review re-listing landed files (pramana#137)', 'agent-created Review routed to a person (pramana#205)',
-      'one Confirm for several repositories (lvpm #4)', 'several-branch pull requests not opening or landing', 'an agent Reviewer\'s revise on a branch\'s pull request never reaching the agent (#1380)'],
+      'one Finish for several repositories (lvpm #4)', 'several-branch pull requests not opening or landing', 'an agent Reviewer\'s revise on a branch\'s pull request never reaching the agent (#1380)'],
     // land-single and land-several until #1790: one task now opens a branch's pull request (open_pr with its branch)
     // and lands its main checkout's change with the final open_pr(), the path of a one-branch task.
     async run(s, ctx) {

@@ -1,5 +1,5 @@
 // #1852: a list row answers its asks in place — a Review with its Artifacts and
-// Confirm, two requests, a Needs-you step, a quick question — drawn by the real
+// Finish, two requests, a Needs-you step, a quick question — drawn by the real
 // console (web/app.js, web/styles.css) from Status items whose answers the
 // server's one list gives (src/domain/ask-answers.ts), in light and dark, at a
 // desktop's and a phone's width.
@@ -25,7 +25,7 @@ const TASKS = [
       { id: 'artifact:rows', section: 'artifacts', title: 'Rows', action: { kind: 'open', label: 'Rows', target: 'shots/rows.png', artifact: 'a1' } },
       { id: 'artifact:push', section: 'artifacts', title: 'Notification', action: { kind: 'open', label: 'Notification', target: 'shots/push.png', artifact: 'a2' } },
       { id: 'artifact:report', section: 'artifacts', title: 'Report', action: { kind: 'open', label: 'Inline answers', target: 'reports/inline-answers.md' } },
-      { id: 'review:task_review', kind: 'review', requestId: 'task_review', section: 'you', title: 'Review and confirm', mayDecide: true, open: true },
+      { id: 'review:task_review', kind: 'review', requestId: 'task_review', section: 'you', title: 'Review and finish', mayDecide: true, open: true },
     ] },
   { id: 'task_two', num: 1731, title: 'Book the venue for the offsite', kinds: ['approval-requested'],
     view: { stage: 'do', status: 'waiting', waitingFor: { kind: 'human' }, pendingDecisions: 2 },
@@ -92,7 +92,7 @@ async function openList(page: Page, theme: 'light' | 'dark') {
   return answered;
 }
 
-it('draws each ask’s answers on its row: Confirm beside the Review’s artifacts, two requests, a step, a quick question', async () => {
+it('draws each ask’s answers on its row: Finish beside the Review’s artifacts, two requests, a step, a quick question', async () => {
   const page = await browser.newPage({ viewport: { width: 1100, height: 760 }, deviceScaleFactor: 2 });
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -100,7 +100,7 @@ it('draws each ask’s answers on its row: Confirm beside the Review’s artifac
     const answered = await openList(page, 'light');
     // The server's answers, as the row shows them: the primary one first and marked.
     const labels = (item: string) => page.locator(`[data-ask="${item}"] [data-ask-answer]`).allInnerTexts();
-    expect(await labels('review:task_review')).toEqual(['Confirm']);
+    expect(await labels('review:task_review')).toEqual(['Finish']);
     expect(await labels('spend:pay_1')).toEqual(['Pay', 'Deny']);
     expect(await labels('credential:vreq_1')).toEqual(['Allow', 'Deny']);
     expect(await labels('form:msg_1:0')).toEqual(['Skyline', 'Workshop', 'Keep the current one']);

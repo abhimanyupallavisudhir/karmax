@@ -7772,7 +7772,7 @@ export class Gateway {
         if (typeof body.excluded !== 'boolean') return this.json(res, 400, { error: 'excluded must be a boolean' });
         const task = await store.getTask(taskResourceSelection[1]!);
         if (task?.lastView?.stage !== 'review' || task.lastView.state?.applyingResources)
-          return this.json(res, 409, { error: 'resource choices can only be changed before Review is confirmed' });
+          return this.json(res, 409, { error: 'resource choices can only be changed before Review is finished' });
         if (!(await store.resourceReview(task.id)).reviewId) return this.json(res, 409, { error: 'this historical review requires an explicit Adopt or Discard decision' });
         try { return this.json(res, 200, await this.deps.resources.setReviewExcluded(task.id, taskResourceSelection[2]!, body.excluded)); }
         catch (error) { return this.json(res, 409, { error: error instanceof Error ? error.message : String(error) }); }

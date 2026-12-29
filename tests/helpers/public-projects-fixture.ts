@@ -163,7 +163,7 @@ export async function publicProjectsFixture(cleanups: Array<() => Promise<void> 
         images: [{ id: 'img-private', name: 'shot.png', mediaType: 'image/png' }] },
       { id: 'a3', role: 'agent', text: 'Glad it helps.', ts: 4 },
     ],
-    actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }] } as any);
+    actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }] } as any);
   const agent = (await tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}`, projectId: website.id,
     ceiling: ['task:read', 'task:conversation:message'] as any, grantorCaps: ['task:read', 'task:conversation:message'] as any })).token;
   await api.addTodo(agent, task.id, { id: 'speed', section: 'answers', title: 'How much faster is it?', body: 'LCP **1.2 s**, from 3.1 s.',

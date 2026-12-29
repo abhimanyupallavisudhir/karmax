@@ -439,7 +439,7 @@ export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'ta
   const belowMaintainer = async (person: string): Promise<Decision> => {
     const others = (await maintainers().catch(() => [] as string[])).filter((id) => !asked.includes(id) && id !== `user:${person}`);
     const deciders = [...asked, ...others];
-    const what = signal === 'openPr' ? 'open it' : 'confirm it';
+    const what = signal === 'openPr' ? 'open it' : 'finish it';
     const summary = `${whoCan ? `It waits on ${whoCan}` : 'It waits on someone else'}. To ${what} for them, you need to be a maintainer of this project`
       + (deciders.length ? '; {grantors} can' : '');
     return { ...refused([step('confirmation.audience', false, `{task:${task.id}} doesn't wait on {user:${person}}`),
@@ -458,12 +458,12 @@ export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'ta
     return refuse([step('capability', false, `task:signal is not held on {task:${task.id}}`)], 'answering it acts on the task, which needs task:signal there',
       { capability: 'task:signal', text: 'task:signal' });
   if (agent && signal === 'confirm' && !agent.reviewer)
-    return refuse([step('review.approve', false, 'confirming a Review gate needs review:approve (a maintainer-level authorization)')],
-      'confirming a Review gate needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision',
+    return refuse([step('review.approve', false, 'finishing a Review needs review:approve (a maintainer-level authorization)')],
+      'finishing a Review needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision',
       { capability: 'review:approve', text: 'review:approve' });
   if (!who.person && !agent?.reviewer)
     return refuse([step('confirmation.person', false, 'only a person it waits on, or an agent authorized with review:approve, answers it')],
-      'only a human selected by this workflow step, or an agent authorized with review:approve, can confirm');
+      'only a human selected by this Review step, or an agent authorized with review:approve, can finish it');
   // An undelegated agent stands in for the person its task works for, so it passes only where they would.
   const acting = who.person ?? (agent?.taskId ? await store.taskPersonUserId(agent.taskId) : undefined);
   const standIn = !who.person && agent?.taskId
@@ -473,9 +473,9 @@ export async function judgeConfirmation(store: Pick<Store, 'humanAudience' | 'ta
   const named = step('confirmation.audience', false, acting ? `{task:${task.id}} doesn't wait on {user:${acting}}` : 'no person is behind it');
   // A person (never an agent: it cannot use rank over a named person) may decide the project's business.
   if (person && projectBusiness)
-    return allowed(named, step('confirmation.maintainer', true, `{user:${person}} holds review:approve in {project:${task.projectId}}, so may ${signal === 'openPr' ? 'open it' : 'confirm it'} for those it waits on`));
+    return allowed(named, step('confirmation.maintainer', true, `{user:${person}} holds review:approve in {project:${task.projectId}}, so may ${signal === 'openPr' ? 'open it' : 'finish it'} for those it waits on`));
   return refuse([...standIn, named],
-    asked.length ? 'this is waiting on {grantors}; only they can answer it' : 'this workflow confirmation step is assigned to someone else');
+    asked.length ? 'this is waiting on {grantors}; only they can answer it' : 'this Review step is assigned to someone else');
 }
 
 /** Whether a decision on a task's wait was allowed only as a maintainer (the wait names someone else). */
@@ -503,7 +503,7 @@ async function confirmation(engine: AuthorizationEngine, principal: Principal, a
   () => engine.holders(organizationId, [{ capabilities: ['review:approve'], projectId: task.projectId }]));
   // The credential that created it, confirming its own Review (presence.ts confirmsOwnTask): say so in the why.
   if (decision.allow && principal.kind === 'person' && !principal.decides && task.createdVia && 'grantId' in task.createdVia)
-    return { ...decision, reasons: [step('confirmation.creator', true, `{task:${task.id}} was created through ${task.createdVia.name || 'this sign-in'}, which confirms its own Review`), ...decision.reasons] };
+    return { ...decision, reasons: [step('confirmation.creator', true, `{task:${task.id}} was created through ${task.createdVia.name || 'this sign-in'}, which finishes its own Review`), ...decision.reasons] };
   return decision;
 }
 

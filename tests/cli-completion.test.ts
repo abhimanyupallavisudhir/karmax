@@ -77,6 +77,10 @@ describe('commands, subcommands and flags', () => {
     // An alias of a command, once nothing else matches.
     expect(zsh(['tas']).values).toContain('task');
     expect(zsh(['st']).values).toEqual(expect.arrayContaining(['status', 'setup']));
+    // Finish is offered; `confirm`, its former name, still works but is never offered.
+    expect(zsh(['task', '']).values).toContain('finish');
+    expect(zsh(['task', '']).values).not.toContain('confirm');
+    expect(zsh(['task', 'conf']).values).toEqual([]);
   });
 
   it('completes each command’s own flags (with the global ones), not its neighbours’', () => {

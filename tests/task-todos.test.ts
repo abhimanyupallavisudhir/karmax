@@ -69,7 +69,7 @@ describe('to-do rules', () => {
 });
 
 const DO_ACTIONS = [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }];
-const REVIEW_ACTIONS = [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, ...DO_ACTIONS];
+const REVIEW_ACTIONS = [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }, ...DO_ACTIONS];
 
 let cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const step of cleanup.reverse()) await step(); cleanup = []; vi.restoreAllMocks(); });
@@ -205,7 +205,7 @@ describe('a task\'s to-do list through the API', () => {
     expect((await f.api.listTodos(dev, f.task.id)).reviewsForYou).toEqual([]);
     // The Review is what the task waits on from them: their one "You" item, read-only.
     expect((await f.api.getTaskView(owner, f.task.id))?.todos).toMatchObject({ reviewsForYou: [f.task.id],
-      items: [{ id: `review:${f.task.id}`, kind: 'review', owner: 'you', title: 'Review and confirm', mayDecide: true, done: false }] });
+      items: [{ id: `review:${f.task.id}`, kind: 'review', owner: 'you', title: 'Review and finish', mayDecide: true, done: false }] });
     await f.api.addTodo(f.agentToken, f.task.id, { id: 'tests', title: 'Run the tests', done: true });
     // Someone else's Review is listed for them as whom it waits on.
     expect((await f.api.getTaskView(dev, f.task.id))?.todos?.items.map((entry) => [entry.id, entry.mayDecide, entry.waitingOn]))

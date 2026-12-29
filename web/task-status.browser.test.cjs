@@ -3,8 +3,8 @@
 // status; what is new to the reader, marked seen one by one or a section at a
 // time, folded under "N seen", the Archive; ticking a step; the message an
 // item came from, and its "In Status" link back. Once nothing is open and a
-// Review waits on the reader, the card's "All done — Confirm PR" runs the
-// Review's own Confirm: the task's signal for one proposal, each pull
+// Review waits on the reader, the card's "All done — Finish" runs the
+// Review's own Finish: the task's signal for one proposal, each pull
 // request's Approve for several branches; someone else's Review shows "All
 // done" with no button.
 // SCREENSHOT_DIR=<dir> also writes screenshots.
@@ -35,7 +35,7 @@ const DAY = 24 * 3600 * 1000;
     const doStage = { stage: 'do', status: 'active', agentTurn: { turnId: 'turn1', role: 'do', state: 'running' },
       actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text' }] }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }] };
     const reviewStage = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
       checkouts: [{ name: 'karmax', branch: 'tavya/t1', base: 'master', target: 'master', pr: { repo: 'karmax', slug: 'o/karmax', number: 991, url: 'https://github.com/o/karmax/pull/991', state: 'open' } }] };
     let todos = { items: [
       item({ id: 'dns', title: 'Add the staging DNS record', section: 'you', body: 'At your registrar: `TXT _verify abc`.' }),
@@ -189,13 +189,14 @@ const DAY = 24 * 3600 * 1000;
     await refresh();
     const confirm = card.locator('#todo-confirm');
     await confirm.waitFor();
-    assert.equal(await confirm.innerText(), 'Confirm PR');
+    assert.equal(await confirm.innerText(), 'Finish');
+    assert.equal(await confirm.getAttribute('title'), 'Approve and merge the PR', 'what Finish does, on hover');
     assert.match(await card.locator('#todo-alldone').innerText(), /All done/);
     await shot('status-3-all-done-one-pr.png', card);
     await confirm.click();
-    await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Confirmed'));
+    await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Finished'));
     assert.deepEqual(requests.filter((r) => r.path.endsWith('/signal')), [{ method: 'POST', path: '/api/tasks/t1/signal', body: { signal: 'confirm' } }],
-      'the same Confirm the footer sends');
+      'the same Finish the footer sends');
 
     // Someone else's Review (an agent Reviewer deciding): All done, no button.
     stage = { ...reviewStage, waitingFor: { kind: 'confirm', detail: 'Reviewer is deciding' }, actions: reviewStage.actions.filter((a) => a.name !== 'confirm') };
@@ -220,7 +221,8 @@ const DAY = 24 * 3600 * 1000;
     todos = { ...todos, reviewsForYou: ['t1', 'pr-pan', 'pr-wiki'] };
     requests.length = 0;
     await refresh();
-    await page.waitForFunction(() => document.querySelector('#todo-confirm')?.textContent === 'Confirm 3 PRs');
+    await page.waitForFunction(() => document.querySelector('#todo-confirm')?.title === 'Approve and merge the 3 PRs');
+    assert.equal(await card.locator('#todo-confirm').innerText(), 'Finish');
     assert.equal(await card.locator('#todo-prs').count(), 0, 'the list is folded');
     await card.locator('#todo-prs-toggle').click();
     await card.locator('#todo-prs').waitFor();
@@ -231,19 +233,19 @@ const DAY = 24 * 3600 * 1000;
     await card.locator('[data-todo-confirm-one="pr-wiki"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-todo-target="pr-wiki"]'));
     assert.deepEqual(requests, [{ method: 'POST', path: '/api/tasks/pr-wiki/signal', body: { signal: 'confirm' } }]);
-    assert.equal(await card.locator('#todo-confirm').innerText(), 'Confirm 2 PRs', 'an approved one is no longer counted');
-    // The rest at once: the branch's Approve, then the task's Confirm.
+    assert.equal(await card.locator('#todo-confirm').getAttribute('title'), 'Approve and merge the 2 PRs', 'an approved one is no longer counted');
+    // The rest at once: the branch's Approve, then the task's Finish.
     await card.locator('#todo-confirm').click();
     for (let i = 0; i < 100 && requests.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(requests.map((r) => r.path), ['/api/tasks/pr-wiki/signal', '/api/tasks/pr-pan/signal', '/api/tasks/t1/signal']);
 
-    // A pull request that cannot be confirmed now (its landing needs attention): listed with why; the main button waits.
+    // A pull request that cannot be finished now (its landing needs attention): listed with why; the main button waits.
     await page.evaluate(() => { window.todoTest.S.prApprovals = {}; });
     extra = { ...extra, subTaskSummaries: [branchPr('pr-pan', 'panagent', 52, humanReview),
       branchPr('pr-wiki', 'wiki', 86, { stage: 'escalated', status: 'blocked', waitingFor: { kind: 'human', detail: 'CI failed: lint' } })] };
     await refresh();
     await page.waitForFunction(() => document.querySelector('#todo-confirm')?.disabled === true);
-    assert.equal(await card.locator('.todo-confirm-wrap').getAttribute('title'), "Can't confirm yet:\nwiki: CI failed: lint");
+    assert.equal(await card.locator('.todo-confirm-wrap').getAttribute('title'), "Can't finish yet:\nwiki: CI failed: lint");
     assert.equal(await card.locator('[data-todo-target="pr-wiki"] .chip').innerText(), 'Blocked');
 
     assert.deepEqual(errors, []);

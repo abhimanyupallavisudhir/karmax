@@ -113,7 +113,7 @@ it.each([true, false])('resolves approvals and resource decisions inside the rea
       expect(resources[0].excluded).toBe(false);
       expect(resources[0].candidate.state).toBe('pending');
       await page.evaluate(() => (globalThis as any).eval(`
-        S.view.actions = [{ name: 'confirm', label: 'Confirm', kind: 'signal', enabled: true }];
+        S.view.actions = [{ name: 'confirm', label: 'Finish', kind: 'signal', enabled: true }];
         document.getElementById('tp-foot').innerHTML = taskActions(S.view);
         wireActions(S.view);
       `));

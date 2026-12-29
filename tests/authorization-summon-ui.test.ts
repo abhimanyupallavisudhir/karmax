@@ -176,7 +176,7 @@ describe('confirming a merge you cannot make', () => {
       S.selected = 't1';
       S.view = { taskId: 't1', title: 'Change', stage: 'review', status: 'waiting', messages: [], state: {},
         prs: [{ slug: 'acme/site', number: 7, url: 'https://github.com/acme/site/pull/7', state: 'open' }],
-        actions: [{ name: 'confirm', label: 'Confirm', kind: 'signal', enabled: true }] };
+        actions: [{ name: 'confirm', label: 'Finish', kind: 'signal', enabled: true }] };
       document.getElementById('main').insertAdjacentHTML('beforeend', '<div id="tp-foot"></div>');
       document.getElementById('tp-foot').innerHTML = taskActions(S.view);
       wireActions(S.view);
@@ -197,7 +197,7 @@ describe('confirming a merge you cannot make', () => {
   it('still lets the reviewer approve, and stays out of the way when the merge can proceed', async () => {
     const blocked = await review(eligibility);
     await blocked.page.locator('[data-act="confirm"]').click();
-    await dialog(blocked).getByRole('button', { name: 'Confirm anyway' }).click();
+    await dialog(blocked).getByRole('button', { name: 'Finish anyway' }).click();
     await expect.poll(() => writes(blocked).map((call) => call.path)).toEqual(['/api/tasks/t1/signal']);
     await blocked.close();
     const fine = await review({ ...eligibility, canMerge: true, blocked: false });

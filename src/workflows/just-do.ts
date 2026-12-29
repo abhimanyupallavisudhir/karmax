@@ -647,7 +647,7 @@ async function justDoImpl(
         if (decision?.action !== 'reject' && decision?.action !== 'revise') await inspectResources(reviewedForks);
         if (decision?.action === 'confirm') continue; // this layer approves → the next
         if (decision?.action === 'reject') {
-          if (decision.text) msgs.push({ id: `cr${msgs.length}`, role: 'system', text: `Confirm agent rejected: ${decision.text}`, ts: Date.now() });
+          if (decision.text) msgs.push({ id: `cr${msgs.length}`, role: 'system', text: `The Reviewer rejected it: ${decision.text}`, ts: Date.now() });
           cancelled = true;
           break;
         }

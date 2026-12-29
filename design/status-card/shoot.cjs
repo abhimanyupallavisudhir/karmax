@@ -110,7 +110,7 @@ async function boot(page, extra = {}) {
       for (const entry of todos.items) if (entry.section === 'you') Object.assign(entry, { done: true });
       todos.reviewsForYou = ['t1'];
       await boot(review, { stage: 'review', status: 'waiting', agentTurn: undefined, waitingFor: { kind: 'human', audience: ['@creator'] },
-        actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
+        actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }],
         reviewInfo: { caption: 'Check the card, the Status tab and the phone in the screenshots.', actions: [{ kind: 'open', label: 'Screenshots', target: 'design/status-card/1-sidebar-card.png' }, { kind: 'run', label: 'Card tests', command: 'node web/task-status.browser.test.cjs' }] },
         checkouts: [{ name: 'karmax', branch: 'tavya/t1', base: 'master', target: 'master', pr: { repo: 'karmax', slug: 'o/karmax', number: 1102, url: 'https://github.com/o/karmax/pull/1102', state: 'open' } }],
         widgets: [{ title: 'Changed files', widgets: [{ type: 'list', data: ['web/app.js', 'web/styles.css', 'src/platform/task-todos.ts', 'src/domain/todos.ts'], total: 31 }] }] });

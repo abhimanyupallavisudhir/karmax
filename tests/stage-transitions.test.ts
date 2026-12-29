@@ -1604,7 +1604,7 @@ describe('task stage transitions', () => {
       ...confirm.view,
       status: 'waiting',
       waitingFor: { kind: 'human', audience: ['@creator'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
       state: { ...confirm.view.state, humanPauseOrigin: 'review' },
       stage: 'review',
     }));
@@ -1616,7 +1616,7 @@ describe('task stage transitions', () => {
     const f = (await fixture());
     const review = { ...f.view, stage: 'review' as const, status: 'waiting' as const, updatedAt: 3821,
       waitingFor: { kind: 'human' as const, audience: ['@creator'] },
-      actions: [{ name: 'confirm', kind: 'signal' as const, label: 'Confirm PR', enabled: true },
+      actions: [{ name: 'confirm', kind: 'signal' as const, label: 'Finish', enabled: true },
         { name: 'cancel', kind: 'signal' as const, label: 'Cancel', enabled: true, danger: true }] };
     (await f.store.saveView(f.task.id, review));
     await f.api.signalTask(f.token, f.task.id, 'confirm');
@@ -1647,7 +1647,7 @@ describe('task stage transitions', () => {
   // to a task waiting in Do for its pull request to land was taken and recorded,
   // so the task showed as confirmed, while its Review dropped it and the pull
   // request still waited for its own Review.
-  it('refuses a Confirm on a task in Do, naming the pull request to confirm instead', async () => {
+  it('refuses a Finish on a task in Do, naming the pull request to finish instead', async () => {
     const f = (await fixture());
     try {
       const make = (title: string) => f.store.createTask({ projectId: f.project.id, title, workflow: 'software-dev',
@@ -1658,7 +1658,7 @@ describe('task stage transitions', () => {
         waitingFor: { kind: 'subtask', detail: 'Waiting for the pull request for "news-platform" to land' },
         shipments: [{ checkout: 'news-platform', childTaskId: pull.id, branch: `tavya/${pull.id}`, fromBranch: `tavya/${task.id}`,
           head: 'abc', target: 'main', state: 'open', requestId: 'finish-1:news-platform' }] }));
-      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow(`Confirm #${pull.num} instead`);
+      await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow(`Finish #${pull.num} instead`);
       // Working in Do, it has nothing in Review either.
       (await f.store.saveView(task.id, { ...f.view, taskId: task.id, stage: 'do', status: 'active' }));
       await expect(f.api.signalTask(f.token, task.id, 'confirm')).rejects.toThrow('it is in Do');
@@ -1667,7 +1667,7 @@ describe('task stage transitions', () => {
       // The pull request in Review is confirmed as itself.
       (await f.store.saveView(pull.id, { ...f.view, taskId: pull.id, stage: 'review', status: 'waiting',
         waitingFor: { kind: 'human', audience: ['@creator'] },
-        actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }] }));
+        actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }] }));
       await f.api.signalTask(f.token, pull.id, 'confirm');
       expect(f.signalled.filter((s) => s.signal === 'confirm').map((s) => s.id)).toEqual([pull.id]);
     } finally { await f.store.close(); }
@@ -1691,7 +1691,7 @@ describe('task stage transitions', () => {
         actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }] }));
       (await f.store.saveView(pull.id, { ...f.view, taskId: pull.id, stage: 'review', status: 'waiting',
         waitingFor: { kind: 'human', audience: ['@creator'] },
-        actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }] }));
+        actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }] }));
 
       // Whoever reads the task learns that a Review waits, and on whom.
       expect((await f.api.getTaskView(f.token, task.id))?.waitingFor?.detail)
@@ -1701,7 +1701,7 @@ describe('task stage transitions', () => {
       const agent = (await f.tokens.mint({ taskId: task.id, profileId: 'do', role: 'do', principal: `task-agent:${task.id}:do`,
         projectId: f.project.id, ceiling: ['task:*', 'review:approve'], grantorCaps: ['task:*', 'review:approve'] })).token;
       await expect(f.api.signalTask(agent, task.id, 'openPr')).rejects
-        .toThrow('nothing to open: this task waits for the pull request for "news-platform" to land: it is in Review, waiting on Ila Owner. Confirm this task to approve it');
+        .toThrow('nothing to open: this task waits for the pull request for "news-platform" to land: it is in Review, waiting on Ila Owner. Finish this task to approve it');
       expect(f.signalled).toHaveLength(0);
       expect(await f.store.eventsOfType(task.id, 'task.transition-requested')).toHaveLength(0);
 
@@ -1726,7 +1726,7 @@ describe('task stage transitions', () => {
     (await f.store.saveView(f.task.id, {
       ...f.view, stage: 'review', status: 'waiting',
       waitingFor: { kind: 'human', audience: ['@creator'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     }));
     const agent = async (caps: string[]) => (await f.tokens.mint({
       taskId: f.task.id, profileId: 'do', role: 'do', principal: `task-agent:${f.task.id}:do`,
@@ -1756,7 +1756,7 @@ describe('task stage transitions', () => {
     (await f.store.saveView(f.task.id, {
       ...f.view, stage: 'review', status: 'waiting',
       waitingFor: { kind: 'human', audience: ['user:qa'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     }));
     const maintainerAgent = (await f.tokens.mint({
       taskId: f.task.id, profileId: 'do', role: 'do', principal: `task-agent:${f.task.id}:do`,
@@ -1769,7 +1769,7 @@ describe('task stage transitions', () => {
     // A person below maintainer is told what is missing and who can.
     const developer = (await f.tokens.mintPrincipal('user:dev', ['task:*'], f.project.id)).token;
     await expect(f.api.signalTask(developer, f.task.id, 'confirm'))
-      .rejects.toThrow(/^It waits on Quinn QA\. To confirm it for them, you need to be a maintainer of this project; .*Quinn QA.* can\.$/);
+      .rejects.toThrow(/^It waits on Quinn QA\. To finish it for them, you need to be a maintainer of this project; .*Quinn QA.* can\.$/);
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
     // An agent acting for the selected reviewer confirms.
     const reviewerTask = (await f.store.createTask({ projectId: f.project.id, title: 'QA helper', workflow: 'software-dev',
@@ -1789,7 +1789,7 @@ describe('task stage transitions', () => {
     (await f.store.saveView(f.task.id, {
       ...f.view, stage: 'review', status: 'waiting',
       waitingFor: { kind: 'human', audience: ['user:qa'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     }));
     f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }, { id: 'test', name: 'Max Maintainer' }]);
     // The project's owner (review:approve, from their own session) is not asked, and may.
@@ -1811,12 +1811,12 @@ describe('task stage transitions', () => {
       targets: [{ kind: 'user', userId: 'qa' }, { kind: 'user', userId: 'qb' }], rule: 'all' } as never }));
     (await f.store.saveView(f.task.id, {
       ...f.view, stage: 'review', status: 'active', waitingFor: undefined,
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     }));
     f.store.connectUserNames(() => [{ id: 'qa', name: 'Quinn QA' }, { id: 'qb', name: 'Quentin QB' }]);
     const developer = (await f.tokens.mintPrincipal('user:dev', ['task:*'], f.project.id)).token;
     await expect(f.api.signalTask(developer, f.task.id, 'confirm'))
-      .rejects.toThrow(/^It waits on its reviewers, Quinn QA.*Quentin QB\. To confirm it for them, you need to be a maintainer of this project\.$/);
+      .rejects.toThrow(/^It waits on its reviewers, Quinn QA.*Quentin QB\. To finish it for them, you need to be a maintainer of this project\.$/);
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(0);
     await f.api.signalTask(f.token, f.task.id, 'confirm');
     expect(f.signalled.filter((s) => s.signal === 'confirm')).toHaveLength(1);
@@ -1856,7 +1856,7 @@ describe('task stage transitions', () => {
       ...f.view, stage: 'escalated', status: 'blocked',
       prs: [{ repo: 'repo', slug: 'owner/repo', number: 52, url: 'https://github.test/owner/repo/pull/52', state: 'open', headSha: 'abc123' }],
       waitingFor: { kind: 'human', audience: ['@creator'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     }));
     await f.api.signalTask(f.token, f.task.id, 'confirm');
     expect(f.signalled).toContainEqual({ id: f.task.id, signal: 'confirm', args: [] });
@@ -1878,7 +1878,7 @@ describe('task stage transitions', () => {
       status: 'waiting',
       prs: [{ repo: 'repo', slug: 'owner/repo', number: 52, url: 'https://github.test/owner/repo/pull/52', state: 'open', headSha: 'abc123' }],
       waitingFor: { kind: 'human', audience: ['@creator'] },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     }));
 
     await f.api.signalTask(f.token, f.task.id, 'confirm');
@@ -1948,8 +1948,8 @@ describe('task stage transitions', () => {
       stage: 'merge',
       status: 'waiting',
       prs: [{ repo: 'repo', slug: 'owner/repo', number: 52, url: 'https://github.test/owner/repo/pull/52', state: 'open', headSha: 'current-head' }],
-      waitingFor: { kind: 'human', audience: ['@creator'], detail: 'Confirm to authorize another automated repair attempt.' },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
+      waitingFor: { kind: 'human', audience: ['@creator'], detail: 'Authorize GitHub merge allows another automated repair attempt.' },
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Authorize GitHub merge', enabled: true }],
       landing: {
         authorization: 'authorized',
         validation: 'failed',

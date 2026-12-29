@@ -25,7 +25,7 @@ import { WorldRegistry } from '../src/world/registry.js';
  */
 
 const DO_ACTIONS = [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }];
-const REVIEW_ACTIONS = [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, ...DO_ACTIONS];
+const REVIEW_ACTIONS = [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }, ...DO_ACTIONS];
 
 let cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const step of cleanup.reverse()) await step(); cleanup = []; vi.restoreAllMocks(); });
@@ -555,8 +555,8 @@ describe('one-tap answers: the one list rows and notifications offer', () => {
       elicitation: { owner: ['Accept* 🔒', 'Decline'], dev: undefined },
       relay: { owner: ['Allow* 🔒', 'Always 🔒', 'Decline'], dev: undefined },
       environment: { owner: ['Apply* 🔒', 'Decline'], dev: undefined },
-      review: { owner: ['Confirm* 🔒'], dev: undefined },
-      'review-named': { owner: ['Confirm* 🔒'], dev: undefined },
+      review: { owner: ['Finish* 🔒'], dev: undefined },
+      'review-named': { owner: ['Finish* 🔒'], dev: undefined },
     });
   }, 90_000);
 
@@ -582,6 +582,8 @@ describe('one-tap answers: the one list rows and notifications offer', () => {
     const list = await f.api.listTodos(await f.tokenFor('user:owner'), f.task.id, { answers: true });
     const review = f.api.inboxAskItem({ kind: 'review-requested', taskId: f.task.id }, undefined, list);
     expect(review?.inlineAnswers?.map((a) => a.id)).toEqual(['confirm']);
+    // Its row's Finish says what it does, as the task's own Finish does.
+    expect(review?.inlineAnswers?.[0]).toMatchObject({ label: 'Finish', tip: 'Approve and merge the PR' });
     expect(f.api.inboxAskItem({ kind: 'mentioned', taskId: f.task.id }, undefined, list)).toBeUndefined();
   });
 });

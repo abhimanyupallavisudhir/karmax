@@ -467,7 +467,7 @@ async function main() {
     check(!failed.length, `a command failed: ${failed.join(' | ')}`);
     return `task ${id} at Review`;
   }, { needs: [setup] });
-  const saved = await step('A2 world save (Confirm-style publish of the data: restic in the world, then the version)', async () => {
+  const saved = await step('A2 world save (Finish-style publish of the data: restic in the world, then the version)', async () => {
     const started = Date.now();
     const reply = await call('POST', `/api/tasks/${s.taskA}/resources/${s.resourceId}/promote`, {});
     numbers.worldSaveMs = Date.now() - started;

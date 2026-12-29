@@ -36,7 +36,7 @@ const actions = NAMES.map((name, i) => ({ kind: 'open', label: name, target: `ou
       const view = taskView(task, {
         num: 1, stage: 'review', status: 'waiting', waitingFor: { kind: 'human' }, reviewInfo: { caption: 'Step through them', actions },
         messages: [{ id: 'm0', role: 'user', text: 'Make it', ts: 1 }, { id: 'm1', role: 'agent', text: 'Done.', ts: 2 }],
-        actions: [{ name: 'confirm', label: 'Confirm PR', enabled: true }, { name: 'followUp', enabled: true, args: ['text'] }],
+        actions: [{ name: 'confirm', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }, { name: 'followUp', enabled: true, args: ['text'] }],
         todos: { items: [{ id: 'evidence', section: 'info', title: 'Evidence', body: 'Attached.', owner: 'agent', createdBy: 'agent', createdAt: 1, updatedAt: 1, changedAt: 1, position: 1, attachments: actions }], reviewsForYou: [], unseen: 0 },
       });
       // Which saved copy a file shows: answered at once, or held until released.

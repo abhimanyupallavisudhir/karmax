@@ -208,7 +208,7 @@ const scenes: Record<string, (page: Page, platform: Platform) => Promise<void>> 
   },
   review: async (page) => {
     await page.goto(`${g.url}/${DEMO.slug}/website/tasks/${demo.tasks['Fix the flaky checkout test']}`);
-    await page.getByRole('button', { name: 'Confirm' }).first().waitFor();
+    await page.getByRole('button', { name: 'Finish' }).first().waitFor();
   },
   share: async (page) => {
     await page.goto(`${g.url}/${DEMO.slug}`);

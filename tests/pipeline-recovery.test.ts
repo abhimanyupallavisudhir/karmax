@@ -327,7 +327,7 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     });
     // The agent layer approves (the @confirm directive), then the gate WAITS on the
     // human layer — the agent's approval alone must not merge the work.
-    await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 20_000 }).toBe('confirm layer 2/2');
+    await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 20_000 }).toBe('Review step 2 of 2');
     const v = await view(handle);
     expect(v.stage).toBe('review');
     expect(v.transcripts?.find((t: any) => t.role === 'confirm')?.messages.some((m: any) => m.text.includes('confirm_decision: confirm'))).toBe(true);
@@ -851,7 +851,7 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     });
 
     await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 20_000 })
-      .toBe('confirm layer 2/2');
+      .toBe('Review step 2 of 2');
     expect((await view(handle)).stage).toBe('review');
     await handle.signal('confirm');
     expect((await handle.result()).stage).toBe('done');

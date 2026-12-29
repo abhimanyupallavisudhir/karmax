@@ -274,21 +274,25 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       out.result({ sent: true }, 'Sent.');
       return 0;
     }
-    case 'confirm': case 'cancel': case 'retry': {
+    // `finish` (`confirm`, its former name, still works) sends the Review's own signal, `confirm`:
+    // never the workflow's `finish` signal, which is a Cancel.
+    case 'finish': case 'confirm': case 'cancel': case 'retry': {
       const target = await resolveTask(api, rest[0], workspace);
-      // A Confirm lands one attempt. A number names the task, so it goes as
-      // the number: the server confirms the attempt in Review, or names them
+      const signal = action === 'finish' ? 'confirm' : action;
+      // A Finish lands one attempt. A number names the task, so it goes as
+      // the number: the server finishes the attempt in Review, or names them
       // when several are (SPEC §13.1); --attempt picks one.
       const attempt = flags.attempt ? Number(flags.attempt) : undefined;
       if (attempt !== undefined && !(Number.isInteger(attempt) && attempt > 0)) throw new CliError('--attempt takes an attempt number', EXIT.usage);
       if (attempt && target.taskNumber == null) throw new CliError('--attempt needs the task by its number (#<number>)', EXIT.usage);
       // An id, a link with ?attempt= or the workspace's own task is one attempt already.
-      const numbered = attempt !== undefined || (action === 'confirm' && target.taskNumber != null && !target.taskAttempt
+      const numbered = attempt !== undefined || (signal === 'confirm' && target.taskNumber != null && !target.taskAttempt
         && rest[0] !== undefined && !/^task[_-]/.test(rest[0]));
       const query = new URLSearchParams({ projectId: target.project.id, ...(attempt ? { attempt: String(attempt) } : {}) });
       await api.post(numbered ? `/api/tasks/${target.taskNumber}/signal?${query}`
-        : `/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal: action });
-      out.result({ signal: action }, `${action[0]!.toUpperCase()}${action.slice(1)} sent.`);
+        : `/api/tasks/${encodeURIComponent(target.taskId)}/signal`, { signal });
+      const word = signal === 'confirm' ? 'finish' : action;
+      out.result({ signal }, `${word[0]!.toUpperCase()}${word.slice(1)} sent.`);
       return 0;
     }
     // A permanent co-ordinator (a CEO) has no Cancel: a person retires it (wiki features/coordinator § Retiring).
@@ -345,7 +349,7 @@ export async function task(api: Api, args: string[], out: Output, flags: Record<
       return 0;
     }
     default:
-      throw new CliError('usage: tavya task new|list|show|open|logs|say|confirm|cancel|retry|retire|files|cat|grep|status|history', EXIT.usage);
+      throw new CliError('usage: tavya task new|list|show|open|logs|say|finish|cancel|retry|retire|files|cat|grep|status|history', EXIT.usage);
   }
 }
 

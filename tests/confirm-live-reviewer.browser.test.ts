@@ -18,13 +18,13 @@ import { seedProfiles } from '../src/agent/profiles.js';
 /**
  * A Review that another task's agent holds (ConfirmLayer.live, e.g. the CEO
  * task that created this one) can still be decided by a person (#1629): the
- * page shows who holds it and Confirm beside it, and the gateway passes the
- * Confirm on, naming who sent it. Only a Reviewer agent of the task's own,
- * deciding now, keeps Confirm back.
+ * page shows who holds it and Finish beside it, and the gateway passes the
+ * Finish on, naming who sent it. Only a Reviewer agent of the task's own,
+ * deciding now, keeps Finish back.
  *
  * KARMAX_SCREENSHOT_DIR saves the page at desktop and phone width.
  */
-it('offers Confirm beside "<reviewer> reviews it" and passes it on with who confirmed', async () => {
+it('offers Finish beside "<reviewer> reviews it" and passes it on with who finished', async () => {
   const priorHome = process.env.KARMAX_HOME;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'confirm-live-reviewer-'));
   process.env.KARMAX_HOME = dir;
@@ -77,22 +77,24 @@ it('offers Confirm beside "<reviewer> reviews it" and passes it on with who conf
     const foot = page.locator('#tp-foot');
     const url = `${running.url}/personal/release/tasks/${task.num}`;
 
-    // Before: the workflow left Confirm out while the other task's agent held the Review.
+    // Before: the workflow left Finish out while the other task's agent held the Review.
     await store.saveView(task.id, { ...held, actions: [followUp, cancel] });
     await page.goto(url);
     await foot.locator('[data-act="cancel"]').waitFor();
     await shoot(page, 'before');
 
-    // Now: Confirm PR is offered, with who holds the Review in view beside it.
+    // Now: Finish is offered, with who holds the Review in view beside it. (The fixture is a
+    // view published before the rename, still labelled Confirm PR: it reads Finish too.)
     await store.saveView(task.id, { ...held, updatedAt: 4101, actions: [confirm, followUp, cancel] });
     await page.reload();
     const button = foot.locator('[data-act="confirm"]');
     await button.waitFor();
-    expect(await button.innerText()).toMatch(/Confirm PR/);
+    expect(await button.innerText()).toMatch(/^Finish/);
+    expect(await button.getAttribute('title')).toBe('Approve and merge the PR');
     // In the conversation, right above the buttons (the header's chip is a dot on a phone).
     const notice = page.locator('#ck-thread .wait-notice');
     expect(await notice.innerText()).toBe(`Task #${ceo.num} reviews it`);
-    expect(await notice.getAttribute('title')).toBe('Or confirm it yourself.');
+    expect(await notice.getAttribute('title')).toBe('Or finish it yourself.');
     expect(await page.locator('.conversation-presence .presence-label').innerText()).toBe(`Task #${ceo.num} reviews it`);
     await shoot(page, 'after');
 
@@ -104,7 +106,7 @@ it('offers Confirm beside "<reviewer> reviews it" and passes it on with who conf
     expect(errors).toEqual([]);
 
     // A Reviewer agent of the task's own deciding (here a fork of the live
-    // reviewer): Confirm would pass its step unseen, so the gateway refuses it.
+    // reviewer): Finish would pass its step unseen, so the gateway refuses it.
     await store.saveView(task.id, { ...held, updatedAt: 4102, waitingFor: { kind: 'confirm' }, actions: [followUp, cancel] });
     const refused = await page.request.post(`${running.url}/api/tasks/${task.id}/signal`, { data: { signal: 'confirm' } });
     expect(refused.status()).toBe(400);

@@ -161,14 +161,14 @@ const VAULT = [
       const steps = page.locator('.fold-head').last();
       await crop(page, 'work', look, [steps], { pad: 22, minH: 470, maxH: 560, spanOf: page.locator('.msg.user').last().locator('xpath=..') });
       // 3 · You review the result: the video it attached. A real launch video takes hours; the mock's run took seconds.
-      // A shorter window, so Confirm sits just under the result instead of a screen below it.
+      // A shorter window, so Finish sits just under the result instead of a screen below it.
       await page.setViewportSize({ width: 1440, height: 800 });
       await go(page, `/personal/tavya/tasks/${video.num}`, 2500);
       await page.evaluate(() => { for (const l of document.querySelectorAll('.fold-label')) if (l.textContent.startsWith('Worked ')) l.textContent = 'Worked 2 h 40 min'; });
       await sleep(400);
-      // The attached video at the top (the landing shows a shot's top left), Confirm under it.
+      // The attached video at the top (the landing shows a shot's top left), Finish under it.
       const result = page.locator('.msg.agent.review-info').last();
-      await crop(page, 'review', look, [result, page.getByRole('button', { name: /Confirm/ }).first()], { pad: 22 });
+      await crop(page, 'review', look, [result, page.getByRole('button', { name: /Finish/ }).first()], { pad: 22 });
       await page.setViewportSize({ width: 1440, height: 900 });
       // Big jobs fan out: a review that became 25 sub-tasks.
       await go(page, '/personal/tavya/tasks/367', 2500);

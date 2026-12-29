@@ -27,7 +27,7 @@ afterAll(async () => { for (const cleanup of cleanups.reverse()) await cleanup()
 
 /** Every control a reader without access must never see. */
 const WRITE_CONTROLS = ['.msg-fork', '#todo-plus', '#todo-ov-add', '#task-notes', '.org-priority', '.org-add-tag', '#files-view', '#share-task-conversation', '#fork-task-agent', '#save-task-template', '#rail-new-task', '#rail-ask', '#mobile-ask', '#bell', '#rail-palette', '.composer', '#composer', '.msg-input', 'textarea',
-  '[data-action="confirm"]', 'button:has-text("Confirm")', 'button:has-text("Cancel task")', 'button:has-text("New task")', '.todo-reply', '.todo-dismiss',
+  '[data-action="confirm"]', 'button:has-text("Finish")', 'button:has-text("Cancel task")', 'button:has-text("New task")', '.todo-reply', '.todo-dismiss',
   '.review-run', 'button:has-text("Deploy")', 'a[href$="/settings"]', '#org-switcher', '.rail-ask', '.tabs a[data-tab="settings"]', '.tabs a[data-tab="queue"]',
   'button:has-text("Fork")', '.bookmark-toggle', 'button:has-text("Share")', '[data-archive]', '[data-unarchive]', '[data-runnow]', '[data-runagain]',
   '[data-canceltrig]', '[data-delseries]', '[data-deldraft]', '[data-queue]', 'button:has-text("Run again")', 'button:has-text("Run now")', 'button:has-text("Save changes")',

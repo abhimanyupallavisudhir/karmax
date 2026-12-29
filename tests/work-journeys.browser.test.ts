@@ -86,7 +86,8 @@ describe('self-hosted console journeys (real gateway, mock agent)', () => {
       await row.locator('.row-link').click();
       const confirm = page.locator('#tp-foot [data-act="confirm"]:not([disabled])');
       await step('the agent reaches Review', () => confirm.waitFor({ timeout: 30_000 }));
-      expect(await confirm.getAttribute('data-label')).toBe('Confirm PR');
+      expect(await confirm.getAttribute('data-label')).toBe('Finish');
+      expect(await confirm.getAttribute('title')).toBe('Approve and merge the PR');
       await confirm.click();
       const task = (await h.store.listTasks(project.id)).find((candidate) => candidate.title.includes('@write journey.txt'));
       await step('the task lands', () => expect.poll(async () => (await h.store.getTask(task!.id))?.lastView?.stage,

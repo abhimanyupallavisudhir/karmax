@@ -1392,7 +1392,7 @@ export class KarmaxApi {
     } else await this.emitTaskEvent({ taskId: task.id, type: 'environment.change-proposed', ts: Date.now(), payload: { changeId: change.id } });
     this.environmentChanges().start(change);
     const decided = via === 'review'
-      ? 'It rides with your Review: Confirm applies it, unless the reviewer excludes it.'
+      ? 'It rides with your Review: Finish applies it, unless the reviewer excludes it.'
       : `${audience?.length === 1 && audience[0] === '@maintainers' ? 'The project\'s maintainers' : 'This task\'s Authorizer'} can apply it with one click.`;
     return { id: change.id, via, checkState: change.checkState,
       message: change.checkState === 'checking'
@@ -1477,7 +1477,7 @@ export class KarmaxApi {
     if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);
     if (change.via !== 'review') throw new ValidationError('this change asks for approval: apply or decline it instead');
     if (change.status !== 'pending' || change.confirmed || task.lastView?.state?.applyingResources)
-      throw new ConflictError('this change can only be included or excluded before its Review is confirmed');
+      throw new ConflictError('this change can only be included or excluded before its Review is finished');
     return (await updateEnvironmentChange(this.deps.store, taskId, changeId, (current) => ({ ...current, excluded }))) ?? change;
   }
 
@@ -1494,7 +1494,7 @@ export class KarmaxApi {
     if (!change) throw new NotFoundError(`no environment change ${changeId} on this task`);
     const caller = await this.require(token, 'decide_environment_change', { projectId: task.projectId });
     if (caller.taskId === taskId) throw new CapabilityError('A task does not decide its own environment change: a person, or whoever its Authorizer names, does');
-    if (change.via !== 'approval') throw new ValidationError('this change rides with its task\'s Review: Confirm applies it, Exclude leaves it out');
+    if (change.via !== 'approval') throw new ValidationError('this change rides with its task\'s Review: Finish applies it, Exclude leaves it out');
     if (change.status !== 'pending') return change;
     if (task.lastView?.status === 'cancelled') throw new ConflictError('its task was cancelled, so its environment change is not applied');
     const by = decidingPrincipal(caller);
@@ -1595,7 +1595,7 @@ export class KarmaxApi {
     if (inReview.length === 1) return inReview[0]!.id;
     if (inReview.length < 2) return taskId;
     throw new ConflictError(`#${task.num} has ${inReview.length} attempts in Review: ${inReview
-      .map((attempt) => `attempt ${attempt.attemptNumber ?? 1} (${attempt.id})`).join(', ')}. Name the one to confirm: its id, or #${task.num} with ?attempt=<n>.`);
+      .map((attempt) => `attempt ${attempt.attemptNumber ?? 1} (${attempt.id})`).join(', ')}. Name the one to finish: its id, or #${task.num} with ?attempt=<n>.`);
   }
 
   /** A number or `<project>#n` naming a task the caller may not see answers as a
@@ -5913,7 +5913,7 @@ export class KarmaxApi {
 
   /** `GET /api/tasks/:id/todos`: the items — what the task waits on from people among them — and which Reviews of it wait on the caller.
    *  `answers`: each item's one-tap answers for the caller too (`inlineAnswers`, src/domain/ask-answers.ts): what a list row
-   *  and a notification offer. Off by default: Confirm's one-tap checks read GitHub, and the task page needs none. */
+   *  and a notification offer. Off by default: Finish's one-tap checks read GitHub, and the task page needs none. */
   async listTodos(token: string, taskId: string, options: { answers?: boolean } = {}): Promise<TodoList> {
     const { task, caller } = await this.todoTask(token, taskId, false);
     const reader = await this.require(token, 'get_task', { projectId: task.projectId, taskId });
@@ -5935,7 +5935,9 @@ export class KarmaxApi {
     const confirm = reviewed ? await this.oneTapConfirm(token, task, view, list).catch(() => undefined) : undefined;
     const out = new Map<string, AskAnswer[]>();
     for (const item of list.items) {
-      const answers = itemAnswers(task.id, item, { confirm: !!confirm })
+      // Finish's tip, as the task's own Finish says it ("Approve and merge the PR", "End the task").
+      const confirmTip = view?.actions?.find((action) => action.name === 'confirm')?.tip;
+      const answers = itemAnswers(task.id, item, { confirm: !!confirm, ...(confirmTip ? { confirmTip } : {}) })
         .map((answer) => (answer.id === 'confirm' && confirm?.otherAttempts
           ? { ...answer, route: { ...answer.route, body: { ...answer.route.body, otherAttempts: confirm.otherAttempts } } } : answer));
       if (answers.length) out.set(item.id, answers);
@@ -6634,7 +6636,7 @@ export class KarmaxApi {
     if (!item?.kind) throw new NotFoundError(`no question or request ${itemId} waits on task ${taskId}`);
     if (item.done || item.dismissed || item.replaced || item.withdrawn) return list;
     if (!item.dismissRoute) throw new CapabilityError(item.kind === 'review' || item.kind === 'review-named'
-      ? 'A Review is not put aside: confirm it, or send the task back with a message'
+      ? 'A Review is not put aside: finish it, or send the task back with a message'
       : `${item.waitingOn ? `This waits on ${item.waitingOn}` : 'This is not yours to put aside'}.`);
     if (!item.dismissRoute.path.startsWith(`/api/tasks/${encodeURIComponent(taskId)}/todos/`))
       throw new ValidationError(`${itemId} is a request: ignore it with its own route (${item.dismissRoute.method} ${item.dismissRoute.path})`);
@@ -8866,7 +8868,7 @@ export class KarmaxApi {
     if (!transcript) {
       transcript = {
         role,
-        label: role === 'do' ? 'Agent' : role === 'merge' ? 'Merge agent' : role === 'resolve' ? 'Resolve agent' : 'Confirm agent',
+        label: role === 'do' ? 'Agent' : role === 'merge' ? 'Merge agent' : role === 'resolve' ? 'Resolve agent' : 'Reviewer',
         messages: [],
       };
       transcripts.push(transcript);
@@ -13877,7 +13879,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     (await this.require(token, 'fork_agent', { projectId: source?.projectId, taskId }));
     if (!source) throw new NotFoundError(`no task ${taskId}`);
     if (!(triggered ? source.lastView?.status === 'done' : continuesInNewTask(source, source.lastView)))
-      throw new ValidationError('only a task whose proposal was confirmed continues in a new task; message its agent instead');
+      throw new ValidationError('only a finished task continues in a new task; message its agent instead');
     if (!input.text.trim() && !input.images?.length && !input.files?.length) throw new ValidationError('a message needs text or an attachment');
     const agentKey = input.agent ?? MAIN_AGENT;
     const helper = agentKey === MAIN_AGENT ? undefined : (await this.continuedAgentSpec(source, agentKey));
@@ -14166,7 +14168,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // profile), because the workflow parks on the same `confirmed` flag
     // whichever layer is playing and the signal would pre-satisfy the human one.
     if (signal === SIG.confirm && caller.kind === 'agent' && !allows(caller.caps, 'review:approve'))
-      throw new CapabilityError('confirming a Review gate needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision', { missing: 'review:approve' });
+      throw new CapabilityError('finishing a Review needs review:approve (a maintainer-level authorization); an agent reviewing a task records its verdict with confirm_decision', { missing: 'review:approve' });
     // A Reviewer agent is deciding: Confirm would approve the step after it
     // unseen. Wait for its verdict, or stop it and decide.
     if (signal === SIG.confirm && heldView?.stage === 'review' && ((heldView.waitingFor?.kind === 'confirm' && !heldView.waitingFor.reviewerTask)
@@ -14191,7 +14193,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       }
       if (signal === SIG.openPr)
         throw new ValidationError(`nothing to open: ${pullRequestWaitDetail(heldView!.waitingFor!.detail!, pulls)
-          .replace(/^Waiting/, 'this task waits')}${inReview.length ? '. Confirm this task to approve it' : ''}`);
+          .replace(/^Waiting/, 'this task waits')}${inReview.length ? '. Finish this task to approve it' : ''}`);
     }
     // A task working in Do, or waiting there on something other than people,
     // has nothing in Review: its Review drops a Confirm sent before it
@@ -14209,15 +14211,15 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
         return pull?.num != null ? `#${pull.num}` : shipment.childTaskId;
       }));
       throw new ValidationError(names.length
-        ? `nothing of this task is in Review: it waits for its pull request${names.length === 1 ? '' : 's'} to land, each reviewed as its own task. Confirm ${names.join(', ')} instead`
-        : 'nothing of this task is in Review: it is in Do. Confirm it once it reaches Review');
+        ? `nothing of this task is in Review: it waits for its pull request${names.length === 1 ? '' : 's'} to land, each reviewed as its own task. Finish ${names.join(', ')} instead`
+        : 'nothing of this task is in Review: it is in Do. Finish it once it reaches Review');
     }
     const attemptGroup = scopedTask && (await this.deps.store.attemptGroup(taskId));
     const confirmsProposal = signal === SIG.confirm || (signal === SIG.openPr && !!caller.humanSubject);
     const needsAttemptChoice = confirmsProposal && scopedTask && (await this.attemptsReachMerge(scopedTask)) && attemptGroup && !attemptGroup.committedAttemptId
       && attemptGroup.attempts.some((a) => a.id !== taskId && !['done', 'cancelled', 'failed'].includes(a.lastView?.status ?? ''));
     if (needsAttemptChoice && (await this.deps.store.otherAttemptsDefault(taskId)) === 'ask' && !attemptChoice?.otherAttempts)
-      throw new ValidationError('Choose whether to keep or cancel the other attempts when confirming this proposal.');
+      throw new ValidationError('Choose whether to keep or cancel the other attempts when finishing this proposal.');
     if ((signal === SIG.confirm || signal === SIG.openPr)
       && scopedTask?.lastView?.waitingFor?.kind === 'human') {
       // Who may answer a task waiting on people is the engine's `confirmation` rule
@@ -14246,7 +14248,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       }
     } else if (signal === SIG.confirm && scopedTask?.confirmationPolicy) {
       const userId = caller.humanSubject?.userId;
-      if (!userId) throw new CapabilityError('only an explicitly targeted human can satisfy this confirmation policy');
+      if (!userId) throw new CapabilityError('only a person this Review names can finish it');
       // A reviewer's vote is theirs, from their browser: never a token standing for them nor an agent acting for
       // them, whose token names them as its subject too (#1816).
       if (!tokenDecides(caller)) throw new CapabilityError(caller.kind === 'human' ? DECIDE_IN_BROWSER_TEXT
@@ -14261,8 +14263,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       if (!vote.authorized) {
         const who = await decidersText(this.deps.store, (await this.deps.store.reviewAudienceOf(taskId)).map((id) => `user:${id}`));
         throw new CapabilityError(who
-          ? `It waits on its reviewers, ${who}. To confirm it for them, you need to be a maintainer of this project.`
-          : 'To confirm it, you need to be one of its reviewers or a maintainer of this project.');
+          ? `It waits on its reviewers, ${who}. To finish it for them, you need to be a maintainer of this project.`
+          : 'To finish it, you need to be one of its reviewers or a maintainer of this project.');
       }
       (await this.deps.store.appendEvent({ taskId, type: 'task.confirmation-voted', ts: Date.now(),
         payload: { userId, votes: vote.votes, required: vote.required, satisfied: vote.satisfied, ...(vote.override ? { asMaintainer: true, override: true } : {}) } }));
@@ -14361,7 +14363,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // once. Current workflows already opened the PR before Review, so they resume
     // at Merge; historical post-Review-PR versions retain their recorded route.
     if (signal === SIG.confirm && scopedTask && heldView && heldOrigin === 'review') {
-      await this.stopTaskActivity(scopedTask, heldView, 'Human confirmed the Review held for input');
+      await this.stopTaskActivity(scopedTask, heldView, 'A person finished the Review held for input');
       const minor = Number(String(scopedTask.workflowVersion ?? '').split('.')[1] ?? 0);
       // Current replacement workflows reopen/reconcile the proposal first and
       // apply this one approval only if every PR identity and head still match.
@@ -14396,7 +14398,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const migratingView = (heldView.landing.repairAttempts ?? 0) >= 5
         ? { ...heldView, landing: { ...heldView.landing, repairAttempts: 0 } }
         : heldView;
-      await this.stopTaskActivity(scopedTask, heldView, 'Landing confirmed; upgrading to per-participant provider/fallback Landing');
+      await this.stopTaskActivity(scopedTask, heldView, 'Landing authorized; upgrading to per-participant provider/fallback Landing');
       await this.startTransitionReplacement(scopedTask, migratingView, 'merge');
       return;
     }
@@ -14419,7 +14421,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       && heldView.status === 'waiting'
       && heldView.waitingFor?.kind === 'human'
       && !heldOrigin) {
-      await this.stopTaskActivity(scopedTask, heldView, 'Review confirmed; upgrading to per-participant provider/fallback Landing');
+      await this.stopTaskActivity(scopedTask, heldView, 'Review finished; upgrading to per-participant provider/fallback Landing');
       await this.startTransitionReplacement(scopedTask, heldView, 'merge');
       return;
     }
@@ -16660,7 +16662,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
           ...field,
           options: ['pr', 'push'],
           default: 'pr',
-          help: 'How completed hosted repository work lands: pr — open the exact GitHub proposal before Review and land it under a confirming human’s GitHub authorization; push — advanced direct push without a pull request.',
+          help: 'How completed hosted repository work lands: pr — open the exact GitHub proposal before Review and land it under the GitHub authorization of the person who finishes its Review; push — advanced direct push without a pull request.',
         } satisfies FieldSpec;
       }) : schema.params,
     }));

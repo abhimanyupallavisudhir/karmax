@@ -64,7 +64,7 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
       waitingFor: { kind: 'github', summary: 'Waiting for CI checks on PR #12' }, error: 'npm ERR! code ELIFECYCLE',
       reviewInfo: { caption: 'Check the login page' }, forkSourceSummaries: [{ id: 's', num: 7, title: 'Pick a codeword', workflow: 'software-dev', forkOf: [] }],
       pendingMessages: [{ role: 'do', mine: true, message: { id: 'q1', role: 'user', author: 'user:u', text: 'Also check _logout_.', ts: at(26) } }],
-      actions: [{ name: 'followUp', label: 'Send', enabled: true }, { name: 'confirm', label: 'Confirm', enabled: true }] });
+      actions: [{ name: 'followUp', label: 'Send', enabled: true }, { name: 'confirm', label: 'Finish', enabled: true }] });
     const requests = [];
     await fakeConsole(context, { origin: 'https://tavya.io', project, tasks: [task], api(p, request, url) {
       requests.push(`${request.method()} ${p}${url.search}`);

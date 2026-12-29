@@ -220,8 +220,8 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     expect(review.base).toBeUndefined();
     expect(review.targetBranch).toBeUndefined();
     expect(review.state.mergeDomain).toBeUndefined();
-    expect(review.actions.map((action: any) => action.label)).toContain('Confirm');
-    expect(review.actions.map((action: any) => action.label)).not.toContain('Confirm PR');
+    // Nothing to merge without a repository: Finish ends the task.
+    expect(review.actions).toContainEqual(expect.objectContaining({ name: 'confirm', label: 'Finish', tip: 'End the task' }));
     expect(review.messages.map((message: any) => message.text).join('\n')).toContain('ran: test ! -e .git (exit 0)');
 
     await handle.signal('confirm');
@@ -496,7 +496,7 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
       return `${current.stage}/${current.status}/${current.waitingFor?.kind}`;
     }, { timeout: 30_000 }).toBe('review/waiting/human');
     const review = await view(handle);
-    expect(review.actions.map((action: any) => [action.name, action.label])).toContainEqual(['confirm', 'Confirm PR']);
+    expect(review.actions).toContainEqual(expect.objectContaining({ name: 'confirm', label: 'Finish', tip: 'Approve and merge the PR' }));
     expect(review.reviewInfo.changedFiles).toContain('proposal.js');
     expect(review.transcripts.some((transcript: any) => transcript.role === 'merge')).toBe(false);
 
@@ -775,7 +775,7 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     expect((await view(handle)).actions.map((a: any) => a.name)).toContain('confirm');
     await handle.signal('confirm');
     await expect.poll(async () => (await view(handle)).waitingFor?.detail, { timeout: 30_000 })
-      .toBe('confirm layer 2/2');
+      .toBe('Review step 2 of 2');
     expect((await view(handle)).stage).toBe('review');
     await handle.signal('confirm');
     expect(await handle.result()).toMatchObject({ stage: 'done' });
@@ -811,7 +811,7 @@ describe('software-dev pipeline: landing, review and the merge queue (real Tempo
     }, { timeout: 30_000 }).toBe('review/true');
     const replayed = await view(handle);
     expect(replayed.transcripts.some((transcript: any) => transcript.role === 'merge')).toBe(false);
-    expect(replayed.actions.map((action: any) => action.label)).toContain('Confirm PR');
+    expect(replayed.actions).toContainEqual(expect.objectContaining({ name: 'confirm', label: 'Finish', tip: 'Approve and merge the PR' }));
 
     await handle.signal('cancel');
     expect(await handle.result()).toMatchObject({ stage: 'cancelled' });

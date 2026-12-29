@@ -43,7 +43,7 @@ test('task buttons acknowledge immediately, prevent repeated requests, and recov
     assert.deepEqual(feedback, ['start', !fail]);
     assert.equal(btn.disabled, false);
     assert.equal(btn.innerHTML, 'Done');
-    assert.deepEqual(toasts, [fail ? 'Offline' : 'Confirmation sent']);
+    assert.deepEqual(toasts, [fail ? 'Offline' : 'Finished']);
   }
 });
 
@@ -77,7 +77,7 @@ test('pending attempt choice prevents repeated clicks and dismissing it never co
     await pending;
     assert.deepEqual(requests, choice ? [{ signal: 'confirm', ...choice }] : []);
     assert.deepEqual(feedback, ['start', choice !== null]);
-    assert.deepEqual(toasts, choice ? ['Confirmation sent'] : []);
+    assert.deepEqual(toasts, choice ? ['Finished'] : []);
     assert.equal(btn.disabled, false);
     assert.equal(btn.innerHTML, 'Done');
   }
@@ -98,7 +98,7 @@ test('confirmation waits for resource saves and recovers without confirming a fa
     let click, settle;
     const writes = new Map();
     const requests = [], toasts = [];
-    const btn = { disabled: false, dataset: { act: 'confirm', label: 'Confirm' }, innerHTML: 'Confirm',
+    const btn = { disabled: false, dataset: { act: 'confirm', label: 'Finish' }, innerHTML: 'Finish',
       addEventListener: (_event, handler) => { click = handler; } };
     const promise = new Promise((resolve, reject) => { settle = () => fail ? reject(new Error('Resource save failed')) : resolve(); })
       .finally(() => writes.delete('task/resource'));
@@ -121,7 +121,7 @@ test('confirmation waits for resource saves and recovers without confirming a fa
     assert.deepEqual(requests, []);
     settle(); await pending;
     assert.deepEqual(requests, fail ? [] : [{ signal: 'confirm' }]);
-    assert.deepEqual(toasts, [fail ? 'Resource save failed' : 'Confirmed']);
+    assert.deepEqual(toasts, [fail ? 'Resource save failed' : 'Finished']);
     assert.equal(btn.disabled, false);
   }
 });

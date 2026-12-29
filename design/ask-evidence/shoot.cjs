@@ -74,7 +74,7 @@ const info2 = { caption: 'Apps → an app with two accounts; a task picks one', 
 const todos2 = { now: { text: '', at: now, state: '' }, reviewsForYou: ['t2'], unseen: 5, items: [
   ...artifactItems(info2.actions),
   item({ id: 'gh', section: 'you', owner: 'you', title: 'Allow the GitHub app on the new org', body: 'In **GitHub → Settings → Applications**, approve tavya.' }),
-  item({ id: 'review:t2', kind: 'review', section: 'you', owner: 'you', title: 'Review and confirm', createdBy: 'system:asks', mayDecide: true, open: true, requestId: 't2' }),
+  item({ id: 'review:t2', kind: 'review', section: 'you', owner: 'you', title: 'Review and finish', createdBy: 'system:asks', mayDecide: true, open: true, requestId: 't2' }),
   item({ id: 'w1', title: 'Apps: several accounts per app', status: 'done', done: true, unseen: true }),
 ] };
 // #1540: finished; its artifacts new to this reader.
@@ -118,7 +118,7 @@ const todos6 = { ...todos4, unseen: 0, items: [...artifactItems(info4.actions, t
   const views = {
     t1: () => base(tasks[0], { stage: 'do', status: 'waiting', waitingFor: { kind: 'human', detail: askText, audience: ['@creator'] }, reviewInfo: info1, actions: [followUp], messages: messages1, todos: cards.t1 }),
     t2: () => base(tasks[1], { stage: 'review', status: 'waiting', reviewInfo: info2, todos: cards.t2,
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }, followUp],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'End the task', enabled: true }, followUp],
       messages: [{ id: 'm0', role: 'user', text: 'Let Apps hold several accounts per app.', ts: now - 90 * MIN },
         { id: 'a2', role: 'agent', text: 'Done: an app lists each account, and a task picks one. Ready for your review.', ts: now - 10 * MIN }] }),
     t4: () => done(tasks[2], info4),

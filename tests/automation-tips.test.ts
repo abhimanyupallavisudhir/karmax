@@ -187,7 +187,7 @@ async function waitingTask(kind: 'review' | 'answer' | 'escalation', creator = '
   await store.numberTask(task.id);
   await store.saveView(task.id, { taskId: task.id, title: task.title, workflow: 'software-dev', stage: kind === 'review' ? 'review' : 'do', status: 'waiting',
     waitingFor: { kind: 'human', audience, ...(kind === 'review' ? {} : { reason: 'input', detail: 'Team or Pro?' }), ...(kind === 'answer' ? { route: 'responder' } : {}) },
-    editableParams: ['confirm', 'responder'], messages: [], actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true }],
+    editableParams: ['confirm', 'responder'], messages: [], actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', enabled: true }],
     state: {}, updatedAt: Date.now() } as any);
   return task;
 }
