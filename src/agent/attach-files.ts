@@ -32,6 +32,13 @@ import { WORLD_ATTACHMENT_DIR } from './files.js';
  * by that path with its own name; one kept in Files (only its reference is in
  * the world, until `tavya-data get`) is passed on as that reference in its own
  * project, and copied through Files into another, never through the world.
+ *
+ * A message to a task this agent may answer but not read (`answer-task`: a task
+ * of another project wrote to it) uploads to the agent's own project, and what
+ * travels with the message (pictures, files within the limits) crosses with it
+ * (src/platform/prompt-files.ts). Files kept in Files cannot: that project's
+ * Files are not this agent's to write, so `travelOnly` refuses them before
+ * anything is sent.
  */
 
 /** The `files` parameter of create_task, create_sub_task and message_agent. */
@@ -90,7 +97,8 @@ export function attachmentPaths(world: World, given: unknown): string[] {
 }
 
 /** Uploads the world's files at `given` to project `projectId` and answers the references a message or new task carries. */
-export async function attachWorldFiles(world: World, gateway: AttachTransport, projectId: string, given: unknown): Promise<Attached> {
+export async function attachWorldFiles(world: World, gateway: AttachTransport, projectId: string, given: unknown,
+  options: { travelOnly?: boolean } = {}): Promise<Attached> {
   const attached: Attached = { images: [], files: [], lines: [] };
   if (given === undefined || given === null || (Array.isArray(given) && !given.length)) return attached;
   if (isComputerless(world?.handle?.kind) || !world.readFileBuffer)
@@ -107,6 +115,7 @@ export async function attachWorldFiles(world: World, gateway: AttachTransport, p
     // Said back as the agent named it.
     const named = String((given as string[])[index]).trim();
     const kept = await keptAttachment(world, relative);
+    if (kept && options.travelOnly) throw new Error(notTravelling(named));
     if (kept) { planned.push({ named, relative, route: 'kept', ref: kept }); continue; }
     const size = await sizeOf(world, relative, named);
     if (!size) throw new Error(`${named} is empty: there is nothing to attach`);
@@ -116,6 +125,7 @@ export async function attachWorldFiles(world: World, gateway: AttachTransport, p
     const route = attachmentRoute({ bytes: size, image }, sending);
     if (route === 'image') sending.images++;
     if (route === 'inline') sending.inline.push({ bytes: size });
+    if (route === 'data' && options.travelOnly) throw new Error(notTravelling(named));
     if (route === 'data' && !world.readFileStream)
       throw new Error(`${named} is over ${MAX_FILE_BYTES / 1024 / 1024} MiB, and this computer cannot stream a file to send it in parts`);
     planned.push({ named, relative, route, size, name, mediaType: sniffed.kind === 'file' ? contentType(name) : sniffed.mediaType });
@@ -143,6 +153,12 @@ export async function attachWorldFiles(world: World, gateway: AttachTransport, p
     }
   }
   return attached;
+}
+
+/** Why a file kept in Files cannot go to a task of a project this agent cannot read. */
+function notTravelling(named: string): string {
+  return `${named} is kept in Files (over ${MAX_FILE_BYTES / 1024 / 1024} MiB, or ${MAX_FILES_PER_MESSAGE} files or ${MAX_FILES_BYTES_PER_MESSAGE / 1024 / 1024} MiB in all with the rest), `
+    + 'and the task you are answering is in a project whose Files you cannot write: send it smaller (split or compress it), or in fewer files';
 }
 
 /** The name a file is attached by: its own, without the id a message's attachment has in front of it in the world. */

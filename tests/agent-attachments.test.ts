@@ -255,6 +255,42 @@ describe('an agent attaching files of its world', () => {
     expect(refused.status).toBeGreaterThanOrEqual(400);
     expect((await refused.json() as any).error).toMatch(/image attachment is not available in this project/);
   }, 180_000);
+
+  // tavya-error a2e49cc983e5471b (2026-12-29): #1573 answered task #2 of another project, which had written to it, with a
+  // screenshot. Its token reads only its own project, so the picture went there, and the message was refused with a 500.
+  it('answers a task of another project that wrote to it with a picture, and refuses at once what only Files could take', async () => {
+    const f = await setup();
+    const { noteTaskWrote } = await import('../src/platform/task-answers.js');
+    const asker = await f.store.createTask({ projectId: f.other.id, title: 'Ask for the screenshot', workflow: 'software-dev', workflowVersion: '1.27.0',
+      params: { prompt: 'Ask.' } });
+    await f.store.saveView(asker.id, { taskId: asker.id, title: asker.title, workflow: 'software-dev', stage: 'do', status: 'working', state: {}, prs: [],
+      messages: [], actions: [{ name: 'followUp', kind: 'signal', label: 'Send', enabled: true }] } as never);
+    await noteTaskWrote(f.store, f.own.id, asker.id);
+    // The agent of a task of this project only, as a project's task agent is minted.
+    const caps = capsOf('developer') as string[];
+    const fenced = (await f.tokens.mint({ taskId: f.own.id, profileId: 'do', role: 'do', principal: `task-agent:${f.own.id}:do`,
+      projectId: f.project.id, organizationId: f.project.organizationId, ceiling: caps, grantorCaps: caps })).token;
+    const tools = platformToolHandlers(f.world, { taskId: f.own.id, ...turnPlatformAccess({ token: fenced }), emit() {}, emitActivity() {} } as any);
+    const shot = png(8, 8, [10, 120, 200]);
+    f.put('shots/apple-sms-limit.png', shot);
+    f.put('notes.txt', Buffer.from('Apple blocked the sign-in.\n'));
+
+    const reply = await tools.message_agent!({ task_id: asker.id, message: 'Here is what Apple showed.', files: ['shots/apple-sms-limit.png', 'notes.txt'] });
+    expect(reply).toContain('Attached:\n- shots/apple-sms-limit.png: a picture');
+    const sent = f.signals.find((each) => each.workflowId === asker.id)!.message;
+    expect(sent).toMatchObject({ author: `task:${f.own.id}`, images: [{ mediaType: 'image/png', bytes: shot.length }], files: [{ name: 'notes.txt' }] });
+    // Readable in the asker's project, where its agent is shown it.
+    expect(await f.store.attachmentAllowed(sent.images![0]!.id, f.other.id)).toBe(true);
+    expect(await f.store.attachmentAllowed(sent.files![0]!.id, f.other.id)).toBe(true);
+    expect((await f.bytesOf(sent.images![0]!.id, f.other.id)).equals(shot)).toBe(true);
+
+    // A file only Files could take cannot reach a project this agent cannot write: refused before anything is uploaded.
+    f.sparse('recording.mov', 26 * MiB);
+    await expect(tools.message_agent!({ task_id: asker.id, message: 'And the recording.', files: ['recording.mov'] }))
+      .rejects.toThrow(/^recording\.mov is kept in Files .* a project whose Files you cannot write/);
+    expect((await f.store.listResourceAttachments(f.project.id, true)).filter((each) => each.source?.messageAttachments)).toEqual([]);
+    expect(f.signals.filter((each) => each.workflowId === asker.id)).toHaveLength(1);
+  }, 180_000);
 });
 
 /** A file attached to a message by a person, kept in the project's Files (as the console uploads one over 25 MB). */

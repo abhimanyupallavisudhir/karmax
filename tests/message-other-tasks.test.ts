@@ -181,3 +181,64 @@ it('a task answers a task of another project that wrote to it — only that task
     ceiling: ['task:*', 'project:*'], grantorCaps: await authz.capabilities('user:viewer', work.id) })).token;
   await expect(api.messageAgent(viewerAgent, sender.id, 'hi')).rejects.toThrow();
 });
+
+// tavya-error a2e49cc983e5471b (2026-12-29): #1573 (project tavya) answered task #2 of another project, which had
+// written to it, with a screenshot: message_agent uploads what an agent attaches to a task it may answer but not read
+// into its own project (src/agent/attach-files.ts), and the send then refused it as "image attachment is not available
+// in this project", a 500. What its sender may read travels with the message into the recipient's project; what it
+// may not read anywhere is still refused, as the sender's error (400).
+it('an answer to a task of another project carries the pictures and files its sender attached', async () => {
+  const store = await Store.create(':memory:');
+  onTestFinished(async () => store.close());
+  const authz = await AuthorizationService.create(store);
+  const ceo = await store.createProject('CEO', {}, 'org_personal', { coordinator: true });
+  const work = await store.createProject('Work');
+  const secret = await store.createProject('Secret');
+  for (const project of [ceo, work]) await authz.grant('root', { principalId: 'user:owner', scopeKey: projectScope(project.id), profileId: 'developer' });
+  const create = (projectId: string, title: string) => store.createTask({ projectId, title,
+    workflow: 'software-dev', workflowVersion: '1.30.0', params: { prompt: title } as any });
+  const sender = await create(ceo.id, 'CEO');
+  const mine = await create(work.id, 'Mine');
+  const view = { title: 'x', workflow: 'software-dev', stage: 'do', status: 'active', messages: [], actions: [{ name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true }], state: {}, updatedAt: 1 };
+  for (const task of [sender, mine]) await store.saveView(task.id, { ...view, taskId: task.id } as any);
+  const tokens = new TokenAuthority(store);
+  const agent = async (taskId: string, projectIds: string[]) => (await tokens.mint({ taskId, profileId: 'do', role: 'do', principal: 'user:owner',
+    ...(projectIds.length === 1 ? { projectId: projectIds[0] } : { projectIds }), ceiling: ['task:*', 'project:*'],
+    grantorCaps: await authz.capabilities('user:owner', projectIds[0]!) })).token;
+  const signal = vi.fn(async () => undefined);
+  const api = new KarmaxApi({ store, client: { workflow: { getHandle: () => ({ signal }) } } as any, taskQueue: 'test', tokens });
+  const myAgent = await agent(mine.id, [work.id]);
+  await api.messageAgent(await agent(sender.id, [ceo.id, work.id]), mine.id, 'Send me the screenshot');
+
+  // What the tool uploaded, as POST /api/attachments?projectId=<its own project> and /api/files keep it.
+  const hash = (seed: string) => seed.repeat(64);
+  const shot = { id: hash('a'), mediaType: 'image/png', bytes: 2048 };
+  const log = { id: hash('b'), name: 'log.txt', mediaType: 'text/plain', bytes: 100 };
+  await store.grantAttachment(shot.id, work.id);
+  await store.grantAttachment(log.id, work.id);
+  expect(await store.attachmentAllowed(shot.id, ceo.id)).toBe(false);
+
+  const { message } = await api.messageAgent(myAgent, sender.id, 'Here it is', undefined, { images: [shot as any], files: [log as any] });
+  expect(message).toMatchObject({ text: 'Here it is', author: `task:${mine.id}`, images: [shot], files: [log] });
+  // Readable where it went: the recipient's agent is shown the picture and given the file.
+  expect(await store.attachmentAllowed(shot.id, ceo.id)).toBe(true);
+  expect(await store.attachmentAllowed(log.id, ceo.id)).toBe(true);
+  // The route with recipients (POST /api/tasks/:id/messages with `to`) carries a file across too.
+  const more = { id: hash('c'), name: 'more.txt', mediaType: 'text/plain', bytes: 10 };
+  await store.grantAttachment(more.id, work.id);
+  expect((await api.postTaskMessage(myAgent, sender.id, { text: 'And this', to: ['agent:do'], files: [more as any] })).message)
+    .toMatchObject({ files: [more] });
+  expect(await store.attachmentAllowed(more.id, ceo.id)).toBe(true);
+
+  // Only what the sender may read: a picture of a project it cannot read is the sender's error, and goes nowhere.
+  const hidden = { id: hash('d'), mediaType: 'image/png', bytes: 10 };
+  await store.grantAttachment(hidden.id, secret.id);
+  const refused = await api.messageAgent(myAgent, sender.id, 'Not mine', undefined, { images: [hidden as any] }).catch((error) => error);
+  expect(refused).toMatchObject({ message: 'image attachment is not available in this project', status: 400 });
+  const hiddenFile = { id: hash('e'), name: 'secret.txt', mediaType: 'text/plain', bytes: 10 };
+  await store.grantAttachment(hiddenFile.id, secret.id);
+  await expect(api.postTaskMessage(myAgent, sender.id, { text: 'Nor this', to: ['agent:do'], files: [hiddenFile as any] }))
+    .rejects.toMatchObject({ status: 400, message: 'file attachment is not available in this project: secret.txt' });
+  expect(await store.attachmentAllowed(hidden.id, ceo.id)).toBe(false);
+  expect(await store.attachmentAllowed(hiddenFile.id, ceo.id)).toBe(false);
+});

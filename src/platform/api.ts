@@ -115,7 +115,7 @@ import fs from 'node:fs';
 import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
 import { isDataFileRef } from '../domain/message-attachments.js';
-import { checkFileRefs, checkPromptFiles, checkPromptImages, subTaskAttachments } from './prompt-files.js';
+import { checkFileRefs, checkPromptFiles, checkPromptImages, subTaskAttachments, type AttachmentSender } from './prompt-files.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
 import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesAgent, notesPageAgent, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
@@ -2211,9 +2211,15 @@ export class KarmaxApi {
     return files;
   }
 
-  /** What a sender attached in one send (src/platform/prompt-files.ts). */
-  private async validatePromptFiles(projectId: string, files: FileRef[]): Promise<void> {
-    await checkPromptFiles(this.deps.store, projectId, files);
+  /** What a sender attached in one send (src/platform/prompt-files.ts); with `token`, what its caller reads in
+   * another project goes along. */
+  private async validatePromptFiles(projectId: string, files: FileRef[], token?: string): Promise<void> {
+    await checkPromptFiles(this.deps.store, projectId, files, token ? this.attachmentSender(token) : undefined);
+  }
+
+  /** The caller of `token` as the sender of attachments: what it may read in a project (`task:read`) it may forward. */
+  private attachmentSender(token: string): AttachmentSender {
+    return { reads: (projectId) => this.authz.can(token, 'task:read', { projectId }) };
   }
 
   /** Each reference well-formed, and its file readable in the project. */
@@ -13722,7 +13728,9 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     const taskId = task.id;
     const caller = task ? (await this.requireMessage(token, task)) : undefined;
     const images = attached.images?.length ? attached.images : undefined, files = attached.files?.length ? attached.files : undefined;
-    if (images) await checkPromptImages(this.deps.store, task.projectId, images);
+    // Checked before either way on, so a task continued from this one takes what crossed here.
+    if (images) await checkPromptImages(this.deps.store, task.projectId, images, this.attachmentSender(token));
+    if (files) await this.validatePromptFiles(task.projectId, files, token);
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
     if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, ...(images ? { images } : {}), ...(files ? { files } : {}), agent })) };
     // Another task's agent or a person says it as themselves. One of the
@@ -13762,7 +13770,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const sender = (await this.deps.tokens.verify(token));
     if (!sender) throw new CapabilityError('who sends this message is unknown');
-    if (input.files?.length) (await this.validatePromptFiles(task.projectId, input.files));
+    if (input.files?.length) (await this.validatePromptFiles(task.projectId, input.files, token));
     return this.keepMessage(taskId, input, sender.principal, await this.speaker(sender, task.projectId));
   }
 
@@ -14094,7 +14102,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // A blank follow-up would resume the agent on an empty message.
     if (signal === SIG.followUp && !text?.trim() && !images?.length && !files?.length)
       throw new ValidationError('a follow-up needs text or an attachment');
-    if (files?.length) (await this.validatePromptFiles(scopedTask.projectId, files));
+    if (files?.length) (await this.validatePromptFiles(scopedTask.projectId, files, token));
     if (attemptChoice?.otherAttempts !== undefined && !['keep', 'cancel'].includes(attemptChoice.otherAttempts))
       throw new ValidationError('otherAttempts must be keep or cancel');
     if (attemptChoice?.saveOtherAttemptsDefault) {
