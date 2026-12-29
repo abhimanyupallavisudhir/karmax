@@ -187,6 +187,11 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   /** Its one-tap answers for this reader (src/domain/ask-answers.ts; GET …/status?answers=1): what a list row and a
    *  notification offer, each answered by POST /api/tasks/:id/asks/:itemId/answer {answer: id}. */
   inlineAnswers?: Array<Omit<import('./ask-answers.js').AskAnswer, 'route'>>;
+  /** A time-limited ask's built-in "send it again" (RESEND_ANSWERS, wiki features/time-limited-asks § Resend):
+   *  which one it carries. Its button is the `actions` entry the list adds for whoever may answer it. */
+  resend?: import('./message-forms.js').ResendKind;
+  /** When a person last asked for it again: its time limit counts from then, and it stays open. */
+  resentAt?: number;
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
   /** For this reader (seen is per person): whether it is new to them. Only

@@ -10,6 +10,7 @@ import { artifactKey, isArtifactAction, type ArtifactChanges } from '../store/re
 import { askOpen, conversationAsks, requestAsks, withDismissals, type AskClosures, type AskDismissals, type RequestRecord, type TodoAsk } from '../domain/task-asks.js';
 import type { ChildTaskSummary, ReviewAction, TaskView } from '../domain/types.js';
 import { MAIN_AGENT } from '../domain/participants.js';
+import { RESEND_ANSWERS } from '../domain/message-forms.js';
 
 /**
  * A task's to-do list (wiki features/task-status), behind the API's checks:
@@ -85,6 +86,8 @@ export interface TodoAskContext {
   review?: { named?: boolean; waitingOn?: string; mayDecide?: boolean; asMaintainer?: true };
   /** A question's Not now, for a reader who may put it aside. */
   notNowRoute?: (itemId: string) => TodoRoute;
+  /** A time-limited ask's built-in Resend, for a reader other than the task itself (KarmaxApi.resendAsk). */
+  resendRoute?: (itemId: string) => TodoRoute;
   /** The task's Artifacts (§ Artifacts): its review info's actions, each open file named by
    *  its saved copy, and when each last changed (recordArtifactChanges). */
   artifacts?: { actions: ReviewAction[]; changes: ArtifactChanges };
@@ -395,8 +398,11 @@ export class TaskTodos {
         // The wait's own question: whom it waits on. The main agent's other
         // questions, while its agent Responder answers it: the Responder's (#1391).
         const decision = ask.wait ? asked.question : asked.responderAnswers && asker === MAIN_AGENT ? asked.responderAnswers : undefined;
+        // A time-limited ask carries tavya's own "send it again" (wiki features/time-limited-asks § Resend), for whoever may answer it.
+        const resend = ask.resend && asked.resendRoute && decision?.mayDecide !== false
+          ? { actions: [{ label: RESEND_ANSWERS[ask.resend].label, route: asked.resendRoute(ask.id) }] } : {};
         return { ...ask, ...(decision ? { mayDecide: decision.mayDecide, ...(decision.waitingOn ? { waitingOn: decision.waitingOn } : {}) } : {}),
-          ...(asked.notNowRoute && decision?.mayDecide !== false ? { dismiss: 'not-now' as const, dismissRoute: asked.notNowRoute(ask.id) } : {}) };
+          ...(asked.notNowRoute && decision?.mayDecide !== false ? { dismiss: 'not-now' as const, dismissRoute: asked.notNowRoute(ask.id) } : {}), ...resend };
       });
     const checkout = (id: string) => view?.shipments?.find((shipment) => shipment.childTaskId === id)?.checkout
       ?? view?.subTaskSummaries?.find((child) => child.id === id)?.pullRequest?.checkout;

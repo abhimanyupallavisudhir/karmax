@@ -1827,6 +1827,13 @@ export interface Message {
    */
   asks?: true;
   /**
+   * A time-limited ask in prose (`expires_in_minutes` on pause or
+   * escalate_to_human; wiki features/time-limited-asks): what it asks for
+   * lapses this many minutes after it is asked, or after the person last
+   * asked for it again (its built-in Resend). A form says its own.
+   */
+  expiresInMinutes?: number;
+  /**
    * The evidence a person needs to decide an ask (`attachments` on pause and
    * escalate_to_human; wiki features/task-status § Evidence on an ask): files
    * saved when asked, pages and commands, shown with the question wherever it

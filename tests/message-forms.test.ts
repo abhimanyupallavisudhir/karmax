@@ -133,6 +133,10 @@ describe('message forms: the shared validator', () => {
       // One-time codes (wiki features/time-limited-asks): by type, alias, words; a form's own limit.
       JSON.stringify({ fields: [{ name: 'code', type: 'code' }, { name: 'otp', type: 'otp' }, { name: 'c', label: "6-digit code from Google's text", type: 'text' }, { name: 'zip', label: 'Zip code' }] }),
       JSON.stringify({ expiresInMinutes: 3, fields: [{ name: 'done', options: ['Approved on my phone'] }] }),
+      // Their built-in Resend (wiki features/time-limited-asks § Resend): an agent's own resend option or toggle gives way to it.
+      JSON.stringify({ expiresInMinutes: 3, fields: [{ name: 'done', options: ['Approved on my phone', 'Send it again', 'resend'] }] }),
+      JSON.stringify({ fields: [{ name: 'code', type: 'code' }, { name: 'none', type: 'toggle', label: "No text arrived (I'll have Google resend it)" }] }),
+      JSON.stringify({ fields: [{ name: 'pick', options: ['Resend code', 'Other'] }] }),
       JSON.stringify({ expiresInMinutes: 'soon', fields: [{ name: 'a' }] }), JSON.stringify({ expiresInMinutes: 900, fields: [{ name: 'a', type: 'code' }] }),
       JSON.stringify({ title: 'x'.repeat(300), fields: Array.from({ length: 25 }, (_, i) => ({ name: `f${i}`, options: Array.from({ length: 60 }, (_, j) => `o${j}`) })) }),
       ...MEDIA_FORMS.map((spec) => JSON.stringify(spec)),

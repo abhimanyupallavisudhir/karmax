@@ -91,6 +91,26 @@ describe('answering an ask from its notification', () => {
     expect(await statusOf(second.id)).toBe('granted');
   });
 
+  it('a code ask\'s Resend code (#1853) answers through its own route; once the code is in, "already"', async () => {
+    const { store } = f.g;
+    const task = await store.createTask({ projectId: f.site.id, title: 'Sign in to Google', workflow: 'software-dev', workflowVersion: '1',
+      params: { prompt: 'Sign in' }, createdBy: { kind: 'user', userId: f.user.id } } as never);
+    const form = { title: 'Google verification code', fields: [{ name: 'code', label: 'Code from Google', type: 'code' }] };
+    const ask = { id: 'ask-1', role: 'agent', text: `Google texted you a code.\n\n\`\`\`form\n${JSON.stringify(form)}\n\`\`\``, ts: Date.now(), asks: true };
+    const save = (messages: unknown[]) => store.saveView(task.id, { taskId: task.id, title: 'Sign in to Google', workflow: 'software-dev', stage: 'do',
+      status: 'waiting', messages, actions: [], state: {}, updatedAt: Date.now() } as never);
+    await save([ask]);
+    const item = (await f.call('GET', `/api/tasks/${task.id}/status?answers=1`)).body.items.find((candidate: any) => candidate.id === 'form:ask-1:0');
+    // Typing a code is not a tap: the one answer is tavya's own Resend code, which grants nothing (no unlock).
+    expect(item.inlineAnswers.map((a: any) => [a.id, a.label, !!a.unlock])).toEqual([['resend-code', 'Resend code', false]]);
+    const path = `/api/tasks/${task.id}/asks/${encodeURIComponent(item.id)}/answer`;
+    const resent = await f.call('POST', path, undefined, { answer: 'resend-code' });
+    expect(resent.body, JSON.stringify(resent.body)).toMatchObject({ outcome: 'answered', label: 'Resend code' });
+    // The code arrives (typed, texted or from the form): the ask is answered, and its Resend has nothing left to do.
+    await save([ask, { id: 'u2', role: 'user', text: '> Re: Question · form:ask-1:0\n\n- Code from Google: 871169', ts: Date.now() + 5, author: `user:${f.user.id}` }]);
+    expect((await f.call('POST', path, undefined, { answer: 'resend-code' })).body.outcome).toBe('already');
+  });
+
   it('someone else\'s inbox row, or none: "already", and nothing else said', async () => {
     expect((await f.call('POST', '/api/inbox/inbox_nope/answer', undefined, { answer: 'allow' })).body).toEqual({ outcome: 'already' });
   });

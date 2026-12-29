@@ -6,7 +6,7 @@
  * with its own items, read-only. Nothing here is stored a second time: an
  * answer, a decision or a withdrawal changes the request, and so the item.
  */
-import { formFences, parseForm, type MessageForm } from './message-forms.js';
+import { RESEND_ANSWERS, asksResend, formFences, looksLikeOneTimeCode, parseForm, resendKind, type MessageForm, type ResendKind } from './message-forms.js';
 import type { Message, TaskView } from './types.js';
 import type { TodoAction, TodoAskKind, TodoItemView, TodoRoute } from './todos.js';
 import { TODO_TITLE_SPLIT } from './todos.js';
@@ -16,7 +16,7 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
   | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'
-  | 'attachments' | 'fill' | 'fillRoute'>
+  | 'attachments' | 'fill' | 'fillRoute' | 'resend' | 'resentAt'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
     asker?: string;
@@ -145,7 +145,7 @@ export function readAskClosures(value: unknown): AskClosures {
  * answer however it came — a form, a one-click row, a Status card, an e-mail or
  * a typed reply that reads as the answer — so the asker never has to guess.
  */
-const FORM_ANSWER_HEAD = /^> Re: Question · (form:[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/;
+const FORM_ANSWER_HEAD = /^> Re: Question · ((?:form|question):[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/;
 
 /** A message's head naming the form it answers: `{id, asked?, subject?, rest}` (rest: what follows the head), else null. */
 export function formAnswerRef(text: unknown): { id: string; asked?: string; subject?: string; rest: string } | null {
@@ -183,7 +183,7 @@ type AskView = Pick<TaskView, 'messages' | 'waitingFor' | 'status'>;
 export function formAnswered(view: AskView, message: Message, opts: AskOptions = {}): TodoAsk | undefined {
   const after = conversationAsks({ ...view, messages: [...(view.messages ?? []), message] }, opts);
   const named = formAnswerRef(message.text)?.id;
-  const ask = named ? after.find((candidate) => candidate.id === named && !!candidate.form) : undefined;
+  const ask = named ? after.find((candidate) => candidate.id === named && (!!candidate.form || named.startsWith('question:'))) : undefined;
   if (ask) return ask;
   const before = new Set(conversationAsks(view, opts).filter((candidate) => candidate.done).map((candidate) => candidate.id));
   return after.find((candidate) => !!candidate.form && candidate.done && candidate.doneAt === message.ts && !before.has(candidate.id));
@@ -197,8 +197,34 @@ export function formAnswered(view: AskView, message: Message, opts: AskOptions =
 export function withFormAnswerRef(view: AskView, message: Message, opts: AskOptions = {}, now = message.ts): string {
   const ref = formAnswerRef(message.text);
   const body = ref ? ref.rest : message.text;
+  // Asking for it again (a time-limited ask's Resend, or its words typed): headed by that ask, in the words the agent knows.
+  const resent = resendAsked(view, message, opts);
+  if (resent) return `${formAnswerHead(resent, now)}\n\n${RESEND_ANSWERS[resent.resend!].reply}`;
   const ask = formAnswered(view, message, opts);
   return ask ? `${formAnswerHead(ask, now)}\n\n${body}` : body;
+}
+
+/** A reply's own words: without its head (a quote) or a dictation mark. */
+const replyWords = (text: unknown) => String(text ?? '').replace(/^(?:>.*\n)+\n?/, '').replace(/^\[narrated:\] ?/, '').trim();
+
+/**
+ * The time-limited ask a person's new message asks for again (wiki
+ * features/time-limited-asks § Resend): its Resend pressed, or its words
+ * typed ("resend", "send it again", RESEND_WORDS) — the one its head names,
+ * else the latest open one. That ask stays open, its time limit restarted
+ * (`resentAt`). Undefined: the message is something else.
+ */
+export function resendAsked(view: AskView, message: Message, opts: AskOptions = {}): TodoAsk | undefined {
+  if (!asksResend(replyWords(message.text))) return undefined;
+  return conversationAsks({ ...view, messages: [...(view.messages ?? []), message] }, opts)
+    .find((ask) => !!ask.resend && ask.resentAt === message.ts && askOpen(ask));
+}
+
+/** Which built-in Resend an agent's ask carries, if it is time-limited: its form's, else its message's `expiresInMinutes`. */
+function askResend(entry: Pick<Message, 'expiresInMinutes'>, form: MessageForm | undefined, prose: string): ResendKind | undefined {
+  if (form?.resend) return form.resend;
+  if (!entry.expiresInMinutes) return undefined;
+  return resendKind(form ? form.fields.some((field) => field.type === 'code') : looksLikeOneTimeCode({ label: prose }));
 }
 
 /** The "You" items a message asks: one per form in it, else the message itself if it is a marked question. */
@@ -250,7 +276,7 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
     && typeof view.waitingFor?.detail === 'string' && view.waitingFor.detail.trim() ? view.waitingFor : undefined;
   // The wait's question, where the conversation does not already say it (asks from before #1060).
   const lastAgent = messages.findLast((m) => messageOrigin(m) === 'agent');
-  const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks' | 'to' | 'attachments'>> = [...messages];
+  const entries: Array<Pick<Message, 'id' | 'role' | 'text' | 'ts' | 'author' | 'authorLabel' | 'asks' | 'to' | 'attachments' | 'expiresInMinutes'>> = [...messages];
   const waitSaid = !!wait && !!lastAgent && sameText(lastAgent.text, wait.detail!);
   if (wait && !waitSaid) entries.push({ id: 'wait', role: 'agent', text: wait.detail!, ts: Number.MAX_SAFE_INTEGER,
     ...(wait.participant && wait.participant !== MAIN_AGENT ? { author: wait.participant } : {}),
@@ -312,6 +338,15 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       // reports to (#1494: the CEO's note about a port closed #1456's critical SMS-code form).
       const fromTask = !!entry.author?.startsWith('task:');
       const speaks = (o: Open) => answers(entry) && !(fromTask && o.people);
+      // Asking for it again (a time-limited ask's Resend, or its words typed: resendAsked): the ask its head
+      // names, else the latest open one, stays open and its time limit restarts. It answers nothing else.
+      if (asksResend(replyWords(entry.text))) {
+        const ref = formAnswerRef(entry.text)?.id;
+        const again = ref ? open.find((o) => o.ask.id === ref) : open.filter((o) => o.ask.resend && speaks(o)).at(-1);
+        if (again?.ask.resend && speaks(again)) { again.ask.resentAt = entry.ts; return; }
+        // A Resend of an ask closed meanwhile asks nothing again, and answers nothing either.
+        if (ref && !again && asks.some((ask) => ask.id === ref && ask.resend)) return;
+      }
       // One its head names (formAnswerRef: the form the person filled in) is the one answered, however its words read.
       const named = formAnswerRef(entry.text)?.id;
       const match = (named ? [...open, ...moot].find((o) => o.ask.id === named && o.form && (speaks(o) || earlierRule(o))) : undefined)
@@ -356,16 +391,19 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
       const parsed = parseForm(fence.source);
       if (!parsed.form) return;
       forms++;
+      const resend = askResend(entry, parsed.form, prose);
       const ask: TodoAsk = { id: `form:${entry.id}:${index}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: formSubject(parsed.form) || 'Answer the form',
         form: fence.source, ...(entry.id !== 'wait' ? { messageId: entry.id } : {}), done: false, ...(current ? { wait: true } : {}),
-        createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts, ...route, ...evidence };
+        createdAt: entry.id === 'wait' ? (view.waitingFor?.until ?? 0) : entry.ts, ...route, ...evidence, ...(resend ? { resend } : {}) };
       if (prose) ask.body = prose;
       add(ask, formIdentity(parsed.form), at, people, parsed.form);
     });
     // A question in prose its asker marked (a needs_input pause, escalate_to_human): open after its wait, too.
     if (!forms && entry.asks && prose) {
+      const resend = askResend(entry, undefined, prose);
       add({ id: `question:${entry.id}`, kind: 'question', asker: messageAuthor(entry) ?? MAIN_AGENT, title: askTitle(text) || 'Answer the question', body: text.trim(),
-        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts, ...route, ...evidence }, textIdentity(text), at, people);
+        messageId: entry.id, done: false, ...(current ? { wait: true } : {}), createdAt: entry.ts, ...route, ...evidence, ...(resend ? { resend } : {}) },
+      textIdentity(text), at, people);
     }
   });
   closeUntil(Number.POSITIVE_INFINITY, !!wait && !settled);
@@ -382,7 +420,8 @@ export function conversationAsks(view: Pick<TaskView, 'messages' | 'waitingFor' 
         asker: (waitSaid ? messageAuthor(lastAgent!) : wait.participant) ?? MAIN_AGENT,
         title: askTitle(said) || 'Answer the question', body: said.trim(), ...(waitSaid ? { messageId: lastAgent!.id } : {}),
         done: false, wait: true, createdAt: waitSaid ? lastAgent!.ts : 0,
-        ...(waitSaid && lastAgent!.attachments?.length ? { attachments: lastAgent!.attachments } : {}) });
+        ...(waitSaid && lastAgent!.attachments?.length ? { attachments: lastAgent!.attachments } : {}),
+        ...(waitSaid && lastAgent!.expiresInMinutes ? { resend: askResend(lastAgent!, undefined, said)! } : {}) });
     }
   }
   // One replaced by its asker's next ask: the first question asked since (or the wait asking it now).

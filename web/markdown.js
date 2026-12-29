@@ -470,6 +470,11 @@
     photo: 'file', image: 'file', upload: 'file', audio: 'voice', recording: 'voice', mark: 'spot', point: 'spot', otp: 'code', 'one-time-code': 'code' };
   const CODE_FIELD_MINUTES = 10;
   const MAX_ASK_MINUTES = 60;
+  // Mirrors src/domain/message-forms.ts RESEND_ANSWERS / RESEND_WORDS: a time-limited ask's built-in "send it again".
+  const RESEND_ANSWERS = { code: { label: 'Resend code', reply: 'Resend the code' }, again: { label: 'Send again', reply: 'Send it again' } };
+  const RESEND_WORDS = /^(?:please[,\s]+)?(?:re-?send(?:\s+(?:it|that|the\s+code|(?:a\s+)?(?:new\s+)?code|(?:the\s+)?(?:sms|text|e-?mail|prompt|notification)))?(?:\s+again)?|send\s+(?:it|that|the\s+code|a\s+new\s+code|(?:the\s+)?(?:sms|text|e-?mail|prompt|notification))?\s*again|send\s+(?:me\s+)?a\s+new\s+(?:code|one)|(?:a\s+)?new\s+code)(?:[,\s]+please)?\s*[.!]?$/i;
+  const RESEND_FIELD_WORDS = /\bre-?send\b|\bsend\b.*\bagain\b|\bnew code\b|\b(?:didn'?t|did not|never)\s+(?:get|receive|arrive|come)|\bno\s+(?:text|code|sms|e-?mail|message|prompt|notification)\b.*\b(?:arrived|came|received|showed)/i;
+  const asksResend = (words) => RESEND_WORDS.test(String(words ?? '').replace(/\s+/g, ' ').trim());
   // Mirrors src/domain/message-forms.ts askMinutes / looksLikeOneTimeCode.
   function askMinutes(value) {
     const minutes = Math.round(Number(value));
@@ -604,10 +609,20 @@
       return { error: 'This form asks for a secret without saying where it is kept, so it was not shown.' };
     if (save && fields.some((field) => field.type === 'file' || field.type === 'voice' || field.type === 'spot'))
       return refuse('it saves to settings but asks for a file, a recording or a mark: those come back in the answer only, so ask for them in a form without "save"');
-    const quick = !save && fields.length === 1 && fields[0].type === 'choice' && !fields[0].multiple && fields[0].options.length <= 6;
     const expiresInMinutes = askMinutes(raw.expiresInMinutes) ?? (fields.some((field) => field.type === 'code') ? CODE_FIELD_MINUTES : undefined);
+    // A time-limited ask carries tavya's own Resend: an option the agent added for it goes (one stays, whatever it says).
+    const resend = expiresInMinutes ? (fields.some((field) => field.type === 'code') ? 'code' : 'again') : undefined;
+    if (resend) {
+      for (const field of fields) {
+        const kept = field.options?.filter((option) => !asksResend(option.label) && !asksResend(option.value));
+        if (kept?.length && kept.length < field.options.length) field.options = kept;
+      }
+      const asked = fields.filter((field) => !(field.type === 'toggle' && RESEND_FIELD_WORDS.test(`${field.label} ${field.name}`)));
+      if (asked.length && asked.length < fields.length) fields.splice(0, fields.length, ...asked);
+    }
+    const quick = !save && fields.length === 1 && fields[0].type === 'choice' && !fields[0].multiple && fields[0].options.length <= 6;
     return { form: { ...(raw.title ? { title: clip(raw.title) } : {}), fields, ...(blocks.length ? { blocks } : {}),
-      submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick, ...(expiresInMinutes ? { expiresInMinutes } : {}) } };
+      submit: clip(raw.submit || (save ? 'Save' : 'Send'), 40), ...(save ? { save } : {}), quick, ...(expiresInMinutes ? { expiresInMinutes, resend } : {}) } };
   }
 
   // ── Drawing a form ──
@@ -659,7 +674,9 @@
    * `values` are a draft to put back; `note` sits beside the submit button;
    * `keys` shows the digit that picks each option of its first choice.
    */
-  function renderForm(form, { key = 'form', live = false, values = {}, note = '', error = '', keys = false, headless = false } = {}) {
+  // A time-limited ask's own "send it again" (RESEND_ANSWERS): asks the agent for a new code or prompt; the form stays open for it.
+  const resendButton = (form) => `<button type="button" class="btn ghost ask-resend" data-ask-resend="${esc(form.resend)}" title="Ask for a new one: answer here when it comes">${esc(RESEND_ANSWERS[form.resend].label)}</button>`;
+  function renderForm(form, { key = 'form', live = false, values = {}, note = '', error = '', keys = false, headless = false, resend = false } = {}) {
     const id = `ask-${String(key).replace(/[^\w-]/g, '-')}`;
     const off = live ? '' : ' disabled';
     const value = (field) => values[field.name] ?? field.default;
@@ -679,7 +696,7 @@
           `<button type="submit" class="btn ask-choice${option.recommended ? ' rec' : ''}" name="${esc(field.name)}" value="${esc(option.value)}"${option.hint ? ` title="${esc(option.hint)}"` : ''}${off}>${keyCap(n, keys)}${esc(option.label)}${recTag(option)}</button>`).join('')}</div>`;
       // `headless`: its question is drawn above it, as the card's heading (app.js decision card).
       return `<form class="ask-form quick${cards(field) ? ' has-cards' : ''}${live ? ' live' : ''}" data-form="${esc(key)}" novalidate>${form.title && !headless ? `<div class="ask-title">${esc(form.title)}</div>` : ''}${blocks(0)}${headless ? '' : label(field, false)}${hint(field)}
-        ${choices}${blocks(Infinity)}
+        ${choices}${blocks(Infinity)}${live && resend && form.resend ? `<div class="ask-actions">${resendButton(form)}</div>` : ''}
         ${error ? `<div class="ask-error" role="alert">${esc(error)}</div>` : ''}</form>`;
     }
     const lone = form.fields.length === 1 ? form.fields[0] : null;
@@ -747,7 +764,7 @@
     // A form that is only a draft: approved in one click, or edited and sent.
     const actions = lone?.type === 'draft'
       ? `<button type="button" class="btn ask-draft-edit" data-draft="edit"${off}>${FORM_ICON.pen}<span>Edit</span></button><button type="submit" class="btn primary ask-submit ask-approve" name="${esc(lone.name)}.approved" value="1"${off}>${FORM_ICON.check}<span>Looks good</span></button><button type="submit" class="btn primary ask-submit ask-send-edit"${off}>${esc(form.submit)}</button>`
-      : `<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button>`;
+      : `${live && resend && form.resend ? resendButton(form) : ''}<button type="submit" class="btn primary ask-submit"${off}>${esc(form.submit)}</button>`;
     // A time-limited ask says so beside its title, briefly; the tooltip says how long.
     const limit = form.expiresInMinutes ? `<span class="ask-limit" title="Lapses about ${form.expiresInMinutes} min after it was asked: answer now">Time-limited</span>` : '';
     return `<form class="ask-form${live ? ' live' : ''}${form.save ? ' saves' : ''}${limit ? ' time-limited' : ''}${lone?.type === 'draft' ? ' draft-only' : ''}" data-form="${esc(key)}" novalidate>${(form.title && !headless) || limit ? `<div class="ask-title">${esc(headless ? '' : form.title || '')}${limit}</div>` : ''}
@@ -855,5 +872,5 @@
     for (const kept of gripHeights.keys()) if (kept === key || kept.startsWith(`${key}/`)) gripHeights.delete(kept);
   }
 
-  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, renderForm, formMediaKind, formMediaRefs, watchTextBoxes, fitTextBoxes, noteTextBoxes, forgetTextBoxes };
+  globalThis.KarmaxMarkdown = { renderMarkdown, ensureMathJax, parseForm, RESEND_ANSWERS, asksResend, renderForm, formMediaKind, formMediaRefs, watchTextBoxes, fitTextBoxes, noteTextBoxes, forgetTextBoxes };
 })();
