@@ -5,7 +5,7 @@
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
 const { describe, test } = require('node:test');
-const { ScreenController, hiddenAreas, subtract, PAUSE_MS } = require('../src/screen/controller.cjs');
+const { ScreenController, hiddenAreas, subtract, PAUSE_MS, FILL_CHECK_MS, GUARD_MS } = require('../src/screen/controller.cjs');
 const { judgeWindow, appSite } = require('../src/screen/apps.cjs');
 const { parseChord, charKeysym } = require('../src/screen/keys.cjs');
 const { fitScale, screenshot } = require('../src/screen/image.cjs');
@@ -301,6 +301,211 @@ describe('the controller: each action judged on the computer', () => {
   });
 });
 
+describe('a saved login typed by tavya (fill_credential): the agent never holds it', () => {
+  /** A screen with a sign-in window whose focused field is `field` ({secure, role, rect}). */
+  const signIn = (field = { secure: true, rect: { x: 300, y: 300, width: 200, height: 30 } }, more = []) => {
+    const zoom = win(7, ['us.zoom.xos', 'zoom'], { x: 200, y: 200, width: 500, height: 300 }, { name: 'Zoom', title: 'Sign in' });
+    const screen = standInScreen({ windows: [win(1, ['gedit'], FULL), zoom, ...more], focus: 7 });
+    screen.field = field;
+    screen.focusedField = async (window) => { screen.done.push(['field?', window?.id]); return screen.field; };
+    return screen;
+  };
+  const ZOOM = ['app:zoom'];
+  const check = (controller, secret = true, args = {}, lent = ZOOM) => controller.run({ args: { action: 'fill_credential', ...args }, lent, fill: { phase: 'check', secret, what: 'password' } });
+  const write = (controller, nonce, value = 'hunter2!', secret = true, lent = ZOOM) =>
+    controller.run({ args: { action: 'fill_credential' }, lent, fill: { phase: 'write', nonce, secret, what: 'password', value } });
+  const typed = (screen) => screen.done.filter(([what]) => what === 'char').map(([, ch]) => ch).join('');
+
+  test('only tavya sends it: an agent’s own fill_credential (no login with it) is a bad request', async () => {
+    const { controller } = controllerOn(signIn());
+    assert.equal((await refusal(controller.run({ args: { action: 'fill_credential' } }))).code, 'bad_request');
+  });
+
+  test('the check types nothing and names the app and field; the write types the value over what the field held, into that field only', async () => {
+    const screen = signIn();
+    const { controller, acting } = controllerOn(screen);
+    const checked = await check(controller);
+    assert.deepEqual(pick(checked, ['checked', 'field']), { checked: true, field: 'password' });
+    // Zoom holds the person's identity: lent to agents (as for any action in it), it is one key whatever its packaging.
+    assert.deepEqual(pick(checked.app, ['key', 'name']), { key: 'zoom', name: 'Zoom' });
+    assert.deepEqual(checked.app.ids, ['us.zoom.xos', 'zoom']);
+    assert.equal(typeof checked.nonce, 'string');
+    assert.equal(typed(screen), '', 'nothing typed by the check');
+    const done = await write(controller, checked.nonce);
+    assert.equal(typed(screen), 'hunter2!');
+    // Select all first (a retry replaces, never appends), Ctrl+A off the Mac.
+    const first = screen.done.findIndex(([what]) => what === 'chord' || what === 'char');
+    assert.deepEqual(screen.done[first], ['chord', parseChord('ctrl+a')]);
+    assert.equal(done.done, 'filled');
+    assert.match(done.masked, /painted over/);
+    assert.ok(!JSON.stringify(done).includes('hunter2'), 'the value is in no answer');
+    assert.equal(acting.at(-1).words, 'Typing a saved password in Zoom');
+    // A check is spent by its write: the same nonce again types nothing.
+    assert.equal((await refusal(write(controller, checked.nonce))).code, 'changed');
+    assert.equal(typed(screen), 'hunter2!');
+  });
+
+  test('on the Mac it selects with Cmd+A', async () => {
+    const screen = signIn();
+    screen.kind = 'mac';
+    const { controller } = controllerOn(screen);
+    await write(controller, (await check(controller)).nonce);
+    assert.ok(screen.done.some(([what, syms]) => what === 'chord' && JSON.stringify(syms) === JSON.stringify(parseChord('cmd+a'))));
+  });
+
+  test('a secret goes only into a field accessibility calls a password field; a username into any field', async () => {
+    const screen = signIn({ rect: { x: 300, y: 300, width: 200, height: 30 } });
+    const { controller } = controllerOn(screen);
+    const refused = await refusal(check(controller));
+    assert.equal(refused.code, 'not_password');
+    assert.match(refused.message, /not a password field/);
+    // Secure keyboard entry alone (no field said) is no password field for a fill.
+    screen.field = { role: 'password' };
+    assert.equal((await refusal(check(controller))).code, 'not_password');
+    screen.field = {};
+    const checked = await check(controller, false);
+    assert.equal(checked.field, 'text');
+    await write(controller, checked.nonce, 'ada@example.com', false);
+    assert.equal(typed(screen), 'ada@example.com');
+  });
+
+  test('never a browser, a terminal (lent or not, or one inside an app), tavya’s windows, a system prompt, an identity app not lent, or no window', async () => {
+    const cases = [
+      [win(9, ['firefox'], FULL), 'browser'],
+      [win(9, ['gnome-terminal-server'], FULL), 'blocked', ['app:terminal']],
+      [win(9, ['xterm'], FULL, { own: true }), 'blocked'],
+      [win(9, ['pinentry-gnome3'], FULL), 'blocked'],
+      [win(9, ['slack'], FULL), 'needs_app'],
+      [win(9, ['us.zoom.xos'], FULL), 'needs_app', []],
+    ];
+    for (const [window, code, lent = ZOOM] of cases) {
+      const screen = signIn(undefined, [window]);
+      screen.focusId = 9;
+      const { controller } = controllerOn(screen);
+      assert.equal((await refusal(check(controller, true, {}, lent))).code, code, window.ids[0]);
+    }
+    const screen = signIn({ secure: false, role: 'terminal' });
+    assert.equal((await refusal(check(controllerOn(screen).controller, false))).code, 'blocked');
+    screen.focusId = undefined;
+    assert.match((await refusal(check(controllerOn(screen).controller))).message, /No window has the keyboard focus/);
+  });
+
+  test('x and y click the field first (judged as any click)', async () => {
+    const screen = signIn();
+    const { controller } = controllerOn(screen);
+    await check(controller, true, { x: 350, y: 310 });
+    assert.deepEqual(screen.done.slice(0, 3), [['move', 350, 310], ['button', 'left', true], ['button', 'left', false]]);
+    const browser = signIn(undefined, [win(9, ['firefox'], { x: 900, y: 0, width: 300, height: 300 })]);
+    assert.equal((await refusal(check(controllerOn(browser).controller, true, { x: 950, y: 50 }))).code, 'browser');
+    assert.ok(!browser.done.some(([what]) => what === 'button'));
+  });
+
+  test('typed only if the very field checked still has the focus, within the check’s time', async () => {
+    const screen = signIn();
+    const { controller, tick } = controllerOn(screen);
+    let checked = await check(controller);
+    screen.focusId = 1;
+    assert.equal((await refusal(write(controller, checked.nonce))).code, 'changed');
+    screen.focusId = 7;
+    checked = await check(controller);
+    screen.field = { ...screen.field, rect: { x: 300, y: 400, width: 200, height: 30 } };
+    assert.equal((await refusal(write(controller, checked.nonce))).code, 'changed', 'another field of the window');
+    checked = await check(controller);
+    tick(FILL_CHECK_MS + 1);
+    assert.equal((await refusal(write(controller, checked.nonce))).code, 'changed', 'too late');
+    assert.equal((await refusal(write(controller, 'made-up'))).code, 'changed');
+    assert.equal(typed(screen), '');
+  });
+
+  test('the person’s touch stops it mid-value; a backend’s own words never reach tavya (they could hold a character)', async () => {
+    const screen = signIn();
+    const { controller } = controllerOn(screen);
+    const checked = await check(controller);
+    let n = 0;
+    screen.type = async (text, between) => { for (const ch of text) { await between(ch); screen.done.push(['char', ch]); if (++n === 3) screen.person(); } };
+    const stopped = await refusal(write(controller, checked.nonce));
+    assert.equal(stopped.code, 'paused');
+    assert.match(stopped.message, /part of the saved login was typed/);
+    const again = signIn();
+    const c2 = controllerOn(again).controller;
+    const nonce = (await check(c2)).nonce;
+    again.type = async () => { throw new Error('could not type “hunter2!”'); };
+    const failed = await refusal(write(c2, nonce));
+    assert.equal(failed.code, 'failed');
+    assert.ok(!JSON.stringify(failed).includes('hunter2'));
+  });
+
+  test('after a secret is typed its field stays painted over and nothing copies it out, for GUARD_MS or until its window closes', async () => {
+    const screen = signIn();
+    const { controller, tick } = controllerOn(screen);
+    await write(controller, (await check(controller)).nonce);
+    const painted = (shot, x, y) => { const [r, g, b] = pixelAt(Buffer.from(shot.image, 'base64'), x, y); return r < 0x50 && g < 0x50 && b < 0x50; };
+    let shot = await controller.run({ lent: ZOOM, args: { action: 'screenshot' } });
+    assert.match(shot.hidden, /the password field tavya filled/);
+    assert.ok(painted(shot, 400, 315), 'the field (and the eye at its edge) painted over');
+    assert.ok(painted(shot, 505, 315), 'its padding');
+    assert.ok(!painted(shot, 250, 250), 'the rest of the window shows');
+    // The window moves: the field painted where it went.
+    const zoom = screen.windowsList[1];
+    screen.windowsList[1] = { ...zoom, rect: { ...zoom.rect, x: zoom.rect.x + 100 } };
+    assert.deepEqual(controller.guarded(screen.windowsList)[0].field, { x: 392, y: 292, width: 216, height: 46 });
+    // Copy, cut and the context menu in that window; the middle button and Shift+Insert anywhere; a drag out of the field.
+    for (const key of ['ctrl+c', 'ctrl+x', 'cmd+c', 'ctrl+insert', 'shift+delete', 'shift+f10', 'menu', 'shift+insert'])
+      assert.equal((await refusal(controller.run({ lent: ZOOM, args: { action: 'key', key } }))).code, 'blocked', key);
+    assert.equal((await refusal(controller.run({ lent: ZOOM, args: { action: 'right_click', x: 600, y: 250 } }))).code, 'blocked');
+    assert.equal((await refusal(controller.run({ lent: ZOOM, args: { action: 'middle_click', x: 50, y: 50 } }))).code, 'blocked');
+    assert.equal((await refusal(controller.run({ lent: ZOOM, args: { action: 'drag', x: 420, y: 310, to_x: 50, to_y: 50 } }))).code, 'blocked');
+    // Everything else as ever: Enter signs in, a click elsewhere, ctrl+c in another window.
+    assert.equal((await controller.run({ lent: ZOOM, args: { action: 'key', key: 'enter', screenshot: false } })).done, 'pressed enter');
+    screen.focusId = 1;
+    assert.equal((await controller.run({ lent: ZOOM, args: { action: 'key', key: 'ctrl+c' } })).done, 'pressed ctrl+c');
+    screen.focusId = 7;
+    tick(GUARD_MS);
+    assert.equal((await controller.run({ lent: ZOOM, args: { action: 'key', key: 'ctrl+c' } })).done, 'pressed ctrl+c', 'the guard ends');
+    shot = await controller.run({ lent: ZOOM, args: { action: 'screenshot' } });
+    assert.equal(shot.hidden, undefined);
+    assert.ok(!painted(shot, 500, 315));
+    // A window that closes takes its guard with it.
+    const other = signIn();
+    const c2 = controllerOn(other).controller;
+    await write(c2, (await check(c2)).nonce);
+    other.windowsList = other.windowsList.filter((w) => w.id !== 7);
+    assert.deepEqual(c2.guarded(other.windowsList), []);
+  });
+
+  test('the field painted is where the typing showed (accessibility’s place is trusted only around it: GTK 4’s is off)', async () => {
+    const shows = (at) => {
+      const screen = signIn();
+      let bgrx = Buffer.alloc(1280 * 800 * 4, 0xff);
+      screen.frame = async () => ({ width: 1280, height: 800, bgrx: Buffer.from(bgrx) });
+      const type = screen.type;
+      screen.type = async (text, between) => {
+        await type(text, between);
+        bgrx = Buffer.from(bgrx);
+        for (let y = at.y; y < at.y + at.height; y++) for (let x = at.x; x < at.x + at.width; x++) bgrx.fill(0, (y * 1280 + x) * 4, (y * 1280 + x) * 4 + 3);
+      };
+      return screen;
+    };
+    // Inside accessibility's field (300, 300, 200×30): that field, stretched to the window's right edge (700).
+    let screen = shows({ x: 310, y: 308, width: 60, height: 12 });
+    let { controller } = controllerOn(screen);
+    await write(controller, (await check(controller)).nonce);
+    assert.deepEqual(controller.guarded(screen.windowsList)[0].field, { x: 292, y: 292, width: 416, height: 46 });
+    // Elsewhere (accessibility was wrong): where it showed, to the window's right edge.
+    screen = shows({ x: 400, y: 420, width: 50, height: 10 });
+    ({ controller } = controllerOn(screen));
+    await write(controller, (await check(controller)).nonce);
+    assert.deepEqual(controller.guarded(screen.windowsList)[0].field, { x: 392, y: 412, width: 316, height: 26 });
+  });
+
+  test('a username or a one-time code leaves no guard', async () => {
+    const screen = signIn({});
+    const { controller } = controllerOn(screen);
+    await write(controller, (await check(controller, false)).nonce, '123456', false);
+    assert.deepEqual(controller.guarded(screen.windowsList), []);
+  });
+});
+
 describe('the D-Bus client’s wire format (dbus.cjs)', () => {
   test('messages round-trip with structs, arrays, dicts and variants', () => {
     assert.deepEqual(splitSignature('sa{sv}(aiia{ss}iaiiasib)u'), ['s', 'a{sv}', '(aiia{ss}iaiiasib)', 'u']);
@@ -502,3 +707,30 @@ describe('the GNOME extension', () => {
     assert.deepEqual(sent, [['Commit', 'café']], 'nothing is typed before a refusal');
   });
 });
+
+/** One pixel of a screenshot (8-bit RGB PNG, filters 0–4), as [r, g, b]. */
+function pixelAt(png, x, y) {
+  let width;
+  const idat = [];
+  for (let at = 8; at < png.length;) {
+    const n = png.readUInt32BE(at);
+    const type = png.toString('latin1', at + 4, at + 8);
+    if (type === 'IHDR') width = png.readUInt32BE(at + 8);
+    if (type === 'IDAT') idat.push(png.subarray(at + 8, at + 8 + n));
+    at += 12 + n;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * 3;
+  let prev = Buffer.alloc(stride);
+  for (let row = 0; row <= y; row++) {
+    const filter = raw[row * (stride + 1)];
+    const line = Buffer.from(raw.subarray(row * (stride + 1) + 1, (row + 1) * (stride + 1)));
+    for (let i = 0; i < stride; i++) {
+      const a = i >= 3 ? line[i - 3] : 0, b = prev[i], c = i >= 3 ? prev[i - 3] : 0;
+      const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+      line[i] = (line[i] + [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][filter]) & 0xff;
+    }
+    prev = line;
+  }
+  return [...prev.subarray(x * 3, x * 3 + 3)];
+}

@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DBus } = require('./dbus.cjs');
-const { Accessibility } = require('./atspi.cjs');
+const { Accessibility, placeField } = require('./atspi.cjs');
 const { decodePng } = require('./image.cjs');
 const { charKeysym } = require('./keys.cjs');
 const { processInfo, ownProcess } = require('./linux-x11.cjs');
@@ -93,6 +93,9 @@ class LinuxGnomeScreen {
   async focused(windows) { return (windows ?? await this.windows()).find((w) => w.focus); }
 
   async focusedRole(window) { return window?.pid ? this.a11y?.focusedRole(window.pid) : undefined; }
+
+  /** The focused field in `window` (atspi.cjs focusedField), placed on the window's frame (a client-drawn shadow may shift it a little). */
+  async focusedField(window) { return placeField((window?.pid && await this.a11y?.focusedField(window.pid)) || {}, window); }
 
   // ── Input ────────────────────────────────────────────────────────────────
 

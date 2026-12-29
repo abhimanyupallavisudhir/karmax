@@ -42,8 +42,23 @@ const ACTION_WORDS = 'screenshot; click / double_click / triple_click / right_cl
   + 'drag from x,y to to_x,to_y; scroll at x,y; type text; key (a key or chord); wait seconds.';
 const PERSON_WORDS = 'screen "person": the screen of the person this task acts for, on their own computer, through the tavya app '
   + '(when they turned on “Let agents use this screen”). Its browser windows are hidden: use person_browser for sites. Apps holding their '
-  + 'sign-ins (mail, banking, passwords) are lent once on request; tavya’s own windows, system password prompts and password fields are never '
-  + 'yours to touch. Touching their mouse or keyboard pauses you. ask_person (with why) asks them to turn it on when it is not connected.';
+  + 'sign-ins (mail, banking, passwords) are lent once on request; tavya’s own windows and system password prompts are never yours to touch, '
+  + 'and you never type into a password field: to sign in to an app with a saved login use fill_credential {screen: "person", item_id, field}. '
+  + 'Touching their mouse or keyboard pauses you. ask_person (with why) asks them to turn it on when it is not connected.';
+
+/** fill_credential's own words for the person's screen (added where the screen is offered: forWorld). */
+export const FILL_ON_SCREEN_WORDS = ' screen: "person" (+ x, y) → the focused field of an app on the person’s own screen (desktop {screen: "person"}), '
+  + 'typed by their tavya app: click the field first, or pass its x and y (screenshot pixels) to click it. Only into an app the login names '
+  + '(its sites hold app:<name>, e.g. app:zoom, or the app’s own sign-in site, e.g. slack.com for Slack); never a browser (use uid), a terminal or tavya. '
+  + 'A password, key or secret named field (a PIN, a memorable word, a card number) goes only into a field the system calls a password field; it then '
+  + 'stays painted over in your screenshots, and copying out of that window is refused, for 10 minutes. With positions, those characters go '
+  + 'together into the one focused field.';
+const FILL_TOOL_NAME = 'fill_credential';
+const FILL_ON_SCREEN_PROPERTIES = {
+  screen: { type: 'string', enum: ['person'], description: 'person: the focused field of the person’s own screen (instead of selector or uid).' },
+  x: { type: 'integer', description: 'screen person: click the field at this screenshot pixel first.' },
+  y: { type: 'integer', description: 'screen person: click the field at this screenshot pixel first.' },
+} as const;
 
 /** The tool's schema: this computer's own screen, the person's (wiki features/person-computer-use), or both. */
 export function desktopToolSchema(screens: { own: boolean; person: boolean }): ToolSchema {
@@ -129,11 +144,15 @@ export function forWorld<T extends { name: string }>(world: World | undefined, s
   if (!opts.personScreen) return schemas;
   const wanted = desktopToolSchema({ own, person: true });
   return schemas.map((schema) => {
-    if (schema.name !== DESKTOP_TOOL_NAME) return schema;
+    if (schema.name !== DESKTOP_TOOL_NAME && schema.name !== FILL_TOOL_NAME) return schema;
     const o = schema as Record<string, unknown>;
     // Each rail's shape: `parameters` (ToolSchema, Responses), `input_schema` (Messages API), `inputSchema` (Codex's dynamic tools).
     const key = 'input_schema' in o ? 'input_schema' : 'inputSchema' in o ? 'inputSchema' : 'parameters';
-    return { ...schema, description: wanted.description, [key]: wanted.parameters };
+    if (schema.name === DESKTOP_TOOL_NAME) return { ...schema, description: wanted.description, [key]: wanted.parameters };
+    // fill_credential also types into the person's screen.
+    const parameters = (o[key] ?? {}) as { properties?: Record<string, unknown> };
+    return { ...schema, description: `${String(o.description ?? '')}${FILL_ON_SCREEN_WORDS}`,
+      [key]: { ...parameters, properties: { ...parameters.properties, ...FILL_ON_SCREEN_PROPERTIES } } };
   });
 }
 

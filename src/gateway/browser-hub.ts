@@ -58,6 +58,8 @@ export interface BrowserConnection<K extends string = BrowserKind> {
   /** fill_credential writes a dropdown too: its check answers a <select>'s options, its write chooses one (`capabilities:
    *  {selects: 1}`, tavya-error 94a3a037240a7e17: fill_payment_card into Tello's Month and Year; extension 1.5.0, CLI 1.15.0, app 1.7.0). */
   selects?: boolean;
+  /** The tavya app's screen types saved logins tavya sends into a desktop app (`capabilities: {fills: 1}`, app 1.11.0): fill_credential {screen: "person"}. */
+  fills?: boolean;
   /** Its agent tabs act as in a focused window (driver.js § A focused window: a tab behind others takes clicks, a field's
    *  blur fires) and a click says what followed (`after`) (`capabilities: {focused: 1}`, #1839, admin-docs #12: Tello's
    *  Finalize Order did nothing; extension 1.7.1, CLI 1.19.0, app 1.10.0). */
@@ -148,6 +150,7 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.selects = Number(message.capabilities?.selects) >= 1;
         connection.drive = Number(message.capabilities?.drive) >= 1;
         connection.focused = Number(message.capabilities?.focused) >= 1;
+        connection.fills = Number(message.capabilities?.fills) >= 1;
         connection.characters = Number(message.capabilities?.characters) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);

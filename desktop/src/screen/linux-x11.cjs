@@ -5,7 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { X11 } = require('./x11.cjs');
-const { Accessibility } = require('./atspi.cjs');
+const { Accessibility, placeField } = require('./atspi.cjs');
 const { ESCAPE, MODIFIERS, charKeysym } = require('./keys.cjs');
 
 const BUTTONS = { left: 1, middle: 2, right: 3 };
@@ -60,6 +60,9 @@ class LinuxX11Screen {
 
   /** What the focused element in `window` is: 'password', 'terminal' or undefined (also where accessibility cannot tell). */
   async focusedRole(window) { return window?.pid ? this.a11y?.focusedRole(window.pid) : undefined; }
+
+  /** The focused field in `window` (atspi.cjs focusedField): role, whether accessibility says it is a password field, where. */
+  async focusedField(window) { return placeField((window?.pid && await this.a11y?.focusedField(window.pid)) || {}, window); }
 
   async size() { return { width: this.x.width, height: this.x.height }; }
 

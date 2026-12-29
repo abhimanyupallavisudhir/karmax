@@ -126,6 +126,17 @@ class WindowsScreen {
     return undefined;
   }
 
+  /**
+   * The focused field, for a saved login typed into it (controller.cjs fill_credential): its role as focusedRole says
+   * it, `secure` when UI Automation says IsPassword, and its bounding rectangle.
+   */
+  async focusedField() {
+    const role = await this.focusedRole();
+    const focus = this.lastFocus ?? {};
+    const r = focus.elementRect;
+    return { ...(role ? { role } : {}), secure: focus.password === true, ...(r && r.width > 0 && r.height > 0 ? { rect: r } : {}) };
+  }
+
   // ── Input ────────────────────────────────────────────────────────────────
 
   async move(px, py) { await this.helper.call('move', { x: px, y: py }); }

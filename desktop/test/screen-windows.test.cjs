@@ -89,6 +89,17 @@ describe('the app’s side of tavya-screen.exe (a stand-in helper)', () => {
     assert.equal(await screen.focusedRole(), undefined);
   });
 
+  test('a field for a saved login: secure only when UI Automation says IsPassword, with its bounding rectangle', async () => {
+    let focus = {};
+    const screen = new WindowsScreen(new Helper(fakeHelper((m) => (m.op === 'focused' ? focus : {}))));
+    focus = { window: LIST[1], password: true, elementRect: { x: 10, y: 20, width: 300, height: 24 } };
+    assert.deepEqual(await screen.focusedField(), { role: 'password', secure: true, rect: { x: 10, y: 20, width: 300, height: 24 } });
+    focus = { window: LIST[1], password: false, elementRect: { x: 0, y: 0, width: 0, height: 0 } };
+    assert.deepEqual(await screen.focusedField(), { secure: false });
+    focus = { window: W(8, 'Code.exe', 'Visual Studio Code', {}), elementClass: 'TermControl' };
+    assert.equal((await screen.focusedField()).role, 'terminal');
+  });
+
   test('input: Windows counts double clicks itself; keys and text go as asked', async () => {
     const child = fakeHelper(() => ({}));
     const screen = new WindowsScreen(new Helper(child));
@@ -281,6 +292,56 @@ describe('tavya-screen.exe on this Windows', { skip: !onWindows && 'needs Window
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  const CSC = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  test('a saved login typed into a real sign-in window: the user name, then the password into its password field only; painted over after, copying refused',
+    { timeout: 120_000, skip: !fs.existsSync(CSC) && 'needs the .NET Framework’s csc.exe' }, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-fill-'));
+      const exe = path.join(dir, 'sign-in.exe');
+      const output = path.join(dir, 'signed-in.txt');
+      execFileSync(CSC, ['/nologo', '/target:winexe', `/out:${exe}`, path.join(__dirname, 'fixtures', 'sign-in-form.cs')], { timeout: 60_000 });
+      const screen = await WindowsScreen.open();
+      const controller = new ScreenController({ backend: screen });
+      const fill = (phase, extra = {}) => controller.run({ args: { action: 'fill_credential' }, fill: { phase, what: 'password', ...extra } });
+      try {
+        startApp(exe, [output]);
+        const form = await until(async () => (await screen.windows()).findLast((w) => w.ids.includes('sign-in.exe') && /Sign in to Example/.test(w.title)), 60_000, 'the sign-in window');
+        const front = async () => (await screen.focused())?.id === form.id;
+        await until(front, 3000, 'the sign-in window in front').catch(async () => {
+          await screen.move(form.rect.x + 80, form.rect.y + 12);
+          await screen.button('left', true);
+          await screen.button('left', false);
+          await until(front, 10_000, 'the sign-in window focused after a click on its title');
+          await screen.chord([0xffe1, 0xff09]); // shift+tab, tab: back to the password field
+          await screen.chord([0xff09]);
+        });
+        await until(async () => (await screen.focusedField()).secure, 10_000, 'the password field focused');
+        const checked = await fill('check', { secret: true });
+        assert.deepEqual([checked.field, checked.app.key, checked.window.title], ['password', 'sign-in.exe', 'Sign in to Example']);
+        const done = await fill('write', { secret: true, nonce: checked.nonce, value: 'S3cret pass!' });
+        assert.match(done.masked, /painted over/);
+        const shot = await controller.run({ args: { action: 'screenshot' } });
+        assert.match(shot.hidden ?? '', /the password field tavya filled/);
+        assert.equal((await controller.run({ args: { action: 'key', key: 'ctrl+c' } }).catch((e) => e.extra)).code, 'blocked');
+        // The user name field is no password field: a password is refused there, a user name typed.
+        await controller.run({ args: { action: 'key', key: 'shift+tab', screenshot: false } });
+        assert.equal((await fill('check', { secret: true }).catch((e) => e.extra)).code, 'not_password');
+        const user = await fill('check', { secret: false });
+        assert.equal(user.field, 'text');
+        await fill('write', { secret: false, nonce: user.nonce, value: 'ada@example.com', what: 'username' });
+        await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
+        await until(() => fs.existsSync(output), 15_000, 'the sign-in submitted');
+        assert.equal(fs.readFileSync(output, 'utf8'), 'ada@example.com\nS3cret pass!');
+      } catch (error) {
+        console.log('windows:', JSON.stringify((await screen.windows().catch(() => [])).map((w) => [w.name, w.ids[0], w.title, w.rect])));
+        console.log('focused:', JSON.stringify(screen.lastFocus));
+        throw error;
+      } finally {
+        controller.close();
+        try { execFileSync('taskkill', ['/IM', 'sign-in.exe', '/F'], { stdio: 'ignore' }); } catch {}
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
 
   test('the frame and pill: the system lists them as tavya’s, the overlay claims every one, and agents see them', { timeout: 120_000 }, () => {
     const electron = require('electron');

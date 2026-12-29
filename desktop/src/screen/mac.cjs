@@ -151,6 +151,18 @@ class MacScreen {
     return undefined;
   }
 
+  /**
+   * The focused field, for a saved login typed into it (controller.cjs fill_credential): `secure` only when
+   * Accessibility itself says it is a secure text field (never from secure keyboard entry alone, which any app may
+   * hold), and its frame.
+   */
+  async focusedField() {
+    const focus = await this.helper.call('focused');
+    const secure = focus.subrole === 'AXSecureTextField' || focus.role === 'AXSecureTextField';
+    const r = focus.elementRect;
+    return { ...(secure ? { role: 'password' } : {}), secure, ...(r && r.width > 0 && r.height > 0 ? { rect: r } : {}) };
+  }
+
   // ── Input ────────────────────────────────────────────────────────────────
 
   async move(px, py) { this.pointer = { x: px, y: py }; await this.helper.call('move', { x: px, y: py }); }
