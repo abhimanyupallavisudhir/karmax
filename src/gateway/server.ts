@@ -67,7 +67,7 @@ import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, console
 import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
 import { PersonScreen } from '../platform/person-screen.js';
 import { screenIdentity } from '../platform/person-screen-identity.js';
-import { SCREEN_SOCKET_PATH } from '../domain/person-screen.js';
+import { SCREEN_SOCKET_PATH, screenFillField } from '../domain/person-screen.js';
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { LOGIN_NEEDS_ATTENTION_EVENT } from '../domain/model-login-sign-in.js';
@@ -1641,7 +1641,8 @@ export class Gateway {
       message: (c, m) => screenRoutes!.hubEvents(() => this.personScreen).message(c, m), grantLive: (id) => screenRoutes!.hubEvents(() => this.personScreen).grantLive(id),
       closed: (c, close) => screenRoutes!.hubEvents(() => this.personScreen).closed(c, close) });
     this.personDevices.setPresence('screen', (user) => this.screenHub.online(user, 'screen').filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}),
+        ...(c.fills ? { capabilities: ['fills'] } : {}) })));
     this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity({ store: deps.store,
         ...(deps.api && 'routeCredentialRequest' in deps.api ? { route: (token: string, raised: CredentialAccessRequest) => deps.api.routeCredentialRequest(token, raised) } : {}) }),
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
@@ -12276,6 +12277,50 @@ export class Gateway {
             return this.json(res, 400, { error: `browser fill types ${Object.entries(BROWSER_FILL_FIELDS).map(([type, fields]) => `${type}: ${fields.join(', ')}`).join('; ')} — "${item.label}" is a ${item.type}` });
           }
           if (!namedAsked && !cardAsked && field !== 'username' && !item.fields.includes(field as VaultFieldName)) return this.json(res, 200, (await missing(b, field as VaultFieldName, item)));
+          // A desktop app on the person's own screen (wiki features/person-computer-use § Saved logins): the value goes to
+          // their tavya app only, typed into the focused field of an app the login names (or whose sign-in site it is for).
+          if (b.screen === 'person') {
+            const named = (given: unknown) => Array.isArray(given) ? given.length > 0 : given !== undefined && given !== null && String(given).trim() !== '';
+            if (named(b.selector) || named(b.uid))
+              return this.json(res, 400, { error: 'screen "person" types into the focused field of the person’s screen: give no selector or uid with it' });
+            if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential on a person’s screen is a task agent’s: call it with a task’s token' });
+            await this.authz.requireCapability(token, 'connection:use', requestedScope);
+            if (field === 'username' && !namedAsked && !cardAsked && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+            // Some characters of it ("the 2nd, 4th and 6th digits of your PIN"): typed together into the one focused field.
+            const { parsePositions, fillText } = await import('../domain/fill-positions.js');
+            let places: ReturnType<typeof parsePositions> | undefined;
+            try { places = b.positions === undefined || b.positions === null ? undefined : parsePositions(b.positions); }
+            catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
+            if (places && field === 'totp' && !namedAsked) return this.json(res, 400, { error: 'a one-time code is typed whole: leave out positions' });
+            const kind = screenFillField(field, cardAsked ? { name: cardAsked, secret: true } : namedAsked ? { name: namedAsked.name, secret: namedAsked.secret } : undefined);
+            const fillTurn = authRecord?.executionId;
+            const abort = new AbortController();
+            res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+            const answer = await this.personScreen.fillCredential({ taskId: callerTaskId, token, signal: abort.signal,
+              args: { ...(b.x !== undefined ? { x: b.x } : {}), ...(b.y !== undefined ? { y: b.y } : {}) } }, {
+              itemId: item.id, label: item.label, domains: item.domains ?? [], ...kind,
+              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+              access: async () => {
+                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn: fillTurn });
+                if (decision.status === 'granted') return undefined;
+                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+              },
+              resolve: async () => {
+                const whole = await (async () => {
+                  if (field === 'username' && !namedAsked && !cardAsked) return item.username!;
+                  const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn: fillTurn });
+                  if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+                  if (cardAsked) return this.signInCardValue(item, cardAsked, { taskId: callerTaskId, principal, organizationId });
+                  if (namedAsked) return vault.resolveField(item, namedKey(namedAsked.name), { taskId: callerTaskId, principal, mode: 'use' });
+                  return field === 'totp'
+                    ? await vault.totp(item, { taskId: callerTaskId, principal })
+                    : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+                })();
+                return fillText(whole, { places, fields: 1, index: 0, what: kind.what });
+              },
+            });
+            return this.json(res, 200, { ...answer, itemId: item.id, ...(places ? { characters: places.length } : {}) });
+          }
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
@@ -12296,7 +12341,7 @@ export class Gateway {
             return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
           const targets = uids.length ? uids : selectors;
           if (!targets.length)
-            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser), a uid (a field in a person’s browser, from person_browser take_snapshot) or screen "person" (the focused field of the person’s screen)' });
           if (targets.some((target) => !target)) return this.json(res, 400, { error: 'one of the fields named is empty' });
           if (targets.length > 1 && !places)
             return this.json(res, 400, { error: 'several fields take one character each: give positions too, e.g. positions: [2, 4, 6] with one field per position' });

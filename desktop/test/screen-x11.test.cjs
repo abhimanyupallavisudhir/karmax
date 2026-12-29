@@ -20,7 +20,7 @@ const refusal = async (promise) => { try { await promise; } catch (error) { retu
 
 describe('a real X11 screen', { skip: missing && `needs ${missing}` }, () => {
   const { LinuxX11Screen } = require('../src/screen/linux-x11.cjs');
-  const { ScreenController, PAUSE_MS } = require('../src/screen/controller.cjs');
+  const { ScreenController, PAUSE_MS, changedBox } = require('../src/screen/controller.cjs');
   const { X11 } = require('../src/screen/x11.cjs');
   const children = [];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavya-screen-'));
@@ -139,6 +139,42 @@ describe('a real X11 screen', { skip: missing && `needs ${missing}` }, () => {
     assert.equal(refused.code, 'blocked');
     assert.match(refused.message, /password field/);
   });
+
+  test('a saved password is typed into a real password field (tavya’s fill_credential), into it only, painted over after, copying refused',
+    { skip: !(process.env.DBUS_SESSION_BUS_ADDRESS && has('zenity')) && 'needs a D-Bus session and zenity' }, async () => {
+      const dialog = spawn('zenity', ['--password', '--title', 'Sign in to Example'], { env: { ...process.env, DISPLAY: display, GTK_A11Y: 'atspi' }, stdio: ['ignore', 'pipe', 'ignore'] });
+      children.push(dialog);
+      let out = '';
+      dialog.stdout.on('data', (chunk) => { out += chunk; });
+      const fill = (phase, extra = {}) => controller.run({ args: { action: 'fill_credential' }, fill: { phase, what: 'password', ...extra } });
+      await until(async () => (await screen.focused())?.title === 'Sign in to Example', 15_000, 'the sign-in dialog');
+      const window = await screen.focused();
+      await until(async () => (await screen.focusedField(window)).secure, 10_000, 'accessibility to see the password field');
+      // Accessibility says where the field is, inside its window (GTK 4's place is off: the typing itself shows where).
+      const field = (await screen.focusedField(window)).rect;
+      assert.ok(field && field.width > 20 && field.height > 5 && field.x >= window.rect.x && field.y >= window.rect.y, JSON.stringify({ field, window: window.rect }));
+      // The agent's own keys are refused there, as ever.
+      assert.equal((await refusal(controller.run({ args: { action: 'type', text: 'guess' } }))).code, 'blocked');
+      const checked = await fill('check', { secret: true });
+      assert.deepEqual([checked.field, checked.app.key, checked.window.title], ['password', 'zenity', 'Sign in to Example']);
+      const before = await screen.frame();
+      const done = await fill('write', { secret: true, nonce: checked.nonce, value: 'S3cret pass!' });
+      assert.equal(done.done, 'filled');
+      const dots = changedBox(before, await screen.frame(), window.rect);
+      assert.ok(dots, 'the dots show on the screen');
+      const shot = await controller.run({ args: { action: 'screenshot' } });
+      if (process.env.SCREEN_SHOTS_DIR) fs.writeFileSync(path.join(process.env.SCREEN_SHOTS_DIR, 'x11-filled.png'), Buffer.from(shot.image, 'base64'));
+      assert.match(shot.hidden, /the password field tavya filled/);
+      const { pixelAt } = pngReader(Buffer.from(shot.image, 'base64'));
+      for (const [x, y] of [[dots.x + 2, dots.y + Math.floor(dots.height / 2)], [dots.x + dots.width - 2, dots.y + Math.floor(dots.height / 2)], [dots.x + dots.width + 30, dots.y + 2]]) {
+        const [r, g, b] = pixelAt(x, y);
+        assert.ok(r < 0x50 && g < 0x50 && b < 0x50, `the field painted over at (${x}, ${y}) (and to its right: wider revealed text, an eye), got ${[r, g, b]}`);
+      }
+      assert.equal((await refusal(controller.run({ args: { action: 'key', key: 'ctrl+c' } }))).code, 'blocked');
+      assert.equal((await refusal(controller.run({ args: { action: 'middle_click', x: 5, y: 5 } }))).code, 'blocked');
+      await controller.run({ args: { action: 'key', key: 'enter', screenshot: false } });
+      await until(() => out.trim() === 'S3cret pass!', 10_000, `zenity to print the password (it printed ${JSON.stringify(out)})`);
+    });
 });
 
 /** Just enough PNG reading for the screenshots image.cjs writes (8-bit RGB, filters 0–4). */
