@@ -155,6 +155,25 @@ describe.each(storeBackends)('what rings ($name)', ({ open }) => {
     } finally { await f.store.close(); }
   });
 
+  it('carries the ask\'s one-tap answers for its person, read when it rings, and the item they answer (#1852)', async () => {
+    const f = await fixture();
+    try {
+      const asked: string[] = [];
+      f.push.answersOf = async (inbox) => { asked.push(inbox.kind); return { item: 'credential:req_1', answers: [
+        { id: 'deny', label: 'Deny', negative: true }, { id: 'allow', label: 'Allow', primary: true, unlock: true }] }; };
+      await f.approval('critical', 'Use the deploy key');
+      await f.dispatcher.drain();
+      expect(asked).toEqual(['approval-requested']);
+      expect(f.rings()[0]).toMatchObject({ item: 'credential:req_1', unlock: true,
+        answers: [{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }] });
+      // Its answers unreadable: it rings all the same, only opening the task.
+      f.push.answersOf = async () => { throw new Error('down'); };
+      await f.approval('critical', 'Another');
+      await f.dispatcher.drain();
+      expect(f.rings()[1]).not.toHaveProperty('answers');
+    } finally { await f.store.close(); }
+  });
+
   it('does not ring for an ask answered within its grace', async () => {
     const f = await fixture();
     try {

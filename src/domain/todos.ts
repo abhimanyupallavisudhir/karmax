@@ -184,6 +184,9 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   /** A request decided right on the item: its answers, each through the
    *  request's own route (a person's relay: Allow, Always, Decline). */
   actions?: TodoAction[];
+  /** Its one-tap answers for this reader (src/domain/ask-answers.ts; GET …/status?answers=1): what a list row and a
+   *  notification offer, each answered by POST /api/tasks/:id/asks/:itemId/answer {answer: id}. */
+  inlineAnswers?: Array<Omit<import('./ask-answers.js').AskAnswer, 'route'>>;
   /** A time-limited ask's built-in "send it again" (RESEND_ANSWERS, wiki features/time-limited-asks § Resend):
    *  which one it carries. Its button is the `actions` entry the list adds for whoever may answer it. */
   resend?: import('./message-forms.js').ResendKind;

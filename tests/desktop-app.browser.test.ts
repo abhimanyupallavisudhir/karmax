@@ -11,6 +11,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, Page } from 'playwright';
 import { DesktopPushSockets } from '../src/collaboration/desktop-push.js';
+import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { PushDeliveryAdapter, vaultVapidKeys } from '../src/collaboration/push-delivery.js';
 import { pushTag } from '../src/domain/alert-text.js';
 import { hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
@@ -42,7 +43,7 @@ function fakeDesktop() {
     w.__app[name] = self;
     return self;
   };
-  w.__app = { notifications: [] as any[], hotkey: { accelerator: 'Control+Alt+Space', registered: true }, login: false };
+  w.__app = { notifications: [] as any[], asks: [] as any[], hotkey: { accelerator: 'Control+Alt+Space', registered: true }, login: false };
   // Electron shows the web Notification API natively; the test records what the page shows.
   w.Notification = class {
     static permission = 'granted';
@@ -74,6 +75,9 @@ function fakeDesktop() {
       getUpdateStatus: () => update,
       checkForUpdates: () => ({ ...update, state: 'none' }),
       installUpdate: () => undefined,
+      // From 1.11.0 (#1852): an ask's notification with its answers as buttons (macOS); a press comes back as notificationAction.
+      notifyAsk: (options: any) => { w.__app.asks.push(options); return { shown: true }; },
+      closeAsk: () => undefined,
     }),
   };
   w.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'electron', isPluginAvailable: (name: string) => name in Plugins, Plugins };
@@ -191,6 +195,34 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
       await page.evaluate(`window.__app.notifications.find((n) => n.options.tag === ${JSON.stringify(tag)}).onclick()`);
       await expect.poll(() => new URL(page.url()).pathname).toBe(`/bureau/website/tasks/${task.num}/status`);
       expect(await page.evaluate(`${desktop}.calls.some(([m]) => m === 'show')`)).toBe(true);
+    });
+
+    await step('an ask\'s notification has its answers as buttons, and a press answers it from the console (#1852)', async () => {
+      await page.goto(`${g.url}/profile`);
+      const [device] = await g.store.listPushSubscriptions(user.id);
+      await expect.poll(() => sockets.connected(device!.id), { timeout: SOCKET_UP }).toBe(1);
+      const asking = await g.store.createTask({ projectId: project.id, title: 'Re-run CI', workflow: 'software-dev', workflowVersion: '1',
+        params: { prompt: 'x' } as any, createdBy: { kind: 'user', userId: user.id } });
+      await g.store.saveView(asking.id, { taskId: asking.id, title: 'Re-run CI', workflow: 'software-dev', stage: 'do', status: 'active', messages: [], actions: [], state: {}, updatedAt: Date.now() } as any);
+      const requests = new PermissionRequests(g.store, organization.id);
+      const request = await requests.request({ taskId: asking.id, projectId: project.id, role: 'do', capabilities: ['github:actions:write'] as any,
+        audience: ['@creator'], recipients: [user.id], reason: 'To re-run CI', requestedBy: `task-agent:${asking.id}:do` });
+      await g.store.appendEvent({ taskId: asking.id, type: 'permission.approval-requested', ts: Date.now(),
+        payload: { requestId: request.id, recipients: [user.id], audience: ['@creator'], reason: 'To re-run CI', urgency: 'critical' } });
+      const row = (await g.store.listInbox(user.id, organization.id)).find((item) => item.taskId === asking.id)!;
+      const api = (g.gateway as any).deps.api;
+      adapter.answersOf = (inbox) => api.inboxAnswers(inbox);
+      await adapter.deliver({ inbox: row, queuedAt: Date.now() - 3 * 60_000, task: { id: asking.id, num: asking.num, title: asking.title, projectId: project.id } });
+      await expect.poll(() => page.evaluate(`window.__app.asks.length`)).toBe(1);
+      expect(await page.evaluate(`window.__app.asks[0]`)).toMatchObject({ tag: pushTag(asking.id),
+        answers: [{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }] });
+      await page.evaluate(`${desktop}.emit('notificationAction', { tag: ${JSON.stringify(pushTag(asking.id))}, answer: 'deny' })`);
+      await expect.poll(async () => (await requests.requests({ taskId: asking.id }))[0]?.status).toBe('denied');
+      // The receipt is written after the answer's own call returns, so it can trail the request's new status.
+      await expect.poll(async () => (await g.store.alertReceiptsFor(user.id, row.id)).map((r) => `${r.surface}:${r.outcome}`)).toContain('push:answered');
+      // Back on the first task's page, where the next step starts.
+      await page.goto(`${g.url}/bureau/website/tasks/${task.num}/status`);
+      await expect.poll(() => sockets.connected(device!.id), { timeout: SOCKET_UP }).toBe(1);
     });
 
     await step('no second popup for the task already open in the focused window', async () => {

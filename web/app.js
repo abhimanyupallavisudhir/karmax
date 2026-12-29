@@ -10923,25 +10923,14 @@ function noteRowAskEvent(ev) {
 }
 /** Whether the signed-in person can connect an account for this request (connectionRows' rule). */
 function rowCanConnect(c, userId) { return typeof c.mayConnect === 'boolean' ? c.mayConnect : c.ownerProjectId ? c.canManage === true : c.ownerId === userId; }
-function rowDecisionId(row) { return row.dataset.vreq || row.dataset.preq || row.dataset.areq || row.dataset.raccess || row.dataset.ask; }
-// The requests a row answers from its task's Status asks (their `actions`, each the request's own route; wiki
-// features/task-status § Answers on the item): browser cards and apps' questions, spends, browsing through a
-// person's computer, environment changes. The other kinds have their own row answers above.
-const ROW_STATUS_ASK_KINDS = new Set(['elicitation', 'spend', 'relay', 'environment']);
+function rowDecisionId(row) { return row.dataset.ask || row.dataset.vreq || row.dataset.connection; }
+/** One of an ask's one-tap answers (`inlineAnswers`), through the one call rows and notifications make: {outcome: answered|already}. */
+function answerAsk(taskId, itemId, answerId, reason) {
+  return api(`/api/tasks/${encodeURIComponent(taskId)}/asks/${encodeURIComponent(itemId)}/answer`, { method: 'POST',
+    body: JSON.stringify({ answer: answerId, ...(reason ? { reason: reason.trim() } : {}) }) });
+}
 function rowOrganizationId(t) {
   return projectById(t.projectId)?.organizationId || S.searchResult?.projects?.find((p) => p.id === t.projectId)?.organizationId || S.organizationId;
-}
-/** The quick question a row's task is waiting on, if its last question has one-click answers. */
-function rowQuickQuestion(t) {
-  const v = t.lastView || {};
-  const text = v.waitingFor?.detail || (v.lastMessage?.role === 'agent' ? v.lastMessage.text : '');
-  const blocks = [...String(text || '').matchAll(/```form[ \t]*\n([\s\S]*?)```/gi)];
-  if (!blocks.length) return null;
-  const { form } = KarmaxMarkdown.parseForm(blocks.at(-1)[1]);
-  if (!form?.quick || form.save) return null;
-  const field = form.fields[0];
-  const before = String(text).slice(0, blocks.at(-1).index).trim().split('\n').filter(Boolean).at(-1) || '';
-  return { field, question: field.label || before.replace(/[*_`#>]/g, '').trim() };
 }
 // One answer on a Status ask: a call through its request's route, or a page it
 // opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
@@ -10980,7 +10969,8 @@ async function actOnRowStep(taskId, stepId, ignoring) {
   const drop = () => { if (S.searchResult?.statusSteps?.[taskId]) S.searchResult.statusSteps[taskId] = steps().filter((candidate) => candidate.id !== stepId); };
   try {
     if (ignore) await api(ignore.path, { method: ignore.method || 'POST', body: JSON.stringify(ignore.body ?? {}) });
-    else await api(`/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(stepId)}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
+    // Its Done: the one answer call rows and notifications make (a step gone already answers `already`).
+    else await answerAsk(taskId, stepId, 'done');
   } catch (error) {
     if (error?.status !== 404) throw error;
   }
@@ -10989,13 +10979,12 @@ async function actOnRowStep(taskId, stepId, ignoring) {
 }
 /** A step's how as a tooltip: its words, without markdown. */
 function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
-// One row per task draws everything it asks of the reader: the agent's quick
-// question, the requests they decide (cards, approvals) and, after them, its
-// steps. A question asked while a card is open hides neither (pramana#292).
+// One row per task draws everything it asks of the reader: the requests they
+// decide, the agent's quick question, its Review and, after them, its steps.
+// A question asked while a card is open hides neither (pramana#292).
 function rowAskDecisionsHtml(t) {
   const kinds = S.searchResult?.mine?.[t.id] || [];
-  // A question or Review shows the evidence it was asked with (read from the task's Status asks).
-  return (kinds.includes('escalated') ? rowQuickHtml(t) : '') + (rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '');
+  return rowLoadsAsks(kinds) || rowNeedsRequests(t) ? rowRequestsHtml(t) : '';
 }
 function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested', 'escalated', 'review-requested'].includes(kind)); }
 // A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
@@ -11005,42 +10994,36 @@ function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.need
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
 function rowAskView(t) { return { taskId: t.id, num: t.num, projectId: t.projectId, todos: { items: rowDecisions.get(t.id)?.asks || [] } }; }
-function rowQuickHtml(t) {
-  const quick = rowQuickQuestion(t);
-  if (!quick) return '';
-  // Options shown as media carry a thumbnail of their saved copy (read through the task's Status ask).
-  const ask = quick.field.options.some((option) => option.media)
-    && (rowDecisions.get(t.id)?.asks || []).find((item) => item.form && item.open);
-  return `<div class="row-ask" data-row-quick="${esc(t.id)}"${ask ? ` data-media-src="${esc(ask.id)}"` : ''}>
-      ${quick.question ? `<span class="row-ask-q">${esc(quick.question)}</span>` : ''}
-      <span class="row-ask-actions">${quick.field.options.map((option) =>
-        `<button type="button" class="btn sm${option.media ? ' row-media-answer' : ''}${option.recommended ? ' rec' : ''}" data-row-answer="${esc(option.value)}" title="${esc([option.recommended ? 'Recommended' : '', option.hint || ''].filter(Boolean).join(' · '))}">${option.media && ask ? `<span class="ask-media" data-media-ref="${esc(option.media)}" data-kind="${KarmaxMarkdown.formMediaKind(option.media)}" aria-hidden="true"></span>` : ''}${esc(option.label)}</button>`).join('')}</span>
-    </div>`;
+// An ask's one-tap answers (`inlineAnswers`: the server's one list, src/domain/ask-answers.ts, the same a
+// notification offers): its buttons, each answered by POST /api/tasks/:id/asks/:item/answer. An option with a
+// picture carries a thumbnail of its saved copy.
+function rowAnswerButtons(item) {
+  return (item.inlineAnswers || []).map((answer) => {
+    const tip = [answer.recommended ? 'Recommended' : '', answer.tip || ''].filter(Boolean).join(' · ');
+    return `<button type="button" class="btn sm${answer.primary ? ' primary' : ''}${answer.recommended ? ' rec' : ''}${answer.media ? ' row-media-answer' : ''}" data-ask-answer="${esc(answer.id)}"${tip ? ` title="${esc(tip)}"` : ''}>${answer.media
+      ? `<span class="ask-media" data-media-ref="${esc(answer.media)}" data-kind="${KarmaxMarkdown.formMediaKind(answer.media)}" aria-hidden="true"></span>` : ''}${esc(answer.label)}</button>`;
+  }).join('');
+}
+const CONNECTION_KINDS = new Set(['connection', 'account', 'project-account']);
+// Which of a task's Status asks its row shows: what the reader decides or answers there (an answer, a fill-in
+// card), a question or Review with its evidence, and a request of theirs that opens on the task.
+function rowShowsAsk(loaded, item) {
+  if (!item.open || rowAnswered.has(item.id) || rowAnswered.has(item.requestId) || item.mayDecide === false) return false;
+  // One-tap answers are the server's per reader (src/domain/ask-answers.ts): a question no longer the task's wait
+  // still offers its asker Resend code (#1853). Anything else only to whom it asks.
+  if (item.inlineAnswers?.length) return true;
+  if (item.mayDecide !== true || CONNECTION_KINDS.has(item.kind)) return false; // a connection's own row: signing in
+  if (item.fill && item.fillRoute) return true;
+  if (item.kind === 'question' || todoIsReview(item)) return !!item.attachments?.length || rowReviewArtifacts(loaded, item).length > 0;
+  return todoIsDerived(item);
 }
 function rowRequestsHtml(t) {
   const loaded = rowDecisions.get(t.id);
   if (!loaded) return `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-loading></div>`;
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
-  const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
+  const asks = (loaded.asks || []).filter((item) => rowShowsAsk(loaded, item));
   const decisions = [
-    ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
-      const item = loaded.items.find((candidate) => candidate.id === request.itemId);
-      // Named, never by its id (src/domain/vault-ask.ts): the server's question, else the reader's copy of the item.
-      const what = vaultItemPhrase(item || (request.label ? { label: request.label } : undefined));
-      const question = request.kind === 'reset' ? `${what.charAt(0).toUpperCase()}${what.slice(1)} didn’t work` : request.ask
-        || (request.mode === 'reveal' ? `Show ${what} to the agent?` : `Use ${what} without seeing it?`);
-      // Choosing a credential, or fixing one, happens on the task page.
-      const answers = (request.itemId || request.site) && request.kind !== 'reset'
-        ? credentialChoices(request, item).filter(([act]) => act !== 'always' || request.owner || request.site)
-          .map(([act, label, tip, cls]) => `<button type="button" class="btn sm${cls ? ` ${cls}` : ''}" data-vreq-act="${act}"${act === 'once' ? ' data-ask-once' : ''} title="${esc(tip)}">${label}</button>`).join('')
-        : '';
-      // Not in the vault: filled in on the row itself.
-      const fill = !request.itemId && request.fill ? credentialFillHtml(request.fill, request.id, credentialFillPath(request)) : '';
-      const asked = request.itemId || request.site ? esc(question) : request.fill?.type ? `Use “${esc(request.fill.label)}” without seeing it?` : `Use a sign-in for ${esc(request.domain || request.name || 'a site')}?`;
-      return `<div class="row-decision${fill ? ' has-fill' : ''}" data-vreq="${esc(request.id)}"><span class="row-ask-q"${request.site?.note || request.why ? ` title="${esc(request.site?.note || request.why)}"` : ''}>${asked}${avatarDecisionHtml(request.avatarDecision, { compact: true })}</span>
-        <span class="row-ask-actions">${answers ? answers : fill ? '' : '<span class="task-sub">Open to choose</span>'}</span>${fill}</div>`;
-    }),
     ...(loaded.connections || []).filter((c) => !c.dismissed && ['requested', 'connecting'].includes(c.status) && rowCanConnect(c, signedIn)).map((c) => {
       // Signing in happens in a new tab, as on the task page; Allow reuses an account already connected.
       const reusable = c.status === 'requested' ? c.reusable || [] : [];
@@ -11049,29 +11032,16 @@ function rowRequestsHtml(t) {
       <span class="row-ask-actions">${reusable.length ? `<button type="button" class="btn sm primary" data-connection-action="allow" data-use-connection="${esc(reusable[0].id)}" title="Use your connected ${esc(connectionAccountNames(reusable)[0])} account">Allow</button>` : ''}<button type="button" class="btn sm${reusable.length ? '' : ' primary'}" data-connection-action="connect"${reusable.length ? ' title="Sign in with another account"' : ''}>${reusable.length ? 'Other account' : 'Connect'}</button></span>
       <span data-connection-result hidden></span></div>`;
     }),
-    // Anyone who may decide answers here, routed or not (task #1093).
-    ...pending(loaded.permission).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-preq="${esc(request.id)}">
-      ${permissionAskHtml(request, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-preq-act="approve">Allow</button><button type="button" class="btn sm" data-preq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.authorization).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-areq="${esc(request.id)}">
-      ${authorizationAskHtml(request, loaded.items, 'row-ask-q')}${avatarDecisionHtml(request.avatarDecision, { compact: true })}
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-areq-act="approve" title="${authorizationApproveTip(request)}">${authorizationApproveLabel(request)}</button><button type="button" class="btn sm" data-areq-act="deny">Deny</button></span></div>`),
-    ...pending(loaded.repository).filter(mayApproveRequest).map((request) => `<div class="row-decision" data-raccess="${esc(request.id)}">
-      <span class="row-ask-q">Give <span class="mono">${esc(request.login)}</span> access to <span class="mono">${esc(request.slug)}</span>?</span>
-      <span class="row-ask-actions"><button type="button" class="btn sm primary" data-raccess-act="approve">Give access</button><button type="button" class="btn sm" data-raccess-act="deny">Deny</button></span></div>`),
-    // Answered with its Status item's own answers; an app's form or page is answered on the task page.
-    // A question or Review with evidence shows it, under the quick question that asks it if the row has one.
-    ...(loaded.asks || []).filter((item) => item.open && item.mayDecide === true && !rowAnswered.has(item.id)
-      && (item.actions?.length || item.kind === 'elicitation' || item.attachments?.length || rowReviewArtifacts(loaded, item).length)).map((item) => {
+    // Every other ask, with the server's answers for this reader; a credential not in the vault is filled in here.
+    ...asks.map((item) => {
       const artifacts = rowReviewArtifacts(loaded, item);
       const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
         : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
-      if (evidence && item.form && rowQuickQuestion(t) && KarmaxMarkdown.parseForm(item.form).form?.quick)
-        return `<div class="row-decision row-evidence-only" data-ask="${esc(item.id)}">${evidence}</div>`;
+      const fill = item.fill && item.fillRoute ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
-      const answers = (item.actions || []).map((action, index) => askActionHtml(action, `data-ask-act="${index}"`)).join('');
-      return `<div class="row-decision${evidence ? ' has-evidence' : ''}" data-ask="${esc(item.id)}"><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
-        <span class="row-ask-actions">${answers || (evidence ? '' : '<span class="task-sub">Open to answer</span>')}</span>${evidence}</div>`;
+      const answers = rowAnswerButtons(item);
+      return `<div class="row-decision${evidence ? ' has-evidence' : ''}${fill ? ' has-fill' : ''}" data-ask="${esc(item.id)}"${fill ? ` data-vreq="${esc(item.requestId)}"` : ''}><span class="row-ask-q"${why ? ` title="${esc(why)}"` : ''}>${esc(item.title)}${avatarDecisionHtml(item.avatarDecision, { compact: true })}${askLineHtml(item)}</span>
+        <span class="row-ask-actions">${answers || (evidence || fill ? '' : '<span class="task-sub">Open to answer</span>')}</span>${fill}${evidence}</div>`;
     }),
   ];
   // Out of date and with nothing to show, it still holds its place: the reload
@@ -11079,10 +11049,11 @@ function rowRequestsHtml(t) {
   if (!decisions.length) return stale ? `<div class="row-ask" data-row-decisions="${esc(t.id)}" data-stale></div>` : '';
   // An answer on its way keeps its buttons pressed through a repaint.
   const shown = decisions.slice(0, 2).map((html) => {
-    const id = html.match(/data-(?:vreq|preq|areq|raccess|ask)="([^"]*)"/)?.[1];
+    const id = html.match(/data-(?:ask|connection)="([^"]*)"/)?.[1];
     return id && rowAnswering.has(id) ? html.replace(/<button /g, '<button disabled ') : html;
   });
-  return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${stale ? ' data-stale' : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
+  const media = asks.find((item) => item.inlineAnswers?.some((answer) => answer.media));
+  return `<div class="row-ask" data-row-decisions="${esc(t.id)}"${stale ? ' data-stale' : ''}${media ? ` data-media-src="${esc(media.id)}"` : ''}>${shown.join('')}${decisions.length > 2 ? `<span class="task-sub row-more">${decisions.length - 2} more — open the task</span>` : ''}</div>`;
 }
 async function loadRowDecisions(t) {
   const key = rowDecisionKey(t);
@@ -11091,23 +11062,15 @@ async function loadRowDecisions(t) {
   const query = `taskId=${encodeURIComponent(t.id)}&organizationId=${encodeURIComponent(organizationId || '')}`;
   const load = { key };
   const promise = (async () => {
-    // A row asking only a question or a Review reads only its Status asks (their evidence).
+    // Every ask with its answers comes from the task's Status (one read); app connections, signed into on their own.
     const requests = (S.searchResult?.mine?.[t.id] || ['approval-requested']).includes('approval-requested') || rowNeedsRequests(t);
-    const none = async () => [];
-    const [credential, permission, authorization, repository, connections, status] = await Promise.all([
-      requests ? api(`/api/vault/requests?${query}`).catch(() => []) : none(), requests ? api(`/api/permission-requests?${query}`).catch(() => []) : none(),
-      requests ? api(`/api/authorization-requests?${query}`).catch(() => []) : none(), requests ? api(`/api/repository-access-requests?${query}`).catch(() => []) : none(),
-      requests ? api(`/api/connections?${query}`).catch(() => []) : none(), api(`/api/tasks/${encodeURIComponent(t.id)}/status`).catch(() => ({}))]);
-    const items = credential.some((request) => request.status === 'pending')
-      || authorization.some((request) => request.status === 'pending' && requestedCredentialIds(request).length)
-      ? await api(`/api/vault/items?organizationId=${encodeURIComponent(organizationId || '')}`).catch(() => []) : [];
+    const [connections, status] = await Promise.all([requests ? api(`/api/connections?${query}`).catch(() => []) : [],
+      api(`/api/tasks/${encodeURIComponent(t.id)}/status?answers=1`).catch(() => ({}))]);
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
-    // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
-    // A time-limited ask's Resend is one tap too (wiki features/time-limited-asks § Resend).
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || ((item.attachments?.length || item.resend) && todoIsDerived(item))
-      || todoIsReview(item) || isArtifact(item));
-    rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
+    // Its asks, and the task's artifacts (what a Review is reviewed on).
+    const asks = (status?.items || []).filter((item) => todoIsDerived(item) || isArtifact(item));
+    rowDecisions.set(t.id, { key, connections: (connections || []).filter((c) => c.taskId === t.id), asks });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
   load.promise = promise;
   rowDecisionLoads.set(t.id, load);
@@ -11184,26 +11147,23 @@ function wireRowAsks(root = $('#main')) {
       redraw(taskId);
       await resolved();
     };
-    wireCredentialRequestActions(box, organizationId, done, failed);
-    wirePermissionRequestActions(box, organizationId, done, failed);
-    wireAuthorizationRequestActions(box, organizationId, done, failed);
-    wireRepositoryAccessRequestActions(box, organizationId, done, failed);
     // A connection settles when its sign-in does: its own events reload the row.
     wireConnectionActions(box, organizationId, resolved);
-    // A Status ask's answer: exactly the call its item makes (answerTodo).
-    box.querySelectorAll('[data-ask] [data-ask-act]').forEach((button) => button.addEventListener('click', async () => {
+    // An ask's answer: the one call a notification's button makes too (src/domain/ask-answers.ts); an answer
+    // given elsewhere meanwhile says so. One that asks why first (a payment's No charge) asks here.
+    box.querySelectorAll('[data-ask] [data-ask-answer]').forEach((button) => button.addEventListener('click', async () => {
       const row = button.closest('[data-ask]');
-      const action = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.actions?.[Number(button.dataset.askAct)];
-      if (!action?.route?.path) return failed(row);
-      const reason = action.reason ? await promptText(action.reason, action.reasonInitial || '') : undefined;
-      if (action.reason && !reason?.trim()) return;
+      const answer = rowDecisions.get(taskId)?.asks?.find((item) => item.id === row.dataset.ask)?.inlineAnswers?.find((a) => a.id === button.dataset.askAnswer);
+      if (!answer) return failed(row);
+      const reason = answer.reason ? await promptText(answer.reason, answer.reasonInitial || '') : undefined;
+      if (answer.reason && !reason?.trim()) return failed(row);
       button.disabled = true;
       const feedback = beginActionFeedback(button);
       let ok = false;
       try {
-        await api(action.route.path, { method: action.route.method || 'POST', body: JSON.stringify({ ...action.route.body, ...(reason ? { reason: reason.trim() } : {}) }) });
+        const result = await answerAsk(taskId, row.dataset.ask, answer.id, reason);
         ok = true;
-        toast(answeredText(action));
+        toast(result?.outcome === 'already' ? 'Already answered' : answeredText(answer));
         await done(undefined, row);
       } catch (error) {
         failed(row);
@@ -11211,31 +11171,9 @@ function wireRowAsks(root = $('#main')) {
       } finally { finishActionFeedback(feedback, ok); }
     }));
   });
-  root.querySelectorAll('[data-row-quick][data-media-src]').forEach((box) => {
-    const t = taskOf(box.dataset.rowQuick);
+  root.querySelectorAll('[data-row-decisions][data-media-src]').forEach((box) => {
+    const t = taskOf(box.dataset.rowDecisions);
     if (t) loadFormMedia(box.parentElement, rowAskView(t));
-  });
-  root.querySelectorAll('[data-row-quick]:not([data-wired])').forEach((box) => {
-    box.dataset.wired = '1';
-    box.querySelectorAll('[data-row-answer]').forEach((button) => button.addEventListener('click', async () => {
-      const t = taskOf(box.dataset.rowQuick);
-      const quick = t && rowQuickQuestion(t);
-      if (!quick) return;
-      const option = quick.field.options.find((o) => o.value === button.dataset.rowAnswer);
-      const text = !option || option.label === option.value ? button.dataset.rowAnswer : `${option.label} (${option.value})`;
-      box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-      const feedback = beginActionFeedback(button);
-      let ok = false;
-      try {
-        await postReply({ taskId: t.id, participants: t.lastView?.participants }, 'do', { text, to: ['agent:do'] });
-        ok = true;
-        toast(`Answered #${t.num ?? ''} — ${text}`);
-        await resolved();
-      } catch (error) {
-        box.querySelectorAll('button').forEach((b) => { b.disabled = false; });
-        toast(plainError(error), true);
-      } finally { finishActionFeedback(feedback, ok); }
-    }));
   });
   // A Needs-you step ticked from the list: the same tick as on the task's card;
   // one that ticks itself is put aside with its own call (its Ignore on the card).
@@ -25022,9 +24960,11 @@ function resentText(label) {
 }
 function answeredText(action) {
   const label = String(action?.label || '');
+  // A question's option: what was said.
+  if (action?.agentWords) return `Answered: ${label}`;
   const resent = resentText(label);
   if (resent) return resent;
-  return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
+  return /^Confirm\b/.test(label) ? 'Confirmed' : /^Done\b/.test(label) ? 'Done' : /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
     : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
@@ -44308,8 +44248,10 @@ async function enableNativePush() {
 // This phone's current FCM token, as its device (the one it had is replaced).
 async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
+  const features = await nativePushFeatures();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
     platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}),
+    ...(features.answers ? { answers: true } : {}),
     // An app that can hold several accounts: this account's row sits beside the others' for the phone's one token.
     ...(appAccounts() ? { alongside: true } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
@@ -44359,17 +44301,34 @@ function announceDesktopPush() {
 // again only when the server says (`renotify`). {close: tag} takes it away once
 // it was answered anywhere. Not shown for the page already in front of the person.
 const desktopNotifications = new Map();
+// An ask's notification the app shows with its answers as buttons (#1852: macOS), by tag: what a press answers.
+const desktopAsks = new Map();
 function showDesktopPush(push) {
   if (typeof push.close === 'string') {
     const shown = desktopNotifications.get(push.close);
     desktopNotifications.delete(push.close);
     if (shown) { shown.closedHere = true; shown.close(); }
+    if (desktopAsks.delete(push.close)) desktopShell()?.closeAsk?.({ tag: push.close }).catch(() => {});
     return;
   }
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   let path = '';
   try { const url = new URL(push.url || '/', location.origin); if (url.origin === location.origin) path = url.pathname; } catch {}
   if (path && path === location.pathname && document.visibilityState === 'visible' && document.hasFocus()) return;
+  // With its answers as buttons, where the app can show them (src/domain/ask-answers.ts; macOS); else as below.
+  const shell = desktopShell();
+  if (push.answers?.length && push.ask && push.tag && shell?.notifyAsk) {
+    const again = desktopAsks.has(push.tag) || desktopNotifications.has(push.tag);
+    shell.notifyAsk({ title: push.title || siteName(), body: push.body || '', tag: push.tag, answers: push.answers,
+      silent: again ? push.renotify !== true : !['high', 'critical'].includes(push.urgency) })
+      .then(({ shown } = {}) => {
+        if (!shown) return showDesktopPush({ ...push, answers: undefined });
+        const page = desktopNotifications.get(push.tag);
+        if (page) { page.closedHere = true; page.close(); }
+        desktopAsks.set(push.tag, push);
+      }, () => showDesktopPush({ ...push, answers: undefined }));
+    return;
+  }
   try {
     const replacing = push.tag && desktopNotifications.get(push.tag);
     if (replacing) replacing.closedHere = true;
@@ -44388,6 +44347,26 @@ function showDesktopPush(push) {
       if (desktopNotifications.get(push.tag) === notification) desktopNotifications.delete(push.tag);
       if (!notification.closedHere) reportPushEvent(push.id, 'dismissed');
     };
+  } catch {}
+}
+// A press of one of its buttons (or a click) on the app's own notification of an ask: the answer, from this console,
+// the person's own window (only it decides, #1816), as a browser's service worker gives it. Answered: the task's
+// next ask takes its place; already answered, or it failed: a notification says so, and a click opens the task.
+async function answerDesktopAsk({ tag, answer } = {}) {
+  const push = desktopAsks.get(tag);
+  desktopAsks.delete(tag);
+  if (!push) return;
+  reportPushEvent(push.id, 'opened');
+  if (!answer) { desktopShell()?.show?.().catch?.(() => {}); window.focus(); openPushedUrl(push.url); return; }
+  let result = null;
+  try {
+    result = await api(`/api/inbox/${encodeURIComponent(push.ask)}/answer`, { method: 'POST',
+      body: JSON.stringify({ answer, ...(push.item ? { item: push.item } : {}), surface: 'push' }) });
+  } catch {}
+  if (result?.outcome === 'answered') { if (result.next) showDesktopPush({ ...result.next, renotify: false }); return; }
+  try {
+    const said = new Notification(result?.outcome === 'already' ? 'Already answered' : 'Didn\u2019t go through', { body: push.body || '', tag, silent: true });
+    said.onclick = () => { said.close(); desktopShell()?.show?.().catch?.(() => {}); window.focus(); openPushedUrl(push.url); };
   } catch {}
 }
 // Taps and swipes go on the push log (Profile → Notifications' devices; Chrome weighs engagement too).
@@ -44562,9 +44541,14 @@ async function wireNativeApp() {
   // The desktop app rings for asks from sign-in on, unless the person turned it off here (started
   // before anything is awaited, so Profile's switch, painted later, waits for it).
   if (desktopShell() && pushSupported() && !desktopPushState().off) registeringPush(enableDesktopPush());
-  if (storeApp() && S.meta?.nativePush && nativePlugin('PushNotifications')) registeringPush(startNativePush(nativePlugin('PushNotifications')));
+  if (storeApp() && S.meta?.nativePush && nativePlugin('PushNotifications')) {
+    registeringPush(startNativePush(nativePlugin('PushNotifications')));
+    registerAnswerCategories().catch(() => {});
+  }
   await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
   await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
+  // An app that shows an ask's answers as buttons (from 1.11.0): a press comes back here.
+  if (desktopShell()?.notifyAsk) await desktopShell().addListener('notificationAction', (press) => answerDesktopAsk(press)).catch(() => {});
   // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
   await nativePlugin('App')?.addListener('appUrlOpen', ({ url }) => consoleReady.then(() => openAppLink({ url })));
   // A share the shell could not announce (iOS's Share Extension may be unable to
@@ -44578,8 +44562,12 @@ async function wireNativeApp() {
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   // A push names the account it is for (`user`): with several here, it opens in that one.
-  await push.addListener('pushNotificationActionPerformed', ({ notification }) => {
-    const { url, user } = notification?.data || {};
+  await push.addListener('pushNotificationActionPerformed', async ({ actionId, notification }) => {
+    const data = notification?.data || {};
+    const { url, user } = data;
+    // One of its buttons (iOS: the action; Android: `answer`, AskNotification.java): answered here, and the app stays put.
+    const answer = actionId && actionId !== 'tap' && actionId !== 'dismiss' ? actionId : data.answer;
+    if (typeof answer === 'string' && answer && typeof data.ask === 'string' && await answerFromAppNotification(answer, data)) return;
     if (typeof url !== 'string') return;
     if (!appAccounts()) return openPushedUrl(url);
     try {
@@ -44591,6 +44579,35 @@ async function wireNativeApp() {
   await push.addListener('registration', ({ value }) => {
     if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
   });
+}
+// A notification's button in the phone app (#1852, src/domain/ask-answers.ts): its answer, given by this console —
+// the person's own browser session, the only thing that decides (#1816) — as the service worker gives a browser's.
+// Answered (or already): said, and the notification goes; anything else, or another account's ask: false, and the
+// tap opens the ask instead.
+async function answerFromAppNotification(answer, data) {
+  const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
+  if (data.user && signedIn && data.user !== signedIn) return false;
+  let result = null;
+  try {
+    result = await api(`/api/inbox/${encodeURIComponent(data.ask)}/answer`, { method: 'POST',
+      body: JSON.stringify({ answer, ...(data.item ? { item: data.item } : {}), surface: 'push' }) });
+  } catch {}
+  if (result?.outcome !== 'answered' && result?.outcome !== 'already') { toast('Didn\u2019t go through', true); return false; }
+  toast(result.outcome === 'already' ? 'Already answered' : answeredText({ label: result.label, agentWords: result.agentWords }));
+  // Android leaves a notification whose button opened the app (iOS takes it away itself).
+  if (nativePlatform() === 'android' && data.tag) nativePlugin('PushNotifications')?.removeDeliveredNotifications({ notifications: [{ id: 0, tag: data.tag, data: {} }] }).catch(() => {});
+  return true;
+}
+// What this app's notifications can do (TavyaPhone.pushFeatures; an older app has no such method): an ask's answers
+// as buttons. Said at registration, so only such an app gets them (Android draws them from a data message).
+async function nativePushFeatures() {
+  return (await nativePlugin('TavyaPhone')?.pushFeatures?.().catch(() => null)) || {};
+}
+// iOS shows a notification's buttons only from categories registered ahead: the server's fixed answer sets, at each start.
+async function registerAnswerCategories() {
+  if (nativePlatform() !== 'ios' || !(await nativePushFeatures()).answers) return;
+  const { categories } = await api('/api/push/answer-categories');
+  await nativePlugin('TavyaPhone').setAnswerCategories({ categories });
 }
 // At each start: a phone with push on registers again (a rotated token replaces its row);
 // one never registered registers if the phone already allows it (Android before 13), else is asked once.

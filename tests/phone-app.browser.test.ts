@@ -13,6 +13,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { Browser, Page } from 'playwright';
 import { NativePush } from '../src/collaboration/native-push.js';
 import { vaultVapidKeys } from '../src/collaboration/push-delivery.js';
+import { PermissionRequests } from '../src/platform/permission-requests.js';
 import { consoleRequest, hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
 let browser: Browser, g: HostedGateway, nativePush: NativePush;
@@ -63,6 +64,7 @@ function fakeApp() {
       requestPermissions: () => ({ receive: setPush('granted') }),
       register: (_options: unknown, self: any) => { setTimeout(() => self.emit('registration', { value: w.__app.fcmToken }), 10); },
       unregister: () => undefined,
+      removeDeliveredNotifications: () => undefined,
     }),
     // The system browser: the test plays it (window.__systemBrowser, exposed from Node).
     TavyaSignIn: plugin('TavyaSignIn', { open: async ({ url }: { url: string }) => ({ url: await w.__systemBrowser(url) }) }),
@@ -220,7 +222,7 @@ it('dictates with the platform\'s recognizer in the app, same mic and shortcut',
 }, 120_000);
 
 it('turns native push on for the phone once the installation can send it, and opens a tapped notification', async () => {
-  const { user } = await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Cyan' });
+  const { user, organization } = await g.owner({ name: 'Cy', email: 'cy@example.test', password: PASSWORD, organization: 'Cyan' });
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.93', viewport: PHONE });
   await context.addInitScript(fakeApp);
   const push = 'window.__app.PushNotifications';
@@ -282,6 +284,35 @@ it('turns native push on for the phone once the installation can send it, and op
       await page.evaluate(`${push}.emit('pushNotificationActionPerformed', { actionId: 'tap', notification: { data: { url: 'https://evil.example/x' } } })`);
       await page.waitForTimeout(300);
       expect(new URL(page.url()).origin).toBe(g.url);
+    });
+
+    // #1852: an ask's notification carries its answers as buttons (AskNotification.java, TavyaPhonePlugin.swift's
+    // categories); a press opens the app, whose console (the person's own window: it decides, #1816) gives the answer.
+    await step('a notification\'s button answers its ask from the app, which says so', async () => {
+      const project = await g.store.createProject('Site', undefined, organization.id);
+      const task = await g.store.createTask({ projectId: project.id, title: 'Re-run CI', workflow: 'software-dev', workflowVersion: '1',
+        params: { prompt: 'x' }, createdBy: { kind: 'user', userId: user.id } } as never);
+      await g.store.saveView(task.id, { taskId: task.id, title: 'Re-run CI', workflow: 'software-dev', stage: 'do', status: 'active', messages: [], actions: [], state: {}, updatedAt: Date.now() } as never);
+      const requests = new PermissionRequests(g.store, organization.id);
+      const request = await requests.request({ taskId: task.id, projectId: project.id, role: 'do', capabilities: ['github:actions:write'] as never,
+        audience: ['@creator'], recipients: [user.id], reason: 'To re-run CI', requestedBy: `task-agent:${task.id}:do` });
+      await g.store.appendEvent({ taskId: task.id, type: 'permission.approval-requested', ts: Date.now(),
+        payload: { requestId: request.id, recipients: [user.id], audience: ['@creator'], reason: 'To re-run CI', urgency: 'critical' } });
+      const inbox = (await g.store.listInbox(user.id, organization.id)).find((row) => row.taskId === task.id)!;
+      const before = new URL(page.url()).pathname;
+      // Android: the button's intent carries `answer` (iOS names it as the action: the same path).
+      await page.evaluate(`${push}.emit('pushNotificationActionPerformed', { actionId: 'tap', notification: { data: {
+        url: '/x', tag: 'tavya:${task.id}', user: '${user.id}', ask: '${inbox.id}', item: 'permission:${request.id}', answer: 'deny' } } })`);
+      await expect.poll(async () => (await requests.requests({ taskId: task.id }))[0]?.status).toBe('denied');
+      await page.locator('.toast', { hasText: 'Denied' }).waitFor();
+      expect(new URL(page.url()).pathname).toBe(before);
+      await expect.poll(() => page.evaluate(`${push}.calls.filter(([m]) => m === 'removeDeliveredNotifications').map(([, o]) => o.notifications[0].tag)`))
+        .toEqual([`tavya:${task.id}`]);
+      // Pressed again (or answered elsewhere): said, never done twice.
+      await page.evaluate(`${push}.emit('pushNotificationActionPerformed', { actionId: 'allow', notification: { data: {
+        url: '/x', tag: 'tavya:${task.id}', ask: '${inbox.id}', item: 'permission:${request.id}' } } })`);
+      await page.locator('.toast', { hasText: 'Already answered' }).waitFor();
+      expect((await requests.requests({ taskId: task.id }))[0]?.status).toBe('denied');
     });
 
     await step('switching it off forgets the phone and unregisters it', async () => {

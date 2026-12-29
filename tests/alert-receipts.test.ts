@@ -69,7 +69,7 @@ describe.each(storeBackends)('alert receipts ($name)', ({ open }) => {
   it('counts created against shown in metrics_report, and closes by the device apart', async () => {
     const { store, organization, project, task, mention, row } = await fixture(open);
     const asks = [];
-    for (const title of ['Seen in the page', 'Closed by the desktop', 'Shown nowhere', 'Tapped']) {
+    for (const title of ['Seen in the page', 'Closed by the desktop', 'Shown nowhere', 'Tapped', 'Answered from its button']) {
       const created = await task(project.id, 'abhi', title);
       await mention(created.id, 'critical');
       asks.push((await row('abhi', organization.id, created.id)).id);
@@ -78,9 +78,12 @@ describe.each(storeBackends)('alert receipts ($name)', ({ open }) => {
       { inboxId: asks[0]!, surface: 'in-app', outcome: 'shown' }, { inboxId: asks[0]!, surface: 'sound', outcome: 'shown' },
       { inboxId: asks[1]!, surface: 'push', outcome: 'shown' }, { inboxId: asks[1]!, surface: 'push', outcome: 'closed', closeMs: DEVICE_CLOSE_MS - 1_500 },
       { inboxId: asks[3]!, surface: 'popup', outcome: 'shown' }, { inboxId: asks[3]!, surface: 'popup', outcome: 'opened' },
+      // A button's answer (#1852): the server records it as it makes the answer (a client may not claim one).
+      { inboxId: asks[4]!, surface: 'push', outcome: 'shown' }, { inboxId: asks[4]!, surface: 'push', outcome: 'closed', closeMs: 500 },
+      { inboxId: asks[4]!, surface: 'push', outcome: 'answered' },
     ]);
     const report = await metricsReport(store, organization.id, { days: 7 });
-    expect(report.alerts.critical.now).toEqual({ asked: 4, inApp: 1, sounded: 1, notified: 2, closedByDevice: 1, opened: 1, unseen: 1 });
+    expect(report.alerts.critical.now).toEqual({ asked: 5, inApp: 1, sounded: 1, notified: 3, closedByDevice: 1, opened: 1, answered: 1, unseen: 1 });
     expect(report.alerts.high.now.asked).toBe(0);
     expect(report.alerts.critical.prev.asked).toBe(0);
   });
@@ -92,6 +95,7 @@ describe.each(storeBackends)('alert receipts ($name)', ({ open }) => {
       { inboxId: 'inbox_2', surface: 'push', outcome: 'shown', closeMs: 5 },
       // The server's own surface and outcome are not the caller's to claim.
       { inboxId: 'inbox_3', surface: 'inbox', outcome: 'shown' }, { inboxId: 'inbox_4', surface: 'popup', outcome: 'asked' },
+      { inboxId: 'inbox_5', surface: 'push', outcome: 'answered' },
       { inboxId: 'not an id!', surface: 'popup', outcome: 'shown' },
     ] })).toEqual([{ inboxId: 'inbox_1', surface: 'popup', outcome: 'closed', visible: true, closeMs: 5 },
       { inboxId: 'inbox_2', surface: 'push', outcome: 'shown' }]);

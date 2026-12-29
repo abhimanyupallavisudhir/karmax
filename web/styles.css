@@ -6948,7 +6948,10 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 @media (max-width: 720px) {
   .task-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .task-row .task-right { justify-content: flex-start; gap: 12px; }
-  .row-ask-actions { margin-left: 0; }
+  /* Every ask the same way: its words, then its answers on their own line from the same edge. */
+  .row-ask-actions { flex-basis: 100%; margin-left: 0; }
+  /* What is reviewed before its Confirm. */
+  .row-decision.has-evidence > .row-ask-actions { order: 1; }
   .task-search { min-width: 0; }
 }
 

@@ -72,7 +72,7 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Web Push (wiki features/push-and-voice): the server sends {title, body, url,
-// tag, urgency, renotify, id, ask}, encrypted for this browser. It is the only
+// tag, urgency, renotify, id, ask, answers?, whole?, unlock?, item?}, encrypted for this browser. It is the only
 // thing that puts up tavya's notifications here: pages post none (#1673). The
 // tag is the task's (`tavya:<task id>`), so a task shows one notification,
 // replaced by its next. `renotify` is the server's call (louder than the last,
@@ -94,21 +94,68 @@ self.addEventListener('push', (event) => {
       await resync();
       return;
     }
-    const ask = typeof message.ask === 'string' ? message.ask : undefined;
-    await self.registration.showNotification(message.title || 'tavya', {
-      body: message.body || '',
-      tag: message.tag || undefined,
-      data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined, ask, surface: 'push', shownAt: Date.now() },
-      icon: '/brand/icon-192.png',
-      // The question's picture (a signed URL on the user-content origin), where the platform shows one.
-      ...(typeof message.image === 'string' && message.image.startsWith('https://') ? { image: message.image } : {}),
-      requireInteraction: message.urgency === 'critical',
-      renotify: !!message.tag && message.renotify === true,
-    });
+    const ask = await show(message);
     if (ask) await receipt({ inboxId: ask, surface: 'push', outcome: 'shown', ...await pageState() });
     await resync(message.tag);
   })());
 });
+
+// A push's notification, with the ask's answers as its buttons where they fit (`renotify` false: in another's place, silently).
+async function show(message, renotify = message.renotify === true) {
+  const ask = typeof message.ask === 'string' ? message.ask : undefined;
+  const answers = ask ? buttons(message) : [];
+  await self.registration.showNotification(message.title || 'tavya', {
+    body: message.body || '',
+    tag: message.tag || undefined,
+    data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined, ask, surface: 'push', shownAt: Date.now(),
+      title: message.title || 'tavya', body: message.body || '', ...(answers.length && typeof message.item === 'string' ? { item: message.item } : {}) },
+    icon: '/brand/icon-192.png',
+    // The question's picture (a signed URL on the user-content origin), where the platform shows one.
+    ...(typeof message.image === 'string' && message.image.startsWith('https://') ? { image: message.image } : {}),
+    ...(answers.length ? { actions: answers.map((answer) => ({ action: answer.id, title: answer.label })) } : {}),
+    requireInteraction: message.urgency === 'critical',
+    renotify: !!message.tag && renotify,
+  });
+  return ask;
+}
+
+// Answers in a notification (wiki features/push-and-voice § Answers in a notification; src/domain/ask-answers.ts):
+// the server sends them best first; this browser shows the first that fit (Notification.maxActions, usually 2).
+// One that grants something (`unlock`: money, an identity, access, landing work) only where a press needs the
+// device unlocked first: a phone's browser runs a notification's button on the lock screen, so there the
+// notification only opens the task. A quick question's options (`whole`) show all or none.
+const PHONE = /Android|iPhone|iPad|Mobile/i.test(self.navigator?.userAgent || '') || self.navigator?.userAgentData?.mobile === true;
+function buttons(message) {
+  const answers = (Array.isArray(message.answers) ? message.answers : [])
+    .filter((answer) => answer && typeof answer.id === 'string' && typeof answer.label === 'string' && answer.label.length <= 40);
+  const fit = (typeof Notification !== 'undefined' && Notification.maxActions) || 0;
+  if (!answers.length || !fit || (message.unlock && PHONE) || (message.whole && answers.length > fit)) return [];
+  return answers.slice(0, fit);
+}
+
+// A button pressed: the answer, as this person (their session), through the same call their task-list row makes.
+// Answered: the notification goes (or the task's next ask takes its place); answered elsewhere already: it says so;
+// anything else: it says it didn't go through, and a tap opens the task.
+async function answer(notification, answerId) {
+  const data = notification.data || {};
+  notification.close();
+  let outcome = 'failed';
+  let next;
+  try {
+    const response = await fetch(`/api/inbox/${encodeURIComponent(data.ask)}/answer`, { method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: answerId, ...(data.item ? { item: data.item } : {}), surface: data.surface === 'popup' ? 'popup' : 'push' }) });
+    const result = await response.json().catch(() => ({}));
+    if (response.ok && (result.outcome === 'answered' || result.outcome === 'already')) { outcome = result.outcome; next = result.next; }
+  } catch { /* offline or signed out */ }
+  if (outcome === 'answered') {
+    if (next && typeof next === 'object') await show(next, false);
+    return;
+  }
+  await self.registration.showNotification(outcome === 'already' ? 'Already answered' : 'Didn\u2019t go through', {
+    body: data.body || '', tag: notification.tag || undefined, icon: '/brand/icon-192.png', renotify: false, silent: true,
+    data: { url: data.url, id: data.id },
+  });
+}
 
 // Alert receipts (#1596, src/domain/alert-receipts.ts): each notification this
 // browser showed for an ask, and how it ended (a page's own popup, before #1673, too).
@@ -170,6 +217,10 @@ function sameOrigin(url) {
 
 // A tap focuses an open console and routes it there in place; with none open, opens one.
 self.addEventListener('notificationclick', (event) => {
+  if (event.action && event.notification.data?.ask) {
+    event.waitUntil(answer(event.notification, event.action));
+    return;
+  }
   event.notification.close();
   const url = sameOrigin(event.notification.data?.url);
   event.waitUntil((async () => {

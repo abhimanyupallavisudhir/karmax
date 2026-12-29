@@ -449,6 +449,9 @@ export interface NativePushDevice extends PushDeviceBase {
   alongside?: boolean;
   /** The sign-in (identity session or app grant) that registered it: once it ends, the row goes. */
   signIn?: string;
+  /** The app draws an ask's answers as its notification's buttons (#1852: Android builds them from a data message,
+   *  which an older app would not show at all, so only an app that says so gets one). */
+  answers?: boolean;
 }
 
 /** A desktop app (wiki features/desktop-apps): reached over the person's own
@@ -467,7 +470,9 @@ export type PushSubscriptionInput =
   | { kind?: 'web'; endpoint: string; keys: { p256dh: string; auth: string }; label?: string }
   | { kind: 'fcm'; token: string; platform: 'android' | 'ios'; label?: string; replaces?: string;
     /** The phone's other accounts keep their rows for this token (an app holding several), tied to `signIn`. */
-    alongside?: boolean; signIn?: string }
+    alongside?: boolean; signIn?: string;
+    /** This app shows an ask's answers as buttons (NativePushDevice.answers); unsaid: as it was. */
+    answers?: boolean }
   | { kind: 'desktop'; key: string; label?: string };
 
 export interface OrganizationIdentityPolicy {

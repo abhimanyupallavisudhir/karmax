@@ -112,7 +112,7 @@ it('a code ask carries Resend code on its form and its row; pressing it tells th
     await step('the task-list row offers the same Resend code: pressed again before the agent acts, it asks once', async () => {
       await page.goto(`${g.url}/acme/website`);
       const decisions = page.locator(`[data-row-decisions="${task.id}"]`);
-      const button = decisions.locator('[data-ask="form:ask-1:0"] [data-ask-act]');
+      const button = decisions.locator('[data-ask="form:ask-1:0"] [data-ask-answer]');
       await button.waitFor({ timeout: 10_000 });
       expect(await button.innerText()).toBe('Resend code');
       await shoot(page, 'resend-code-row', decisions.locator('xpath=..'));
