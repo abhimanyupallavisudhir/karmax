@@ -1663,7 +1663,8 @@
     "kind": {"notnull":true,"default":true,"type":"TEXT"},
     "platform": {"notnull":false,"default":false,"type":"TEXT"},
     "token": {"notnull":false,"default":false,"type":"TEXT"},
-    "signIn": {"notnull":false,"default":false,"type":"TEXT"}
+    "signIn": {"notnull":false,"default":false,"type":"TEXT"},
+    "answers": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(endpoint)","(id)"],
    "checks": []
@@ -4391,7 +4392,8 @@
     "kind": {"notnull":true,"default":true,"type":"TEXT"},
     "platform": {"notnull":false,"default":false,"type":"TEXT"},
     "token": {"notnull":false,"default":false,"type":"TEXT"},
-    "signIn": {"notnull":false,"default":false,"type":"TEXT"}
+    "signIn": {"notnull":false,"default":false,"type":"TEXT"},
+    "answers": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(endpoint)","(id)"],
    "checks": [],

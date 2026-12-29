@@ -5,7 +5,8 @@
  * `asked`); the console records that it drew it (`in-app`), sounded it
  * (`sound`) and put up a system notification (`popup`); the service worker
  * records each notification it showed for a push (`push`), and when either
- * kind closed (`closed`, with how long it stood) or was tapped (`opened`).
+ * kind closed (`closed`, with how long it stood), was tapped (`opened`) or
+ * answered from one of its buttons (`answered`: the server records it as the answer is made).
  *
  * Minimal by design: the ask's id, the surface, the outcome, whether the page
  * was visible and focused, and how long until close. No ask text, no
@@ -18,7 +19,8 @@
  */
 export const ALERT_SURFACES = ['inbox', 'in-app', 'sound', 'popup', 'push'] as const;
 export type AlertSurface = typeof ALERT_SURFACES[number];
-export const ALERT_OUTCOMES = ['asked', 'shown', 'closed', 'opened', 'failed'] as const;
+/** `answered`: one of a notification's buttons answered the ask (src/domain/ask-answers.ts, #1852). */
+export const ALERT_OUTCOMES = ['asked', 'shown', 'closed', 'opened', 'answered', 'failed'] as const;
 export type AlertOutcome = typeof ALERT_OUTCOMES[number];
 
 /** What a page or service worker reports (POST /api/inbox/receipts). */
@@ -59,7 +61,8 @@ export function parseAlertReceipts(body: unknown): AlertReceiptInput[] {
     const r = raw as Record<string, unknown>;
     if (typeof r.inboxId !== 'string' || !/^[A-Za-z0-9_:-]{1,80}$/.test(r.inboxId)) continue;
     if (!(ALERT_SURFACES as readonly string[]).includes(String(r.surface)) || r.surface === 'inbox') continue;
-    if (!(ALERT_OUTCOMES as readonly string[]).includes(String(r.outcome)) || r.outcome === 'asked') continue;
+    // `asked` and `answered` are the server's own: it records them as it asks and as an answer is made.
+    if (!(ALERT_OUTCOMES as readonly string[]).includes(String(r.outcome)) || r.outcome === 'asked' || r.outcome === 'answered') continue;
     const closeMs = Number(r.closeMs);
     out.push({ inboxId: r.inboxId, surface: r.surface as AlertReceiptInput['surface'], outcome: r.outcome as AlertReceiptInput['outcome'],
       ...(typeof r.visible === 'boolean' ? { visible: r.visible } : {}),
@@ -83,6 +86,8 @@ export interface AlertSummary {
   closedByDevice: number;
   /** A notification was tapped. */
   opened: number;
+  /** Answered from a notification's button, without opening the task. */
+  answered: number;
   /** Asked, and nothing at all reported showing it. */
   unseen: number;
 }
@@ -104,7 +109,7 @@ export function summarizeAlertReceipts(rows: ReadonlyArray<Pick<AlertReceipt, 'i
     if (row.outcome === 'closed') (closes.get(row.inboxId) ?? closes.set(row.inboxId, []).get(row.inboxId)!).push(row.closeMs ?? Infinity);
   }
   const summary = (asks: Map<string, Set<string>>): AlertSummary => {
-    const out: AlertSummary = { asked: 0, inApp: 0, sounded: 0, notified: 0, closedByDevice: 0, opened: 0, unseen: 0 };
+    const out: AlertSummary = { asked: 0, inApp: 0, sounded: 0, notified: 0, closedByDevice: 0, opened: 0, answered: 0, unseen: 0 };
     for (const [inboxId, marks] of asks) {
       if (!marks.has('inbox:asked')) continue;
       out.asked++;
@@ -115,10 +120,12 @@ export function summarizeAlertReceipts(rows: ReadonlyArray<Pick<AlertReceipt, 'i
       if (sounded) out.sounded++;
       if (notified) out.notified++;
       if (opened) out.opened++;
+      const answered = marks.has('popup:answered') || marks.has('push:answered');
+      if (answered) out.answered++;
       const closed = closes.get(inboxId) ?? [];
       // Every notification shown was closed, each within DEVICE_CLOSE_MS: nobody had time to read it.
-      if (notified && !opened && closed.length >= (shows.get(inboxId) ?? 0) && closed.every((ms) => ms < DEVICE_CLOSE_MS)) out.closedByDevice++;
-      if (!inApp && !sounded && !notified && !opened) out.unseen++;
+      if (notified && !opened && !answered && closed.length >= (shows.get(inboxId) ?? 0) && closed.every((ms) => ms < DEVICE_CLOSE_MS)) out.closedByDevice++;
+      if (!inApp && !sounded && !notified && !opened && !answered) out.unseen++;
     }
     return out;
   };

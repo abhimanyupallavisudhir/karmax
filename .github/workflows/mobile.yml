@@ -18,6 +18,10 @@ on:
         description: Console URL the app loads (TAVYA_URL)
         type: string
         default: https://tavya.io
+      sms_permission:
+        description: Android release with RECEIVE_SMS (codes from texts) — only with Play's SMS declaration (mobile/store/sms-permission-declaration.md)
+        type: boolean
+        default: false
       play_status:
         description: Play release status (draft until the app's first release is rolled out in the Play Console)
         type: choice
@@ -317,12 +321,18 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           RUN_NUMBER: ${{ github.run_number }}
+          # build.gradle leaves RECEIVE_SMS and SmsReceiver out of a release unless this is true.
+          TAVYA_SMS: ${{ inputs.sms_permission && 'true' || 'false' }}
         run: |
           TAVYA_VERSION_CODE=$((RUN_NUMBER + ANDROID_VERSION_CODE_OFFSET))
           export TAVYA_VERSION_CODE
-          echo "versionCode $TAVYA_VERSION_CODE, versionName $(node -p "require('../package.json').version")"
+          echo "versionCode $TAVYA_VERSION_CODE, versionName $(node -p "require('../package.json').version"), RECEIVE_SMS $TAVYA_SMS"
           ./gradlew bundleRelease --no-daemon --stacktrace
           "$JAVA_HOME/bin/jarsigner" -verify app/build/outputs/bundle/release/app-release.aab
+          # The bundle asks for RECEIVE_SMS exactly when it was meant to: Play rejects it without the declaration.
+          manifest=$(unzip -p app/build/outputs/bundle/release/app-release.aab base/manifest/AndroidManifest.xml | strings)
+          if grep -q android.permission.RECEIVE_SMS <<<"$manifest"; then has=true; else has=false; fi
+          [ "$has" = "$TAVYA_SMS" ] || { echo "::error::RECEIVE_SMS in the bundle: $has, wanted $TAVYA_SMS"; exit 1; }
       - if: steps.secrets.outputs.ready == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -332,9 +342,9 @@ jobs:
       # r0adkll/upload-google-play over fastlane supply: one pinned JavaScript
       # action calling the Play Developer API directly, no Ruby/Bundler toolchain
       # or Fastfile to maintain for a single upload to one track.
-      # Google requires the very first upload of a new app to be made by hand in
-      # the Play Console (it creates the app and enrols Play App Signing); the API
-      # can only add later releases. Until the app's first release is rolled out,
+      # The app must first exist in the Play Console; after that the API takes
+      # even its first bundle (versionCode 1073, 2026-12-27) and Play enrols App
+      # Signing. Until the app's first release is rolled out in the Console,
       # Play accepts only `draft` releases: run with play_status=draft then.
       - name: Upload to Play internal testing
         if: steps.secrets.outputs.ready == 'true'

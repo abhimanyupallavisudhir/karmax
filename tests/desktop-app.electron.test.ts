@@ -89,8 +89,8 @@ describe.skipIf(!runnable)('the desktop app', () => {
         offline: cap.isPluginAvailable('TavyaOfflineFiles'), ua: (globalThis as any).navigator.userAgent, node: typeof (globalThis as any).require };
     });
     expect(bridge).toMatchObject({ native: true, platform: 'electron', plugins: ['TavyaSignIn', 'TavyaRelay', 'TavyaAccounts', 'TavyaDesktop', 'TavyaOfflineFiles'], offline: true, node: 'undefined' });
-    expect(bridge.desktop).toEqual(['addListener', 'checkForUpdates', 'getHotkey', 'getLaunchAtLogin', 'getUpdateStatus', 'installUpdate',
-      'removeAllListeners', 'setBadge', 'setHotkey', 'setLaunchAtLogin', 'show']);
+    expect(bridge.desktop).toEqual(['addListener', 'checkForUpdates', 'closeAsk', 'getHotkey', 'getLaunchAtLogin', 'getUpdateStatus', 'installUpdate',
+      'notifyAsk', 'removeAllListeners', 'setBadge', 'setHotkey', 'setLaunchAtLogin', 'show']);
     // The device token is offered only where the OS keychain can keep it (not under a bare Xvfb).
     const keychain = (await app.evaluate(() => (globalThis as any).tavyaDesktop.deviceToken())).secure;
     expect(bridge.signIn).toEqual(['addListener', 'clearDeviceToken', 'open', 'removeAllListeners', ...(keychain ? ['saveDeviceToken'] : [])]);

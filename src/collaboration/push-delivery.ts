@@ -7,6 +7,7 @@ import type { DesktopPushSockets } from './desktop-push.js';
 import type { Store } from '../store/db.js';
 import { DeliveryHeld, inboxItemPath, type DeliveryAdapter, type DeliveryEnvelope } from './delivery.js';
 import { alertText, pushTag } from '../domain/alert-text.js';
+import { notificationAnswers, type AskAnswer, type PushAnswer } from '../domain/ask-answers.js';
 import { RING_DAY_MS, ringDecision } from '../domain/ring-policy.js';
 import { withAccount } from '../domain/account-links.js';
 import { newId } from '../util/id.js';
@@ -44,7 +45,13 @@ export interface PushMessage { title: string; body: string; url: string; tag: st
   /** The ask (its inbox row's id): the service worker's receipts name it (src/domain/alert-receipts.ts). */
   ask?: string;
   /** The question's first picture (a signed URL on the user-content origin): Web Push's and Android's big picture. */
-  image?: string }
+  image?: string;
+  /** Its one-tap answers, best first (src/domain/ask-answers.ts notificationAnswers): each device shows what fits as
+   *  buttons, and a tap answers through POST /api/inbox/:ask/answer {answer: id}. `whole`: a quick question's options,
+   *  shown all or none; `unlock`: an answer grants something, so only where the device makes its person unlock first. */
+  answers?: PushAnswer[]; whole?: true; unlock?: true;
+  /** The Status item its answers answer (one inbox row may stand for several asks of a task): sent back with the answer. */
+  item?: string }
 export interface PushClose { close: string; id?: string }
 
 /**
@@ -76,14 +83,20 @@ export function pushUrl(envelope: DeliveryEnvelope, base: string): string {
 
 export function pushMessage(envelope: DeliveryEnvelope, context: {
   organization?: { name: string; slug?: string }; project?: { name: string }; siteName: string; renotify?: boolean;
+  /** The ask's one-tap answers for its person, the Status item they answer and its title (KarmaxApi.inboxAnswers). */
+  answers?: ReadonlyArray<Omit<AskAnswer, 'route'>>; item?: string; itemTitle?: string;
 }): PushMessage {
   const { inbox, task } = envelope;
   const text = envelope.alert ?? alertText({ kind: inbox.kind, subject: inbox.subject as Record<string, unknown> | undefined,
     ...(task ? { task: { ...(task.num != null ? { num: task.num } : {}), title: task.title, ...(task.status ? { status: task.status } : {}) } } : {}),
     ...(context.organization ? { organizationName: context.organization.name } : {}), siteName: context.siteName });
+  const offered = pushAnswers(context.answers, context.item, context.itemTitle);
+  // A grant's buttons stand under what it grants (the ask's own title), the task under it with its number.
+  const said = offered.said ? { title: offered.said, body: task?.num != null ? `#${task.num} · ${text.body}` : text.body } : text;
+  const { said: _said, ...answers } = offered;
   return {
-    title: text.title,
-    body: text.body,
+    title: said.title,
+    body: said.body,
     url: pushUrl(envelope, inboxItemPath(inbox, task, context.organization, context.project)),
     // One per task: the console's own popup for it has the same tag, so one replaces the other.
     tag: pushTag(inbox.taskId),
@@ -91,7 +104,16 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
     ask: inbox.id,
     ...(envelope.image ? { image: envelope.image.url } : {}),
     ...(context.renotify ? { renotify: true } : {}),
+    ...answers,
   };
+}
+
+/** What a notification carries of an ask's answers (none: it only opens the task); `said`: the title it then shows. */
+export function pushAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>> | undefined, item?: string, itemTitle?: string):
+  Pick<PushMessage, 'answers' | 'whole' | 'unlock' | 'item'> & { said?: string } {
+  const offered = answers?.length ? notificationAnswers(answers, itemTitle) : undefined;
+  return offered?.answers.length ? { answers: offered.answers, ...(offered.whole ? { whole: true } : {}), ...(offered.unlock ? { unlock: true } : {}),
+    ...(item ? { item } : {}), ...(offered.title ? { said: offered.title } : {}) } : {};
 }
 
 /**
@@ -100,7 +122,8 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
  * page signed in to another account answers with "open it in that account's window".
  */
 export function linkedPushMessage(message: PushMessage, owner: { id: string; name?: string }): PushMessage {
-  const { image: _image, ...words } = message;
+  // Its answers are the other account's to give, in that account's window: none here.
+  const { image: _image, answers: _answers, whole: _whole, unlock: _unlock, item: _item, ...words } = message;
   return { ...words, body: `For ${owner.name || 'your other account'}`, url: withAccount(message.url, owner.id) };
 }
 
@@ -120,6 +143,8 @@ const PUSH_TTL_SECONDS = 24 * 3600;
  * installation has no Firebase account; they stay listed for when it does.
  */
 export class PushDeliveryAdapter implements DeliveryAdapter {
+  /** An ask's one-tap answers for its person (KarmaxApi.inboxAnswers), read when it rings (set by main: the API is made later). */
+  answersOf?: (inbox: InboxItem) => Promise<{ item: string; title?: string; answers: ReadonlyArray<Omit<AskAnswer, 'route'>> } | undefined>;
   constructor(private options: {
     store: Store;
     keys: () => Promise<VapidKeyPair>;
@@ -194,7 +219,9 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     }
     const organization = await store.getOrganization(inbox.organizationId);
     const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
-    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify });
+    // Read when it rings (a held ring's answers may have changed while it waited); a ring never waits on them.
+    const answers = inbox.kind === 'test' || inbox.subject ? undefined : await this.answersOf?.(inbox).catch(() => undefined);
+    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify, ...(answers ? { answers: answers.answers, item: answers.item, itemTitle: answers.title } : {}) });
     // The same decision as a ring now (held: the held delivery comes back; dropped: never kept), then kept for the app.
     if (closedDesktop) { await this.remember(inbox.userId, message, { inboxId: inbox.id, taskId: inbox.taskId }); return; }
     // A test ask (Profile's Test) is logged as a test: its devices say "Test alert", and it counts against no cap.
@@ -345,7 +372,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
           // as mail apps do, since one person's accounts often share a name.
           const person = device.alongside && await store.pushTokenPeople(device.token) > 1 ? await store.findPerson({ id: userId }) : undefined;
           const account = person?.email || person?.name || undefined;
-          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS, { user: userId, ...(account ? { account } : {}) });
+          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS, { user: userId, ...(account ? { account } : {}),
+            platform: device.platform, ...(device.answers ? { answers: true } : {}) });
           if (outcome === 'sent') {
             await store.markPushed(device.id);
             // Its home-screen widget's count, which an alert alone does not wake the app to update.

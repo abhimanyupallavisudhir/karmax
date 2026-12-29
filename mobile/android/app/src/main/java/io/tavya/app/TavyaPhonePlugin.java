@@ -23,6 +23,7 @@ import org.json.JSONObject;
  *   setContext({organizationId|null, forMe}) — what the widget shows
  *   assistant() → {available, held} — the digital-assistant role
  *   openAssistantSettings() — the system's choice of assistant app
+ *   pushFeatures() → {answers} — what this build's notifications do: an ask's answers as buttons (AskNotification)
  */
 @CapacitorPlugin(name = "TavyaPhone")
 public class TavyaPhonePlugin extends Plugin {
@@ -57,6 +58,13 @@ public class TavyaPhonePlugin extends Plugin {
         } catch (Exception e) {
             call.reject(e.getMessage(), "unavailable");
         }
+    }
+
+    @PluginMethod
+    public void pushFeatures(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("answers", true);
+        call.resolve(result);
     }
 
     @PluginMethod

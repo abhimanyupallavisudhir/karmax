@@ -662,6 +662,8 @@ async function main() {
     remoteAccess,
   }));
   // A question's first picture in its push or email (wiki features/form-media § Notifications).
+  // An ask's one-tap answers on its notification (src/domain/ask-answers.ts), as its person has them when it rings.
+  pushDelivery.answersOf = (inbox) => api.inboxAnswers(inbox);
   delivery.askImage = async (inbox) => {
     const image = await askImageFor(store, inbox.taskId, inbox.createdAt);
     return image ? gateway.askImageUrl(inbox.taskId, image.artifact) : undefined;

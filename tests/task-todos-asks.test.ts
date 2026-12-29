@@ -520,3 +520,68 @@ describe('a question routed to an agent', () => {
     expect(f.followUps()[1]).not.toHaveProperty('author');
   });
 });
+
+// #1852 (src/domain/ask-answers.ts): one list of an ask's one-tap answers, which a task-list row and every
+// notification offer, computed per reader. Only for whoever may decide it; grants need an unlocked device.
+describe('one-tap answers: the one list rows and notifications offer', () => {
+  it('each kind of the catalogue offers its decider exactly its one-tap answers, and nobody else any', async () => {
+    const shown: Record<string, unknown> = {};
+    const QUICK = '```form\n{"fields": [{"name": "region", "label": "Which region?", "type": "choice", "options": ["EU", "US"]}]}\n```';
+    for (const kind of DECISION_KIND_NAMES) {
+      const review = kind === 'review' || kind === 'review-named';
+      const f = await fixture(review ? { stage: 'review', actions: REVIEW_ACTIONS,
+        ...(kind === 'review-named' ? { confirmationPolicy: { targets: [{ kind: 'user', userId: 'owner' }], rule: 'any' } } : {}) } : {});
+      await seedEveryKind(f, kind);
+      if (kind === 'question') await f.save({ status: 'waiting', waitingFor: { kind: 'human', reason: 'input', detail: `Which region?\n\n${QUICK}` }, messages: [asked('a1', `Which region?\n\n${QUICK}`)] });
+      const read = async (user: string) => (await f.api.listTodos(await f.tokenFor(user), f.task.id, { answers: true })).items.find((item) => item.kind === kind);
+      const words = (item: Awaited<ReturnType<typeof read>>) => item?.inlineAnswers?.map((a) => `${a.label}${a.primary ? '*' : ''}${a.unlock ? ' 🔒' : ''}`);
+      shown[kind] = { owner: words(await read('user:owner')), dev: words(await read('user:dev')) };
+      // Without asking for them, a read carries none (the task page's reads stay as they were).
+      expect((await f.api.listTodos(await f.tokenFor('user:owner'), f.task.id)).items.some((item) => item.inlineAnswers)).toBe(false);
+    }
+    expect(shown).toEqual({
+      question: { owner: ['EU', 'US'], dev: undefined },
+      attention: { owner: undefined, dev: undefined },
+      permission: { owner: ['Allow* 🔒', 'Deny'], dev: undefined },
+      authorization: { owner: ['Allow* 🔒', 'Deny'], dev: undefined },
+      // Not in the vault: only Deny is one tap; Allow is the fill-in card's.
+      credential: { owner: ['Deny'], dev: undefined },
+      // Connecting signs in (or reuses an account): on the task or the row's own Connect, never one tap here.
+      connection: { owner: undefined, dev: undefined },
+      account: { owner: undefined, dev: undefined },
+      'project-account': { owner: undefined, dev: undefined },
+      spend: { owner: ['Approve* 🔒', 'Deny'], dev: undefined },
+      'repository-access': { owner: ['Give access* 🔒', 'Deny'], dev: undefined },
+      elicitation: { owner: ['Accept* 🔒', 'Decline'], dev: undefined },
+      relay: { owner: ['Allow* 🔒', 'Always 🔒', 'Decline'], dev: undefined },
+      environment: { owner: ['Apply* 🔒', 'Decline'], dev: undefined },
+      review: { owner: ['Confirm* 🔒'], dev: undefined },
+      'review-named': { owner: ['Confirm* 🔒'], dev: undefined },
+    });
+  }, 90_000);
+
+  it('an answer is read again when given: open, changed for an answer no longer offered, answered once decided', async () => {
+    const f = await fixture();
+    await seedEveryKind(f, 'permission');
+    const owner = await f.tokenFor('user:owner');
+    const item = (await f.api.listTodos(owner, f.task.id, { answers: true })).items.find((candidate) => candidate.kind === 'permission')!;
+    const open = await f.api.inlineAnswer(owner, f.task.id, item.id, 'deny');
+    expect(open.state).toBe('open');
+    expect(open.state === 'open' && open.answer.route).toEqual({ method: 'POST', body: { action: 'deny' },
+      path: `/api/permission-requests/${item.requestId}/resolve?organizationId=org_personal` });
+    expect((await f.api.inlineAnswer(owner, f.task.id, item.id, 'always')).state).toBe('changed');
+    // The developer may not decide it: no answer is theirs, whatever they name.
+    expect((await f.api.inlineAnswer(await f.tokenFor('user:dev'), f.task.id, item.id, 'deny')).state).toBe('changed');
+    await new PermissionRequests(f.store, 'org_personal').resolve(item.requestId!, { action: 'deny', by: 'user:owner' });
+    expect((await f.api.inlineAnswer(owner, f.task.id, item.id, 'deny')).state).toBe('answered');
+    expect((await f.api.inlineAnswer(owner, f.task.id, 'permission:nope', 'deny')).state).toBe('answered');
+  }, 30_000);
+
+  it('a notification finds its ask: a request by its id, a question, a Review', async () => {
+    const f = await fixture({ stage: 'review', actions: REVIEW_ACTIONS });
+    const list = await f.api.listTodos(await f.tokenFor('user:owner'), f.task.id, { answers: true });
+    const review = f.api.inboxAskItem({ kind: 'review-requested', taskId: f.task.id }, undefined, list);
+    expect(review?.inlineAnswers?.map((a) => a.id)).toEqual(['confirm']);
+    expect(f.api.inboxAskItem({ kind: 'mentioned', taskId: f.task.id }, undefined, list)).toBeUndefined();
+  });
+});

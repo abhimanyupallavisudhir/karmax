@@ -7,6 +7,7 @@ import { CredentialBroker } from '../src/autonomy/broker.js';
 import { Vault } from '../src/autonomy/vault.js';
 import { BrowserDeliveryAdapter, DeliveryDispatcher } from '../src/collaboration/delivery.js';
 import { FCM_CREDENTIAL_HANDLE, fcmRefreshBody, fcmRequestBody, NativePush } from '../src/collaboration/native-push.js';
+import { NOTIFICATION_CATEGORIES } from '../src/domain/ask-answers.js';
 import { PushDeliveryAdapter } from '../src/collaboration/push-delivery.js';
 import { generateVapidKeys } from '../src/collaboration/web-push.js';
 import { storeBackends } from './helpers/store-backends.js';
@@ -93,6 +94,42 @@ describe('the FCM message', () => {
   it('an Android phone\'s refresh is data only, so the app\'s own code runs in the background and updates its widget', () => {
     expect(fcmRefreshBody('device-token')).toEqual({ message: { token: 'device-token', data: { type: 'refresh' },
       android: { priority: 'NORMAL', ttl: '3600s', collapse_key: 'tavya-refresh' } } });
+  });
+
+  // #1852: an ask's one-tap answers as buttons, each opening the app, whose console (the person's browser session) answers.
+  describe('an ask\'s answers', () => {
+    const ask = { ...message, ask: 'inbox_9', item: 'permission:preq_1', unlock: true as const,
+      answers: [{ id: 'allow', label: 'Allow', primary: true as const, unlock: true as const }, { id: 'deny', label: 'Deny', negative: true as const }] };
+
+    it('iOS: the category the app registered, naming the ask; options it cannot know ahead: none', () => {
+      const body = fcmRequestBody('t', ask, 60, 0, { platform: 'ios', user: 'u1' }) as any;
+      expect(body.message.apns.payload.aps).toEqual({ sound: 'default', category: 'tavya.allow.deny' });
+      expect(body.message.data).toEqual({ url: ask.url, tag: ask.tag, urgency: 'critical', user: 'u1', ask: 'inbox_9', item: 'permission:preq_1' });
+      expect(NOTIFICATION_CATEGORIES.find((c) => c.id === 'tavya.allow.deny')).toEqual({ id: 'tavya.allow.deny',
+        actions: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny', destructive: true }] });
+      const options = fcmRequestBody('t', { ...ask, whole: true, unlock: undefined, answers: [{ id: 'o0', label: 'EU' }, { id: 'o1', label: 'US' }] }, 60, 0, { platform: 'ios' }) as any;
+      expect(options.message.apns.payload.aps.category).toBeUndefined();
+      // Answers no set holds: the longest set their first ones are.
+      const relay = fcmRequestBody('t', { ...ask, answers: [...ask.answers, { id: 'later', label: 'Later' }] }, 60, 0, { platform: 'ios' }) as any;
+      expect(relay.message.apns.payload.aps.category).toBe('tavya.allow.deny');
+    });
+
+    it('Android, an app that draws them: a data message it makes into the notification, buttons and all', () => {
+      const body = fcmRequestBody('t', ask, 60, 0, { platform: 'android', answers: true, user: 'u1', account: 'Ada' }) as any;
+      expect(body.message.notification).toBeUndefined();
+      expect(body.message.android).toEqual({ priority: 'HIGH', ttl: '60s', collapse_key: expect.any(String) });
+      expect(body.message.data).toEqual({ type: 'ask', url: ask.url, tag: ask.tag, urgency: 'critical', user: 'u1', ask: 'inbox_9', item: 'permission:preq_1',
+        title: ask.title, body: 'Ada · #42 · approval requested', sound: '1',
+        answers: JSON.stringify([{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }]) });
+      // FCM data values are strings, every one.
+      expect(Object.values(body.message.data).every((value) => typeof value === 'string')).toBe(true);
+    });
+
+    it('Android, an app that does not say so (an older one would show no data message): the notification as before', () => {
+      const body = fcmRequestBody('t', ask, 60, 0, { platform: 'android' }) as any;
+      expect(body.message.notification).toEqual({ title: ask.title, body: ask.body });
+      expect(body.message.apns.payload.aps.category).toBeUndefined();
+    });
   });
 
   it('stays quiet below high', () => {

@@ -230,7 +230,7 @@ it('an agent acts freely in its own tab group; only a site the browser is signed
     await page.close();
   };
   /** A site ask answered from For you: its row (the one identity request's) offers Allow and Deny, in one click. */
-  const forYouAsk = (page: Page, match: RegExp) => page.locator('.task-row', { hasText: 'Buy the thing' }).locator('[data-vreq]', { hasText: match });
+  const forYouAsk = (page: Page, match: RegExp) => page.locator('.task-row', { hasText: 'Buy the thing' }).locator('[data-ask^="credential:"]', { hasText: match });
   const answerFromForYou = async (page: Page, match: RegExp, label: 'Allow' | 'Deny', shotName?: string) => {
     const row = forYouAsk(page, match);
     await row.getByRole('button', { name: label, exact: true }).waitFor({ timeout: 30_000 });

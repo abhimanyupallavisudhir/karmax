@@ -100,6 +100,9 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { validTimeZone } from '../domain/ring-policy.js';
 import { pushTag } from '../domain/alert-text.js';
+import { NOTIFICATION_CATEGORIES } from '../domain/ask-answers.js';
+import { pushMessage, type PushMessage } from '../collaboration/push-delivery.js';
+import type { TodoItemView, TodoList } from '../domain/todos.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
 import { RelayHub } from './relay-hub.js';
@@ -111,7 +114,7 @@ import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference, namesNoAttempt } from '../platform/task-ref.js';
 import { autoApprovalApplies, listAutoApprovals, organizationAllowsAutoApprove, personAutoApproves, setOrganizationAutoApprove, setPersonAutoApprove } from '../platform/task-authorizer.js';
 import { documentedAuthorizer } from '../domain/task-authorizer.js';
-import type { AgentRole, ChildTaskSummary, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
+import type { AgentRole, ChildTaskSummary, InboxItem, FileRef, ImageRef, KarmaxEvent, Organization, PromotedArtifact, PushSubscriptionRecord, TaskNeeds, TaskRecord, TaskTemplate, TaskView, WorldProviderConnection } from '../domain/types.js';
 import { BRAND_FILES, brandIconOf, isBrandIcon, isSkin, isTaskList, siteNameError, siteNameOf, skinOf, taskListOf, BRAND } from '../domain/brand.js';
 import { Store, TEST_ASK_MS } from '../store/db.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -526,11 +529,14 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
   if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test'
-    || p === '/api/push/open-tags' || p === '/api/push/events') return 'none';
+    || p === '/api/push/open-tags' || p === '/api/push/events' || p === '/api/push/answer-categories') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   // A person's own alert state (#1596): the tip about a missed ask, what their alerts did, their test ask,
   // their linked accounts' asks and links. The handlers take the human subject; nothing names an organization's data.
+  // A notification's answer (#1852): the handler takes the human subject and only their own inbox row; the answer
+  // itself is made as them through the ask's own route, which checks it.
+  if (/^\/api\/inbox\/[^/]+\/answer$/.test(p)) return 'none';
   if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
     || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
   // Whether this account can see a console address (the apps holding several accounts ask each one, wiki
@@ -810,6 +816,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // A task's Status card (wiki features/task-status; /todos is its name from before): whoever may
   // message it may change it; whoever reads it marks what they have seen (their own read state).
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/seen$/.test(p)) return 'task:read';
+  // An ask's one-tap answer (src/domain/ask-answers.ts): read as the caller, then made through the ask's own route, which checks it.
+  if (/^\/api\/tasks\/[^/]+\/asks\/[^/]+\/answer$/.test(p)) return 'task:read';
   // A Status item's attachment: whoever reads the task opens it; running one is checked as a review action's run.
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)\/[^/]+\/attachment$/.test(p)) return 'task:read';
   if (/^\/api\/tasks\/[^/]+\/(?:status|todos)(?:\/[^/]+(?:\/dismiss)?)?$/.test(p)) return read ? 'task:read' : 'task:conversation:message';
@@ -6360,6 +6368,20 @@ export class Gateway {
         const receipts = parseAlertReceipts(await this.body(req).catch(() => ({})));
         return this.json(res, 200, { recorded: await store.recordAlertReceipts(subject.userId, receipts) });
       }
+      // A notification's button (src/domain/ask-answers.ts, #1852): the ask its inbox row is about, answered as the
+      // caller through POST /api/tasks/:id/asks/:item/answer, so it is the very answer their task-list row gives.
+      // 200 {outcome: answered|already, next?}: `next` is the task's next ask's notification, to show in its place.
+      const inboxAnswerMatch = p.match(/^\/api\/inbox\/([^/]+)\/answer$/);
+      if (inboxAnswerMatch && method === 'POST') {
+        const subject = requireHumanSubject(callerIdentity);
+        const b = await this.body(req);
+        const inboxId = decodeURIComponent(inboxAnswerMatch[1]!);
+        const answer = await this.answerFromNotification(req, subject.userId, inboxId, String(b.answer ?? ''),
+          typeof b.item === 'string' && b.item ? b.item : undefined);
+        if (answer.body.outcome === 'answered')
+          await store.recordAlertReceipts(subject.userId, [{ inboxId, surface: b.surface === 'popup' ? 'popup' : 'push', outcome: 'answered' }]).catch(() => 0);
+        return this.json(res, answer.status, answer.body);
+      }
       // The person's linked accounts' open high and critical asks (#1596): what to do, whose, and the task's link only.
       if (p === '/api/inbox/linked' && method === 'GET') {
         const subject = requireHumanSubject(callerIdentity);
@@ -6410,6 +6432,8 @@ export class Gateway {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
       }
+      // The fixed answer sets a phone app registers ahead (#1852: iOS notification categories, src/domain/ask-answers.ts).
+      if (p === '/api/push/answer-categories' && method === 'GET') return this.json(res, 200, { categories: NOTIFICATION_CATEGORIES });
       // What the person's devices should still show (#1546): the service worker and every page close the rest.
       if (p === '/api/push/open-tags' && method === 'GET') {
         const subject = requireHumanSubject(callerIdentity);
@@ -6551,6 +6575,9 @@ export class Gateway {
             if (b.replaces !== undefined && typeof b.replaces !== 'string') return this.json(res, 400, { error: 'replaces must be a device id' });
             if (b.alongside !== undefined && typeof b.alongside !== 'boolean') return this.json(res, 400, { error: 'alongside must be true or false' });
             if (b.rotated !== undefined && typeof b.rotated !== 'boolean') return this.json(res, 400, { error: 'rotated must be true or false' });
+            // An app that draws an ask's answers as buttons (#1852): only such an app gets them (in a data message on Android).
+            if (b.answers !== undefined && typeof b.answers !== 'boolean') return this.json(res, 400, { error: 'answers must be true or false' });
+            const answers = typeof b.answers === 'boolean' ? { answers: b.answers } : {};
             // An app holding several accounts (wiki features/apps-multi-account): this account's row beside the phone's
             // others, lasting as long as this sign-in. Its page (a cookie) and the app (the grant's device token) name the
             // same one: the console session the app grant stands for.
@@ -6558,11 +6585,11 @@ export class Gateway {
             // The phone's token rotated while this account was not on screen: the app moves this sign-in's row, if it has one.
             if (b.rotated) {
               if (!signIn) return this.json(res, 400, { error: 'rotated needs an app sign-in' });
-              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
+              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...answers, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
               return moved ? this.json(res, 200, shown(moved)) : this.json(res, 404, { error: 'Push is not on for this account on this phone.' });
             }
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
-              { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}),
+              { kind: 'fcm', token, platform: b.platform, label: b.label, ...answers, ...(b.replaces ? { replaces: b.replaces } : {}),
                 ...(b.alongside ? { alongside: true, ...(signIn ? { signIn } : {}) } : {}) })));
           }
           // A desktop app (wiki features/desktop-apps): reached over its own /ws connection while it runs.
@@ -9035,6 +9062,16 @@ export class Gateway {
           server: attachment.server, openUrls: attachment.openUrls });
         return this.json(res, 200, { kind: 'run', procId: rec.procId, server: rec.server, openUrls: rec.openUrls });
       }
+      // One of an ask's one-tap answers (src/domain/ask-answers.ts): a list row's, or a notification's through
+      // POST /api/inbox/:id/answer. The answer is read again as the caller and made through the ask's own route,
+      // as the caller, so that route's every check holds. 200 {outcome: answered|already}; 409 {outcome: changed}.
+      const askAnswerMatch = p.match(/^\/api\/tasks\/([^/]+)\/asks\/([^/]+)\/answer$/);
+      if (askAnswerMatch && method === 'POST') {
+        const b = await this.body(req);
+        const answer = await this.answerAsk(req, token, askAnswerMatch[1]!, decodeURIComponent(askAnswerMatch[2]!), String(b.answer ?? ''),
+          typeof b.reason === 'string' ? b.reason : undefined);
+        return this.json(res, answer.status, answer.body);
+      }
       // A task's Status card (wiki features/task-status); /todos is the same, its name from before.
       const todosMatch = p.match(/^\/api\/tasks\/([^/]+)\/(?:status|todos)(?:\/([^/]+))?(\/dismiss)?$/);
       if (todosMatch) {
@@ -9050,7 +9087,7 @@ export class Gateway {
           return this.json(res, 200, await api.markTodosSeen(token, taskId, body.ids, body.seen !== false));
         }
         if (itemId === 'now' && method === 'PUT') return this.json(res, 200, await api.setStatusNow(token, taskId, (await this.body(req)).text));
-        if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId));
+        if (!itemId && method === 'GET') return this.json(res, 200, await api.listTodos(token, taskId, { answers: url.searchParams.get('answers') === '1' }));
         if (!itemId && method === 'PUT') return this.json(res, 200, await api.orderTodos(token, taskId));
         if (!itemId && method === 'POST') {
           const added = await api.addTodo(token, taskId, await this.body(req));
@@ -9690,7 +9727,8 @@ export class Gateway {
           });
           return this.json(res, 200, { ok: true, ...posted });
         }
-        const sent = await api.messageAgent(token, messageMatch[1]!, String(b.text ?? ''), b.role);
+        const sent = await api.messageAgent(token, messageMatch[1]!, String(b.text ?? ''), b.role,
+          { ...(Array.isArray(b.images) ? { images: b.images } : {}), ...(Array.isArray(b.files) ? { files: b.files } : {}) });
         return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
       }
       const mergeEligibilityMatch = p.match(/^\/api\/tasks\/([^/]+)\/merge-eligibility$/);
@@ -19344,6 +19382,119 @@ export class Gateway {
           pipeline(body as NodeJS.ReadableStream, out).catch((error) => { out.destroy(); reject(error); });
         });
       } });
+  }
+
+  /**
+   * Give one of an ask's one-tap answers as the caller of `req` (src/domain/ask-answers.ts): the API reads which
+   * answers the caller has now, and the chosen one is made through the ask's own route as them (`callAs`), every
+   * check of that route included. An ask no longer waiting is `already` (answered elsewhere, or by a tap a moment
+   * ago: a second tap is harmless); one that still waits but no longer offers this answer is `changed`.
+   */
+  private async answerAsk(req: http.IncomingMessage, token: string, taskId: string, itemId: string, answerId: string, reason?: string):
+    Promise<{ status: number; body: { outcome: 'answered' | 'already' | 'changed'; label?: string; agentWords?: true; error?: string; code?: string; url?: string } }> {
+    const api = this.deps.api;
+    const found = await api.inlineAnswer(token, taskId, itemId, answerId);
+    if (found.state === 'answered') return { status: 200, body: { outcome: 'already' } };
+    if (found.state === 'changed') return { status: 409, body: { outcome: 'changed', error: 'This ask changed: open it to answer.' } };
+    const { answer } = found;
+    if (answer.reason && !reason?.trim()) return { status: 400, body: { outcome: 'changed', error: `${answer.reason} (reason is required)` } };
+    const made = await this.callAs(req, answer.route.method, answer.route.path,
+      { ...answer.route.body, ...(answer.reason && reason?.trim() ? { reason: reason.trim() } : {}) });
+    if (made.status >= 200 && made.status < 300)
+      return { status: 200, body: { outcome: 'answered', label: answer.label, ...(answer.agentWords ? { agentWords: true } : {}) } };
+    // Refused because someone answered it meanwhile (or a second tap): it no longer waits.
+    const after = await api.inlineAnswer(token, taskId, itemId, answerId).catch(() => undefined);
+    if (after?.state === 'answered') return { status: 200, body: { outcome: 'already' } };
+    const said = (made.body ?? {}) as { error?: unknown; code?: unknown; url?: unknown };
+    return { status: made.status, body: { outcome: 'changed', error: typeof said.error === 'string' ? said.error : `HTTP ${made.status}`,
+      ...(typeof said.code === 'string' ? { code: said.code } : {}), ...(typeof said.url === 'string' ? { url: said.url } : {}) } };
+  }
+
+  /**
+   * A notification's answer: the ask it named (`item`, the Status item its answers were read from; else the inbox
+   * row's own ask, KarmaxApi.inboxAskItem) answered as the caller, on the row's task only; a row gone (its ask was
+   * discharged) or an ask no longer open is `already`. On success, `next`: the notification of the task's next open
+   * ask of theirs with one-tap answers (another ask the same row stands for, or another row's), to show in its place.
+   */
+  private async answerFromNotification(req: http.IncomingMessage, userId: string, inboxId: string, answerId: string, itemId?: string):
+    Promise<{ status: number; body: { outcome: string; error?: string; label?: string; agentWords?: true; next?: PushMessage } }> {
+    const { store } = this.deps;
+    const inbox = await store.inboxItem(userId, inboxId);
+    if (!inbox || inbox.subject) return { status: 200, body: { outcome: 'already' } };
+    const target = `/api/tasks/${encodeURIComponent(inbox.taskId)}`;
+    let ask = itemId;
+    if (!ask) {
+      const list = await this.statusAs(req, inbox.taskId);
+      if (list === null) return { status: 502, body: { outcome: 'changed', error: 'Could not read the task' } };
+      ask = list && (await this.inboxAskOf(inbox, list))?.id;
+    }
+    if (!ask) return { status: 200, body: { outcome: 'already' } };
+    const made = await this.callAs(req, 'POST', `${target}/asks/${encodeURIComponent(ask)}/answer`, { answer: answerId });
+    const body = (made.body ?? {}) as { outcome?: string; error?: string; label?: string; agentWords?: boolean };
+    if (made.status !== 200 || body.outcome !== 'answered') return { status: made.status, body: { outcome: body.outcome ?? 'changed', ...(body.error ? { error: body.error } : {}) } };
+    const next = await this.nextAskPush(req, inbox, ask).catch(() => undefined);
+    return { status: 200, body: { outcome: 'answered', ...(body.label ? { label: body.label } : {}), ...(body.agentWords ? { agentWords: true } : {}), ...(next ? { next } : {}) } };
+  }
+
+  /** The caller's Status list of a task with its one-tap answers; undefined: not theirs to read; null: unreadable. */
+  private async statusAs(req: http.IncomingMessage, taskId: string): Promise<TodoList | undefined | null> {
+    const read = await this.callAs(req, 'GET', `/api/tasks/${encodeURIComponent(taskId)}/status?answers=1`, undefined);
+    if (read.status === 404 || read.status === 403) return undefined;
+    return read.status === 200 ? read.body as TodoList : null;
+  }
+
+  /** The Status item an inbox row asks about, in the caller's list. */
+  private async inboxAskOf(inbox: InboxItem, list: TodoList): Promise<TodoItemView | undefined> {
+    const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
+    return this.deps.api.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
+  }
+
+  /**
+   * What the task's next ask of this person says on a notification, with its answers (one before it was just
+   * answered): the newest open ask of theirs with one-tap answers that one of their unread inbox rows of the task
+   * stands for (a row stands for every ask of its kind: the requests, the questions, the Review).
+   */
+  private async nextAskPush(req: http.IncomingMessage, answered: InboxItem, answeredItem: string): Promise<PushMessage | undefined> {
+    const { store } = this.deps;
+    const rows = (await store.listInbox(answered.userId, answered.organizationId, { unreadOnly: true, limit: 200 }))
+      .filter((row) => row.taskId === answered.taskId && row.actionable && !row.subject);
+    if (!rows.length) return undefined;
+    const list = await this.statusAs(req, answered.taskId);
+    if (!list) return undefined;
+    const rowFor = (item: TodoItemView) => rows.find((row) => item.kind === 'question' ? row.kind === 'escalated'
+      : item.kind === 'review' || item.kind === 'review-named' ? row.kind === 'review-requested'
+        : !!item.kind && (row.kind === 'approval-requested' || row.kind === 'needs-you'));
+    const candidates = list.items.filter((item) => item.id !== answeredItem && item.inlineAnswers?.length && !item.done && item.open !== false && rowFor(item))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const item = candidates[0];
+    const next = item && rowFor(item);
+    if (!item || !next) return undefined;
+    const header = (await store.taskHeaders([next.taskId])).get(next.taskId);
+    const task = header ? { id: header.id, num: header.num, title: header.title, projectId: header.projectId, ...(header.status ? { status: header.status } : {}) } : undefined;
+    const alert = (await store.inboxAlerts([next], await this.siteName)).get(next.id);
+    const organization = await store.getOrganization(next.organizationId);
+    const project = task?.projectId ? await store.getProject(task.projectId) : undefined;
+    // Its tap opens this ask (the row's event may be about the one just answered).
+    const opens = alert && item.requestId && item.requestId !== next.taskId ? { ...alert, item: item.requestId } : alert;
+    return pushMessage({ inbox: next, ...(task ? { task } : {}), ...(opens ? { alert: opens } : {}) },
+      { ...(organization ? { organization } : {}), ...(project ? { project } : {}), siteName: await this.siteName,
+        answers: item.inlineAnswers!, item: item.id, itemTitle: item.title });
+  }
+
+  /** `method target` as the caller of `req`, through this gateway's front door (as asCaller), answered to us. */
+  private async callAs(req: http.IncomingMessage, method: string, target: string, body: unknown): Promise<{ status: number; body: unknown }> {
+    if (!this.loopbackUrl) return { status: 503, body: { error: 'the gateway is not listening yet' } };
+    const headers: Record<string, string> = { 'content-type': 'application/json', 'x-karmax-loopback': this.loopbackSecret };
+    for (const name of ['cookie', 'authorization', 'user-agent', 'x-forwarded-proto', 'x-forwarded-for'] as const) {
+      const value = req.headers[name];
+      if (typeof value === 'string') headers[name] = value;
+    }
+    const answer = await fetch(new URL(target, this.loopbackUrl), { method, headers, redirect: 'manual',
+      ...(method === 'GET' ? {} : { body: JSON.stringify(body ?? {}) }) });
+    const text = await answer.text();
+    let parsed: unknown = text;
+    try { parsed = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+    return { status: answer.status, body: parsed };
   }
 
   /** Make `method path` as the caller of `req` (its session cookie or bearer),

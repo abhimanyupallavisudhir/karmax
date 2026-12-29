@@ -30,6 +30,11 @@ async function openConsole(page: Page, requests: unknown[]) {
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="main"></div><div id="app"></div>' });
     if (url.pathname.startsWith('/fonts/')) return route.fulfill({ body: fs.readFileSync(`web${url.pathname}`) });
     if (url.pathname === '/api/permission-requests') return route.fulfill({ json: requests });
+    // A row reads its task's Status asks (#1852): each request as its card says it (src/domain/task-asks.ts requestAsks).
+    if (url.pathname === `/api/tasks/${TASK}/status`) return route.fulfill({ json: { items: (requests as any[]).map((request) => ({
+      id: `permission:${request.id}`, kind: 'permission', requestId: request.id, section: 'you', open: true, done: false, createdAt: 1,
+      mayDecide: true, title: request.ask.question, body: request.reason,
+      inlineAnswers: [{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }] })) } });
     if (['/api/vault/requests', '/api/authorization-requests', '/api/repository-access-requests', '/api/connections'].includes(url.pathname))
       return route.fulfill({ json: [] });
     return route.fulfill({ json: {} });
@@ -43,7 +48,7 @@ async function openConsole(page: Page, requests: unknown[]) {
   await page.addScriptTag({ content: app });
 }
 
-it('a For me row names the project a request adds, with details in its tooltip', async () => {
+it('a For me row names the project a request adds, and why in its tooltip', async () => {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const errors: string[] = [];
@@ -61,9 +66,11 @@ it('a For me row names the project a request adds, with details in its tooltip',
     bgRenderMain = renderMain;
     renderMain();
   `), TASK);
-  const question = page.locator('[data-preq="preq_mx07uw7p312057c6ae"] .row-ask-q');
+  const question = page.locator('[data-ask="permission:preq_mx07uw7p312057c6ae"] .row-ask-q');
   await expect.poll(() => question.innerText().catch(() => '')).toBe('Let #1060\'s agent work in admin_docs too (as Developer)?');
-  expect(await question.getAttribute('title')).toBe('Projects: admin_docs (as Developer)');
+  // The row says what its Status card says: the question, and why the agent asks in its tooltip.
+  expect(await question.getAttribute('title')).toBe('Publish the admin docs.');
+  expect(await page.locator('[data-ask="permission:preq_mx07uw7p312057c6ae"] button').allInnerTexts()).toEqual(['Allow', 'Deny']);
   expect(await page.locator('#main').innerText()).not.toMatch(/\b0 permissions?\b/);
   expect(errors).toEqual([]);
   await page.close();

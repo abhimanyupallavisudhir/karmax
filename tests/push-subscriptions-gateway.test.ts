@@ -295,6 +295,15 @@ describe('push subscriptions through the gateway', () => {
     expect((await call('bob', 'GET', '/api/user/push-subscriptions')).body.some((device: any) => device.kind === 'fcm')).toBe(false);
     expect((await call('bob', 'DELETE', `/api/user/push-subscriptions/${rotated.body.id}`)).status).toBe(404);
 
+    // An app that draws an ask's answers as buttons says so (#1852); said once, a later registration that does not say keeps it.
+    expect((await call('alice', 'POST', '/api/user/push-subscriptions', { ...phone, token: 'g'.repeat(40), answers: 'yes' })).status).toBe(400);
+    await call('alice', 'POST', '/api/user/push-subscriptions', { ...phone, token: 'g'.repeat(40), answers: true });
+    const answering = async () => (await store.listPushSubscriptions('alice')).find((device) => device.kind === 'fcm' && device.token === 'g'.repeat(40));
+    expect(await answering()).toMatchObject({ answers: true });
+    await call('alice', 'POST', '/api/user/push-subscriptions', { ...phone, token: 'g'.repeat(40) });
+    expect(await answering()).toMatchObject({ answers: true });
+    expect((await call('alice', 'GET', '/api/user/push-subscriptions')).body.find((device: any) => device.kind === 'fcm')).toMatchObject({ answers: true });
+
     // A phone app holding several accounts registers its one token for each, alongside the others (wiki features/apps-multi-account).
     const shared = { ...phone, token: 'h'.repeat(40), alongside: true };
     expect((await call('alice', 'POST', '/api/user/push-subscriptions', { ...shared, alongside: 'yes' })).status).toBe(400);

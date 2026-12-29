@@ -205,12 +205,12 @@ fn scenario(run: &mut Run, fs: &Fs, folder: &Path, state_dir: &Path, remote: &Me
         let sid = register::user_sid().map_err(|e| e.message())?;
         *id = register::sync_root_id(&sid, tag);
         let icon = std::env::current_exe().map(|p| format!("{},0", p.display())).unwrap_or_default();
-        register::register(id, &folder.to_string_lossy(), "tavya self-test", &icon, None).map_err(|e| format!("Register: {}", e.message()))?;
+        let calls = register::register(id, &folder.to_string_lossy(), "tavya self-test", &icon, None).map_err(|e| format!("Register: {}", e.message()))?;
         let known = register::known(id);
         if known.get("byId").is_none_or(|v| v.is_null()) && known.get("explorer") != Some(&json!(true)) {
             return Err(format!("registered, but Windows doesn't know it: {known}"));
         }
-        Ok(json!({ "id": id.clone(), "known": known }))
+        Ok(json!({ "id": id.clone(), "known": known, "calls": calls }))
     })?;
     let session = {
         let engine = SyncEngine::with_remote(Box::new(remote.clone()), &state_dir.to_string_lossy(), "Test PC").map_err(|e| e.to_string())?;

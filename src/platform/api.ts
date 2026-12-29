@@ -75,9 +75,9 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { ANSWER_REF, RESEND_ANSWERS, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
+import { RESEND_ANSWERS, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { noteTabLinks, resolveTaskTabLinks, tabAttachment } from './browser-pages.js';
-import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
+import { TaskRecord, TaskView, AttentionAsk, type InboxItem, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
 import { chooseTaskData } from './task-data.js';
 import { askReachNotice, askReachNoticeKey, askRingKey, reachLine, unreachableNote } from '../domain/alert-reach.js';
@@ -114,8 +114,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
-import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
-import { isDataFileRef, messageAttachmentsData, validDataFileRef } from '../domain/message-attachments.js';
+import { isDataFileRef } from '../domain/message-attachments.js';
+import { checkFileRefs, checkPromptFiles, checkPromptImages, subTaskAttachments, type AttachmentSender } from './prompt-files.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
 import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesAgent, notesPageAgent, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
@@ -230,6 +230,7 @@ import { approverName, money as askMoney, offeredOwners, personalRequestTitle, s
 import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
+import { itemAnswers, type AskAnswer } from '../domain/ask-answers.js';
 import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
@@ -2210,42 +2211,20 @@ export class KarmaxApi {
     return files;
   }
 
-  /** What a sender attached in one send. The limits bind only the files that travel with the message: one kept in
-   * the project's Files (`FileRef.data`, wiki features/message-attachments) is any size, and as many as are sent. */
-  private async validatePromptFiles(projectId: string, files: FileRef[]): Promise<void> {
-    const inline = files.filter((file) => !isDataFileRef(file));
-    if (inline.length > MAX_FILES_PER_MESSAGE) throw new Error(`a prompt can attach at most ${MAX_FILES_PER_MESSAGE} files`);
-    const total = inline.reduce((sum, file) => sum + Number(file.bytes || 0), 0);
-    if (total > MAX_FILES_BYTES_PER_MESSAGE)
-      throw new Error(`attached files exceed the ${MAX_FILES_BYTES_PER_MESSAGE / 1024 / 1024} MiB prompt limit`);
-    // A new reference names a file of this project's Attachments only: what its sender uploaded there (a reference
-    // grants nothing — the agent reads it through Files as its task — but never points an agent anywhere else in the project).
-    for (const file of files.filter(isDataFileRef)) {
-      const place = validDataFileRef(file) && file.data.projectId === projectId ? await this.deps.store.getResourceAttachment(file.data.place) : undefined;
-      if (!place || place.projectId !== projectId || !messageAttachmentsData(place) || place.target.kind !== 'path'
-        || !file.data.path.startsWith(`${place.target.path}/`))
-        throw new Error(`file attachment is not in this project's Attachments: ${file.name}`);
-    }
-    (await this.validateFileRefs(projectId, files));
+  /** What a sender attached in one send (src/platform/prompt-files.ts); with `token`, what its caller reads in
+   * another project goes along. */
+  private async validatePromptFiles(projectId: string, files: FileRef[], token?: string): Promise<void> {
+    await checkPromptFiles(this.deps.store, projectId, files, token ? this.attachmentSender(token) : undefined);
+  }
+
+  /** The caller of `token` as the sender of attachments: what it may read in a project (`task:read`) it may forward. */
+  private attachmentSender(token: string): AttachmentSender {
+    return { reads: (projectId) => this.authz.can(token, 'task:read', { projectId }) };
   }
 
   /** Each reference well-formed, and its file readable in the project. */
   private async validateFileRefs(projectId: string, files: FileRef[]): Promise<void> {
-    for (const file of files) {
-      // Kept in Files: well-formed (its id the hash of where it is); read through Files as the task, so nothing to grant.
-      if (isDataFileRef(file)) {
-        if (!validDataFileRef(file)) throw new Error('invalid file attachment reference');
-        continue;
-      }
-      if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
-        || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
-        || !/^[a-z0-9][a-z0-9!#$&^_.+\-]*\/[a-z0-9][a-z0-9!#$&^_.+\-]*$/.test(file.mediaType)
-        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES
-        || (file.answer !== undefined && (typeof file.answer !== 'string' || !ANSWER_REF.test(file.answer))))
-        throw new Error('invalid file attachment reference');
-      if (!(await this.deps.store.attachmentAllowed(file.id, projectId)))
-        throw new Error(`file attachment is not available in this project: ${file.name}`);
-    }
+    await checkFileRefs(this.deps.store, projectId, files);
   }
 
   /** Validate configured repository selections without making repositories a
@@ -4304,7 +4283,7 @@ export class KarmaxApi {
    * queued, off its parent's work as it is then (`queueSubTaskDraft`). Its
    * params take only agent fields, as create_sub_task's do. */
   async createSubTaskDraft(token: string, parentTaskId: string,
-    input: { title?: unknown; prompt?: unknown; params?: unknown }): Promise<TaskRecord & { dataChoices?: string[] }> {
+    input: { title?: unknown; prompt?: unknown; params?: unknown; images?: unknown; files?: unknown }): Promise<TaskRecord & { dataChoices?: string[] }> {
     const parent = (await this.deps.store.getTask(parentTaskId));
     if (!parent) throw new NotFoundError(`no task ${parentTaskId}`);
     const caller = (await this.require(token, 'create_sub_task', { projectId: parent.projectId, taskId: parentTaskId }));
@@ -4319,6 +4298,8 @@ export class KarmaxApi {
     const title = givenTitle ?? derivedTaskTitle({ prompt });
     const { params, dataChoices } = (await subTaskParams(this.deps.store, { projectId: parent.projectId, parentTaskId, params: input.params,
       agentCreated: caller.kind === 'agent', ...(this.deps.providerConnections ? { computers: this.deps.providerConnections } : {}) }));
+    // What its agent attached (create_sub_task's `files`), kept on the draft as a task form keeps a person's.
+    const attached = await subTaskAttachments(this.deps.store, parent.projectId, input);
     // The draft shows the machine it will run on: its parent's own Computer,
     // with what it chose over it (a person can still change it before it runs).
     const computer = childComputer(parent.params, params?.computer);
@@ -4331,7 +4312,7 @@ export class KarmaxApi {
       titleManual: !!givenTitle,
       workflow: 'software-dev',
       workflowVersion: parent.workflowVersion ?? '1.0.0',
-      params: { ...params, ...(computer ? { computer } : {}), prompt, draft: true,
+      params: { ...params, ...(computer ? { computer } : {}), prompt, ...attached, draft: true,
         ...withPriceBy(childPriceBy(computer, await this.priceSetter(caller))) },
       parentTaskId,
       createdBy: ownAgent ? parentAgent : (await this.taskCreator(caller, parent.projectId)) ?? parentAgent,
@@ -5930,13 +5911,118 @@ export class KarmaxApi {
     return { task, caller: this.todoCaller(record, taskId) };
   }
 
-  /** `GET /api/tasks/:id/todos`: the items — what the task waits on from people among them — and which Reviews of it wait on the caller. */
-  async listTodos(token: string, taskId: string): Promise<TodoList> {
+  /** `GET /api/tasks/:id/todos`: the items — what the task waits on from people among them — and which Reviews of it wait on the caller.
+   *  `answers`: each item's one-tap answers for the caller too (`inlineAnswers`, src/domain/ask-answers.ts): what a list row
+   *  and a notification offer. Off by default: Confirm's one-tap checks read GitHub, and the task page needs none. */
+  async listTodos(token: string, taskId: string, options: { answers?: boolean } = {}): Promise<TodoList> {
     const { task, caller } = await this.todoTask(token, taskId, false);
     const reader = await this.require(token, 'get_task', { projectId: task.projectId, taskId });
     const snapshot = (await this.deps.store.taskSnapshotAsync(taskId)) ?? undefined;
     const view = snapshot && await this.withLiveWait(taskId, snapshot).catch(() => snapshot);
-    return this.todos.list(taskId, caller, view, await this.todoAsks(token, reader, task, view));
+    const list = await this.todos.list(taskId, caller, view, await this.todoAsks(token, reader, task, view));
+    if (!options.answers) return list;
+    const answers = await this.askAnswersOf(token, task, view, list);
+    return { ...list, items: list.items.map((item) => {
+      const own = answers.get(item.id);
+      return own?.length ? { ...item, inlineAnswers: own.map(({ route: _route, ...answer }) => answer) } : item;
+    }) };
+  }
+
+  /** Each item's one-tap answers for the reader of `list` (src/domain/ask-answers.ts), with the calls they make. */
+  private async askAnswersOf(token: string, task: TaskRecord, view: TaskView | undefined, list: TodoList): Promise<Map<string, AskAnswer[]>> {
+    const reviewed = list.items.some((item) => (item.kind === 'review' || item.kind === 'review-named') && item.mayDecide === true
+      && item.requestId === task.id && !item.done);
+    const confirm = reviewed ? await this.oneTapConfirm(token, task, view, list).catch(() => undefined) : undefined;
+    const out = new Map<string, AskAnswer[]>();
+    for (const item of list.items) {
+      const answers = itemAnswers(task.id, item, { confirm: !!confirm })
+        .map((answer) => (answer.id === 'confirm' && confirm?.otherAttempts
+          ? { ...answer, route: { ...answer.route, body: { ...answer.route.body, otherAttempts: confirm.otherAttempts } } } : answer));
+      if (answers.length) out.set(item.id, answers);
+    }
+    return out;
+  }
+
+  /**
+   * Whether the reader's Confirm of this task's Review is one tap, as the task page's Confirm would be without a
+   * dialog (web/app.js runTaskAction): in Review, no other branch's pull request waiting with it, no other attempts
+   * to keep or cancel (or a saved choice, which it carries), and not held for someone who may merge. Who may confirm
+   * is the signal route's own check, as on the page.
+   */
+  private async oneTapConfirm(token: string, task: TaskRecord, view: TaskView | undefined, list: TodoList): Promise<{ otherAttempts?: string } | undefined> {
+    if (view?.stage !== 'review' || ['done', 'cancelled', 'failed'].includes(view.status ?? '')) return undefined;
+    if (list.reviewsForYou.some((id) => id !== task.id)) return undefined;
+    if (view.waitingFor?.kind === 'human' && view.waitingFor.reason === 'ci') return undefined;
+    let otherAttempts: string | undefined;
+    const group = await this.deps.store.attemptGroup(task.id).catch(() => undefined);
+    if (group && !group.committedAttemptId && group.attempts.some((attempt) => attempt.id !== task.id
+      && !['done', 'cancelled', 'failed'].includes(attempt.lastView?.status ?? '')) && await this.attemptsReachMerge(task)) {
+      const chosen = await this.deps.store.otherAttemptsDefault(task.id);
+      if (!chosen || chosen === 'ask') return undefined;
+      otherAttempts = chosen;
+    }
+    const open = (view.prs?.length ? view.prs : view.pr ? [view.pr] : []).some((pr) => pr.state === 'open' && !pr.merged);
+    if (open && (await this.mergeEligibility(token, task.id)).blocked) return undefined;
+    return otherAttempts ? { otherAttempts } : {};
+  }
+
+  /**
+   * One inline answer of a task's ask, as the caller may give it now (POST /api/tasks/:id/asks/:item/answer, and from a
+   * notification POST /api/inbox/:id/answer): `open` with the answer and the call it makes; `answered` when the ask no
+   * longer waits on anyone (answered elsewhere, withdrawn, the task moved on); `changed` when it still waits but no
+   * longer offers this answer to the caller. The caller (the gateway) makes the call as them, through the ask's route.
+   */
+  async inlineAnswer(token: string, taskId: string, itemId: string, answerId: string): Promise<
+    { state: 'open'; answer: AskAnswer; item: TodoItemView } | { state: 'answered' } | { state: 'changed'; item: TodoItemView }> {
+    const { task } = await this.todoTask(token, taskId, false);
+    const reader = await this.require(token, 'get_task', { projectId: task.projectId, taskId: task.id });
+    const snapshot = (await this.deps.store.taskSnapshotAsync(task.id)) ?? undefined;
+    const view = snapshot && await this.withLiveWait(task.id, snapshot).catch(() => snapshot);
+    const list = await this.todos.list(task.id, await this.todoTask(token, taskId, false).then((found) => found.caller), view,
+      await this.todoAsks(token, reader, task, view));
+    const item = list.items.find((candidate) => candidate.id === itemId);
+    if (!item || item.done || item.dismissed || item.replaced || item.withdrawn || item.open === false) return { state: 'answered' };
+    if ((item.kind === 'review' || item.kind === 'review-named') && view?.stage !== 'review') return { state: 'answered' };
+    const answer = (await this.askAnswersOf(token, task, view, { ...list, items: [item] })).get(item.id)?.find((candidate) => candidate.id === answerId);
+    return answer ? { state: 'open', answer, item } : { state: 'changed', item };
+  }
+
+  /**
+   * An inbox row's one-tap answers for its person (its notification's buttons, src/domain/ask-answers.ts): their
+   * Status item's, read with a short-lived token of theirs that never leaves the server (as autoApproverToken), so
+   * what it offers is exactly what their row and click would. None for a notice, or an ask with none.
+   */
+  async inboxAnswers(inbox: InboxItem): Promise<{ item: string; title: string; answers: NonNullable<TodoItemView['inlineAnswers']> } | undefined> {
+    if (inbox.subject || !['approval-requested', 'needs-you', 'escalated', 'review-requested'].includes(inbox.kind)) return undefined;
+    const task = await this.deps.store.getTask(inbox.taskId);
+    if (!task) return undefined;
+    const token = await this.autoApproverToken(inbox.userId, task, inbox.organizationId);
+    if (!token) return undefined;
+    try {
+      const list = await this.listTodos(token, task.id, { answers: true });
+      const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
+      const item = this.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
+      return item?.inlineAnswers?.length ? { item: item.id, title: item.title, answers: item.inlineAnswers } : undefined;
+    } finally {
+      await this.deps.tokens.revoke(token).catch(() => undefined);
+    }
+  }
+
+  /**
+   * The Status item an inbox row asks about, for its person (a notification's answers are that item's): a request
+   * by its id; a question, the task's newest open question (its wait's first); a Review, the task's own.
+   */
+  inboxAskItem(item: Pick<InboxItem, 'kind' | 'taskId'>, requestId: string | undefined, list: TodoList): TodoItemView | undefined {
+    const open = (candidate: TodoItemView) => !candidate.done && !candidate.dismissed && !candidate.replaced && !candidate.withdrawn && candidate.open !== false;
+    if ((item.kind === 'approval-requested' || item.kind === 'needs-you') && requestId)
+      return list.items.find((candidate) => candidate.kind && candidate.kind !== 'question' && candidate.requestId === requestId && open(candidate));
+    if (item.kind === 'escalated') {
+      const questions = list.items.filter((candidate) => candidate.kind === 'question' && open(candidate) && candidate.mayDecide !== false);
+      return questions.find((candidate) => candidate.wait) ?? questions.sort((a, b) => b.createdAt - a.createdAt)[0];
+    }
+    if (item.kind === 'review-requested')
+      return list.items.find((candidate) => (candidate.kind === 'review' || candidate.kind === 'review-named') && candidate.requestId === item.taskId && open(candidate));
+    return undefined;
   }
 
   /**
@@ -13635,12 +13721,18 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     }
   }
 
-  async messageAgent(token: string, ref: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
+  async messageAgent(token: string, ref: string, text: string, role?: string,
+    /** Files attached to it (message_agent's `files`, uploaded to the task's project first). */
+    attached: { images?: ImageRef[]; files?: FileRef[] } = {}): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
     const task = await this.messageableByRef(token, ref);
     const taskId = task.id;
     const caller = task ? (await this.requireMessage(token, task)) : undefined;
+    const images = attached.images?.length ? attached.images : undefined, files = attached.files?.length ? attached.files : undefined;
+    // Checked before either way on, so a task continued from this one takes what crossed here.
+    if (images) await checkPromptImages(this.deps.store, task.projectId, images, this.attachmentSender(token));
+    if (files) await this.validatePromptFiles(task.projectId, files, token);
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
-    if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
+    if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, ...(images ? { images } : {}), ...(files ? { files } : {}), agent })) };
     // Another task's agent or a person says it as themselves. One of the
     // task's own agents other than the main one (its Responder, a Reviewer, an
     // agent called in) says it as itself, to the agent it names: unsigned, a
@@ -13652,7 +13744,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       ? { role: 'agent' as const, author: caller.participant, to: [agentSelector(role ?? MAIN_AGENT)] } : undefined;
     const from = caller && !own ? await this.speaker(caller, task.projectId) : colleague;
     const message = await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, role,
-      undefined, undefined, undefined, undefined, from);
+      images, files, undefined, undefined, from);
     return message ? { message } : {};
   }
 
@@ -13678,7 +13770,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     if (!task) throw new NotFoundError(`no task ${taskId}`);
     const sender = (await this.deps.tokens.verify(token));
     if (!sender) throw new CapabilityError('who sends this message is unknown');
-    if (input.files?.length) (await this.validatePromptFiles(task.projectId, input.files));
+    if (input.files?.length) (await this.validatePromptFiles(task.projectId, input.files, token));
     return this.keepMessage(taskId, input, sender.principal, await this.speaker(sender, task.projectId));
   }
 
@@ -14010,7 +14102,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     // A blank follow-up would resume the agent on an empty message.
     if (signal === SIG.followUp && !text?.trim() && !images?.length && !files?.length)
       throw new ValidationError('a follow-up needs text or an attachment');
-    if (files?.length) (await this.validatePromptFiles(scopedTask.projectId, files));
+    if (files?.length) (await this.validatePromptFiles(scopedTask.projectId, files, token));
     if (attemptChoice?.otherAttempts !== undefined && !['keep', 'cancel'].includes(attemptChoice.otherAttempts))
       throw new ValidationError('otherAttempts must be keep or cancel');
     if (attemptChoice?.saveOtherAttemptsDefault) {

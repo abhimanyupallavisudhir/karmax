@@ -63,7 +63,7 @@ it('shows a held task’s request on its row in every list, and approves it ther
     await page.locator('.task-row').first().waitFor();
     const task = await f.hold('Verify the docs');
     const row = page.locator(`.task-row[data-draft="${task.id}"]`);
-    const ask = row.locator(`[data-areq="${task.authorizationRequest.id}"]`);
+    const ask = row.locator(`[data-ask="authorization:${task.authorizationRequest.id}"]`);
     const question = await f.question(task.id);
     const asked = async () => {
       await ask.waitFor();
@@ -166,7 +166,7 @@ it('shows a request on the row of a task waiting for its trigger, and of a serie
     await page.goto(`${g.url}/initech/website?q=`);
     for (const [task, selector] of [[armed, 'data-armed'], [series, 'data-series']] as const) {
       await step(`${selector} row`, async () => {
-        const ask = page.locator(`.task-row[${selector}="${task.id}"] [data-areq]`);
+        const ask = page.locator(`.task-row[${selector}="${task.id}"] [data-ask^="authorization:"]`);
         await ask.waitFor();
         const num = (await g.store.getTask(task.id))!.num;
         expect(await ask.locator('.row-ask-q').innerText()).toBe(`Let #${num}'s agent act as Maintainer in Website?`);

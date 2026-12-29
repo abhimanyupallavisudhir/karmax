@@ -575,8 +575,13 @@ function start() {
         getUpdateStatus: async () => updates.status(),
         checkForUpdates: async () => updates.check(),
         installUpdate: async () => { quitting = true; if (!updates.install()) quitting = false; },
+        // An ask's notification with its one-tap answers as buttons (#1852, wiki features/push-and-voice § Answers in a
+        // notification): Electron shows buttons on macOS only, so elsewhere {shown: false} and the console shows its own.
+        // A press, or a click, goes back to the console that asked (`notificationAction`), which gives the answer.
+        notifyAsk: async (options, context) => ({ shown: askNotifications.show(options || {}, context.webContents) }),
+        closeAsk: async ({ tag } = {}) => { askNotifications.close(tag); },
       },
-      events: ['open', 'updateStatus'],
+      events: ['open', 'updateStatus', 'notificationAction'],
       onListen: (eventName, contents) => { if (eventName === 'open' && contents === shownContents()) flushPendingOpen(contents); },
     });
     bridge.register('TavyaOfflineFiles', slot(accounts.shown()).offline ? {
@@ -780,6 +785,31 @@ function openExternal(url) {
     if (['https:', 'http:', 'mailto:'].includes(protocol)) shell.openExternal(url).catch((error) => log('open external', error.message));
   } catch { /* not a URL */ }
 }
+
+/**
+ * The asks' notifications with buttons (macOS: Electron's `actions`), one per task (its tag), replaced by the next.
+ * Labels are the server's fixed words (src/domain/ask-answers.ts); at most three.
+ */
+const askNotifications = {
+  shown: new Map(),
+  show({ title, body, tag, silent, answers }, contents) {
+    if (!MAC || !Notification.isSupported() || !Array.isArray(answers) || !answers.length || typeof tag !== 'string') return false;
+    const buttons = answers.filter((answer) => answer && typeof answer.id === 'string' && typeof answer.label === 'string' && answer.label.length <= 40).slice(0, 3);
+    if (!buttons.length) return false;
+    this.close(tag);
+    const notification = new Notification({ title: String(title || 'tavya'), body: String(body || ''), silent: !!silent,
+      actions: buttons.map((answer) => ({ type: 'button', text: answer.label })) });
+    const tell = (answer) => { if (!contents.isDestroyed()) contents.send('tavya:event', 'TavyaDesktop', 'notificationAction', { tag, answer }); };
+    notification.on('action', (_event, index) => { this.forget(tag, notification); tell(buttons[index]?.id ?? null); });
+    notification.on('click', () => { this.forget(tag, notification); tell(null); });
+    notification.on('close', () => this.forget(tag, notification));
+    this.shown.set(tag, notification);
+    notification.show();
+    return true;
+  },
+  close(tag) { const shown = this.shown.get(tag); this.shown.delete(tag); shown?.close(); },
+  forget(tag, notification) { if (this.shown.get(tag) === notification) this.shown.delete(tag); },
+};
 
 function notify(title, body, onClick) {
   if (!Notification.isSupported()) return log(title, body);

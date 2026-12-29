@@ -2066,6 +2066,8 @@ export class Store {
     // token (\`endpoint\` keeps the row's unique address, \`token\` the FCM token), each tied to the sign-in that made it.
     if (!pushCols.some(column => column.name === 'token')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN token TEXT');
     if (!pushCols.some(column => column.name === 'signIn')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN signIn TEXT');
+    // A phone app that draws an ask's answers as buttons (#1852, NativePushDevice.answers).
+    if (!pushCols.some(column => column.name === 'answers')) await this.db.exec('ALTER TABLE push_subscriptions ADD COLUMN answers INTEGER');
     await this.db.exec('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_token ON push_subscriptions(token)');
     // Which ask a ring was about (#1494): another ask on the task is not held for the same ask's 5 minutes.
     const ringCols = await this.db.prepare('PRAGMA table_info(alert_rings)').all() as { name: string }[];
@@ -7127,6 +7129,12 @@ export class Store {
     return rows.map(rowToInbox);
   }
 
+  /** One of a person's inbox rows by its id (gone once its ask was discharged: undefined). */
+  async inboxItem(userId: string, id: string): Promise<InboxItem | undefined> {
+    const r = (await this.db.prepare('SELECT * FROM inbox WHERE id=? AND userId=?').get(id, userId)) as Parameters<typeof rowToInbox>[0] | undefined;
+    return r ? rowToInbox(r) : undefined;
+  }
+
   async markInbox(userId: string, id: string, unread: boolean): Promise<InboxItem | undefined> {
     return this.db.transaction(async () => {
 
@@ -7555,6 +7563,7 @@ export class Store {
     const address = input.kind === 'fcm' ? input.token : input.kind === 'desktop' ? `desktop:${input.key}` : input.endpoint;
     const [p256dh, auth] = input.kind === 'web' || input.kind === undefined ? [input.keys.p256dh, input.keys.auth] : ['', ''];
     const platform = input.kind === 'fcm' ? input.platform : null;
+    const answers = input.kind === 'fcm' && input.answers !== undefined ? (input.answers ? 1 : 0) : undefined;
     if (input.kind === 'fcm' && input.alongside) return (await this.saveAlongsidePushDevice(userId, input, now))!;
     return this.db.transaction(async () => {
       (await this.db.lock(`push-subscription:${address}`));
@@ -7571,8 +7580,8 @@ export class Store {
       const existing = (await this.db.prepare('SELECT id, userId FROM push_subscriptions WHERE endpoint=?').get(address)) as PushSubscriptionRow | undefined;
       const label = input.label?.trim().slice(0, 80) || null;
       if (existing && String(existing.userId) === userId) {
-        (await this.db.prepare('UPDATE push_subscriptions SET p256dh=?, auth=?, label=?, kind=?, platform=? WHERE id=?')
-          .run(p256dh, auth, label, kind, platform, existing.id));
+        (await this.db.prepare('UPDATE push_subscriptions SET p256dh=?, auth=?, label=?, kind=?, platform=?, answers=COALESCE(?, answers) WHERE id=?')
+          .run(p256dh, auth, label, kind, platform, answers ?? null, existing.id));
         return (await this.pushSubscription(String(existing.id)))!;
       }
       if (existing) (await this.removePushDevice((await this.db.prepare('SELECT * FROM push_subscriptions WHERE id=?')
@@ -7580,8 +7589,8 @@ export class Store {
       const id = newId('push');
       // A device that can ring them: should every device go, the next ask nothing can ring is worth a tip again.
       (await this.kvDeletePrefix(missedAlertPrefix(userId)));
-      (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, kind, platform));
+      (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform, answers)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, userId, address, p256dh, auth, label, now, kind, platform, answers || null));
       (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind, ...(platform ? { platform } : {}), ...(label ? { label } : {}) }, now));
       return (await this.pushSubscription(id))!;
     });
@@ -7611,21 +7620,22 @@ export class Store {
       for (const row of gone.values())
         (await this.removePushDevice(row, String(row.id) === input.replaces || String(row.signIn ?? '') === input.signIn ? 'its token rotated' : 'the app now holds several accounts', now));
       if (kept) {
-        (await this.db.prepare('UPDATE push_subscriptions SET endpoint=?, label=?, platform=?, token=?, signIn=? WHERE id=?')
-          .run(address, label ?? kept.label ?? null, input.platform, input.token, input.signIn ?? kept.signIn ?? null, kept.id));
+        (await this.db.prepare('UPDATE push_subscriptions SET endpoint=?, label=?, platform=?, token=?, signIn=?, answers=? WHERE id=?')
+          .run(address, label ?? kept.label ?? null, input.platform, input.token, input.signIn ?? kept.signIn ?? null,
+            input.answers === undefined ? kept.answers ?? null : input.answers ? 1 : 0, kept.id));
         return (await this.pushSubscription(String(kept.id)))!;
       }
       const id = newId('push');
       (await this.kvDeletePrefix(missedAlertPrefix(userId)));
-      (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform, token, signIn)
-        VALUES (?, ?, ?, '', '', ?, ?, 'fcm', ?, ?, ?)`).run(id, userId, address, label, now, input.platform, input.token, input.signIn ?? null));
+      (await this.db.prepare(`INSERT INTO push_subscriptions (id, userId, endpoint, p256dh, auth, label, createdAt, kind, platform, token, signIn, answers)
+        VALUES (?, ?, ?, '', '', ?, ?, 'fcm', ?, ?, ?, ?)`).run(id, userId, address, label, now, input.platform, input.token, input.signIn ?? null, input.answers ? 1 : null));
       (await this.auditPushDevice(userId, `user:${userId}`, 'push-device.added', { device: id, kind: 'fcm', platform: input.platform, alongside: true, ...(label ? { label } : {}) }, now));
       return (await this.pushSubscription(id))!;
     });
   }
 
   /** The phone's FCM token rotated: this sign-in's row (if push is on for it) takes the new one. Undefined when it has none. */
-  async rotatePushDevice(userId: string, input: { token: string; platform: 'android' | 'ios'; signIn: string; label?: string }, now = Date.now()): Promise<PushSubscriptionRecord | undefined> {
+  async rotatePushDevice(userId: string, input: { token: string; platform: 'android' | 'ios'; signIn: string; label?: string; answers?: boolean }, now = Date.now()): Promise<PushSubscriptionRecord | undefined> {
     return this.saveAlongsidePushDevice(userId, { kind: 'fcm', ...input, alongside: true }, now, true);
   }
 
@@ -10147,6 +10157,12 @@ export class Store {
 
   async attachmentAllowed(attachmentId: string, projectId: string): Promise<boolean> {
     return !!(await this.db.prepare('SELECT 1 FROM attachment_scopes WHERE attachmentId = ? AND projectId = ?').get(attachmentId, projectId));
+  }
+
+  /** The projects an attachment is readable in. */
+  async attachmentProjects(attachmentId: string): Promise<string[]> {
+    return (await this.db.prepare('SELECT projectId FROM attachment_scopes WHERE attachmentId = ? ORDER BY projectId').all(attachmentId) as Array<{ projectId: string }>)
+      .map((row) => row.projectId);
   }
 
   async attachmentIsScoped(attachmentId: string): Promise<boolean> {
@@ -16488,7 +16504,7 @@ function rowToPushSubscription(r: PushSubscriptionRow): PushSubscriptionRecord {
   const base = { id: String(r.id), userId: String(r.userId), ...(r.label ? { label: String(r.label) } : {}),
     createdAt: Number(r.createdAt), ...(r.lastPushedAt == null ? {} : { lastPushedAt: Number(r.lastPushedAt) }) };
   if (r.kind === 'fcm') return { ...base, kind: 'fcm', token: String(r.token ?? r.endpoint), platform: r.platform === 'ios' ? 'ios' : 'android',
-    ...(r.token ? { alongside: true } : {}), ...(r.signIn ? { signIn: String(r.signIn) } : {}) };
+    ...(r.token ? { alongside: true } : {}), ...(r.signIn ? { signIn: String(r.signIn) } : {}), ...(Number(r.answers) === 1 ? { answers: true } : {}) };
   if (r.kind === 'desktop') return { ...base, kind: 'desktop', key: String(r.endpoint).replace(/^desktop:/, '') };
   return { ...base, kind: 'web', endpoint: String(r.endpoint), keys: { p256dh: String(r.p256dh), auth: String(r.auth) } };
 }
