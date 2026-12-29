@@ -102,6 +102,11 @@ export interface SmsLogEntry { at: number; device: string; taskId: string; item:
 
 const PLATFORM_NAMES: Record<SmsPlatform, string> = { iphone: 'iPhone', android: 'Android phone' };
 
+/** When a code ask last asked: its Resend code (#1853's `resentAt`) asks again and restarts its time limit. */
+function askedAt(ask: { createdAt: number }): number {
+  return Math.max(ask.createdAt, 'resentAt' in ask && typeof ask.resentAt === 'number' ? ask.resentAt : 0);
+}
+
 export class SmsCodes {
   private readonly bursts = new Map<string, { minute: number; count: number }>();
   constructor(private readonly deps: SmsCodesDeps) {}
@@ -223,7 +228,7 @@ export class SmsCodes {
     const out: CodeAskCandidate[] = [];
     for (const taskId of await this.deps.store.personAskTaskIds(userId)) {
       const derived = await this.deps.store.derivedAsks(taskId).catch(() => undefined);
-      const asks = (derived?.asks ?? []).filter((ask) => askOpen(ask) && !!ask.form && ask.createdAt >= since && !!codeAskOf(ask.form));
+      const asks = (derived?.asks ?? []).filter((ask) => askOpen(ask) && !!ask.form && askedAt(ask) >= since && !!codeAskOf(ask.form));
       if (!asks.length) continue;
       const task = await this.deps.store.getTask(taskId);
       const organizationId = task && (await this.deps.store.getProject(task.projectId))?.organizationId;
@@ -235,7 +240,7 @@ export class SmsCodes {
         for (const ask of asks) {
           const item = items.get(ask.id);
           if (!item || item.mayDecide === false || !askOpen(item)) continue;
-          out.push({ taskId, item: ask.id, asker: ask.asker ?? MAIN_AGENT, createdAt: ask.createdAt, title: ask.title,
+          out.push({ taskId, item: ask.id, asker: ask.asker ?? MAIN_AGENT, createdAt: askedAt(ask), title: ask.title,
             ...(ask.body ? { body: ask.body } : {}), form: ask.form!, taskTitle: task.title, ...(task.num != null ? { taskNum: task.num } : {}) });
         }
       } finally { await this.deps.revokeToken(token).catch(() => undefined); }
