@@ -72,6 +72,14 @@ describe('verified app links', () => {
       android: 'https://play.google.com/store/apps/details?id=io.tavya.app' });
   });
 
+  it('carry the iPhone codes Shortcut, only as an iCloud Shortcut link (wiki features/sms-codes)', async () => {
+    for (const bad of ['https://evil.example/shortcuts/abc', 'https://www.icloud.com/photos/abc', 'http://www.icloud.com/shortcuts/abc'])
+      expect((await settings('PUT', { smsShortcutUrl: bad })).status).toBe(400);
+    const saved = await settings('PUT', { androidCertFingerprints: [colons], appleTeamId: 'ABCDE12345', smsShortcutUrl: 'https://www.icloud.com/shortcuts/0123abcd' });
+    expect(saved.status).toBe(200);
+    expect(((await (await settings('GET')).json()) as any).settings.smsShortcutUrl).toBe('https://www.icloud.com/shortcuts/0123abcd');
+  });
+
   it('are an installation setting with an API route in the catalog', async () => {
     expect(routeCapability('GET', '/api/settings/app-links')).toBe('settings:read');
     expect(routeCapability('PUT', '/api/settings/app-links')).toBe('settings:write');

@@ -7,8 +7,9 @@ import type { Store } from '../store/db.js';
 /**
  * Codes texted to a person's phone (wiki features/sms-codes, task #1855):
  *
- * - `POST /api/sms` — the phone's one call: `Authorization: Bearer tvs_…`,
- *   `{text, from?}`. Answers 204 whatever became of the text (the phone learns
+ * - `POST /api/sms` — the phone's one call: `Authorization: Bearer tvs_…`
+ *   (the Android app), or `POST /api/sms/tvs_…` (the iPhone Shortcut's one
+ *   pasted link), with `{text, from?}`. Answers 204 whatever became of the text (the phone learns
  *   nothing: its token reads nothing), 401 for a token that is not a live
  *   phone's, 429 past SMS_PER_MINUTE.
  * - `/api/user/sms…` — the person's own setup, from their browser or the app:
@@ -33,10 +34,13 @@ export class SmsRoutes {
 
   /** `POST /api/sms`, before any session is read: the phone has none. */
   async handlePublic(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> {
-    if (url.pathname !== SMS_PATH) return false;
+    // The token in a header, or as the link's last part: the iPhone Shortcut is given one link to paste, as an
+    // incoming webhook's URL is its credential (its power is the same: submit, never read).
+    const inPath = url.pathname.startsWith(`${SMS_PATH}/`) ? url.pathname.slice(SMS_PATH.length + 1) : undefined;
+    if (url.pathname !== SMS_PATH && inPath === undefined) return false;
     const { json } = this.deps;
     if (req.method !== 'POST') { json(res, 405, { error: 'POST a text' }, { allow: 'POST' }); return true; }
-    const bearer = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
+    const bearer = inPath ?? /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization ?? ''))?.[1];
     const device = bearer ? await this.deps.codes.device(bearer) : undefined;
     if (!device) { json(res, 401, { error: 'Not a phone of yours: set it up again in tavya' }); return true; }
     if (!this.deps.codes.allow(device)) { json(res, 429, { error: 'Too many texts' }, { 'retry-after': '60' }); return true; }

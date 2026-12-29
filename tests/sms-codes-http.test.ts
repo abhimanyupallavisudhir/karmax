@@ -129,6 +129,16 @@ describe('POST /api/sms', () => {
     expect((await f.g.store.kvEntries('sms-offer:')).length).toBe(0);
   });
 
+  it('the iPhone Shortcut\'s link carries its token: POST /api/sms/<token> takes the text the same way', async () => {
+    const { token } = await phone();
+    const { item } = await codeAsk('Linear signup');
+    const response = await fetch(`${f.g.url}/api/sms/${token}`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'Your Linear login code is 840221' }) });
+    expect(response.status).toBe(204);
+    expect(JSON.stringify(answers()[0]?.args)).toContain(item);
+    expect((await fetch(`${f.g.url}/api/sms/${token}`)).status).toBe(405);
+  });
+
   it('the setup test: the code it shows, texted, marks the phone tested and answers no ask', async () => {
     const { token, device } = await phone('android');
     const started = await f.call('POST', `/api/user/sms/devices/${device.id}/test`);
@@ -151,6 +161,7 @@ describe('POST /api/sms', () => {
     expect(grants.find((g: any) => g.id === device.id)).toMatchObject({ kind: 'sms', expiresAt: null });
     expect((await f.call('DELETE', `/api/user/sms/devices/${device.id}`)).status).toBe(200);
     expect((await text(token, { text: 'Your code is 123456' })).status).toBe(401);
+    expect((await fetch(`${f.g.url}/api/sms/${token}`, { method: 'POST', body: JSON.stringify({ text: 'Your code is 1234' }) })).status).toBe(401);
     expect((await text('tvs_' + 'x'.repeat(43), { text: 'Your code is 123456' })).status).toBe(401);
     expect((await fetch(`${f.g.url}/api/sms`, { method: 'POST', body: '{}' })).status).toBe(401);
   });
