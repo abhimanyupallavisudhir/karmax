@@ -40,6 +40,10 @@ export const ATTACH_FILES_TOOL_TEXT = 'Files of your world to attach (paths rela
   + 'larger ones into its project\'s Files (Attachments), any size. Uploaded to that task\'s project, so they work across projects. '
   + 'To pass on a file someone attached to a message to you, give the path you were told it is at (.karmax-injection/attachments/…), fetched or not.';
 
+/** The same, short, where Antigravity's tool budget counts it (create_sub_task,
+ * message_agent; ANTIGRAVITY_TOOL_BYTES): the full text is on create_task. */
+export const ATTACH_FILES_SHORT_TEXT = 'World files to attach, as on create_task; a message attachment\'s path passes it on.';
+
 /** The gateway as a turn's tools reach it, under the turn's token. */
 export interface AttachTransport {
   request(method: string, path: string, body?: unknown): Promise<unknown>;
