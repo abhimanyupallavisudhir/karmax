@@ -11101,7 +11101,8 @@ async function loadRowDecisions(t) {
     // A load overtaken by a newer one (its key changed meanwhile) leaves the newer one's answer alone.
     if (rowDecisionLoads.get(t.id) !== load) return;
     // Questions with evidence, and a Review with the task's artifacts (what it is reviewed on).
-    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || (item.attachments?.length && todoIsDerived(item))
+    // A time-limited ask's Resend is one tap too (wiki features/time-limited-asks § Resend).
+    const asks = (status?.items || []).filter((item) => ROW_STATUS_ASK_KINDS.has(item.kind) || ((item.attachments?.length || item.resend) && todoIsDerived(item))
       || todoIsReview(item) || isArtifact(item));
     rowDecisions.set(t.id, { key, credential, permission, authorization, repository, connections: connections.filter((c) => c.taskId === t.id), asks, items });
   })().finally(() => { if (rowDecisionLoads.get(t.id) === load) rowDecisionLoads.delete(t.id); });
@@ -21423,7 +21424,7 @@ function withMessageForms(html, ctx, v = S.view) {
     // typing never changes its message's markup: a repaint keeps the row, and the
     // fields in it as they are (text, caret, a phone's word being composed, height).
     const html = KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '', keys: live,
-      headless: live && !!ctx?.headless && at === 0 });
+      headless: live && !!ctx?.headless && at === 0, resend: !!askId && !S.publicView });
     // Where its media are read from: the asking message's saved copies (wiki features/form-media § Media).
     const mediaSrc = ctx?.messageId ? `question:${ctx.messageId}` : askId;
     return mediaSrc && KarmaxMarkdown.formMediaRefs(form).length ? html.replace('<form ', `<form data-media-src="${esc(mediaSrc)}" `) : html;
@@ -22107,7 +22108,10 @@ function messageFormStates(entries) {
     const said = personMessageText(entry);
     if (said != null) {
       // The form its head names (the one filled in), else the latest open one it reads as the answer to.
-      const named = formAnswerRef(said)?.id;
+      const ref = formAnswerRef(said);
+      const named = ref?.id;
+      // Asking for it again (a time-limited ask's Resend) answers nothing: the form stays open for the new code.
+      if (named && KarmaxMarkdown.asksResend(ref.rest.replace(/^\[narrated:\] ?/, ''))) return;
       const match = (named && open.find((item) => item.id === named)) || open.findLast(({ form }) => answersForm(form, said));
       if (match) { match.state.answered.add(match.index); open.splice(open.indexOf(match), 1); }
       return;
@@ -22126,12 +22130,12 @@ function messageFormStates(entries) {
 //   > Re: Question · form:a1160:0 · asked 16 Dec 08:01 UTC — Hosting: what next?
 // The console sends its first part; the server writes it whole for the agent.
 function formAnswerRef(text) {
-  const match = /^> Re: Question · (form:[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/.exec(String(text || ''));
+  const match = /^> Re: Question · ((?:form|question):[^\s·]+)(?: · asked ([^\n]*?))?(?: — ([^\n]*))?[ \t]*(?:\n+|$)/.exec(String(text || ''));
   return match ? { id: match[1], asked: match[2] || '', subject: match[3] || '', rest: String(text).slice(match[0].length) } : null;
 }
 // The head as a person's message shows it: Re: and what it asks, opening the question; when it was asked on hover.
 function formAnswerRefHtml(ref, linked) {
-  const messageId = /^form:(.+):\d+$/.exec(ref.id)?.[1];
+  const messageId = /^form:(.+):\d+$|^question:(.+)$/.exec(ref.id)?.slice(1).find(Boolean);
   const inner = `<span class="status-quote-head">${ICON.reply}<span class="status-quote-ref">Re:</span><span class="status-quote-title">${esc(ref.subject || 'your question')}</span></span>`;
   const tip = ref.asked ? `Asked ${ref.asked}` : 'The question this answers';
   return linked && messageId && messageId !== 'wait'
@@ -22247,6 +22251,28 @@ async function checkFormStillAsked(v, form, text) {
   return current.id;
 }
 
+// A time-limited ask's own "send it again" (wiki features/time-limited-asks § Resend): the agent hears, and the
+// form stays open for the new code. The same call as the button on its Status item, row and notification.
+function wireFormResend(formEl, v, form) {
+  formEl.querySelector('[data-ask-resend]')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    if (!form.askId || button.disabled) return;
+    button.disabled = true;
+    const feedback = beginActionFeedback(button);
+    let ok = false;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(v.taskId)}/asks/${encodeURIComponent(form.askId)}/resend`, { method: 'POST', body: '{}' });
+      ok = true;
+      toast(resentText(form.resend));
+    } catch (error) {
+      toast(plainError(error), true);
+    } finally {
+      finishActionFeedback(feedback, ok);
+      button.disabled = false;
+    }
+  });
+}
+
 function wireMessageForms(root, v) {
   loadFormMedia(root, v);
   wireFormDrafts(root);
@@ -22264,6 +22290,7 @@ function wireMessageForms(root, v) {
     wireFormFiles(formEl, v, key, form);
     wireFormVoice(formEl, v, key, form);
     wireFormSpots(formEl, key, form);
+    wireFormResend(formEl, v, form);
     // A draft survives the conversation's live repaints (never a secret: that stays in the field alone).
     formEl.addEventListener('input', () => {
       const values = messageFormValues(formEl, form);
@@ -24342,7 +24369,8 @@ function todoItemHtml(item, reply = 'hidden', v = null) {
 // for it, where the conversation's card was (#1592). One with a form, a
 // question or a failure opens in the Status tab instead.
 function statusCardActionsHtml(item) {
-  if (S.publicView || !askDecidable(item) || item.form || item.fill || ['question', 'attention'].includes(item.kind) || !item.actions?.length) return '';
+  // A question's answer is its form or Reply; a time-limited one asked in prose also carries its Resend here.
+  if (S.publicView || !askDecidable(item) || item.form || item.fill || (['question', 'attention'].includes(item.kind) && !item.resend) || !item.actions?.length) return '';
   return `<span class="todo-ask-actions">${item.actions.map((action, index) =>
     askActionHtml(action, `data-todo-action="${index}" data-todo-of="${esc(item.id)}"`)).join('')}</span>`;
 }
@@ -24914,8 +24942,15 @@ async function dismissTodo(v, item) {
 }
 
 // What an answer did, in a word: Denied, Declined, Applied, Approved — else Allowed.
+// A time-limited ask's Resend pressed (KarmaxMarkdown.RESEND_ANSWERS): what was asked.
+function resentText(label) {
+  const kind = Object.entries(KarmaxMarkdown.RESEND_ANSWERS).find(([key, answer]) => key === label || answer.label === label)?.[0];
+  return !kind ? '' : kind === 'code' ? 'Asked for a new code' : 'Asked to send it again';
+}
 function answeredText(action) {
   const label = String(action?.label || '');
+  const resent = resentText(label);
+  if (resent) return resent;
   return /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
     : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
@@ -25368,7 +25403,7 @@ function statusTabItemHtml(v, item, state) {
     const fill = derived && item.fill && item.fillRoute && askDecidable(item) && !readOnly && !todoClosed(item)
       ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
     // A question's answer is its Reply (below), like any item's.
-    const act = askDecidable(item) && !form && item.kind !== 'question' && item.kind !== 'attention'
+    const act = askDecidable(item) && !form && ((item.kind !== 'question' && item.kind !== 'attention') || !!item.resend)
       // Decided right here, through the request's own routes.
       ? (item.actions?.length ? item.actions.map((action, index) => action.disabled
         // Not yet: why, in an ⓘ beside it (a disabled button shows no tooltip, nor any on a phone).
