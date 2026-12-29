@@ -7797,8 +7797,6 @@ const LIST_MAX = 2000;
 // S.searchPending is "the rows on screen do not answer this query yet": a
 // refresh of the result already shown never puts "Searching…" up.
 function runSearch() {
-  // Which listed tasks have pages open in the reader's browser (Show tab), alongside: once a minute at most.
-  void loadBrowserPages();
   const scope = listScope();
   const store = scope && taskStoreForQuery();
   const query = effectiveQuery(S.search); // adds the default -is:folded unless overridden
@@ -10928,7 +10926,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${viewStatusHtml(v, needs)}</div>
-      <div class="task-right">${label.human && !S.publicView ? showTabHtml(t.id) : ''}${pipeline(v, needs)}${rowWhen(t)}${archiveBtn}</div>
+      <div class="task-right">${pipeline(v, needs)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
 }
@@ -11025,6 +11023,8 @@ function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested'
 // A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
 // brought the task to the reader (#1573: listed by a mention, its Approve card was only on the task page).
 function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.needs?.[t.id])?.open > 0; }
+// What a row shows of an ask's evidence: all but a tab of the task's (Show tab is on the task's own page).
+function rowAttachments(item) { return (item.attachments || []).filter((a) => !isTabAttachment(a)); }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
@@ -11049,7 +11049,7 @@ function rowShowsAsk(loaded, item) {
   if (item.inlineAnswers?.length) return true;
   if (item.mayDecide !== true || CONNECTION_KINDS.has(item.kind)) return false; // a connection's own row: signing in
   if (item.fill && item.fillRoute) return true;
-  if (item.kind === 'question' || todoIsReview(item)) return !!item.attachments?.length || rowReviewArtifacts(loaded, item).length > 0;
+  if (item.kind === 'question' || todoIsReview(item)) return rowAttachments(item).length > 0 || rowReviewArtifacts(loaded, item).length > 0;
   return todoIsDerived(item);
 }
 function rowRequestsHtml(t) {
@@ -11070,7 +11070,7 @@ function rowRequestsHtml(t) {
     // Every other ask, with the server's answers for this reader; a credential not in the vault is filled in here.
     ...asks.map((item) => {
       const artifacts = rowReviewArtifacts(loaded, item);
-      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
+      const evidence = rowAttachments(item).length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence', { tabs: false })
         : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
       const fill = item.fill && item.fillRoute ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
@@ -11126,16 +11126,6 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(id);
     if (!live || !t) return;
     if (mainPointerDown) { bgRenderQueued = true; return; }
-    // An open menu (Show tab ▾) is the person's: the row is drawn again once it closes.
-    const open = live.querySelector('details.ask-always[open]');
-    if (open) {
-      if (!open.redrawQueued) {
-        open.redrawQueued = true;
-        const closed = () => { if (open.open) return; open.removeEventListener('toggle', closed); open.redrawQueued = false; redraw(id); };
-        open.addEventListener('toggle', closed);
-      }
-      return;
-    }
     const html = rowAskHtml(t) || '';
     const next = document.createElement('template');
     next.innerHTML = html;
@@ -24362,15 +24352,16 @@ function messageEvidenceHtml(v, m) {
 // on a row (the card's, a folded one in the tab) a paperclip with their count
 // opens its files in the viewer. Files open and commands run exactly as the
 // Review's do (wireReviewActions over statusAttachmentSource).
-function statusAttachmentsHtml(v, item, cls = '') {
+function statusAttachmentsHtml(v, item, cls = '', { tabs = true } = {}) {
   const list = statusItemAttachments(v, item);
   if (!list.length) return '';
   const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
   const chips = list.map((a, i) => {
     const label = a.label || 'Open';
-    // A tab of the task's (its Show tab link): the Show tab chip, which the one handler for such links shows.
-    if (a.kind === 'open' && /^https?:\/\/[^#]*#tab-\d+$/i.test(a.target || ''))
-      return `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, 'Show tab', a.label || 'Show this tab on your computer')}</a>`;
+    // A tab of the task's (its Show tab link): the Show tab chip, which the one handler for such links shows;
+    // none where `tabs` is off (a list row), its place kept so every other chip still opens its own attachment.
+    if (isTabAttachment(a))
+      return tabs ? `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, 'Show tab', a.label || 'Show this tab on your computer')}</a>` : '';
     if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
       return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
     if (a.kind === 'run')
@@ -24380,8 +24371,11 @@ function statusAttachmentsHtml(v, item, cls = '') {
       return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
     return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
   }).join('');
+  if (!chips) return '';
   return `<div class="status-att${cls ? ` ${cls}` : ''}" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
 }
+/** A tab of its task's (`<task address>#tab-<page>`, an ask's `tab`): drawn as Show tab. */
+function isTabAttachment(a) { return a?.kind === 'open' && /^https?:\/\/[^#]*#tab-\d+$/i.test(a.target || ''); }
 // The paperclip on an item's row: how many it has; a click opens its files.
 function statusAttachClip(item, v = null) {
   const list = statusItemAttachments(v, item);
@@ -40648,20 +40642,21 @@ function elicitationRows(cards, { history = false } = {}) {
 // ── Show tab (wiki features/browser-extension § Show tab) ──────────────────
 // A task that waits on you while it has pages open in your own browser (the
 // tavya extension, or tavya's browser on your computer) offers Show tab on its
-// ask: in the conversation, on its Status card and on its For you row. One
-// click brings that very tab to the front on your computer (its window
-// focused, its group expanded); several pages make it a small menu. A link an
+// ask: in the conversation and on its Status card; never in a task list (the
+// task's own page is where it is answered, #1868). One click brings that very
+// tab to the front on your computer (its window focused, its group expanded);
+// several pages make it a small menu. A link an
 // agent writes to one of its pages (`<task address>#tab-<page>`, person_browser
 // gives it) is the same button. When the tab cannot be shown, the click says
 // why in one line: the computer is offline, the tab was closed, you are on a
 // phone (and which computer it is on), or the extension needs updating.
 // Pages matter only once a task waits on you, so they are read when one newly
-// does (wantBrowserPages, from where Show tab is drawn), when a task opens or a
-// list is read (once a minute at most), never on every event of a busy stream;
+// does (wantBrowserPages, from where Show tab is drawn), when a task opens, or
+// when a tab link is clicked, never on every event of a busy stream;
 // the click itself asks the computer, so a page read a while ago still answers
 // truthfully ("That tab was closed.").
 /** Read again which tasks have pages open in your browsers. */
-function loadBrowserPages({ maxAge = 60_000 } = {}) {
+function loadBrowserPages({ maxAge = 0 } = {}) {
   if (S.publicView || !S.user) return Promise.resolve();
   const state = browserPagesState();
   if (state.flight) return state.flight;
@@ -40683,12 +40678,11 @@ function wantBrowserPages(taskId) {
   if (!taskId || S.publicView || state.waiting.has(taskId)) return;
   state.waiting.add(taskId);
   if (state.flight || state.timer) return;
-  state.timer = setTimeout(() => { state.timer = 0; void loadBrowserPages({ maxAge: 0 }); }, Math.max(0, state.at + 3000 - Date.now()));
+  state.timer = setTimeout(() => { state.timer = 0; void loadBrowserPages(); }, Math.max(0, state.at + 3000 - Date.now()));
 }
-/** What shows Show tab is drawn again: the open task's page, else the list. */
+/** What shows Show tab is drawn again: the open task's page. */
 function repaintShowTabs() {
   if (S.selected && S.view) renderTaskPage();
-  else if (typeof renderMain === 'function') renderMain();
 }
 /** The reader is on a phone (or the phone app): a tab on their computer cannot come to the front here. */
 function onPhone() {
@@ -40729,7 +40723,7 @@ function statusShowTabHtml(v, item) {
 }
 /**
  * A link an agent wrote to one of a task's pages (`<task address>#tab-<page>`, wherever it is drawn: the task, its
- * Status, a For you row): that task and page, else null (the link opens as a link).
+ * Status, anywhere else): that task and page, else null (the link opens as a link).
  */
 function showTabLinkTarget(link) {
   let url;
@@ -41144,7 +41138,7 @@ globalThis.document?.addEventListener('click', (event) => {
   if (url.origin !== location.origin || !/^#tab-\d+$/.test(url.hash) || S.publicView) return;
   event.preventDefault();
   event.stopPropagation();
-  void loadBrowserPages({ maxAge: 0 }).then(() => {
+  void loadBrowserPages().then(() => {
     const known = showTabLinkTarget(link);
     if (open(known)) void showTab(known.taskId, known.page);
     else toast('That tab isn’t open in your browser any more.', true);
