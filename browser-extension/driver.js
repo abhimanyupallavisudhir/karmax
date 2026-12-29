@@ -477,13 +477,17 @@ export function WRITE_SECRET(domains, value, mask) {
   return { origin, password, ...(masked ? { masked: true } : {}) };
 }
 
-/** WRITE_SECRET on a node of the last snapshot (a ref): its answer, or `page_changed` when the node or its frame is gone. */
-export async function writeSecret(tabId, ref, domains, value, mask) {
+/**
+ * WRITE_SECRET on a node of the last snapshot (a ref): its answer, or `page_changed` when the node or its frame is gone.
+ * `only` (some characters of a PIN, one box or dropdown each): the field alone is guarded, a dropdown's choice too.
+ */
+export async function writeSecret(tabId, ref, domains, value, mask, only = false) {
   let written;
   try { written = await callOn(tabId, ref, WRITE_SECRET, [domains, value, mask]); }
   catch { return { error: 'page_changed' }; }
   // A secret stays masked while it is on the page, whatever the page's own Show password does (lib/keep-masked.js).
-  if (mask && typeof value === 'string' && written && !written.error && !written.chosen) await callOn(tabId, ref, KEEP_MASKED, [value]).catch(() => undefined);
+  if (mask && typeof value === 'string' && written && !written.error && (only || !written.chosen))
+    await callOn(tabId, ref, KEEP_MASKED, [value, only]).catch(() => undefined);
   return written;
 }
 
