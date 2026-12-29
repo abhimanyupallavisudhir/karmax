@@ -1696,8 +1696,12 @@ export function platformToolHandlers(
     ...(ctx.platformDownload ? { download: (where: string) => ctx.platformDownload!(where) } : {}) };
   const projectOfTaskRecord = async (ref: string) => String((await platformRequest('GET', `/api/tasks/${encodeURIComponent(ref)}/address`) as { projectId?: string })?.projectId ?? '');
   const ownProject = () => projectOfTaskRecord(ctx.taskId ?? world.handle.id);
-  /** A task's project; one this agent may message but not read (it wrote to this task) is taken to be in this task's. */
-  const projectOfTask = async (ref: string) => (await projectOfTaskRecord(ref).catch(() => '')) || ownProject();
+  /** Where files sent to a task are uploaded: its project, or, for one this agent may message but not read (it wrote to
+   * this task: `answer-task`), this task's, from which what travels with the message crosses (src/platform/prompt-files.ts). */
+  const attachTarget = async (ref: string): Promise<{ projectId: string; readable: boolean }> => {
+    const projectId = await projectOfTaskRecord(ref).catch(() => '');
+    return projectId ? { projectId, readable: true } : { projectId: await ownProject(), readable: false };
+  };
   /** `pause`'s needs-input fields: who to ask, what, and how loudly. Routes are
    * checked against the ones escalate_to_human offers, so a typo cannot park the
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
@@ -2592,7 +2596,8 @@ export function platformToolHandlers(
     async message_agent(args) {
       const taskId = encodeURIComponent(String(args?.task_id ?? ''));
       // Its files go to the project of the task it is for (yours, for a task you may answer but not read).
-      const attached = args?.files?.length ? await attachWorldFiles(world, gateway, await projectOfTask(String(args?.task_id ?? '')), args.files) : undefined;
+      const target = args?.files?.length ? await attachTarget(String(args?.task_id ?? '')) : undefined;
+      const attached = target ? await attachWorldFiles(world, gateway, target.projectId, args.files, { travelOnly: !target.readable }) : undefined;
       const sent = await platformRequest('POST', `/api/tasks/${taskId}/messages`, { role: args?.role ?? 'do', text: args?.message, ...attachedRefs(attached) }) as { continuedIn?: { id: string; num?: number }; message?: { queued?: boolean } } | undefined;
       return continuedReply(sent?.continuedIn, sent?.message?.queued) + attachedText(attached);
     },

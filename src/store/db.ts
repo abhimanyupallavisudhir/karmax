@@ -10149,6 +10149,12 @@ export class Store {
     return !!(await this.db.prepare('SELECT 1 FROM attachment_scopes WHERE attachmentId = ? AND projectId = ?').get(attachmentId, projectId));
   }
 
+  /** The projects an attachment is readable in. */
+  async attachmentProjects(attachmentId: string): Promise<string[]> {
+    return (await this.db.prepare('SELECT projectId FROM attachment_scopes WHERE attachmentId = ? ORDER BY projectId').all(attachmentId) as Array<{ projectId: string }>)
+      .map((row) => row.projectId);
+  }
+
   async attachmentIsScoped(attachmentId: string): Promise<boolean> {
     return !!(await this.db.prepare('SELECT 1 FROM attachment_scopes WHERE attachmentId = ? LIMIT 1').get(attachmentId));
   }
