@@ -2,7 +2,8 @@ import type { Store } from '../store/db.js';
 import { possessive } from '../domain/personal-items.js';
 import { PermissionRequests, type PermissionRequest } from './permission-requests.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
-import { VaultItems, type CredentialAccessRequest } from '../autonomy/vault-items.js';
+import { VaultItems, type CredentialAccessRequest, type VaultItem } from '../autonomy/vault-items.js';
+import { vaultAskText, vaultItemName } from '../domain/vault-ask.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
@@ -87,13 +88,16 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
       ...decided(request.resolution), createdAt: request.createdAt }, { kind: 'permission', request });
   }
   const vault = new VaultItems(store, undefined, undefined, organizationId);
+  // Each request names its item as the Vault page does ("Use “Wise” without seeing it?"), never by its id (src/domain/vault-ask.ts).
+  const items = new Map<string, Promise<VaultItem | undefined>>();
+  const itemOf = (id: string) => items.get(id) ?? items.set(id, vault.decisionItem(id).catch(() => undefined)).get(id)!;
   for (const request of await read(() => vault.requests({ taskId }))) {
-    const what = request.wants?.label || request.name || request.domain || request.itemId || 'a vault item';
+    const item = request.itemId && !request.site ? await itemOf(request.itemId) : undefined;
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
-    const personal = !lean && request.ownerUserId && request.itemId ? await vault.decisionItem(request.itemId).catch(() => undefined) : undefined;
     const title = request.site ? await siteRequestTitle(store, request)
-      : personal?.ownerUserId ? await personalRequestTitle(store, taskId, request.mode, personal.ownerUserId, personal.label, personal.type)
-      : `${request.mode === 'reveal' ? 'Reveal' : 'Use'} ${what}`;
+      : !lean && item?.ownerUserId && request.kind !== 'reset'
+        ? await personalRequestTitle(store, taskId, request.mode, item.ownerUserId, vaultItemName(item.label), item.type)
+      : vaultAskText(request, item);
     const fill = credentialFill(request);
     await push({ kind: 'credential', id: request.id, title,
       ...(request.why ? { why: request.why } : {}), ...(fill ? { fill } : {}),
