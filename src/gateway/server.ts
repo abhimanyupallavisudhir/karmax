@@ -63,6 +63,8 @@ import { AppGrants, grantCapabilities, isAppBearer, sessionCapabilities, type Ap
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
+import { SmsRoutes, smsRouteCapability } from './sms-routes.js';
+import { SmsCodes } from '../platform/sms-codes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
 import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
 import { PersonScreen } from '../platform/person-screen.js';
@@ -451,6 +453,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  // Codes texted to the person's phone (wiki features/sms-codes): their own setup, checked in the handler.
+  if (smsRouteCapability(p)) return 'none';
   if (accessRouteCapability(p)) return 'none';
   const personScreenRoute = personScreenRouteCapability(p);
   if (personScreenRoute) return personScreenRoute as KnownCapability;
@@ -1386,6 +1390,7 @@ export class Gateway {
   screenHub!: BrowserHub<'screen'>;
   personScreen!: PersonScreen;
   private personScreenRoutes!: PersonScreenRoutes;
+  private smsRoutes!: SmsRoutes;
   /** Work waiting on a person's devices (wiki features/person-devices). */
   personDevices!: PersonDevices;
   private actionsPrune?: NodeJS.Timeout;
@@ -1648,6 +1653,13 @@ export class Gateway {
         ...(deps.api && 'routeCredentialRequest' in deps.api ? { route: (token: string, raised: CredentialAccessRequest) => deps.api.routeCredentialRequest(token, raised) } : {}) }),
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
     this.personScreenRoutes = screenRoutes = new PersonScreenRoutes({ grants: this.appGrants, hub: this.screenHub, service: this.personScreen, store: deps.store });
+    // Codes texted to a person's phone answer their code asks (wiki features/sms-codes): as they would, through the API.
+    const smsApi = deps.api && 'autoApproverToken' in deps.api ? deps.api : undefined;
+    this.smsRoutes = new SmsRoutes({ store: deps.store, body: (r) => this.body(r),
+      json: (r, status, b, headers) => { for (const [name, value] of Object.entries(headers ?? {})) r.setHeader(name, value); this.json(r, status, b); },
+      codes: new SmsCodes({ store: deps.store, grants: this.appGrants, ...(smsApi ? { api: smsApi } : {}),
+        revokeToken: (token) => deps.tokens.revoke(token), siteName: () => this.siteName,
+        changed: (userId) => this.publishChange({ area: 'sms', personal: userId }) }) });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -3191,6 +3203,8 @@ export class Gateway {
             : { error: 'Too many requests from this network', code: 'network_limit' });
     }
     if (await this.oauthRoutes.handlePublic(req, res, url)) return;
+    // A phone forwarding a text (wiki features/sms-codes): its own token, no session.
+    if (await this.smsRoutes.handlePublic(req, res, url)) return;
     // Verified links for the phone apps (src/platform/app-links.ts): JSON at these exact paths, never a redirect.
     if ((p === ASSET_LINKS_PATH || p === APPLE_APP_SITE_ASSOCIATION_PATH) && (req.method === 'GET' || req.method === 'HEAD')) {
       const settings = await appLinkSettings(this.deps.store);
@@ -4075,6 +4089,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.smsRoutes.handleApi(req, res, url, callerIdentity)) return;
       if (await this.accessRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;

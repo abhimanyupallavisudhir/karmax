@@ -22,8 +22,11 @@ import { FILES_CAPABILITIES } from '../platform/files-only.js';
  * closing the account) kills every token at once on every gateway replica: each
  * request reads durable state, as `TokenAuthority.verify` does.
  */
-/** `browser`: the tavya extension in a person's browser (wiki features/browser-extension): its tokens open only its socket. */
-export type AppGrantKind = 'cli' | 'mcp' | 'token' | 'app' | 'browser';
+/** `browser`: the tavya extension in a person's browser (wiki features/browser-extension): its tokens open only its socket.
+ *  `sms`: a phone forwarding its texts (wiki features/sms-codes): its one `tvs_` token only submits a text (POST /api/sms). */
+export type AppGrantKind = 'cli' | 'mcp' | 'token' | 'app' | 'browser' | 'sms';
+/** The client of an `sms` grant: a person's phone forwarding the one-time codes it is texted. */
+export const SMS_CLIENT_ID = 'tavya-sms';
 
 /**
  * The identity provider's browser sessions, as seen by an `app` grant: the
@@ -78,7 +81,7 @@ export interface AppGrant {
   exchangedFrom?: string;
 }
 
-interface TokenRecord { type: 'access' | 'pat'; grantId: string; userId: string; expiresAt: number | null }
+interface TokenRecord { type: 'access' | 'pat' | 'sms'; grantId: string; userId: string; expiresAt: number | null }
 
 /** The one expiry check: `null` never expires. */
 export const expired = (expiresAt: number | null, now = Date.now()): boolean => expiresAt !== null && expiresAt <= now;
@@ -120,7 +123,8 @@ export class AppGrants {
       clientId: input.clientId, name: input.name.trim().slice(0, 100) || input.clientId,
       ...(normalizeCeiling(input.ceiling) ? { ceiling: normalizeCeiling(input.ceiling) } : {}),
       ...(input.resource ? { resource: input.resource } : {}),
-      createdAt: now, expiresAt: input.kind === 'token' ? input.expiresAt ?? null : now + GRANT_IDLE_TTL_MS,
+      // A phone's text forwarding works until revoked: codes come rarely, and one that idled out would fail unseen.
+      createdAt: now, expiresAt: input.kind === 'token' ? input.expiresAt ?? null : input.kind === 'sms' ? null : now + GRANT_IDLE_TTL_MS,
       ...(input.createdBy ? { createdBy: input.createdBy } : {}),
       ...(input.kind === 'app' ? { sessionId: input.sessionId } : {}),
       ...(input.exchangedFrom ? { exchangedFrom: input.exchangedFrom } : {}),
@@ -226,6 +230,28 @@ export class AppGrants {
     const record: TokenRecord = { type: 'pat', grantId: grant.id, userId: grant.userId, expiresAt: grant.expiresAt };
     await this.store.kvSet(tokenKey(digest(token)), JSON.stringify(record));
     return token;
+  }
+
+  /** The one token of an `sms` grant (`tvs_…`): it opens POST /api/sms and nothing else (it is no app bearer). */
+  async smsToken(grant: AppGrant): Promise<string> {
+    if (grant.kind !== 'sms') throw new AppGrantError('invalid_request', 'Only a phone forwarding its texts has a text token');
+    const token = `tvs_${secret()}`;
+    const record: TokenRecord = { type: 'sms', grantId: grant.id, userId: grant.userId, expiresAt: null };
+    await this.store.kvSet(tokenKey(digest(token)), JSON.stringify(record));
+    return token;
+  }
+
+  /** Resolve a `tvs_` token to its live `sms` grant and note the use (its "used" time is the phone's last text). */
+  async authenticateSms(token: string): Promise<AppGrant | undefined> {
+    if (typeof token !== 'string' || !/^tvs_[A-Za-z0-9_-]{20,}$/.test(token)) return undefined;
+    const key = tokenKey(digest(token));
+    const raw = await this.store.kvGet(key);
+    if (!raw) return undefined;
+    const record = JSON.parse(raw) as TokenRecord;
+    if (record.type !== 'sms') return undefined;
+    const grant = await this.get(record.grantId);
+    if (!grant || grant.kind !== 'sms' || grant.userId !== record.userId) { if (!grant) await this.store.kvDelete(key); return undefined; }
+    return this.touch(grant);
   }
 
   private async accessToken(grant: AppGrant): Promise<string> {
