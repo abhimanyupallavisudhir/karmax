@@ -101,6 +101,9 @@ describe('notificationAnswers: what a notification offers', () => {
       answers: [{ id: 'allow' }, { id: 'deny' }] });
     expect(notificationAnswers(lend, 'Let agents use hallandco.com as you?').title).toBe('Let agents use hallandco.com as you?');
     expect(notificationAnswers(lend, "Let #12's agent write GitHub issues?").title).toBe("Let #12's agent write GitHub issues?");
+    // A vault request as #1602 names it: the item in quotes, its site in brackets.
+    for (const named of ['Use “wise.com” without seeing it?', 'Use “GitHub” (github.com) without seeing it?', 'Show “Signup contact details” to the agent?'])
+      expect(notificationAnswers(lend, named).title).toBe(named);
     // No title, or one the scrub would change (a code, an amount, a link, an email), or too long to show whole: open-only.
     for (const vague of [undefined, '', 'Use the 4242 card', 'Sign in at https://x.io', 'Use me@x.io', 'Use '.repeat(30)])
       expect(notificationAnswers(lend, vague)).toEqual({ answers: [] });

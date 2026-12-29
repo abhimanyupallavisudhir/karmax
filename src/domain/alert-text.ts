@@ -93,8 +93,9 @@ export function verbatimLine(text: unknown, max: number): string {
   const line = plainLine(text).replace(/\s+/g, ' ').trim();
   if (!line || [...line].length > max || (line.match(/\p{L}/gu) ?? []).length < 3) return '';
   const masked = line.split(' ').map((word) => {
-    const [, core = word, tail = ''] = /^(.*?)([?!.,;:)]*)$/.exec(word) ?? [];
-    return /^#\d+(?:['’]s)?$/.test(core) || /^(?:[a-z-]+\.)+[a-z]{2,}$/i.test(core) ? `Allowedword${tail}` : word;
+    // A word's quotes and brackets around it (“wise.com”, (github.com)) are not part of it.
+    const [, head = '', core = word, tail = ''] = /^([“‘"(]*)(.*?)([?!.,;:)”’"]*)$/.exec(word) ?? [];
+    return /^#\d+(?:['’]s)?$/.test(core) || /^(?:[a-z-]+\.)+[a-z]{2,}$/i.test(core) ? `${head}Allowedword${tail}` : word;
   }).join(' ');
   return cleanWords(masked) === masked ? line : '';
 }
