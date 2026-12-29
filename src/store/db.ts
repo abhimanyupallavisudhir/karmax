@@ -6960,6 +6960,17 @@ export class Store {
     });
   }
 
+  /**
+   * The tasks that ask a person something now — their actionable question rows (`escalated`: a question, a
+   * Needs-input wait, an unreached ask), in every organization — newest first. Where a code texted to their
+   * phone may go (src/platform/sms-codes.ts): each task's own asks say which one, read as them.
+   */
+  async personAskTaskIds(userId: string, limit = 50): Promise<string[]> {
+    const rows = (await this.db.prepare(`SELECT taskId, MAX(createdAt) at FROM inbox WHERE userId=? AND kind='escalated' AND actionable=1
+      AND ${NOT_HELD} GROUP BY taskId ORDER BY at DESC LIMIT ?`).all(userId, Date.now(), Math.max(1, Math.min(limit, 200)))) as Array<{ taskId: unknown }>;
+    return rows.map((row) => String(row.taskId));
+  }
+
   /** The tasks a person follows (their own, the ones they were added to), newest first. */
   async subscribedTaskIds(userId: string, limit = 200): Promise<string[]> {
     return ((await this.db.prepare('SELECT taskId FROM task_subscribers WHERE principalKey=? ORDER BY createdAt DESC LIMIT ?')

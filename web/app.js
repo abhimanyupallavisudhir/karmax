@@ -8184,6 +8184,8 @@ function applyChangeNotice(notice) {
   if (notice.own) {
     if (notice.area === 'inbox') scheduleInboxReload(notice);
     else if (notice.area === 'user') { readPreferences(); readAccountLinks(); }
+    // A code from my phone arrived, was used, or a phone's test passed.
+    else if (notice.area === 'sms') { void readSmsOffers(); void hydrateSmsCodes(); }
     // Something of mine that belongs to no organization yet: one I just made.
     else scheduleStructureReload(notice);
     return;
@@ -11022,12 +11024,13 @@ function rowRequestsHtml(t) {
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
-  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
   const decisions = [
     ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
-      const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work` : request.ask
-        || (request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`);
+      // Named, never by its id (src/domain/vault-ask.ts): the server's question, else the reader's copy of the item.
+      const what = vaultItemPhrase(item || (request.label ? { label: request.label } : undefined));
+      const question = request.kind === 'reset' ? `${what.charAt(0).toUpperCase()}${what.slice(1)} didn’t work` : request.ask
+        || (request.mode === 'reveal' ? `Show ${what} to the agent?` : `Use ${what} without seeing it?`);
       // Choosing a credential, or fixing one, happens on the task page.
       const answers = (request.itemId || request.site) && request.kind !== 'reset'
         ? credentialChoices(request, item).filter(([act]) => act !== 'always' || request.owner || request.site)
@@ -17268,7 +17271,7 @@ function authorizerDecidedRows(v) {
     ...(S.permissionRequests || []).filter(fresh).map((request) => line('data-preq', request, permissionAskHtml(request, 'approval-request-ask'))),
     ...(S.authorizationRequests || []).filter(fresh).map((request) => line('data-areq', request, authorizationAskHtml(request, S.approvalItems, 'approval-request-ask'))),
     ...(S.approvalRequests || []).filter(fresh).map((request) => line('data-vreq', request,
-      `<span class="approval-request-ask">${esc(request.ask || (S.approvalItems || []).find((item) => item.id === request.itemId)?.label || 'A vault item')}</span>`)),
+      `<span class="approval-request-ask">${esc(request.ask || vaultItemPhrase((S.approvalItems || []).find((item) => item.id === request.itemId)))}</span>`)),
   ].join('');
 }
 
@@ -22344,6 +22347,7 @@ function wireFormResend(formEl, v, form) {
 }
 
 function wireMessageForms(root, v) {
+  applySmsOffers(root, v);
   loadFormMedia(root, v);
   wireFormDrafts(root);
   wireAskTalk(root, v);
@@ -39765,7 +39769,7 @@ const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key'
 const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
 const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
-const SITES_TIP = 'A login is typed only on these sites and their subdomains. Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
+const SITES_TIP = 'A login is typed only on these sites and their subdomains, and into desktop apps named here as app:<name> (e.g. app:zoom; an app’s own site, such as zoom.us, counts too). Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -40056,6 +40060,26 @@ function blindUseNote(request, item) {
 // A credential request's answers, each named by what it allows: [action, label,
 // what it does (its tooltip), class]. Least to most, then Deny; the usual one
 // (for the task that asked) is the primary button.
+// A vault item as a sentence names it (src/domain/vault-ask.ts keeps the same rule): a password-store path by its site
+// segment, else its last segment (“finances/banks/wise.com/me@x.com” → “wise.com”); never an id; gone or hidden, by its type.
+function vaultItemName(label) {
+  const text = String(label ?? '').trim();
+  if (!text.includes('/')) return text;
+  const parts = text.split('/').map((part) => part.trim()).filter(Boolean);
+  return parts.find((part) => !part.includes('@') && /^(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(part)) ?? parts.at(-1) ?? text;
+}
+function unnamedVaultItem(type) {
+  const kind = String(type ?? '').toLowerCase();
+  return kind === 'login' || kind === 'passkey' ? 'a saved login' : kind === 'ssh-key' ? 'a saved SSH key' : kind === 'api-key' || kind === 'env' ? 'a saved key'
+    : kind === 'session' ? 'a saved session' : kind === 'note' ? 'a saved note' : 'a saved credential';
+}
+function vaultItemPhrase(item) {
+  const name = vaultItemName(item?.label);
+  if (!name || /^vi_[a-z0-9]+$/i.test(name)) return unnamedVaultItem(item?.type);
+  const site = (item?.domains || []).find(Boolean);
+  const same = site && name.toLowerCase().replace(/^www\./, '') === site.toLowerCase().replace(/^www\./, '');
+  return `“${name}”${site && !same ? ` (${site})` : ''}`;
+}
 function credentialChoices(request, item) {
   const what = item ? `“${item.label}”` : 'it';
   const once = ({
@@ -40079,7 +40103,8 @@ function credentialChoices(request, item) {
 }
 
 function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = true, inTask = false } = {}) {
-  const itemLabel = (id) => items.find((item) => item.id === id)?.label || requests.find((request) => request.itemId === id)?.label || id;
+  // Named, never by its id (src/domain/vault-ask.ts): the reader's own copy of the item, else the label the server sent.
+  const itemPhrase = (request) => vaultItemPhrase(items.find((item) => item.id === request.itemId) || (request.label ? { label: request.label } : undefined));
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.length
@@ -40090,7 +40115,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const choices = credentialChoices(request, item);
       // Not in the vault: filled in right here (its fields), unless the person picked one of the vault's.
       const fill = request.fill && mayApproveRequest(request) ? request.fill : null;
-      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : request.fill?.type ? `“${esc(request.fill.label)}”`
+      const name = request.itemId ? esc(itemPhrase(request)) : request.fill?.type ? `“${esc(request.fill.label)}”`
         : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
       // A person's own item says whose it is (wiki features/personal-items).
@@ -40130,7 +40155,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
   const history = recent.length
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
-        <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.label || request.site?.site || request.domain || request.name || '?')}</span>
+        <span>${esc(request.itemId ? itemPhrase(request) : request.label || request.site?.site || request.domain || (String(request.name || '').startsWith('vi_') ? '' : request.name) || unnamedVaultItem())}</span>
         <span class="task-sub">${esc(request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
           : ({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
         ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
@@ -45302,10 +45327,12 @@ function profileAgentsPane() {
   return `<div class="card" data-personal="authorizers"><div class="section-h">Authorizer ${conceptTip('avatar')}</div><div class="personal-authorizers">Loading…</div></div>
     <div class="card" data-personal="lent"><div class="section-h">Lent to agents ${conceptTip('lent')}</div>
       <div class="setting-rows ruled personal-lent">Loading…</div></div>
+    ${smsCodesCard()}
     <div class="card agents-log" data-personal="agent-actions"><div class="section-h">What agents did as you ${policyTip('What agents did with your sites, apps, vault items and cards. Kept 90 days.')}</div>
       <div class="agents-log-body">Loading…</div></div>`;
 }
 function hydrateProfileAgents() {
+  void hydrateSmsCodes();
   void hydrateAuthorizers();
   void hydrateLent();
   void hydrateAgentsLog($('.profile-page .agents-log-body'));
@@ -45665,7 +45692,7 @@ function profileView() {
     ['account', 'Account', [u ? account : '', dataAccount]],
     ['preferences', 'Preferences', [preferences, desktopShell() ? thisAppCard() : nativePlugin('TavyaPhone') ? phoneAppCard() : '']],
     ['notifications', 'Notifications', [notificationsCard()], conceptTip('urgency', 'Approvals arrive as high. Choose what each level does.'), 'alerts push sound'],
-    ['agents', 'Agents', [u ? profileAgentsPane() : ''], '', 'authorizer approve lent revoke sites permissions autonomy'],
+    ['agents', 'Agents', [u ? profileAgentsPane() : ''], '', 'authorizer approve lent revoke sites permissions autonomy sms text codes otp iphone android shortcut phone'],
     ['vault', 'Vault & payments', [u ? personalVaultCards() : ''], conceptTip('personal', 'Not even an organization’s admins decide for them.'), 'personal passwords credentials logins keys apps cards'],
     ['browser', 'Browser & computer', [u ? personalBrowserCards() : ''], '', 'extension relay'],
     ['plans', 'Plans & billing', [S.meta?.hosted ? '<div class="card" id="profile-plans-card"><div id="profile-plans" aria-live="polite"><span class="task-sub">Loading…</span></div></div>' : '']],
@@ -46014,6 +46041,196 @@ async function wirePhoneApp() {
   const onVisible = () => { if (!card.isConnected) return document.removeEventListener('visibilitychange', onVisible); if (document.visibilityState === 'visible') paint(); };
   document.addEventListener('visibilitychange', onVisible);
   await paint();
+}
+// ── Codes from your phone (wiki features/sms-codes) ─────────────────────────
+// The person's phone forwards the one-time codes it is texted (an iPhone Shortcut
+// automation, or the Android app's switch) to POST /api/sms; a code answers
+// their open code ask by itself. Here: their phones, set-up and the test; and,
+// on a live code form, a code that arrived for several asks, to use with one tap.
+const SMS_SHORTCUT_NAME = 'tavya codes';
+const SMS_TIP = 'Agents get the codes texted to you, without you typing them. Only codes, and only while a task asks you for one; every other text is ignored and nothing is kept. You still get every text.';
+function smsCodesCard() {
+  return `<div class="card" id="sms-codes-card"><div class="section-h section-h-action"><span>Codes from your phone ${policyTip(SMS_TIP)}</span>
+      <span class="sms-add"></span></div>
+    <div class="setting-rows ruled sms-devices">Loading…</div></div>`;
+}
+// The Android app's own text forwarding (TavyaSms), where this page runs in it.
+const smsPhone = () => nativePlatform() === 'android' ? nativePlugin('TavyaSms') : null;
+async function hydrateSmsCodes() {
+  const card = $('#sms-codes-card');
+  if (!card) return;
+  const box = card.querySelector('.sms-devices');
+  let state;
+  try { state = await api('/api/user/sms'); }
+  catch (error) { box.innerHTML = `<div class="setting-muted">${esc(plainError(error))}</div>`; return; }
+  state = { ...state, devices: Array.isArray(state?.devices) ? state.devices : [] };
+  if (!card.isConnected) return;
+  S.sms = state;
+  const plugin = smsPhone();
+  let here = plugin ? await plugin.status().catch(() => null) : null;
+  // Removed here or elsewhere: this phone stops forwarding too.
+  if (here?.deviceId && !state.devices.some((device) => device.id === here.deviceId)) here = await plugin.disable().catch(() => here);
+  const tested = (device) => device.test?.passedAt ? `<span class="chip active" title="${esc(`Tested ${new Date(device.test.passedAt).toLocaleString()}`)}">Works</span>` : '';
+  const last = (device) => device.lastCode ? `code ${esc(fmtAgo(device.lastCode.at))}` : device.lastTextAt ? `text ${esc(fmtAgo(device.lastTextAt))}` : 'no texts yet';
+  box.innerHTML = state.devices.length ? state.devices.map((device) => `<div class="setting-row personal-row" data-sms-device="${esc(device.id)}">
+      <span class="setting-label">${esc(device.name)}${here?.deviceId === device.id ? ' <span class="chip">This phone</span>' : ''} ${tested(device)}</span>
+      <span class="setting-value setting-muted">${last(device)}</span>
+      <span class="setting-actions">${device.platform === 'iphone' ? '<button type="button" class="btn sm" data-sms-setup>Set up</button>' : ''}<button type="button" class="btn sm" data-sms-test>Test</button><button type="button" class="btn sm ghost" data-sms-remove>Remove</button></span></div>`).join('')
+    : '<div class="queue-empty">No phone yet.</div>';
+  // Add: an iPhone from anywhere; an Android phone only from the app on it (it is the app that reads the texts).
+  const add = card.querySelector('.sms-add');
+  const readsTexts = Boolean(plugin && here?.available);
+  add.innerHTML = readsTexts ? (here.enabled ? '' : '<button class="btn sm primary" type="button" data-sms-android>Forward from this phone</button>')
+    : `<button class="btn sm" type="button" data-sms-iphone>Add iPhone</button>${plugin ? '' : '<button class="btn sm" type="button" data-sms-android-elsewhere title="Turned on in the tavya app on the phone">Add Android</button>'}`;
+  add.querySelector('[data-sms-iphone]')?.addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    try { const added = await api('/api/user/sms/devices', { method: 'POST', body: JSON.stringify({ platform: 'iphone' }) }); openSmsSetup(added.device, added.token); }
+    catch (error) { toast(plainError(error), true); }
+    await hydrateSmsCodes();
+  });
+  // The app on the phone reads its texts: from anywhere else, say where.
+  add.querySelector('[data-sms-android-elsewhere]')?.addEventListener('click', () => toast('On the Android phone: tavya app → Profile → Agents → Forward from this phone'));
+  add.querySelector('[data-sms-android]')?.addEventListener('click', async (event) => {
+    event.currentTarget.disabled = true;
+    try { await enableAndroidSms(plugin); toast('Codes from this phone’s texts now reach your tasks'); }
+    catch (error) { toast(plainError(error), true); }
+    await hydrateSmsCodes();
+  });
+  box.querySelectorAll('[data-sms-device]').forEach((row) => {
+    const id = row.dataset.smsDevice;
+    const device = state.devices.find((candidate) => candidate.id === id);
+    row.querySelector('[data-sms-setup]')?.addEventListener('click', () => openSmsSetup(device));
+    row.querySelector('[data-sms-test]').addEventListener('click', () => openSmsTest(device));
+    row.querySelector('[data-sms-remove]').addEventListener('click', async (event) => {
+      if (!confirm(`Stop forwarding codes from ${device.name}?`)) return;
+      event.currentTarget.disabled = true;
+      try {
+        await api(`/api/user/sms/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (here?.deviceId === id) await plugin.disable().catch(() => {});
+        toast('Removed');
+      } catch (error) { toast(plainError(error), true); }
+      await hydrateSmsCodes();
+    });
+  });
+}
+// Android: the system asks for "SMS" access, then the app keeps this phone's token (never readable by the page again).
+async function enableAndroidSms(plugin) {
+  const granted = await plugin.requestPermission();
+  if (!granted?.granted) throw new Error('Allow tavya to receive SMS to forward codes (Android Settings → Apps → tavya → Permissions).');
+  const added = await api('/api/user/sms/devices', { method: 'POST', body: JSON.stringify({ platform: 'android', name: 'Android phone' }) });
+  try { await plugin.enable({ token: added.token, deviceId: added.device.id }); }
+  catch (error) { await api(`/api/user/sms/devices/${encodeURIComponent(added.device.id)}`, { method: 'DELETE' }).catch(() => {}); throw error; }
+}
+// A modal of this section: its head, its body, Close.
+function smsModal(title, body) {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card sms-setup" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="modal-head"><b>${esc(title)}</b><span class="label-row-fill"></span><button class="icon-btn sms-close" type="button" aria-label="Close">×</button></div>
+    ${body}<div class="modal-actions"><span class="label-row-fill"></span><button class="btn sms-done" type="button">Done</button></div></div>`;
+  const opener = document.activeElement;
+  const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); opener?.focus?.(); void hydrateSmsCodes(); };
+  const keydown = (event) => { if (event.key === 'Escape') close(); };
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  overlay.querySelectorAll('.sms-close, .sms-done').forEach((button) => button.addEventListener('click', close));
+  overlay.querySelectorAll('[data-copy]').forEach((button) => button.addEventListener('click', async () => {
+    try { await copyToClipboard(button.dataset.copy); toast('Copied'); } catch (error) { toast(plainError(error), true); }
+  }));
+  document.addEventListener('keydown', keydown);
+  document.body.appendChild(overlay);
+  overlay.querySelector('.sms-done').focus();
+  return overlay;
+}
+// iPhone: the Shortcut gets this phone's link (pasted once), and an automation runs it on each text with "code".
+// Only right after it was added is the link known (`token`): later, Set up shows the steps, and a new link means a new phone.
+function openSmsSetup(device, token) {
+  const link = token ? `${location.origin}/api/sms/${token}` : '';
+  const shortcut = S.sms?.shortcutUrl;
+  const step = (n, html) => `<li class="sms-step"><span class="sms-n">${n}</span><div>${html}</div></li>`;
+  const overlay = smsModal('Codes from your iPhone', `<ol class="sms-steps">
+    ${step(1, link ? `<button class="btn sm primary" type="button" data-copy="${esc(link)}">Copy link</button> <span class="setting-muted">Only this iPhone’s ${policyTip('Shown once. It can only send texts to tavya, never read anything. Remove the phone to stop it.')}</span>`
+      : `<span class="setting-muted">Lost the link? Remove this phone and add it again.</span>`)}
+    ${step(2, shortcut ? `<a class="btn sm" href="${esc(shortcut)}" target="_blank" rel="noopener">Get Shortcut</a> <span class="setting-muted">Paste the link when it asks.</span>`
+      : `Make a shortcut <b>${esc(SMS_SHORTCUT_NAME)}</b>: <b>Text</b> (the link), then <b>Get Contents of URL</b> of it: <b>POST</b>, JSON, <code>text</code> = Shortcut Input.`)}
+    ${step(3, `Shortcuts → <b>Automation</b> → <b>+</b> → <b>Message</b>. Message Contains <button class="chip" type="button" data-copy="code" title="Copy">code</button>. <b>Run Immediately</b>, Next.`)}
+    ${step(4, `<b>New Blank Automation</b> → <b>Run Shortcut</b> → ${esc(SMS_SHORTCUT_NAME)}, with <b>Shortcut Input</b>. Done.`)}
+    ${step(5, '<button class="btn sm" type="button" data-sms-run-test>Test</button>')}
+  </ol>`);
+  overlay.querySelector('[data-sms-run-test]').addEventListener('click', () => openSmsTest(device, overlay));
+}
+// The test: a code only this test knows, sent the way a real text goes; it shows Works when it arrives.
+async function openSmsTest(device, inside) {
+  let test;
+  try { ({ test } = await api(`/api/user/sms/devices/${encodeURIComponent(device.id)}/test`, { method: 'POST' })); }
+  catch (error) { return toast(plainError(error), true); }
+  const words = `Your tavya test code is ${test.code}`;
+  const run = device.platform === 'iphone'
+    ? `shortcuts://run-shortcut?name=${encodeURIComponent(SMS_SHORTCUT_NAME)}&input=text&text=${encodeURIComponent(words)}` : '';
+  const html = `<div class="sms-test" data-sms-test-of="${esc(device.id)}">
+    <p>${run ? `<a class="btn sm primary" href="${esc(run)}">Run the Shortcut</a> ${policyTip('Proves the Shortcut and its link work. To check the automation too, text yourself the words below.')}` : ''}
+      Text this phone: <button class="chip mono" type="button" data-copy="${esc(words)}" title="Copy">${esc(words)}</button></p>
+    <p class="sms-test-state" aria-live="polite"><span class="setting-muted">Waiting for it…</span></p></div>`;
+  const box = inside?.querySelector('.sms-steps') ? (inside.querySelector('.sms-test')?.remove(), inside.querySelector('.sms-steps').insertAdjacentHTML('afterend', html), inside)
+    : smsModal(`Test ${device.name}`, html);
+  box.querySelectorAll('.sms-test [data-copy]').forEach((button) => button.addEventListener('click', () => copyToClipboard(button.dataset.copy).then(() => toast('Copied'))));
+  watchSmsTest(device.id, test.expiresAt);
+}
+// Until it arrives (a change notice for this person re-reads it) or the test lapses.
+async function watchSmsTest(id, until) {
+  const state = $(`[data-sms-test-of="${CSS.escape(id)}"] .sms-test-state`);
+  if (!state) return;
+  const device = (await api('/api/user/sms').catch(() => null))?.devices?.find((candidate) => candidate.id === id);
+  if (device?.test?.passedAt) { state.innerHTML = '<span class="chip active">Works</span>'; return; }
+  if (Date.now() > until) { state.innerHTML = '<span class="setting-muted">Nothing arrived. Check the steps, then test again.</span>'; return; }
+  clearTimeout(watchSmsTest.timer);
+  watchSmsTest.timer = setTimeout(() => watchSmsTest(id, until), 4000);
+}
+// A code that came for several open asks waits on each of them for one tap (never a guess):
+// on a live code form, a chip with the code; Use answers that ask with it.
+async function readSmsOffers() {
+  S.smsOffersAt = Date.now();
+  try { const offers = (await api('/api/user/sms')).offers; S.smsOffers = Array.isArray(offers) ? offers : []; } catch { S.smsOffers = []; }
+  document.querySelectorAll('form.ask-form.live').forEach((formEl) => paintSmsOffer(formEl));
+}
+function applySmsOffers(root, v) {
+  const forms = [...root.querySelectorAll('form.ask-form.live')].filter((formEl) => formEl.querySelector('input.ask-code'));
+  if (!forms.length) return;
+  forms.forEach((formEl) => { formEl.dataset.taskId = v.taskId; });
+  if (Date.now() - (S.smsOffersAt || 0) > 5000) void readSmsOffers();
+  else forms.forEach((formEl) => paintSmsOffer(formEl));
+}
+function paintSmsOffer(formEl) {
+  const input = formEl.querySelector('input.ask-code');
+  const form = S.formSpecs?.get(formEl.dataset.form);
+  if (!input || !form?.askId) return;
+  const offer = (S.smsOffers || []).find((candidate) => candidate.asks.some((ask) => ask.taskId === formEl.dataset.taskId && ask.item === form.askId));
+  formEl.querySelector('.sms-offer')?.remove();
+  if (!offer) return;
+  const others = offer.asks.length - 1;
+  const chip = document.createElement('div');
+  chip.className = 'sms-offer';
+  chip.innerHTML = `<span class="setting-muted">From your phone${others ? ` ${policyTip(`It arrived while ${others + 1} questions waited for a code: use it on the one it is for.`)}` : ''}</span>
+    <button type="button" class="btn sm primary mono" title="Use this code">${esc(offer.code)}</button>`;
+  input.insertAdjacentElement('beforebegin', chip);
+  chip.querySelector('button.primary').addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const parsed = form.fields || [];
+    const alone = parsed.every((field) => field.type === 'code' || field.optional);
+    try {
+      if (alone) {
+        await api(`/api/user/sms/offers/${encodeURIComponent(offer.id)}/use`, { method: 'POST', body: JSON.stringify({ taskId: formEl.dataset.taskId, item: form.askId }) });
+        toast('Sent');
+        setTimeout(refreshTask, 0);
+      } else {
+        input.value = offer.code;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await api(`/api/user/sms/offers/${encodeURIComponent(offer.id)}/filled`, { method: 'POST', body: JSON.stringify({ taskId: formEl.dataset.taskId, item: form.askId }) });
+      }
+      S.smsOffers = (S.smsOffers || []).filter((candidate) => candidate.id !== offer.id);
+      chip.remove();
+    } catch (error) { button.disabled = false; toast(plainError(error), true); }
+  });
 }
 // Electron's names for keys (its accelerators), from a keydown.
 function acceleratorOf(event) {
@@ -47211,7 +47428,8 @@ function openAppLinksDialog(settings, onSaved) {
       <label class="form-row"><span>Apple Team ID ${policyTip('Apple Developer → Membership.')}</span>
         <input class="app-links-team" autocomplete="off" spellcheck="false" maxlength="10" value="${esc(settings.appleTeamId || '')}" placeholder="ABCDE12345"></label>
       <label class="form-row"><span>App Store URL</span><input class="app-links-ios" type="url" value="${esc(settings.appStoreUrl || '')}" placeholder="https://apps.apple.com/…"></label>
-      <label class="form-row"><span>Google Play URL</span><input class="app-links-android" type="url" value="${esc(settings.playStoreUrl || '')}" placeholder="https://play.google.com/…"></label></div>
+      <label class="form-row"><span>Google Play URL</span><input class="app-links-android" type="url" value="${esc(settings.playStoreUrl || '')}" placeholder="https://play.google.com/…"></label>
+      <label class="form-row"><span>iPhone codes Shortcut ${policyTip('The shared Shortcut that forwards texted codes (Profile → Agents → Codes from your phone). Make it once on an Apple device and share its iCloud link.')}</span><input class="app-links-shortcut" type="url" value="${esc(settings.smsShortcutUrl || '')}" placeholder="https://www.icloud.com/shortcuts/…"></label></div>
     <div class="modal-actions"><span class="label-row-fill"></span><button class="btn app-links-cancel" type="button">Cancel</button><button class="btn primary app-links-save" type="button" data-submit>Save</button></div></div>`;
   const close = () => { document.removeEventListener('keydown', keydown); overlay.remove(); };
   const keydown = (event) => { if (event.key === 'Escape') close(); };
@@ -47225,7 +47443,8 @@ function openAppLinksDialog(settings, onSaved) {
     try {
       await api('/api/settings/app-links', { method: 'PUT', body: JSON.stringify({
         androidCertFingerprints: value('.app-links-fingerprints').split(/[\s,]+/).filter(Boolean),
-        appleTeamId: value('.app-links-team') || null, appStoreUrl: value('.app-links-ios') || null, playStoreUrl: value('.app-links-android') || null }) });
+        appleTeamId: value('.app-links-team') || null, appStoreUrl: value('.app-links-ios') || null, playStoreUrl: value('.app-links-android') || null,
+        smsShortcutUrl: value('.app-links-shortcut') || null }) });
     } catch (error) { toast(error.message, true); button.disabled = false; return; }
     close(); toast('Saved'); onSaved?.();
   });

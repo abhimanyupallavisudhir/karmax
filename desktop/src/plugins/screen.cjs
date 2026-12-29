@@ -2,7 +2,8 @@
 // holds one socket to tavya (/ws/screen, the account's device token) and runs the desktop tool's actions that tasks
 // of this person send — on this screen, under the rules the computer itself judges (screen/controller.cjs): tavya's
 // own windows and the system's password prompts never, browsers hidden and refused, apps holding the person's
-// identity once lent, password fields never typed into; the person's own mouse or keys pause agents, Esc stops them.
+// identity once lent, password fields never typed into but by tavya's fill_credential (a saved login the agent never
+// holds); the person's own mouse or keys pause agents, Esc stops them.
 //   view() → {enabled, status, detail, checked, label}; set({enabled}); resume(); nudge(); stopAgents(); resumeAgents().
 // Several accounts (wiki features/apps-multi-account): one switch and socket per account; one screen, so one
 // controller for all (one action at a time, one Stop).
@@ -171,7 +172,8 @@ function createScreen({ origin, settings, version, account, deviceToken, shared,
       socket = ws;
       ws.onopen = () => {
         lastHeard = Date.now();
-        send({ type: 'hello', device: { id: deviceId(), browser: label, version: `desktop ${version}` } });
+        // It types saved logins tavya sends (fill_credential, the controller's): `fills`.
+        send({ type: 'hello', device: { id: deviceId(), browser: label, version: `desktop ${version}` }, capabilities: { fills: 1 } });
         retryMs = 1000;
         changed(shared.stopped ? 'stopped' : 'online');
       };

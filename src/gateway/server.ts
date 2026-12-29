@@ -63,11 +63,13 @@ import { AppGrants, grantCapabilities, isAppBearer, sessionCapabilities, type Ap
 import { SignOutEverywhere } from '../platform/sign-out-everywhere.js';
 import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
+import { SmsRoutes, smsRouteCapability } from './sms-routes.js';
+import { SmsCodes } from '../platform/sms-codes.js';
 import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
 import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
 import { PersonScreen } from '../platform/person-screen.js';
 import { screenIdentity } from '../platform/person-screen-identity.js';
-import { SCREEN_SOCKET_PATH } from '../domain/person-screen.js';
+import { SCREEN_SOCKET_PATH, screenFillField } from '../domain/person-screen.js';
 import { ModelLoginRenewals } from '../platform/model-login-renewal.js';
 import type { ProjectEventInput } from '../domain/project-events.js';
 import { LOGIN_NEEDS_ATTENTION_EVENT } from '../domain/model-login-sign-in.js';
@@ -214,6 +216,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle, siteRequestTitle } from '../platform/task-asks.js';
+import { isVaultItemId, unnamedVaultItem, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { appDisplayName } from '../domain/app-catalogue.js';
 import { slug } from '../cli/ref-syntax.js';
@@ -450,6 +453,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/meta' || p === '/api/session' || p === '/api/cli/latest' || p.startsWith('/api/health/')) return 'none';
   const appGrantRoute = appGrantRouteCapability(p);
   if (appGrantRoute) return appGrantRoute;
+  // Codes texted to the person's phone (wiki features/sms-codes): their own setup, checked in the handler.
+  if (smsRouteCapability(p)) return 'none';
   if (accessRouteCapability(p)) return 'none';
   const personScreenRoute = personScreenRouteCapability(p);
   if (personScreenRoute) return personScreenRoute as KnownCapability;
@@ -1385,6 +1390,7 @@ export class Gateway {
   screenHub!: BrowserHub<'screen'>;
   personScreen!: PersonScreen;
   private personScreenRoutes!: PersonScreenRoutes;
+  private smsRoutes!: SmsRoutes;
   /** Work waiting on a person's devices (wiki features/person-devices). */
   personDevices!: PersonDevices;
   private actionsPrune?: NodeJS.Timeout;
@@ -1641,11 +1647,19 @@ export class Gateway {
       message: (c, m) => screenRoutes!.hubEvents(() => this.personScreen).message(c, m), grantLive: (id) => screenRoutes!.hubEvents(() => this.personScreen).grantLive(id),
       closed: (c, close) => screenRoutes!.hubEvents(() => this.personScreen).closed(c, close) });
     this.personDevices.setPresence('screen', (user) => this.screenHub.online(user, 'screen').filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}) })));
+      .map((c) => ({ user, kind: 'screen' as const, version: c.device.version, app: 'desktop' as const, ...(c.device.browser ? { label: c.device.browser } : {}),
+        ...(c.fills ? { capabilities: ['fills'] } : {}) })));
     this.personScreen = new PersonScreen({ store: deps.store, hub: this.screenHub, devices: this.personDevices, identity: screenIdentity({ store: deps.store,
         ...(deps.api && 'routeCredentialRequest' in deps.api ? { route: (token: string, raised: CredentialAccessRequest) => deps.api.routeCredentialRequest(token, raised) } : {}) }),
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve() });
     this.personScreenRoutes = screenRoutes = new PersonScreenRoutes({ grants: this.appGrants, hub: this.screenHub, service: this.personScreen, store: deps.store });
+    // Codes texted to a person's phone answer their code asks (wiki features/sms-codes): as they would, through the API.
+    const smsApi = deps.api && 'autoApproverToken' in deps.api ? deps.api : undefined;
+    this.smsRoutes = new SmsRoutes({ store: deps.store, body: (r) => this.body(r),
+      json: (r, status, b, headers) => { for (const [name, value] of Object.entries(headers ?? {})) r.setHeader(name, value); this.json(r, status, b); },
+      codes: new SmsCodes({ store: deps.store, grants: this.appGrants, ...(smsApi ? { api: smsApi } : {}),
+        revokeToken: (token) => deps.tokens.revoke(token), siteName: () => this.siteName,
+        changed: (userId) => this.publishChange({ area: 'sms', personal: userId }) }) });
     if (deps.identity) {
       // A principal token minted for an app grant names the grant as its session.
       deps.tokens.connectIdentitySessions((sessionId, userId) => sessionId.startsWith('grant_')
@@ -2274,12 +2288,12 @@ export class Gateway {
     const project = task && (await this.deps.store.getProject(task.projectId));
     if (!task || project?.organizationId !== organizationId) return request;
     // A person's item: whose it is, and the ask in words (wiki features/personal-items).
-    const found = request.ownerUserId && request.itemId
+    const found = request.itemId && !request.site
       ? await new VaultItems(this.deps.store, undefined, undefined, organizationId).decisionItem(request.itemId).catch(() => undefined) : undefined;
-    // Only my tasks: nobody but its owner learns even its name.
-    const personal = found && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private'
-      ? { ...found, label: 'a private item', domains: [] } : found;
-    if (personal !== found) request = { ...request, name: undefined, domain: undefined };
+    // Only my tasks: nobody but its owner learns even its name ("a saved login").
+    const hidden = !!found?.ownerUserId && found.ownerUserId !== readerUserId && normalizeSharing(found.sharing).visibility === 'private';
+    const personal = found?.ownerUserId ? hidden ? { ...found, label: unnamedVaultItem(found.type), domains: [] } : found : undefined;
+    if (hidden) request = { ...request, name: undefined, domain: undefined };
     const taskRef = { id: task.id, ...(task.num != null ? { num: task.num } : {}), title: task.title, projectId: task.projectId };
     // A site of a person's own Chrome (wiki features/simple-permissions): lent to every task acting for the asker.
     if (request.site && request.ownerUserId) {
@@ -2294,9 +2308,13 @@ export class Gateway {
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
-      ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, personal.label, personal.type), label: personal.label } : {};
+      ...(request.kind === 'reset' ? {} : { ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, hidden ? personal.label.replace(/^a /, '') : vaultItemName(personal.label), hidden ? undefined : personal.type) }),
+      label: personal.label } : {};
+    // Every other request asks in the Vault page's words, its item by name, never its id (src/domain/vault-ask.ts).
+    const named = 'ask' in owner ? {} : { ask: vaultAskText(request, hidden ? { type: found?.type } : found),
+      ...(found && !hidden ? { label: found.label } : {}) };
     const fill = credentialFill(request);
-    return { ...(await withDecisionMaker(this.deps.store, request)), ...owner, ...(fill ? { fill } : {}), task: taskRef };
+    return { ...(await withDecisionMaker(this.deps.store, request)), ...named, ...owner, ...(fill ? { fill } : {}), task: taskRef };
   }
 
   private async emitTaskEvent(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }): Promise<number> {
@@ -3185,6 +3203,8 @@ export class Gateway {
             : { error: 'Too many requests from this network', code: 'network_limit' });
     }
     if (await this.oauthRoutes.handlePublic(req, res, url)) return;
+    // A phone forwarding a text (wiki features/sms-codes): its own token, no session.
+    if (await this.smsRoutes.handlePublic(req, res, url)) return;
     // Verified links for the phone apps (src/platform/app-links.ts): JSON at these exact paths, never a redirect.
     if ((p === ASSET_LINKS_PATH || p === APPLE_APP_SITE_ASSOCIATION_PATH) && (req.method === 'GET' || req.method === 'HEAD')) {
       const settings = await appLinkSettings(this.deps.store);
@@ -4069,6 +4089,7 @@ export class Gateway {
     }
     try {
       if (await this.oauthRoutes.handleApi(req, res, url, { session, record: authRecord, identity: callerIdentity })) return;
+      if (await this.smsRoutes.handleApi(req, res, url, callerIdentity)) return;
       if (await this.accessRoutes.handle(req, res, url, { identity: callerIdentity, token, json: (r, status, b) => this.json(r, status, b) })) return;
       if (await this.personBrowserRoutes.handleApi(req, res, url, { record: authRecord, identity: callerIdentity, token,
         json: (r, status, b) => this.json(r, status, b), body: (r) => this.body(r, p === '/api/person-browser' ? 16 * 1024 * 1024 : undefined) })) return;
@@ -12278,6 +12299,50 @@ export class Gateway {
             return this.json(res, 400, { error: `browser fill types ${Object.entries(BROWSER_FILL_FIELDS).map(([type, fields]) => `${type}: ${fields.join(', ')}`).join('; ')} — "${item.label}" is a ${item.type}` });
           }
           if (!namedAsked && !cardAsked && field !== 'username' && !item.fields.includes(field as VaultFieldName)) return this.json(res, 200, (await missing(b, field as VaultFieldName, item)));
+          // A desktop app on the person's own screen (wiki features/person-computer-use § Saved logins): the value goes to
+          // their tavya app only, typed into the focused field of an app the login names (or whose sign-in site it is for).
+          if (b.screen === 'person') {
+            const named = (given: unknown) => Array.isArray(given) ? given.length > 0 : given !== undefined && given !== null && String(given).trim() !== '';
+            if (named(b.selector) || named(b.uid))
+              return this.json(res, 400, { error: 'screen "person" types into the focused field of the person’s screen: give no selector or uid with it' });
+            if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential on a person’s screen is a task agent’s: call it with a task’s token' });
+            await this.authz.requireCapability(token, 'connection:use', requestedScope);
+            if (field === 'username' && !namedAsked && !cardAsked && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+            // Some characters of it ("the 2nd, 4th and 6th digits of your PIN"): typed together into the one focused field.
+            const { parsePositions, fillText } = await import('../domain/fill-positions.js');
+            let places: ReturnType<typeof parsePositions> | undefined;
+            try { places = b.positions === undefined || b.positions === null ? undefined : parsePositions(b.positions); }
+            catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
+            if (places && field === 'totp' && !namedAsked) return this.json(res, 400, { error: 'a one-time code is typed whole: leave out positions' });
+            const kind = screenFillField(field, cardAsked ? { name: cardAsked, secret: true } : namedAsked ? { name: namedAsked.name, secret: namedAsked.secret } : undefined);
+            const fillTurn = authRecord?.executionId;
+            const abort = new AbortController();
+            res.once('close', () => { if (!res.writableEnded) abort.abort(); });
+            const answer = await this.personScreen.fillCredential({ taskId: callerTaskId, token, signal: abort.signal,
+              args: { ...(b.x !== undefined ? { x: b.x } : {}), ...(b.y !== undefined ? { y: b.y } : {}) } }, {
+              itemId: item.id, label: item.label, domains: item.domains ?? [], ...kind,
+              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+              access: async () => {
+                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn: fillTurn });
+                if (decision.status === 'granted') return undefined;
+                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+              },
+              resolve: async () => {
+                const whole = await (async () => {
+                  if (field === 'username' && !namedAsked && !cardAsked) return item.username!;
+                  const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn: fillTurn });
+                  if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+                  if (cardAsked) return this.signInCardValue(item, cardAsked, { taskId: callerTaskId, principal, organizationId });
+                  if (namedAsked) return vault.resolveField(item, namedKey(namedAsked.name), { taskId: callerTaskId, principal, mode: 'use' });
+                  return field === 'totp'
+                    ? await vault.totp(item, { taskId: callerTaskId, principal })
+                    : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+                })();
+                return fillText(whole, { places, fields: 1, index: 0, what: kind.what });
+              },
+            });
+            return this.json(res, 200, { ...answer, itemId: item.id, ...(places ? { characters: places.length } : {}) });
+          }
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
@@ -12298,7 +12363,7 @@ export class Gateway {
             return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
           const targets = uids.length ? uids : selectors;
           if (!targets.length)
-            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser), a uid (a field in a person’s browser, from person_browser take_snapshot) or screen "person" (the focused field of the person’s screen)' });
           if (targets.some((target) => !target)) return this.json(res, 400, { error: 'one of the fields named is empty' });
           if (targets.length > 1 && !places)
             return this.json(res, 400, { error: 'several fields take one character each: give positions too, e.g. positions: [2, 4, 6] with one field per position' });
@@ -16416,7 +16481,7 @@ export class Gateway {
             await vault.markAuto(raised.id, { userId, at });
             const item = raised.itemId ? await vault.decisionItem(raised.itemId) : undefined;
             await api.noteAutoApproval({ kind: 'credential', requestId: raised.id, taskId: task.id, projectId: task.projectId, organizationId,
-              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item?.label ?? raised.domain ?? 'a credential'}` });
+              userId, at, what: `${raised.mode === 'reveal' ? 'see' : 'use'} ${item ? vaultItemPhrase(item) : raised.domain ?? 'a credential'}` });
             approved = true;
           }
         }
@@ -16441,7 +16506,7 @@ export class Gateway {
     }
     if (raised?.via) {
       const item = raised.itemId ? await vault.get(raised.itemId) : undefined;
-      await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? raised.name ?? 'credential' });
+      await this.deps.api.tellParentOf(args.taskId, { credential: raised, label: item?.label ?? raised.domain ?? (isVaultItemId(raised.name) ? undefined : raised.name) ?? 'credential' });
     }
     // An autonomous project's Authorizer decides it when it may (wiki features/autonomous-projects).
     // Best effort: people are told of the request either way, so a failure to call

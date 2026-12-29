@@ -5,7 +5,7 @@
 //
 //   pixels   ScreenCaptureKit (macOS 14+), the main display at its size in points, BGRA;
 //   windows  CGWindowList (front to back here, sent bottom to top), each with its app's bundle id;
-//   focus    Accessibility: the focused app, its focused window and element (a secure text field is a password),
+//   focus    Accessibility: the focused app, its focused window and element and its frame (a secure text field is a password),
 //            and the app under a point (what a click there reaches);
 //   input    CGEvent posted at the HID level, every event marked (eventSourceUserData) so the tap below knows its own;
 //   person   an event tap on its own thread: any unmarked mouse or key event is the person's (`input`), Esc `escape`;
@@ -156,6 +156,8 @@ func focused() -> [String: Any] {
         let element = e as! AXUIElement
         out["role"] = attribute(element, kAXRoleAttribute) as? String ?? ""
         out["subrole"] = attribute(element, kAXSubroleAttribute) as? String ?? ""
+        // Where the field is (a filled password stays painted over in agents' screenshots, whatever it shows).
+        if let rect = axRect(element) { out["elementRect"] = rectJSON(rect) }
     }
     return out
 }

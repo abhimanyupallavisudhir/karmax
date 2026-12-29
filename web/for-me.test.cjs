@@ -199,7 +199,7 @@ test('one row draws a task’s quick answer, its requests and its steps together
       mine: { both: ['escalated', 'approval-requested', 'needs-you'], card: ['approval-requested'], asked: ['escalated'] },
       statusSteps: { both: [{ id: 'redirect', title: 'Add the redirect URI' }] },
     } } });
-  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
+  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml', 'vaultItemName', 'unnamedVaultItem', 'vaultItemPhrase', 'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow'].map(fn).join('\n'), ctx);
   const lastView = { waitingFor: { kind: 'human', detail: 'Pick one\n```form\n{}\n```' } };
   const both = ctx.rowAskHtml({ id: 'both', lastView });
   assert.match(both, /data-row-quick="both"[\s\S]*>Alpha<[\s\S]*data-row-decisions="both" data-loading[\s\S]*data-row-steps="both"[\s\S]*>Add the redirect URI</,
@@ -228,7 +228,7 @@ test('a row that says “Needs you: approval” shows the request’s card, what
       return path.includes('/status') ? { items: [] } : [];
     },
     S: { user: 'owner', searchResult: { mine: { t1: ['mentioned'] }, needs: { t1: { open: 1, kinds: ['credential'] } } } } });
-  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml',
+  vm.runInContext(['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowQuickHtml', 'rowRequestsHtml', 'vaultItemName', 'unnamedVaultItem', 'vaultItemPhrase',
     'rowQuickQuestion', 'rowStatusSteps', 'plainStepHow', 'rowDecisionKey', 'rowOrganizationId', 'loadRowDecisions', 'mayApproveRequest',
     'credentialChoices', 'rowReviewArtifacts'].map(fn).join('\n'), ctx);
   const t = { id: 't1', projectId: 'p1', lastView: { status: 'waiting', waitingFor: { kind: 'timer' } } };

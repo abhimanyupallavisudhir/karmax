@@ -109,7 +109,30 @@ class Accessibility {
     return focused?.role === ROLE_PASSWORD_TEXT ? 'password' : focused?.role === ROLE_TERMINAL ? 'terminal' : undefined;
   }
 
+  /**
+   * The focused field in process `pid`, for a saved login typed into it (controller.cjs fill_credential): its role as
+   * focusedRole says it, `secure` only when accessibility itself says it is a password field (role PASSWORD_TEXT),
+   * and where it is, relative to its window (GTK 4 knows no screen position, on X11 either: it answers 0, 0).
+   */
+  async focusedField(pid) {
+    if (!pid) return {};
+    const focused = await this.focusedIn(pid).catch(() => undefined);
+    if (!focused) return {};
+    const role = focused.role === ROLE_PASSWORD_TEXT ? 'password' : focused.role === ROLE_TERMINAL ? 'terminal' : undefined;
+    const [extents] = await this.bus.call({ destination: focused.name, path: focused.path, interface: 'org.a11y.atspi.Component', member: 'GetExtents',
+      signature: 'u', body: [1], timeoutMs: 1500 }).catch(() => [undefined]);
+    const [x, y, width, height] = Array.isArray(extents) ? extents.map(Number) : [];
+    const rect = width > 0 && height > 0 && x > -10_000 && y > -10_000 ? { x, y, width, height } : undefined;
+    return { ...(role ? { role } : {}), secure: role === 'password', ...(rect ? { rect } : {}) };
+  }
+
   close() { this.bus.close(); }
 }
 
-module.exports = { Accessibility, ROLE_PASSWORD_TEXT, ROLE_TERMINAL };
+/** A field told relative to its window, put on the screen at the window's place (no rect: none said). */
+function placeField(field, window) {
+  if (!field.rect || !window?.rect) { const { rect: _rect, ...rest } = field; return rest; }
+  return { ...field, rect: { ...field.rect, x: field.rect.x + window.rect.x, y: field.rect.y + window.rect.y } };
+}
+
+module.exports = { Accessibility, placeField, ROLE_PASSWORD_TEXT, ROLE_TERMINAL };
