@@ -44263,7 +44263,7 @@ function wireNoAccountView() {
 // A tapped push opens its page in this console, in place (web/service-worker.js; the app's own listener below).
 function openPushedUrl(path) {
   try {
-    const url = new URL(path, location.origin);
+    const url = withoutPushOpen(new URL(path, location.origin));
     if (url.origin === location.origin) go(`${url.pathname}${url.search}${url.hash}`);
   } catch {}
 }
@@ -44405,6 +44405,15 @@ function takePushOpen() {
   params.delete('push');
   history.replaceState(history.state || { kx: 1 }, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
   reportPushEvent(id, 'opened');
+}
+// The same for an address this page is handed (a tap routed in place): the tap is recorded and
+// the address goes into history without it.
+function withoutPushOpen(url) {
+  const id = url.searchParams.get('push');
+  if (!id) return url;
+  url.searchParams.delete('push');
+  if (S.user?.id) reportPushEvent(id, 'opened');
+  return url;
 }
 
 // Presence (src/collaboration/presence.ts): whether this page is shown and

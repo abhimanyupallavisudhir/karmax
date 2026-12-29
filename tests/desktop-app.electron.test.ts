@@ -366,6 +366,9 @@ describe.skipIf(!runnable)('the desktop app', () => {
     await page.evaluate(() => (globalThis as any).__shown[0].onclick?.(new Event('click')));
     await expect.poll(() => app.evaluate(() => (globalThis as any).tavyaDesktop.window().isVisible())).toBe(true);
     await expect.poll(() => page.evaluate(() => (globalThis as any).__opened as string[])).toContain(`/acme/website/tasks/${task.num}/status`);
+    // The page it opened recorded the tap on the push log (its `?push=`, never kept in history: tavya-error b362bb0c3ec80770).
+    await expect.poll(async () => (await g.store.listPushSends(user.id)).find((send) => send.taskId === task.id)?.openedVia).toBe('page');
+    expect(await page.evaluate(() => (globalThis as any).__opened as string[])).not.toContainEqual(expect.stringContaining('push='));
     // Turned off in Profile: gone, and starting the console again does not turn it back on.
     await page.goto(`${g.url}/profile#notifications`);
     await expect.poll(() => page.locator('#push-this-device').isChecked()).toBe(true);

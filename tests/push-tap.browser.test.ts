@@ -98,7 +98,7 @@ beforeAll(async () => {
     await g.store.appendEvent({ taskId: task.id, type: 'credential.approval-requested', ts: now(), payload: { urgency: 'critical', requestId, itemType: 'ssh-key' } });
     await dispatcher.drain();
     const send = (await g.store.listPushSends(user.id)).find((entry) => entry.taskId === task.id)!;
-    return { sendId: send.id, path: `/acme/site/tasks/${task.num}/status?item=${requestId}`, url: received.get(send.id)!.url };
+    return { sendId: send.id!, path: `/acme/site/tasks/${task.num}/status?item=${requestId}`, url: received.get(send.id!)!.url };
   };
   ownerId = user.id;
 }, 90_000);
