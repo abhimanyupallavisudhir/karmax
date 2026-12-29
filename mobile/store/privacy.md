@@ -16,9 +16,10 @@ Filled answers for both stores' forms, from what the apps do (checked against th
 | Push token | tavya and Firebase Cloud Messaging (Google; APNs on iOS) | Only when "Push to this device" is on. Each notification's title, status line and console path go through Google (and Apple). Deleted when push is turned off, the app signs out or the device is removed. The Firebase SDK also keeps a Firebase installation id. |
 | Device token (`tvr_…`) | Stays on the device | Keychain / Keystore; lets Siri, the share extension and the widget act as the person. Deleted at sign-out or Revoke. |
 | Error reports | tavya, only when the person taps **Report** on an error | The task id and the error text tavya showed. No crash reporter or analytics SDK is in the apps. |
+| Codes from texts (Android; only in a release built with `tavyaSms`, after Play approves `sms-permission-declaration.md`) | tavya, only when the person turns on "Forward from this phone" | Each incoming text that may hold a one-time code (it names a code and has a digit; `SmsForwarding.worthSending`) is sent with its sender to the person's account; every other text stays on the phone. tavya keeps only the code, as the person's answer to a question asking for one (or offered on such questions for 10 minutes), and drops the rest unstored (wiki features/sms-codes). The phone keeps nothing; the person still receives every text. The iPhone does the same only through a Shortcut automation the person makes; the app itself reads no texts. |
 | Vault items (passwords, API keys, payment cards for agents) | tavya (encrypted vault) | Only if the person adds them in the console; the app is the console, so the forms must count them as optional. |
 
-Not collected by the apps: location (except as it is written inside photos Camera backup uploads), contacts, calendar, health, SMS or call log, browsing history, installed apps, advertising id; audio by the iOS app.
+Not collected by the apps: location (except as it is written inside photos Camera backup uploads), contacts, calendar, health, call log, SMS (except codes from texts, above, when turned on), browsing history, installed apps, advertising id; audio by the iOS app.
 
 ## Google Play: Data safety
 
@@ -53,7 +54,8 @@ Not collected by the apps: location (except as it is written inside photos Camer
 | App info and performance → Crash logs | No | | | |
 | App info and performance → Diagnostics | Yes | No | Optional (only on Report) | Analytics (fixing the reported bug) |
 | Device or other IDs | Yes (push token, Firebase installation id) | No | Optional (only with push on) | App functionality |
-| Contacts, Calendar, Health and fitness, Web browsing, Installed apps, SMS/call log | No | | | |
+| Messages → SMS or MMS | **No until a release built with `tavyaSms`; then Yes** | No | Optional (only with "Forward from this phone" on; only texts that may hold a code) | App functionality |
+| Contacts, Calendar, Health and fitness, Web browsing, Installed apps, Call log | No | | | |
 
 ## App Store: App Privacy
 

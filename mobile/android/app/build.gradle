@@ -48,6 +48,12 @@ android {
             includeAndroidResources = true
         }
     }
+    // Codes from texts (TavyaSms, wiki features/sms-codes): RECEIVE_SMS needs Google Play's permissions
+    // declaration, so a release build leaves it out (src/withoutSms) until built with -PtavyaSms=true
+    // (TAVYA_SMS=true), once Play approved it: no other release waits on that review.
+    if (tavyaSetting('tavyaSms') != 'true' && tavyaSetting('TAVYA_SMS') != 'true') {
+        sourceSets { release { manifest.srcFile 'src/withoutSms/AndroidManifest.xml' } }
+    }
     buildTypes {
         release {
             if (tavyaKeystore) {

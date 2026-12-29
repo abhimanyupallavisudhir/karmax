@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- A release build without codes from texts (build.gradle tavyaSms): no RECEIVE_SMS until Google Play approved its declaration. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.RECEIVE_SMS" tools:node="remove" />
+    <application>
+        <receiver android:name="io.tavya.app.SmsReceiver" tools:node="remove" />
+    </application>
+</manifest>
