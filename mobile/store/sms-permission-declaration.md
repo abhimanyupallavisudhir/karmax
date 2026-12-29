@@ -43,7 +43,7 @@ Before recording, the demo organization needs a task with a code question: creat
 ## Data safety and the privacy policy (change together, before the release that adds it)
 
 - `privacy.md` § What the apps send (the row "Codes from texts") and § Data safety: **Messages → SMS or MMS: Collected, optional, App functionality, not shared**; not processed ephemerally (a code becomes the person's answer in the task).
-- Privacy Policy § Phone apps (`src/launch/legal.ts`): one sentence saying the same, before this release.
+- Privacy Policy § Phone apps (`src/launch/legal.ts`): the bullet "Codes from texts" (policy 2026-12-29.1, live with iPhone forwarding, before any release with the permission).
 
 ## If Google refuses
 
