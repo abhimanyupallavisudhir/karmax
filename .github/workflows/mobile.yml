@@ -342,9 +342,9 @@ jobs:
       # r0adkll/upload-google-play over fastlane supply: one pinned JavaScript
       # action calling the Play Developer API directly, no Ruby/Bundler toolchain
       # or Fastfile to maintain for a single upload to one track.
-      # Google requires the very first upload of a new app to be made by hand in
-      # the Play Console (it creates the app and enrols Play App Signing); the API
-      # can only add later releases. Until the app's first release is rolled out,
+      # The app must first exist in the Play Console; after that the API takes
+      # even its first bundle (versionCode 1073, 2026-12-27) and Play enrols App
+      # Signing. Until the app's first release is rolled out in the Console,
       # Play accepts only `draft` releases: run with play_status=draft then.
       - name: Upload to Play internal testing
         if: steps.secrets.outputs.ready == 'true'
