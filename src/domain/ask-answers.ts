@@ -3,9 +3,9 @@
  * notification; task #1852): the one definition of what a person can answer
  * in one tap without opening the task — on its task-list row and on every
  * notification about it (web push, the phone apps, the desktop app). The
- * server computes them per reader on each Status ask (`TodoItemView.answers`,
- * KarmaxApi.listTodos) and carries out the one chosen
- * (`KarmaxApi.answerAsk`, POST /api/tasks/:id/asks/:item/answer, and
+ * server computes them per reader on each Status ask (`TodoItemView.inlineAnswers`,
+ * KarmaxApi.listTodos with `answers`) and carries out the one chosen
+ * (`KarmaxApi.inlineAnswer`, POST /api/tasks/:id/asks/:item/answer, and
  * POST /api/inbox/:id/answer from a notification), each through the ask's
  * own route as the caller, so every rule of that route still holds.
  *
@@ -54,7 +54,7 @@ export interface PushAnswer { id: string; label: string; primary?: true; negativ
 const UNLOCK_KINDS: ReadonlySet<DecisionKind> = new Set<DecisionKind>(['permission', 'authorization', 'credential', 'connection',
   'account', 'project-account', 'spend', 'repository-access', 'elicitation', 'relay', 'environment', 'review', 'review-named']);
 /** Answers that refuse, or only record what happened, and so grant nothing. */
-const GRANTS_NOTHING = new Set(['Deny', 'Decline', 'Charged']);
+const GRANTS_NOTHING = new Set(['Deny', 'Decline', 'Charged', 'Not charged', 'Resend code', 'Send again']);
 const NEGATIVE = new Set(['Deny', 'Decline']);
 
 /** The most answers a notification carries; each surface shows what fits (web: Notification.maxActions). */
@@ -128,7 +128,8 @@ export function itemAnswers(taskId: string, item: TodoItemView, context: { confi
     return item.mayDecide === true && context.confirm && item.requestId === taskId ? confirmAnswers(taskId) : [];
   }
   if (item.kind) {
-    if (item.open === false || item.mayDecide === false) return [];
+    // Only its decider's: the reader the API says may decide it (an ask nobody judged offers nothing).
+    if (item.open === false || item.mayDecide !== true) return [];
     // A question: its options, then its own actions (a time-limited ask's Resend code, src/domain/resend-ask.ts).
     const own = item.actions?.length ? actionAnswers(item.kind, item.actions) : [];
     return item.kind === 'question' ? [...quickAnswers(taskId, item), ...own] : own;

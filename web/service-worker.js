@@ -72,7 +72,7 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Web Push (wiki features/push-and-voice): the server sends {title, body, url,
-// tag, urgency, renotify, id, ask, answers?, whole?, unlock?}, encrypted for this browser. It is the only
+// tag, urgency, renotify, id, ask, answers?, whole?, unlock?, item?}, encrypted for this browser. It is the only
 // thing that puts up tavya's notifications here: pages post none (#1673). The
 // tag is the task's (`tavya:<task id>`), so a task shows one notification,
 // replaced by its next. `renotify` is the server's call (louder than the last,
@@ -108,7 +108,7 @@ async function show(message, renotify = message.renotify === true) {
     body: message.body || '',
     tag: message.tag || undefined,
     data: { url: sameOrigin(message.url), id: typeof message.id === 'string' ? message.id : undefined, ask, surface: 'push', shownAt: Date.now(),
-      title: message.title || 'tavya', body: message.body || '' },
+      title: message.title || 'tavya', body: message.body || '', ...(answers.length && typeof message.item === 'string' ? { item: message.item } : {}) },
     icon: '/brand/icon-192.png',
     // The question's picture (a signed URL on the user-content origin), where the platform shows one.
     ...(typeof message.image === 'string' && message.image.startsWith('https://') ? { image: message.image } : {}),
@@ -143,7 +143,7 @@ async function answer(notification, answerId) {
   let next;
   try {
     const response = await fetch(`/api/inbox/${encodeURIComponent(data.ask)}/answer`, { method: 'POST', credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: answerId, surface: data.surface === 'popup' ? 'popup' : 'push' }) });
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: answerId, ...(data.item ? { item: data.item } : {}), surface: data.surface === 'popup' ? 'popup' : 'push' }) });
     const result = await response.json().catch(() => ({}));
     if (response.ok && (result.outcome === 'answered' || result.outcome === 'already')) { outcome = result.outcome; next = result.next; }
   } catch { /* offline or signed out */ }

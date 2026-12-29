@@ -49,7 +49,9 @@ export interface PushMessage { title: string; body: string; url: string; tag: st
   /** Its one-tap answers, best first (src/domain/ask-answers.ts notificationAnswers): each device shows what fits as
    *  buttons, and a tap answers through POST /api/inbox/:ask/answer {answer: id}. `whole`: a quick question's options,
    *  shown all or none; `unlock`: an answer grants something, so only where the device makes its person unlock first. */
-  answers?: PushAnswer[]; whole?: true; unlock?: true }
+  answers?: PushAnswer[]; whole?: true; unlock?: true;
+  /** The Status item its answers answer (one inbox row may stand for several asks of a task): sent back with the answer. */
+  item?: string }
 export interface PushClose { close: string; id?: string }
 
 /** Where a ring opens: the task's Status tab, on the ask (`?item=` a request id) when it is one. */
@@ -65,8 +67,8 @@ export function pushUrl(envelope: DeliveryEnvelope, base: string): string {
 
 export function pushMessage(envelope: DeliveryEnvelope, context: {
   organization?: { name: string; slug?: string }; project?: { name: string }; siteName: string; renotify?: boolean;
-  /** The ask's one-tap answers for its person (KarmaxApi.inboxAnswers). */
-  answers?: ReadonlyArray<Omit<AskAnswer, 'route'>>;
+  /** The ask's one-tap answers for its person, and the Status item they answer (KarmaxApi.inboxAnswers). */
+  answers?: ReadonlyArray<Omit<AskAnswer, 'route'>>; item?: string;
 }): PushMessage {
   const { inbox, task } = envelope;
   const text = envelope.alert ?? alertText({ kind: inbox.kind, subject: inbox.subject as Record<string, unknown> | undefined,
@@ -82,14 +84,15 @@ export function pushMessage(envelope: DeliveryEnvelope, context: {
     ask: inbox.id,
     ...(envelope.image ? { image: envelope.image.url } : {}),
     ...(context.renotify ? { renotify: true } : {}),
-    ...pushAnswers(context.answers),
+    ...pushAnswers(context.answers, context.item),
   };
 }
 
 /** What a notification carries of an ask's answers (none: it only opens the task). */
-export function pushAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>> | undefined): Pick<PushMessage, 'answers' | 'whole' | 'unlock'> {
+export function pushAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>> | undefined, item?: string): Pick<PushMessage, 'answers' | 'whole' | 'unlock' | 'item'> {
   const offered = answers?.length ? notificationAnswers(answers) : undefined;
-  return offered?.answers.length ? { answers: offered.answers, ...(offered.whole ? { whole: true } : {}), ...(offered.unlock ? { unlock: true } : {}) } : {};
+  return offered?.answers.length ? { answers: offered.answers, ...(offered.whole ? { whole: true } : {}), ...(offered.unlock ? { unlock: true } : {}),
+    ...(item ? { item } : {}) } : {};
 }
 
 /**
@@ -99,7 +102,7 @@ export function pushAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>> | u
  */
 export function linkedPushMessage(message: PushMessage, owner: { id: string; name?: string }): PushMessage {
   // Its answers are the other account's to give, in that account's window: none here.
-  const { image: _image, answers: _answers, whole: _whole, unlock: _unlock, ...words } = message;
+  const { image: _image, answers: _answers, whole: _whole, unlock: _unlock, item: _item, ...words } = message;
   return { ...words, body: `For ${owner.name || 'your other account'}`, url: withAccount(message.url, owner.id) };
 }
 
@@ -120,7 +123,7 @@ const PUSH_TTL_SECONDS = 24 * 3600;
  */
 export class PushDeliveryAdapter implements DeliveryAdapter {
   /** An ask's one-tap answers for its person (KarmaxApi.inboxAnswers), read when it rings (set by main: the API is made later). */
-  answersOf?: (inbox: InboxItem) => Promise<ReadonlyArray<Omit<AskAnswer, 'route'>> | undefined>;
+  answersOf?: (inbox: InboxItem) => Promise<{ item: string; answers: ReadonlyArray<Omit<AskAnswer, 'route'>> } | undefined>;
   constructor(private options: {
     store: Store;
     keys: () => Promise<VapidKeyPair>;
@@ -197,7 +200,7 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     const project = envelope.task?.projectId ? await store.getProject(envelope.task.projectId) : undefined;
     // Read when it rings (a held ring's answers may have changed while it waited); a ring never waits on them.
     const answers = inbox.kind === 'test' || inbox.subject ? undefined : await this.answersOf?.(inbox).catch(() => undefined);
-    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify, ...(answers ? { answers } : {}) });
+    const message = pushMessage(envelope, { organization, project, siteName: await this.options.siteName(), renotify, ...(answers ? { answers: answers.answers, item: answers.item } : {}) });
     // The same decision as a ring now (held: the held delivery comes back; dropped: never kept), then kept for the app.
     if (closedDesktop) { await this.remember(inbox.userId, message, { inboxId: inbox.id, taskId: inbox.taskId }); return; }
     // A test ask (Profile's Test) is logged as a test: its devices say "Test alert", and it counts against no cap.

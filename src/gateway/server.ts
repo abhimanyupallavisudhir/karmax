@@ -6352,7 +6352,8 @@ export class Gateway {
         const subject = requireHumanSubject(callerIdentity);
         const b = await this.body(req);
         const inboxId = decodeURIComponent(inboxAnswerMatch[1]!);
-        const answer = await this.answerFromNotification(req, subject.userId, inboxId, String(b.answer ?? ''));
+        const answer = await this.answerFromNotification(req, subject.userId, inboxId, String(b.answer ?? ''),
+          typeof b.item === 'string' && b.item ? b.item : undefined);
         if (answer.body.outcome === 'answered')
           await store.recordAlertReceipts(subject.userId, [{ inboxId, surface: b.surface === 'popup' ? 'popup' : 'push', outcome: 'answered' }]).catch(() => 0);
         return this.json(res, answer.status, answer.body);
@@ -19204,53 +19205,74 @@ export class Gateway {
   }
 
   /**
-   * A notification's answer: the inbox row's ask (KarmaxApi.inboxAskItem over the caller's Status read) answered as
-   * the caller; a row gone (its ask was discharged) or an ask no longer open is `already`. On success, `next`: the
-   * notification of the task's next unread ask of theirs, with its answers, for the device to show in its place.
+   * A notification's answer: the ask it named (`item`, the Status item its answers were read from; else the inbox
+   * row's own ask, KarmaxApi.inboxAskItem) answered as the caller, on the row's task only; a row gone (its ask was
+   * discharged) or an ask no longer open is `already`. On success, `next`: the notification of the task's next open
+   * ask of theirs with one-tap answers (another ask the same row stands for, or another row's), to show in its place.
    */
-  private async answerFromNotification(req: http.IncomingMessage, userId: string, inboxId: string, answerId: string):
+  private async answerFromNotification(req: http.IncomingMessage, userId: string, inboxId: string, answerId: string, itemId?: string):
     Promise<{ status: number; body: { outcome: string; error?: string; label?: string; next?: PushMessage } }> {
     const { store } = this.deps;
     const inbox = await store.inboxItem(userId, inboxId);
     if (!inbox || inbox.subject) return { status: 200, body: { outcome: 'already' } };
     const target = `/api/tasks/${encodeURIComponent(inbox.taskId)}`;
-    const item = await this.inboxAskOf(req, inbox);
-    if (item === null) return { status: 502, body: { outcome: 'changed', error: 'Could not read the task' } };
-    if (!item) return { status: 200, body: { outcome: 'already' } };
-    const made = await this.callAs(req, 'POST', `${target}/asks/${encodeURIComponent(item.id)}/answer`, { answer: answerId });
+    let ask = itemId;
+    if (!ask) {
+      const list = await this.statusAs(req, inbox.taskId);
+      if (list === null) return { status: 502, body: { outcome: 'changed', error: 'Could not read the task' } };
+      ask = list && (await this.inboxAskOf(inbox, list))?.id;
+    }
+    if (!ask) return { status: 200, body: { outcome: 'already' } };
+    const made = await this.callAs(req, 'POST', `${target}/asks/${encodeURIComponent(ask)}/answer`, { answer: answerId });
     const body = (made.body ?? {}) as { outcome?: string; error?: string; label?: string };
     if (made.status !== 200 || body.outcome !== 'answered') return { status: made.status, body: { outcome: body.outcome ?? 'changed', ...(body.error ? { error: body.error } : {}) } };
-    const next = await this.nextAskPush(req, inbox).catch(() => undefined);
+    const next = await this.nextAskPush(req, inbox, ask).catch(() => undefined);
     return { status: 200, body: { outcome: 'answered', ...(body.label ? { label: body.label } : {}), ...(next ? { next } : {}) } };
   }
 
-  /** The caller's Status item an inbox row asks about, with its one-tap answers; undefined: none open; null: unreadable. */
-  private async inboxAskOf(req: http.IncomingMessage, inbox: InboxItem): Promise<TodoItemView | undefined | null> {
-    const read = await this.callAs(req, 'GET', `/api/tasks/${encodeURIComponent(inbox.taskId)}/status?answers=1`, undefined);
-    if (read.status === 404) return undefined;
-    if (read.status !== 200) return null;
-    const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
-    return this.deps.api.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, read.body as TodoList);
+  /** The caller's Status list of a task with its one-tap answers; undefined: not theirs to read; null: unreadable. */
+  private async statusAs(req: http.IncomingMessage, taskId: string): Promise<TodoList | undefined | null> {
+    const read = await this.callAs(req, 'GET', `/api/tasks/${encodeURIComponent(taskId)}/status?answers=1`, undefined);
+    if (read.status === 404 || read.status === 403) return undefined;
+    return read.status === 200 ? read.body as TodoList : null;
   }
 
-  /** What the task's next unread ask of this person says on a notification, with its answers (answered from one before it). */
-  private async nextAskPush(req: http.IncomingMessage, answered: InboxItem): Promise<PushMessage | undefined> {
+  /** The Status item an inbox row asks about, in the caller's list. */
+  private async inboxAskOf(inbox: InboxItem, list: TodoList): Promise<TodoItemView | undefined> {
+    const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
+    return this.deps.api.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
+  }
+
+  /**
+   * What the task's next ask of this person says on a notification, with its answers (one before it was just
+   * answered): the newest open ask of theirs with one-tap answers that one of their unread inbox rows of the task
+   * stands for (a row stands for every ask of its kind: the requests, the questions, the Review).
+   */
+  private async nextAskPush(req: http.IncomingMessage, answered: InboxItem, answeredItem: string): Promise<PushMessage | undefined> {
     const { store } = this.deps;
-    const next = (await store.listInbox(answered.userId, answered.organizationId, { unreadOnly: true, limit: 200 }))
-      .filter((item) => item.taskId === answered.taskId && item.id !== answered.id && item.actionable && !item.subject
-        && ['approval-requested', 'escalated', 'review-requested', 'needs-you'].includes(item.kind))
-      .sort((a, b) => b.createdAt - a.createdAt)[0];
-    if (!next) return undefined;
-    const item = await this.inboxAskOf(req, next);
-    if (!item) return undefined;
+    const rows = (await store.listInbox(answered.userId, answered.organizationId, { unreadOnly: true, limit: 200 }))
+      .filter((row) => row.taskId === answered.taskId && row.actionable && !row.subject);
+    if (!rows.length) return undefined;
+    const list = await this.statusAs(req, answered.taskId);
+    if (!list) return undefined;
+    const rowFor = (item: TodoItemView) => rows.find((row) => item.kind === 'question' ? row.kind === 'escalated'
+      : item.kind === 'review' || item.kind === 'review-named' ? row.kind === 'review-requested'
+        : !!item.kind && (row.kind === 'approval-requested' || row.kind === 'needs-you'));
+    const candidates = list.items.filter((item) => item.id !== answeredItem && item.inlineAnswers?.length && !item.done && item.open !== false && rowFor(item))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const item = candidates[0];
+    const next = item && rowFor(item);
+    if (!item || !next) return undefined;
     const header = (await store.taskHeaders([next.taskId])).get(next.taskId);
     const task = header ? { id: header.id, num: header.num, title: header.title, projectId: header.projectId, ...(header.status ? { status: header.status } : {}) } : undefined;
     const alert = (await store.inboxAlerts([next], await this.siteName)).get(next.id);
     const organization = await store.getOrganization(next.organizationId);
     const project = task?.projectId ? await store.getProject(task.projectId) : undefined;
-    return pushMessage({ inbox: next, ...(task ? { task } : {}), ...(alert ? { alert } : {}) },
+    // Its tap opens this ask (the row's event may be about the one just answered).
+    const opens = alert && item.requestId && item.requestId !== next.taskId ? { ...alert, item: item.requestId } : alert;
+    return pushMessage({ inbox: next, ...(task ? { task } : {}), ...(opens ? { alert: opens } : {}) },
       { ...(organization ? { organization } : {}), ...(project ? { project } : {}), siteName: await this.siteName,
-        ...(item.inlineAnswers?.length ? { answers: item.inlineAnswers } : {}) });
+        answers: item.inlineAnswers!, item: item.id });
   }
 
   /** `method target` as the caller of `req`, through this gateway's front door (as asCaller), answered to us. */

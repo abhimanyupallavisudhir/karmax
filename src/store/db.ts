@@ -7117,7 +7117,7 @@ export class Store {
 
   /** One of a person's inbox rows by its id (gone once its ask was discharged: undefined). */
   async inboxItem(userId: string, id: string): Promise<InboxItem | undefined> {
-    const r = (await this.db.prepare('SELECT * FROM inbox WHERE id=? AND userId=?').get(id, userId)) as any;
+    const r = (await this.db.prepare('SELECT * FROM inbox WHERE id=? AND userId=?').get(id, userId)) as Parameters<typeof rowToInbox>[0] | undefined;
     return r ? rowToInbox(r) : undefined;
   }
 
