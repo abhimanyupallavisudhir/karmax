@@ -6,6 +6,8 @@ Each release's notes, in the words of what you see. The release on GitHub (and t
 
 **Agents sign in to your desktop apps without seeing the password.** When an agent uses your screen and needs to sign in to an app (Zoom, a VPN client…), tavya types the saved login from your vault itself: the password goes from tavya to this app and is typed into the app's password field, never through the agent. It is typed only into the app the login is for (its own site, such as zoom.us for Zoom, or the app named in the login's sites), only into a real password field, and never into a browser, a terminal or tavya. Afterwards the field stays covered in what the agent sees, and copying out of that window is refused for ten minutes.
 
+**Bank sign-ins in the app's browser.** When a bank asks for "the 2nd, 4th and 6th digits of your PIN" or a letter of your memorable word, an agent types just those characters from your vault, one box or dropdown each, without seeing them. Each box stays blank in screenshots and in what the agent reads of the page.
+
 ## 1.10.1
 
 **Agents tick boxes where you would.** Many sites hide a checkbox itself and show its label instead (Gmail's filter options do). An agent's click now lands on that label, so the box is ticked and the panel it is in stays open; before, the click fell outside the page and Gmail closed its panel. A button covered by something else (a cookie banner, a dialog) is no longer pressed through it: the agent is told what is in the way. And when an agent sets a checkbox or picks from a site's own dropdown (a birthday's Month, say), tavya checks the page took it instead of reporting it done.

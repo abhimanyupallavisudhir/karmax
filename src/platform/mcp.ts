@@ -17,6 +17,7 @@ import {
 } from './platform-request.js';
 import os from 'node:os';
 import { BRAND } from '../domain/brand.js';
+import { BANK_SIGN_IN_STEPS, FILL_FIELD_HELP, FILL_POSITIONS_HELP } from '../domain/fill-positions.js';
 import { LIST_PAYMENTS_DESCRIPTION, REPORT_PAYMENT_FAILED_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
@@ -1089,7 +1090,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'list_credentials',
     {
       description:
-        'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. An approval not used yet shows as `once` on its item (what it covers, and when).',
+        'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names (a bank login\'s PIN, memorable word… by name only; fill them with fill_credential {field}), effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. An approval not used yet shows as `once` on its item (what it covers, and when).',
       inputSchema: { query: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('GET', `/api/vault/available${a.query?.trim() ? `?query=${encodeURIComponent(a.query.trim())}` : ''}`))),
@@ -1110,9 +1111,13 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'fill_credential',
     {
       description:
-        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. Your own browser then keeps that field masked (a Show password is undone) and refuses evaluate_script while the page holds the value: carry on with click, fill and take_snapshot. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
-      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), field: z.enum(['username', 'password', 'totp', 'secret', 'privateKey']).optional(),
-        selector: z.string().optional(), uid: z.string().optional(), page_id: z.number().optional(), person: z.string().optional(),
+        `Type a vault credential into a field WITHOUT the secret entering your context — ${BRAND} resolves it and types it after verifying the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page; ${BRAND} types it over CDP, no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call once per field (username, password, then totp for a one-time code); an API key's secret or an SSH key's privateKey can be typed into a field (e.g. a CI secret form) the same way. ${BANK_SIGN_IN_STEPS} Your own browser then keeps that field masked (a Show password is undone) and refuses evaluate_script while the page holds the value: carry on with click, fill and take_snapshot. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+      inputSchema: { itemId: z.string().optional(), domain: z.string().optional(),
+        field: z.string().optional().describe(FILL_FIELD_HELP),
+        positions: z.array(z.union([z.number().int(), z.string()])).optional().describe(FILL_POSITIONS_HELP),
+        selector: z.union([z.string(), z.array(z.string())]).optional().describe('Your own browser: CSS selector of the field, or one per position.'),
+        uid: z.union([z.string(), z.array(z.string())]).optional().describe('A person’s browser: the field’s uid from person_browser take_snapshot, or one per position.'),
+        page_id: z.number().optional(), person: z.string().optional(),
         browser: z.enum(['extension', 'computer']).optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/fill', a))),
@@ -1121,7 +1126,7 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
     'get_credential',
     {
       description:
-        'Reveal a vault secret in plaintext (API key, password, SSH key, .env contents). Default login reveal includes notes; field note retrieves notes alone — the audited last resort; prefer fill_credential for logins. Field totp returns only the current one-time code (never the seed) under the item\'s blind-use policy, no reveal approval needed; it is the default for a login that holds only a TOTP seed. Returns granted with the value, or needs_approval/denied per the item\'s policy, or not_in_vault. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.',
+        'Reveal a vault secret in plaintext (API key, password, SSH key, .env contents). Default login reveal includes notes; field note retrieves notes alone — the audited last resort; prefer fill_credential for logins. Field totp returns only the current one-time code (never the seed) under the item\'s blind-use policy, no reveal approval needed; it is the default for a login that holds only a TOTP seed. A login\'s named field (a PIN, a memorable word) reveals by its name — fill it instead; a sign-in card\'s number and expiry are never revealed. Returns granted with the value, or needs_approval/denied per the item\'s policy, or not_in_vault. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.',
       inputSchema: { itemId: z.string().optional(), domain: z.string().optional(), field: z.string().optional() },
     },
     async (a) => wrap(async () => (await ops.platformRequest('POST', '/api/vault/resolve', a))),

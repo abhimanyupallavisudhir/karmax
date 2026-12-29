@@ -71,14 +71,16 @@ export const SCREEN_FILL_APP_VERSION = '1.11.0';
 /**
  * How a vault field is typed on a person's screen: a secret (only into a field accessibility calls a password field)
  * unless it is the user name or a one-time code (spent within the minute; get_credential reads it without a reveal);
- * `what` names it in the app's pill and the audit row. Any other field — password, key, or a named field (a PIN,
- * a memorable word) — is a secret, called by its own name.
+ * `what` names it in the app's pill and the audit row. Any other built-in field (password, key) is a secret; a field
+ * of the item's own (`own`: a named field, a sign-in card's number or expiry) is secret as it says, by its own name.
  */
-export function screenFillField(field: string): { secret: boolean; what: string } {
+export function screenFillField(field: string, own?: { name: string; secret: boolean }): { secret: boolean; what: string } {
+  const named = (name: string) => name.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || 'secret';
+  // A field of the item's own (a named field, a sign-in card's number): secret as it says, called by its name.
+  if (own) return { secret: own.secret, what: named(own.name) };
   if (field === 'username') return { secret: false, what: 'username' };
   if (field === 'totp') return { secret: false, what: 'one-time code' };
-  const what = field.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
-  return { secret: true, what: what || 'secret' };
+  return { secret: true, what: named(field) };
 }
 
 /** An app as the tavya app's check names the window a saved login would be typed into. */

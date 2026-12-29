@@ -50,8 +50,9 @@ const PERSON_WORDS = 'screen "person": the screen of the person this task acts f
 export const FILL_ON_SCREEN_WORDS = ' screen: "person" (+ x, y) → the focused field of an app on the person’s own screen (desktop {screen: "person"}), '
   + 'typed by their tavya app: click the field first, or pass its x and y (screenshot pixels) to click it. Only into an app the login names '
   + '(its sites hold app:<name>, e.g. app:zoom, or the app’s own sign-in site, e.g. slack.com for Slack); never a browser (use uid), a terminal or tavya. '
-  + 'A password or key goes only into a field the system calls a password field; it then stays painted over in your screenshots, and copying out of '
-  + 'that window is refused, for 10 minutes.';
+  + 'A password, key or secret named field (a PIN, a memorable word, a card number) goes only into a field the system calls a password field; it then '
+  + 'stays painted over in your screenshots, and copying out of that window is refused, for 10 minutes. With positions, those characters go '
+  + 'together into the one focused field.';
 const FILL_TOOL_NAME = 'fill_credential';
 const FILL_ON_SCREEN_PROPERTIES = {
   screen: { type: 'string', enum: ['person'], description: 'person: the focused field of the person’s own screen (instead of selector or uid).' },

@@ -64,6 +64,10 @@ export interface BrowserConnection<K extends string = BrowserKind> {
    *  blur fires) and a click says what followed (`after`) (`capabilities: {focused: 1}`, #1839, admin-docs #12: Tello's
    *  Finalize Order did nothing; extension 1.7.1, CLI 1.19.0, app 1.10.0). */
   focused?: boolean;
+  /** fill_credential guards one field alone (`only`: keep-masked.js), a dropdown a secret chose included, from screenshots,
+   *  snapshots and scripts: some characters of a PIN or memorable word, one box or dropdown each (`capabilities:
+   *  {characters: 1}`, #1849, wiki features/blind-use § Bank sign-ins; extension 1.8.0, CLI 1.20.0, app 1.11.0). */
+  characters?: boolean;
   /** Sites tavya named to it as open after it refused them (tavya's browser on a computer only): one from before simple
    *  permissions (CLI ≤ 1.11.x, app ≤ 1.3.x) judges payments, banking, government and password sites by its own categories
    *  and opens one only when its policy names it (tavya-error df96fe87b088163d). Kept for this connection. */
@@ -147,6 +151,7 @@ export class BrowserHub<K extends string = BrowserKind> {
         connection.drive = Number(message.capabilities?.drive) >= 1;
         connection.focused = Number(message.capabilities?.focused) >= 1;
         connection.fills = Number(message.capabilities?.fills) >= 1;
+        connection.characters = Number(message.capabilities?.characters) >= 1;
         for (const page of Array.isArray(message.pages) ? message.pages.slice(0, 500) : [])
           if (page?.taskId && page.pageId !== undefined) connection.pages.add(`${page.taskId}:${page.pageId}`);
         let set = this.connections.get(grant.userId);

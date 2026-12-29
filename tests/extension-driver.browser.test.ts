@@ -271,3 +271,29 @@ it('names a checkbox by its label, not its form value ("on")', async () => {
   await load(PANEL);
   expect(await describe(`document.getElementById('spam')`)).toMatchObject({ tag: 'input', inputType: 'checkbox', label: 'Never send it to Spam' });
 });
+
+// A bank sign-in in a person's browser (wiki features/blind-use § Bank sign-ins): some characters of a secret, each in
+// a box or a dropdown of its own. The extension guards that box alone (keep-masked.js `only`): a plain text box becomes
+// a password box, a dropdown draws no choice and leaves the accessibility tree.
+it('guards a character box and a character dropdown a secret wrote, on a bank-style page', async () => {
+  const fs = await import('node:fs');
+  const http = await import('node:http');
+  const server = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(fs.readFileSync('tests/fixtures/bank/sign-in.html')); });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await page.goto(`http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/sign-in`);
+    driver.state(TAB).mainFrameId = (await cdp.send('Page.getFrameTree')).frameTree.frame.id;
+    expect(await driver.writeSecret(TAB, await node(`document.getElementById('pass-1')`), ['127.0.0.1'], '5', true, true)).not.toHaveProperty('error');
+    expect(await page.inputValue('#pass-1')).toBe('5');
+    expect(await page.getAttribute('#pass-1', 'type')).toBe('password');
+    const chosen = await driver.writeSecret(TAB, await node(`document.getElementById('mw-1')`), ['127.0.0.1'], 'k', true, true);
+    expect(chosen).toMatchObject({ chosen: true });
+    expect(await page.inputValue('#mw-1')).toBe('k');
+    expect(await page.evaluate(`getComputedStyle(document.getElementById('mw-1')).color`)).toBe('rgba(0, 0, 0, 0)');
+    expect(await page.getAttribute('#mw-1', 'aria-hidden')).toBe('true');
+    expect(await page.getAttribute('html', 'data-tavya-filled')).toBe('');
+    // A card's month, which a payment fill chooses, is no secret's character: drawn as it is.
+    expect(await driver.writeSecret(TAB, await node(`document.getElementById('mw-3')`), ['127.0.0.1'], 'n', true, false)).toMatchObject({ chosen: true });
+    expect(await page.getAttribute('#mw-3', 'aria-hidden')).toBeNull();
+  } finally { server.close(); }
+});

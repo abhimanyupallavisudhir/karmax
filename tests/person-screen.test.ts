@@ -107,6 +107,10 @@ describe('a saved login on the person’s screen: which app it is for', () => {
     expect(screenFillField('memorable_word')).toEqual({ secret: true, what: 'memorable word' });
     expect(screenFillField('Card number')).toEqual({ secret: true, what: 'Card number' });
     expect(screenFillField('__')).toEqual({ secret: true, what: 'secret' });
+    // A field of the item's own (#1849): secret as the item says, by its own name.
+    expect(screenFillField('pin', { name: 'PIN', secret: true })).toEqual({ secret: true, what: 'PIN' });
+    expect(screenFillField('customer number', { name: 'Customer number', secret: false })).toEqual({ secret: false, what: 'Customer number' });
+    expect(screenFillField('card number', { name: 'card number', secret: true })).toEqual({ secret: true, what: 'card number' });
   });
   it('an app named in its sites (any of the app’s names), or the app’s own sign-in site; never another', () => {
     const slack = { key: 'slack', name: 'Slack', ids: ['com.tinyspeck.slackmacgap'] };

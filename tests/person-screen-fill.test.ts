@@ -168,6 +168,38 @@ describe.each(storeBackends)('fill_credential on a person’s own screen ($name)
     expect(await vaultUses(f)).toBe(before);
   });
 
+  it('a named field (#1849): a secret one only into a password field, called by its name; some of its characters together; a plain one anywhere', async () => {
+    const f = await setup();
+    f.screen('ada');
+    const t = await f.task('ada');
+    const adas = VaultItems.personal(f.store, (f.gateway as any).deps.broker, 'ada', (f.gateway as any).deps.staticDir);
+    const bank = await adas.save({ type: 'login', label: 'Northwind Bank', domains: ['app:northwind'],
+      named: [{ name: 'PIN', value: '394817' }, { name: 'Customer number', value: '20481357', secret: false }] });
+    f.focus({ key: 'northwind', name: 'Northwind', ids: ['com.northwind.bank'] });
+    const whole = await f.fill(t.id, { itemId: bank.id, field: 'pin' });
+    expect(whole.body).toMatchObject({ status: 'done', app: 'Northwind', by: 'app:northwind' });
+    expect(f.sent.slice(-2).map((s) => s.fill)).toEqual([
+      { phase: 'check', secret: true, what: 'PIN' }, { phase: 'write', nonce: 'n-1', secret: true, what: 'PIN', value: '394817' }]);
+    // "Enter the 2nd, 4th and 6th digits": only those, together, into the one focused field.
+    const some = await f.fill(t.id, { itemId: bank.id, field: 'PIN', positions: [2, 4, 6] });
+    expect(some.body).toMatchObject({ status: 'done', characters: 3 });
+    expect(f.sent.at(-1)!.fill).toMatchObject({ phase: 'write', secret: true, what: 'PIN', value: '987' });
+    // A position the value lacks: said by its position, never a character; nothing typed.
+    const writes = f.sent.filter((s) => s.fill?.phase === 'write').length;
+    expect((await f.fill(t.id, { itemId: bank.id, field: 'PIN', positions: [9] })).body).toEqual({ error: 'the PIN has no character at position 9: check which characters the page asks for' });
+    expect(f.sent.filter((s) => s.fill?.phase === 'write')).toHaveLength(writes);
+    // A field its item says is not secret goes into any field, as a user name does.
+    expect((await f.fill(t.id, { itemId: bank.id, field: 'Customer number' })).body).toMatchObject({ status: 'done', field: 'text' });
+    expect(f.sent.at(-1)!.fill).toMatchObject({ phase: 'write', secret: false, what: 'Customer number', value: '20481357' });
+    // An unknown name is answered with the item's fields; nothing reaches the app.
+    const sentBefore = f.sent.length;
+    expect((await f.fill(t.id, { itemId: bank.id, field: 'Memorable word' })).body).toMatchObject({ status: 'not_in_vault' });
+    expect(f.sent).toHaveLength(sentBefore);
+    expect((await f.store.auditRecent(200)).filter((row: any) => row.action === 'person-screen.filled').map((row: any) => row.detail.field))
+      .toEqual(expect.arrayContaining(['PIN', 'Customer number']));
+    await nowhere(f, '394817', [whole.text, some.text]);
+  });
+
   it('a login that is not the app’s: refused with the one way on (app:<name> in its sites), before the vault is asked', async () => {
     const f = await setup();
     f.screen('ada');

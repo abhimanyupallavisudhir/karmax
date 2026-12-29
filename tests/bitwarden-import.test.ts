@@ -133,3 +133,22 @@ describe('Bitwarden JSON export import', () => {
     expect(login.policy).toEqual({ use: 'ask', reveal: 'never' });
   });
 });
+
+describe('Bitwarden JSON export import: custom fields (wiki features/blind-use § Bank sign-ins)', () => {
+  it('imports a login’s custom fields as named fields, hidden ones secret, and keeps them on a re-import', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-bw-fields-'));
+    const kv = new Map<string, string>();
+    const store: VaultItemStore = { transaction: memoryTransaction(kv), kvGet: (k) => kv.get(k), kvSet: (k, v) => void kv.set(k, v), appendAudit: () => 0 };
+    const vault = new VaultItems(store, new CredentialBroker(new Vault(path.join(dir, 'vault'))), path.join(dir, 'state'));
+    const exported = { encrypted: false, items: [{ id: 'bank-1', type: 1, name: 'Northwind', login: { username: '20481357', password: 'pw', uris: [{ uri: 'https://www.northwind.example' }] },
+      fields: [{ name: 'PIN', value: '394817', type: 1 }, { name: 'Customer number', value: '20481357', type: 0 }, { name: 'Linked', value: null, type: 3 }] }] };
+    expect(parseBitwardenExport(exported).items[0]!.named).toEqual([{ name: 'PIN', value: '394817', secret: true }, { name: 'Customer number', value: '20481357', secret: false }]);
+    await importBitwardenExport(vault, exported);
+    const [item] = await vault.list();
+    expect(item!.named).toEqual([{ name: 'PIN', secret: true }, { name: 'Customer number', secret: false }]);
+    expect(await vault.resolveField(item!, 'named:pin', { mode: 'use' })).toBe('394817');
+    exported.items[0]!.fields[0]!.value = '602153';
+    await importBitwardenExport(vault, exported);
+    expect(await vault.resolveField((await vault.get(item!.id))!, 'named:pin', { mode: 'use' })).toBe('602153');
+  });
+});
