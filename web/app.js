@@ -46082,7 +46082,7 @@ async function hydrateSmsCodes() {
 // Android: the system asks for "SMS" access, then the app keeps this phone's token (never readable by the page again).
 async function enableAndroidSms(plugin) {
   const granted = await plugin.requestPermission();
-  if (!granted?.granted) throw new Error('Allow tavya to receive SMS to forward codes (Settings → Apps → tavya → Permissions).');
+  if (!granted?.granted) throw new Error('Allow tavya to receive SMS to forward codes (Android Settings → Apps → tavya → Permissions).');
   const added = await api('/api/user/sms/devices', { method: 'POST', body: JSON.stringify({ platform: 'android', name: 'Android phone' }) });
   try { await plugin.enable({ token: added.token, deviceId: added.device.id }); }
   catch (error) { await api(`/api/user/sms/devices/${encodeURIComponent(added.device.id)}`, { method: 'DELETE' }).catch(() => {}); throw error; }
