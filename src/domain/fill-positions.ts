@@ -60,6 +60,20 @@ export function characterOption(options: CharacterOption[], text: string): strin
     ?? (number(wanted) !== undefined ? pick((s) => number(s) === number(wanted)) : undefined);
 }
 
+/**
+ * What field `index` of a fill gets (the gateway's /api/vault/fill): the whole value; with positions, its characters at
+ * them, all in one field when there is one field, else that field's own; and for a dropdown, the option that stands for
+ * it. An error says which position or that no option fits, never a character.
+ */
+export function fillText(value: string, { places, fields, index, what, options }:
+  { places?: Place[]; fields: number; index: number; what: string; options?: CharacterOption[] }): string {
+  const text = !places ? value : charactersAt(value, fields === 1 ? places : [places[index]!], what).join('');
+  if (!options) return text;
+  const option = characterOption(options, text);
+  if (option === undefined) throw new Error(`refusing: that dropdown has no option for the ${places ? 'character' : what} asked for: nothing was chosen`);
+  return option;
+}
+
 /** fill_credential's words on a bank sign-in, the same in every agent's tool list (wiki features/blind-use § Bank sign-ins). */
 export const BANK_SIGN_IN_STEPS = 'A bank sign-in, step by step: (1) list_credentials shows the item\'s field names, never their values (e.g. "PIN", "Memorable word", "Customer number", or "card number" and "card expiry" from the card the login names); (2) type the identifier and each whole value with field: "<name>"; (3) when the page asks for some characters ("the 2nd, 4th and 6th digits of your PIN", "the last 4 digits of your card"), read which from the page (that text is not secret) and add positions: [2, 4, 6], with one selector/uid for them all (typed in that order) or one per position (a box or a dropdown each: a dropdown gets the option for its character); (4) press the page\'s own button. You never get characters back, and an error names a position, never a value. Reveal (get_credential) is the last resort.';
 

@@ -5047,6 +5047,13 @@ html[data-theme="dark"] .github-signin-btn:active,
 .vm-act[aria-expanded="true"] { color: var(--accent); background: var(--accent-weak); }
 .vm-exclusive { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; font-size: var(--fs-11); color: var(--ink-2); white-space: nowrap; cursor: pointer; vertical-align: middle; }
 .vm-exclusive input { margin: 0; }
+.vm-fields { color: var(--ink-2); }
+/* A login's named fields (vaultFieldsDialog): one row each, names only. */
+.vault-fields .vf-rows { display: flex; flex-direction: column; gap: 4px; }
+.vault-fields .vf-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.vault-fields .vf-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-fields .vf-secret-label { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-11); color: var(--ink-2); white-space: nowrap; cursor: pointer; }
+.vault-fields .vf-secret-label input { margin: 0; }
 .vault-manager-item .vault-reveal-panel { grid-column: 3 / -1; margin-top: 8px; }
 @media (max-width: 760px) {
   .vault-manager-modal { width: 100vw; height: 100dvh; max-width: none; border-radius: 0; padding: 14px 12px 10px; }

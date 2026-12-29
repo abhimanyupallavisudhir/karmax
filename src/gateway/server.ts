@@ -12275,7 +12275,7 @@ export class Gateway {
           if (sharedSite) return this.json(res, 400, { error: sharedSite });
           // Where: one field, or (with positions) one per character. Some characters of the value, when the page asks
           // for them ("the 2nd, 4th and 6th digits of your PIN"): never the characters back, only that they were typed.
-          const { parsePositions, charactersAt, characterOption } = await import('../domain/fill-positions.js');
+          const { parsePositions, fillText } = await import('../domain/fill-positions.js');
           let places: ReturnType<typeof parsePositions> | undefined;
           try { places = b.positions === undefined || b.positions === null ? undefined : parsePositions(b.positions); }
           catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
@@ -12316,14 +12316,8 @@ export class Gateway {
           })();
           // What target `index` gets: the value, its characters at the positions (all of them in one field, else that
           // field's one), or the dropdown's option that stands for it.
-          const textFor = async (index: number, options?: Array<{ value: string; text: string; disabled?: boolean }>) => {
-            const whole = await value();
-            const text = !places ? whole : charactersAt(whole, targets.length === 1 ? places : [places[index]!], label).join('');
-            if (!options) return text;
-            const option = characterOption(options, text);
-            if (option === undefined) throw new Error(`refusing: that dropdown has no option for the ${places ? 'character' : label} asked for: nothing was chosen`);
-            return option;
-          };
+          const textFor = async (index: number, options?: Array<{ value: string; text: string; disabled?: boolean }>) =>
+            fillText(await value(), { places, fields: targets.length, index, what: label, ...(options ? { options } : {}) });
           const several = targets.length > 1 ? { fields: targets.length } : {};
           // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
           // which checks the field's own frame against the item's domains as it writes (wiki features/browser-extension § Vault logins).
