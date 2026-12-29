@@ -11023,12 +11023,13 @@ function rowRequestsHtml(t) {
   const stale = loaded.key !== rowDecisionKey(t);
   const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
   const pending = (list) => (list || []).filter((request) => request.status === 'pending' && !request.dismissed && !rowAnswered.has(request.id));
-  const itemLabel = (id) => loaded.items.find((item) => item.id === id)?.label || (loaded.credential || []).find((request) => request.itemId === id)?.label || 'a saved credential';
   const decisions = [
     ...pending(loaded.credential).filter(mayApproveRequest).map((request) => {
       const item = loaded.items.find((candidate) => candidate.id === request.itemId);
-      const question = request.kind === 'reset' ? `“${itemLabel(request.itemId)}” didn’t work` : request.ask
-        || (request.mode === 'reveal' ? `Show “${itemLabel(request.itemId)}” to the agent?` : `Use “${itemLabel(request.itemId)}” without seeing it?`);
+      // Named, never by its id (src/domain/vault-ask.ts): the server's question, else the reader's copy of the item.
+      const what = vaultItemPhrase(item || (request.label ? { label: request.label } : undefined));
+      const question = request.kind === 'reset' ? `${what.charAt(0).toUpperCase()}${what.slice(1)} didn’t work` : request.ask
+        || (request.mode === 'reveal' ? `Show ${what} to the agent?` : `Use ${what} without seeing it?`);
       // Choosing a credential, or fixing one, happens on the task page.
       const answers = (request.itemId || request.site) && request.kind !== 'reset'
         ? credentialChoices(request, item).filter(([act]) => act !== 'always' || request.owner || request.site)
@@ -17269,7 +17270,7 @@ function authorizerDecidedRows(v) {
     ...(S.permissionRequests || []).filter(fresh).map((request) => line('data-preq', request, permissionAskHtml(request, 'approval-request-ask'))),
     ...(S.authorizationRequests || []).filter(fresh).map((request) => line('data-areq', request, authorizationAskHtml(request, S.approvalItems, 'approval-request-ask'))),
     ...(S.approvalRequests || []).filter(fresh).map((request) => line('data-vreq', request,
-      `<span class="approval-request-ask">${esc(request.ask || (S.approvalItems || []).find((item) => item.id === request.itemId)?.label || 'A vault item')}</span>`)),
+      `<span class="approval-request-ask">${esc(request.ask || vaultItemPhrase((S.approvalItems || []).find((item) => item.id === request.itemId)))}</span>`)),
   ].join('');
 }
 
@@ -39767,7 +39768,7 @@ const VAULT_ITEM_TYPE_LABELS = { login: 'Login', 'api-key': 'API key', 'ssh-key'
 const VAULT_RISK_TIP = 'Agent sees: the password travels to the model provider’s servers (and who knows where else) and may end up in training data. We allow it because some of you paste secrets into agent chat anyway. Blind use: a login is typed only on its own sites and a key is set in the agent’s computer, neither shown to the agent; but an agent gone bad (misalignment, prompt injection or a mistake) could still copy it from there and send it anywhere.';
 // Short label + click-to-expand explanation for the two per-item policies.
 const POL_USE_TIP = 'Used without showing it to the agent: a login is typed only on its own sites, a key or .env is set in the agent’s computer, and 2FA gives current codes, never the 2FA secret. An agent gone wrong could still copy it from the page or the computer and send it anywhere. “Ask” asks you before each use.';
-const SITES_TIP = 'A login is typed only on these sites and their subdomains. Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
+const SITES_TIP = 'A login is typed only on these sites and their subdomains, and into desktop apps named here as app:<name> (e.g. app:zoom; an app’s own site, such as zoom.us, counts too). Not one many people’s sites share, such as github.io or vercel.app: tavya would type it on all of them, so name your own (e.g. yours.github.io).';
 const SESSION_EXCLUSIVE_TIP = 'For sites that sign other copies out when one is used. Other tasks wait until the task using it is done.';
 const POL_REVEAL_TIP = 'Agent sees = the plaintext secret is handed to the agent (needed e.g. to paste an API key into a dashboard). It then travels to the model provider and may end up in training data. “never” forbids that to everyone but Super-administrators, who can read the whole vault; “ask” requires your approval each time.';
 // `title` covers hover on desktop; the click handler is for touch, where there is
@@ -40058,6 +40059,26 @@ function blindUseNote(request, item) {
 // A credential request's answers, each named by what it allows: [action, label,
 // what it does (its tooltip), class]. Least to most, then Deny; the usual one
 // (for the task that asked) is the primary button.
+// A vault item as a sentence names it (src/domain/vault-ask.ts keeps the same rule): a password-store path by its site
+// segment, else its last segment (“finances/banks/wise.com/me@x.com” → “wise.com”); never an id; gone or hidden, by its type.
+function vaultItemName(label) {
+  const text = String(label ?? '').trim();
+  if (!text.includes('/')) return text;
+  const parts = text.split('/').map((part) => part.trim()).filter(Boolean);
+  return parts.find((part) => !part.includes('@') && /^(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(part)) ?? parts.at(-1) ?? text;
+}
+function unnamedVaultItem(type) {
+  const kind = String(type ?? '').toLowerCase();
+  return kind === 'login' || kind === 'passkey' ? 'a saved login' : kind === 'ssh-key' ? 'a saved SSH key' : kind === 'api-key' || kind === 'env' ? 'a saved key'
+    : kind === 'session' ? 'a saved session' : kind === 'note' ? 'a saved note' : 'a saved credential';
+}
+function vaultItemPhrase(item) {
+  const name = vaultItemName(item?.label);
+  if (!name || /^vi_[a-z0-9]+$/i.test(name)) return unnamedVaultItem(item?.type);
+  const site = (item?.domains || []).find(Boolean);
+  const same = site && name.toLowerCase().replace(/^www\./, '') === site.toLowerCase().replace(/^www\./, '');
+  return `“${name}”${site && !same ? ` (${site})` : ''}`;
+}
 function credentialChoices(request, item) {
   const what = item ? `“${item.label}”` : 'it';
   const once = ({
@@ -40081,7 +40102,8 @@ function credentialChoices(request, item) {
 }
 
 function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = true, inTask = false } = {}) {
-  const itemLabel = (id) => items.find((item) => item.id === id)?.label || requests.find((request) => request.itemId === id)?.label || id;
+  // Named, never by its id (src/domain/vault-ask.ts): the reader's own copy of the item, else the label the server sent.
+  const itemPhrase = (request) => vaultItemPhrase(items.find((item) => item.id === request.itemId) || (request.label ? { label: request.label } : undefined));
   const pending = requests.filter((request) => request.status === 'pending');
   const recent = requests.filter((request) => request.status !== 'pending').slice(-historyLimit).reverse();
   const pendingHtml = pending.length
@@ -40092,7 +40114,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
       const choices = credentialChoices(request, item);
       // Not in the vault: filled in right here (its fields), unless the person picked one of the vault's.
       const fill = request.fill && mayApproveRequest(request) ? request.fill : null;
-      const name = request.itemId ? `“${esc(itemLabel(request.itemId))}”` : request.fill?.type ? `“${esc(request.fill.label)}”`
+      const name = request.itemId ? esc(itemPhrase(request)) : request.fill?.type ? `“${esc(request.fill.label)}”`
         : `a sign-in for ${esc(request.domain || request.name || 'this site')}`;
       // The question in words: what the agent wants to do with what.
       // A person's own item says whose it is (wiki features/personal-items).
@@ -40132,7 +40154,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
   const history = recent.length
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
-        <span>${request.itemId ? esc(itemLabel(request.itemId)) : esc(request.label || request.site?.site || request.domain || request.name || '?')}</span>
+        <span>${esc(request.itemId ? itemPhrase(request) : request.label || request.site?.site || request.domain || (String(request.name || '').startsWith('vi_') ? '' : request.name) || unnamedVaultItem())}</span>
         <span class="task-sub">${esc(request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
           : ({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
         ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
