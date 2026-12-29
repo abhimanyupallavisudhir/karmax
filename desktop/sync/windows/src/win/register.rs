@@ -3,7 +3,8 @@
 //! and *Free up space*. It works from an unpackaged app (the direct download) and from the MSIX (the Store); the
 //! Windows runner checks both (desktop.yml).
 
-use windows::core::HSTRING;
+use std::time::Duration;
+use windows::core::{HRESULT, HSTRING};
 use windows::Foundation::Uri;
 use windows::Storage::Provider::*;
 use windows::Storage::StorageFolder;
@@ -36,9 +37,15 @@ pub fn sync_root_id(sid: &str, project_id: &str) -> String { format!("tavya!{sid
 /// Whether this Windows has sync roots (Windows 10 1809 and later).
 pub fn supported() -> bool { StorageProviderSyncRootManager::IsSupported().unwrap_or(false) }
 
+/// *Element not found* (ERROR_NOT_FOUND): what Register now and then answers the MSIX's first call on a fresh
+/// Windows, and not the next (crate::retry). Tried again after these waits, 3.75 s in all.
+const NOT_FOUND: HRESULT = HRESULT(0x8007_0490u32 as i32);
+const REGISTER_WAITS: [Duration; 4] =
+    [Duration::from_millis(250), Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
+
 /// Registers `folder` (made if missing) as the sync root `id`, shown in Explorer as `display` with `icon`
-/// (`C:\…\tavya-files.exe,0`).
-pub fn register(id: &str, folder: &str, display: &str, icon: &str, trash: Option<&str>) -> windows::core::Result<()> {
+/// (`C:\…\tavya-files.exe,0`). Gives back how many calls to Register it took.
+pub fn register(id: &str, folder: &str, display: &str, icon: &str, trash: Option<&str>) -> windows::core::Result<u32> {
     // StorageFolder refuses a path with forward slashes (UNABLE_TO_MASK_PATH): Windows' own separators only.
     let folder = &folder.replace('/', "\\");
     std::fs::create_dir_all(folder).map_err(|e| windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), e.to_string()))?;
@@ -59,7 +66,9 @@ pub fn register(id: &str, folder: &str, display: &str, icon: &str, trash: Option
     info.SetVersion(&HSTRING::from("1"))?;
     info.SetAllowPinning(true)?;
     if let Some(trash) = trash { info.SetRecycleBinUri(&Uri::CreateUri(&HSTRING::from(trash))?)?; }
-    StorageProviderSyncRootManager::Register(&info)
+    let ((), calls) = crate::retry::retry(&REGISTER_WAITS, |e: &windows::core::Error| e.code() == NOT_FOUND, std::thread::sleep,
+        || StorageProviderSyncRootManager::Register(&info))?;
+    Ok(calls)
 }
 
 pub fn unregister(id: &str) -> windows::core::Result<()> { StorageProviderSyncRootManager::Unregister(&HSTRING::from(id)) }
