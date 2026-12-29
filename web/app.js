@@ -44101,7 +44101,8 @@ async function wireAppAccounts() {
   const plugin = appAccounts();
   if (!plugin || appAccountsWired) return;
   appAccountsWired = true;
-  await plugin.addListener('accounts', (state) => { S.appAccounts = state; paintAccountMenu(); }).catch(() => {});
+  // Capacitor's native bridge answers addListener with a plain handle, not a promise: never chain on it.
+  try { await plugin.addListener('accounts', (state) => { S.appAccounts = state; paintAccountMenu(); }); } catch { /* an older shell */ }
 }
 // Signed in: tell the shell who this page is (the first start after an update learns the
 // account it already had; a second sign-in to the same account goes back to that one).

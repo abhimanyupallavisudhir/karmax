@@ -56,6 +56,7 @@ public class SmsForwardingTest {
             "Tu código de verificación es 4821",
             "Your login code: X7K2Q9",
             "Your Example code is 482910.\n\n@example.com #482910",
+            "Ваш код подтверждения: 5531",
         }) assertTrue(text, SmsForwarding.worthSending(text));
         for (String text : new String[] {
             "Running late, see you at 7:30",
@@ -63,9 +64,13 @@ public class SmsForwardingTest {
             "Mum: call me back when you can",
             "Your parcel 448210 is out for delivery",
             "Use promo code to save",
+            "Barcode 448210 scanned",
             "",
             null,
         }) assertFalse(String.valueOf(text), SmsForwarding.worthSending(text));
+        // Android's regex (ICU) throws on these flags when the class loads: the app crashed opening Profile → Agents.
+        int androidRefuses = java.util.regex.Pattern.UNICODE_CHARACTER_CLASS | java.util.regex.Pattern.CANON_EQ;
+        assertEquals(0, SmsForwarding.CODE_WORDS.flags() & androidRefuses);
         // What tavya would refuse anyway (too long for a code text) is not sent.
         assertFalse(SmsForwarding.worthSending("Your code is 123456. " + "x".repeat(SmsForwarding.TEXT_MAX)));
     }

@@ -36,12 +36,13 @@ final class SmsForwarding {
     /**
      * A word that names a code, as the server's (src/domain/sms-codes.ts CODE_WORDS). The phone sends only texts
      * that have one and a digit (or "code: X1Y2"): the server decides what is a code; this keeps every other text
-     * (a friend's message, a bank balance) on the phone.
+     * (a friend's message, a bank balance) on the phone. \p{L}/\p{N} are Unicode classes on their own; Android's
+     * ICU regex refuses Pattern.UNICODE_CHARACTER_CLASS (CANON_EQ too) at runtime, which the JVM tests can't see.
      */
-    private static final Pattern CODE_WORDS = Pattern.compile(
+    static final Pattern CODE_WORDS = Pattern.compile(
         "(?<![\\p{L}\\p{N}])(?:codes?|otp|passcode|pass code|pin|verification|verify|verif[a-zé]*|one[- ]time|2fa|mfa|código|codigo|kod|kode"
             + "|bestätigungscode|sicherheitscode|anmeldecode|zugangscode|einmalcode|verificatiecode|bevestigingscode|код|验证码|驗證碼|認証|인증)(?![\\p{L}\\p{N}])",
-        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS);
+        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final Pattern DIGIT = Pattern.compile("\\d");
     private static final Pattern NAMED_CODE = Pattern.compile("(?:code|otp)\\s*(?:is|:)\\s*[A-Za-z0-9]{4,10}", Pattern.CASE_INSENSITIVE);
 

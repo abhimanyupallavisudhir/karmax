@@ -34,7 +34,7 @@ const root = __dirname;
       if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return route.abort();
       let body = fs.readFileSync(file, 'utf8');
       if (p === '/app.js') body = body.replace(/^boot\(\)\.catch\(.*$/m, `window.accountsTest = { S, railProfileHtml, wireAccountMenu, loadAppAccounts,
-        openLinkInAccount, noAccountView, saveNativePushToken, disableNativePush, announceAppAccount };`);
+        openLinkInAccount, noAccountView, saveNativePushToken, disableNativePush, announceAppAccount, wireAppAccounts };`);
       return route.fulfill({ body, contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' });
     });
     // The shell: a phone app (Capacitor) with TavyaAccounts holding three accounts, one of them signed out.
@@ -49,7 +49,9 @@ const root = __dirname;
       const call = (name) => async (args) => { window.__calls.push([name, args ?? null]); return name === 'list' ? state : name === 'route' ? window.__route : name === 'here' ? {} : undefined; };
       window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android', isPluginAvailable: (name) => ['TavyaAccounts', 'PushNotifications'].includes(name),
         Plugins: { TavyaAccounts: { list: call('list'), use: call('use'), add: call('add'), cancelAdd: call('cancelAdd'), remove: call('remove'), here: call('here'),
-          route: call('route'), addListener: async () => ({ remove() {} }) },
+          route: call('route'),
+          // As Capacitor's native bridge does: a plain handle, not a promise.
+          addListener: (eventName, callback) => { window.__calls.push(['addListener', eventName]); window.__accountsListener = callback; return { remove: async () => {} }; } },
           PushNotifications: { unregister: call('unregister') } } };` });
     await page.goto('http://accounts.test/');
     await page.waitForFunction(() => window.accountsTest);
@@ -57,10 +59,13 @@ const root = __dirname;
       const t = window.accountsTest;
       t.S.user = { id: 'u_ada', name: 'Ada Lovelace', email: 'ada@acme.test' };
       document.querySelector('#app').innerHTML = '<nav class="rail" style="position:relative;height:760px;width:240px"><div class="rail-person" style="position:absolute;bottom:0;width:100%"></div></nav><main id="main"></main>';
+      await t.wireAppAccounts();
       await t.loadAppAccounts();
       document.querySelector('.rail-person').innerHTML = t.railProfileHtml();
       t.wireAccountMenu();
     });
+    // The shell's changes reach the menu (wired at boot, as the phone's bridge answers it).
+    assert.deepEqual(await page.evaluate(() => window.__calls.filter(([name]) => name === 'addListener')), [['addListener', 'accounts']]);
 
     // The entry: a menu button, with what waits in the other accounts that are signed in (3, not Grace's 9).
     const entry = page.locator('#rail-profile');
