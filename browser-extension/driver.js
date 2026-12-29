@@ -289,7 +289,9 @@ export function DESCRIBE() {
   if (!element) return { tag: '', url: location.href };
   const target = Element.prototype.closest.call(element, 'button, a, input, select, textarea, summary, label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [contenteditable=""], [contenteditable=true]') || element;
   const input = (e, key) => read(e, HTMLInputElement, key);
-  const words = (e) => (attr(e, 'aria-label') || read(e, HTMLElement, 'innerText') || (input(e, 'type') !== 'password' && input(e, 'value')) || attr(e, 'title') || attr(e, 'alt') || '').replace(/\s+/g, ' ').trim();
+  // A checkbox's or radio's value is a form's word ("on"), not what a person reads: its label is.
+  const ticks = (e) => /^(checkbox|radio)$/.test(input(e, 'type') ?? '') ? read(input(e, 'labels')?.[0], HTMLElement, 'innerText') : '';
+  const words = (e) => (attr(e, 'aria-label') || read(e, HTMLElement, 'innerText') || ticks(e) || (input(e, 'type') !== 'password' && input(e, 'value')) || attr(e, 'title') || attr(e, 'alt') || '').replace(/\s+/g, ' ').trim();
   // The form a control belongs to (its form="…" attribute included), else the one it is in.
   const owner = [HTMLInputElement, HTMLButtonElement, HTMLSelectElement, HTMLTextAreaElement].find((Type) => target instanceof Type);
   const form = (owner && read(target, owner, 'form')) || Element.prototype.closest.call(target, 'form');
@@ -485,13 +487,131 @@ export async function writeSecret(tabId, ref, domains, value, mask) {
   return written;
 }
 
+// ── where a press lands ──────────────────────────────────────────────────
+// A click presses where a person would: on the part of the element the window shows, and only once the page's own hit
+// test says that point is the element's (or its label's). A page often hides a native control and shows something
+// else for it: Gmail's create-filter checkboxes are 1×1 px inputs 9,743 px off the left edge, each shown as its
+// <label>. Pressed at the input's own centre, the press fell outside the window, on <html>, and Gmail closed its panel
+// as for any press outside it (tavya-error c088491cb43daf3e). So a hidden control is pressed through its label, and a
+// point something else covers (a banner, a dialog's backdrop) or no point at all is never pressed: the action says
+// what is in the way instead, as Playwright's actionability checks do.
+
 /**
- * A trusted click at the node's centre (scrolled into view first). Input goes to the page, which routes it to the frame
- * under the point; a node in another site's frame has its points in that frame's own layout, so the content box of
- * each <iframe> on the way up (in its parent's) is added.
+ * Runs in the node's frame's isolated world (`this` the node): the point of its frame's viewport to press it at
+ * `{x, y, via?}` (`via: 'label'`: its label stands for it), else `{covered}` (what the page's hit test found there
+ * instead, with `x, y` of the first visible point) or `{hidden: true}` (no part of it is in view). `labels`: a control's
+ * labels may stand for it (a click; never a hover or a drag). Each shown candidate is scrolled into view first, as a
+ * person scrolls to it (its own scroll boxes too); a hidden stand-in never is (scrolling to it can shift the page).
+ * Read through the prototypes, as DESCRIBE (a page cannot steer it).
+ */
+export function AIM(labels) {
+  const el = this instanceof Element ? this : Reflect.get(Node.prototype, 'parentElement', this);
+  if (!el) return { hidden: true };
+  const doc = Reflect.get(Node.prototype, 'ownerDocument', el);
+  const win = Reflect.get(Document.prototype, 'defaultView', doc);
+  const root = Reflect.get(Document.prototype, 'documentElement', doc);
+  const body = Reflect.get(Document.prototype, 'body', doc);
+  const parent = (node) => {
+    const up = Reflect.get(Node.prototype, 'parentNode', node);
+    return up instanceof ShadowRoot ? Reflect.get(ShadowRoot.prototype, 'host', up) : up;
+  };
+  const inside = (node, of) => { for (let at = node; at; at = parent(at)) if (at === of) return true; return false; };
+  const box = (e) => Element.prototype.getBoundingClientRect.call(e);
+  // Shown: more than a pixel each way, and not hidden (a stand-in a page keeps for forms and screen readers is not).
+  const shown = (e) => { const r = box(e); return r.width > 1 && r.height > 1 && win.getComputedStyle(e).visibility !== 'hidden'; };
+  const point = (e) => {
+    for (const r of Element.prototype.getClientRects.call(e)) {
+      const left = Math.max(r.left, 0), right = Math.min(r.right, win.innerWidth), top = Math.max(r.top, 0), bottom = Math.min(r.bottom, win.innerHeight);
+      if (right - left >= 1 && bottom - top >= 1) return { x: (left + right) / 2, y: (top + bottom) / 2 };
+    }
+    return undefined;
+  };
+  // The deepest element at a point: through open shadow roots, as the press itself goes.
+  const hitAt = ({ x, y }) => {
+    let hit = Document.prototype.elementFromPoint.call(doc, x, y);
+    for (let depth = 0; hit && depth < 32; depth++) {
+      const shadow = Reflect.get(Element.prototype, 'shadowRoot', hit);
+      const inner = shadow && ShadowRoot.prototype.elementFromPoint.call(shadow, x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  // What a press there reaches: the candidate (or something in it), or an element it is part of (a button its text is
+  // in, a host whose closed shadow it is in), but never just the page itself.
+  const takes = (hit, e) => !!hit && (inside(hit, e) || (hit !== root && hit !== body && inside(e, hit)));
+  const words = (e) => {
+    const tag = Reflect.get(Element.prototype, 'tagName', e).toLowerCase();
+    const said = (Element.prototype.getAttribute.call(e, 'aria-label') || (e instanceof HTMLElement ? Reflect.get(HTMLElement.prototype, 'innerText', e) : '') || '').replace(/\s+/g, ' ').trim();
+    return `${tag}${said ? ` “${said.slice(0, 80)}”` : ''}`;
+  };
+  const labelled = [HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, HTMLButtonElement, HTMLMeterElement, HTMLOutputElement, HTMLProgressElement]
+    .find((type) => el instanceof type);
+  const own = labels && labelled ? [...(Reflect.get(labelled.prototype, 'labels', el) ?? [])].filter(shown) : [];
+  const candidates = shown(el) ? [el, ...own] : [...own, el];
+  let first;
+  for (const candidate of candidates) {
+    if (shown(candidate)) Element.prototype.scrollIntoView.call(candidate, { block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    const at = point(candidate);
+    if (!at) continue;
+    const hit = hitAt(at);
+    if (takes(hit, candidate)) return { ...at, ...(candidate === el ? {} : { via: 'label' }) };
+    first ??= { ...at, covered: hit ? words(hit) : 'nothing' };
+  }
+  return first ?? { hidden: true };
+}
+
+/** How long a press waits for its element to come into view or out from under something (an animation, a page settling). */
+const AIM_MS = 1500;
+
+/**
+ * Where to press a node on the tab's screen (§ Where a press lands): `{x, y, via?}` in the page's viewport, through the
+ * frames it is in. `strict` (a click): only a point the page's hit test gives to it, waiting AIM_MS for one, else an
+ * error saying what is in the way; otherwise (a hover, a drag) the point of its visible part, covered or not.
+ */
+export async function pointOf(tabId, ref, { strict = false } = {}) {
+  const entry = state(tabId);
+  const { frame, session } = refOf(ref);
+  const owners = [];
+  for (let at = session; at;) {
+    const other = frameOfSession(entry, at);
+    if (!other) throw new Error('That element’s frame is gone: take_snapshot again');
+    owners.push({ node: (await send(tabId, 'DOM.getFrameOwner', { frameId: other.id }, other.parent)).backendNodeId, session: other.parent });
+    at = other.parent;
+  }
+  for (const owner of [...owners].reverse()) await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.node }, owner.session).catch(() => {});
+  let aimed;
+  for (const end = Date.now() + (strict ? AIM_MS : 0); ;) {
+    aimed = await callOn(tabId, ref, AIM, [strict]);
+    if ((aimed.x !== undefined && !aimed.covered) || Date.now() >= end) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (aimed.x === undefined) throw new Error('That element is not visible on the page (hidden, or outside the window): take_snapshot again');
+  // Never pressed: what covers it would take the press (a banner's link, a dialog's backdrop that closes the dialog).
+  if (strict && aimed.covered) throw Object.assign(new Error(`Not pressed: ${aimed.covered} is over it. Close or move that first (take_snapshot shows it).`), { covered: aimed.covered });
+  // AIM's point is in its own frame's viewport. A frame of the same process inside the session's top document: add
+  // where its <iframe>'s content box is (DOM's boxes are in that top document's viewport); each other site's frame on
+  // the way up: its <iframe>'s, in its parent's.
+  let { x, y } = aimed;
+  const top = session ? frameOfSession(entry, session)?.id : entry.mainFrameId;
+  if (frame && frame !== top) {
+    const { backendNodeId } = await send(tabId, 'DOM.getFrameOwner', { frameId: frame }, session);
+    const { model } = await send(tabId, 'DOM.getBoxModel', { backendNodeId }, session);
+    x += model.content[0]; y += model.content[1];
+  }
+  for (const owner of owners) {
+    const { model } = await send(tabId, 'DOM.getBoxModel', { backendNodeId: owner.node }, owner.session);
+    x += model.content[0]; y += model.content[1];
+  }
+  return { x, y, ...(aimed.via ? { via: aimed.via } : {}) };
+}
+
+/**
+ * A trusted click on the node (§ Where a press lands: scrolled into view, on its visible part or its label, never on
+ * what covers it). Input goes to the page, which routes it to the frame under the point.
  */
 export async function click(tabId, ref, clickCount = 1) {
-  const { x, y } = await pointOf(tabId, ref);
+  const { x, y } = await pointOf(tabId, ref, { strict: true });
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   for (let i = 1; i <= clickCount; i++) {
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: i });
@@ -538,30 +658,6 @@ export async function drag(tabId, from, to) {
   }
 }
 
-/** Where a node's centre is on the tab's screen (scrolled into view first), through the frames it is in. */
-export async function pointOf(tabId, ref) {
-  const entry = state(tabId);
-  const { node, session } = refOf(ref);
-  const owners = [];
-  for (let at = session; at;) {
-    const frame = frameOfSession(entry, at);
-    if (!frame) throw new Error('That element’s frame is gone: take_snapshot again');
-    owners.push({ node: (await send(tabId, 'DOM.getFrameOwner', { frameId: frame.id }, frame.parent)).backendNodeId, session: frame.parent });
-    at = frame.parent;
-  }
-  for (const owner of [...owners].reverse()) await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.node }, owner.session).catch(() => {});
-  await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: node }, session).catch(() => {});
-  const { quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId: node }, session);
-  if (!quads?.length) throw new Error('That element is not visible on the page');
-  const q = quads[0];
-  let x = (q[0] + q[2] + q[4] + q[6]) / 4, y = (q[1] + q[3] + q[5] + q[7]) / 4;
-  for (const owner of owners) {
-    const { model } = await send(tabId, 'DOM.getBoxModel', { backendNodeId: owner.node }, owner.session);
-    x += model.content[0]; y += model.content[1];
-  }
-  return { x, y };
-}
-
 const KEYS = {
   Enter: [13, 'Enter', '\r'], Tab: [9, 'Tab'], Escape: [27, 'Escape'], Backspace: [8, 'Backspace'], Delete: [46, 'Delete'],
   ArrowUp: [38, 'ArrowUp'], ArrowDown: [40, 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft'], ArrowRight: [39, 'ArrowRight'],
@@ -594,12 +690,15 @@ export async function press(tabId, combo) {
   await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
 }
 
-/** Set a field (a ref): a select's option, a checkbox's state, else its text (selected and replaced, as typing does). */
+/** Set a field (a ref): a select's option, a checkbox's state, else its text (selected and replaced, as typing does).
+ *  Never "done" when nothing was set: what it did is read back, and an error says what the page kept instead. */
 export async function fill(tabId, ref, value) {
   // A part of Chrome's own date or time field (its “Month” spinbutton is in the input's own shadow tree): the field itself.
   ref = (await nodeFrom(tabId, ref, function () {
     const root = Node.prototype.getRootNode.call(this);
-    return root instanceof ShadowRoot && root.host instanceof HTMLInputElement ? root.host : this;
+    if (root instanceof ShadowRoot && root.host instanceof HTMLInputElement) return root.host;
+    // A <label>: the field it names.
+    return (this instanceof HTMLLabelElement && Reflect.get(HTMLLabelElement.prototype, 'control', this)) || this;
   }).catch(() => undefined)) ?? ref;
   const kind = await callOn(tabId, ref, function () {
     // instanceof, not tagName/nodeType: a <form>'s fields can shadow those (DESCRIBE).
@@ -608,8 +707,20 @@ export async function fill(tabId, ref, value) {
     if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return 'check';
     // Chrome's own pickers (a date, a time, a colour, a slider): no text to type, a value to set.
     if (el instanceof HTMLInputElement && /^(date|time|datetime-local|month|week|color|range)$/.test(el.type)) return 'value';
-    return 'text';
+    if ((el instanceof HTMLInputElement && !/^(button|submit|reset|image|hidden|file)$/.test(el.type)) || el instanceof HTMLTextAreaElement
+      || (el instanceof HTMLElement && Reflect.get(HTMLElement.prototype, 'isContentEditable', el))) return 'text';
+    const role = (Element.prototype.getAttribute.call(el, 'role') ?? '').trim().toLowerCase();
+    // A checkbox or switch a page makes of a <div> (aria-checked says its state).
+    if (/^(checkbox|switch|radio|menuitemcheckbox|menuitemradio)$/.test(role)) return 'aria-check';
+    // A dropdown a page makes (Google's sign-up Month and Gender): a combobox and the listbox it opens.
+    const popup = (Element.prototype.getAttribute.call(el, 'aria-haspopup') ?? '').trim().toLowerCase();
+    if (role === 'combobox' || role === 'listbox' || popup === 'listbox' || popup === 'true' || popup === 'menu') return 'dropdown';
+    return 'none';
   });
+  if (kind === 'none') {
+    const tag = await callOn(tabId, ref, function () { const el = this instanceof Element ? this : this.parentElement; return el ? el.tagName.toLowerCase() : 'text'; });
+    throw new Error(`That element takes no typed text (a <${tag}>): click it, or fill the field it belongs to (take_snapshot)`);
+  }
   if (kind === 'value') {
     const set = await callOn(tabId, ref, function (wanted) {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(this, wanted);
@@ -631,11 +742,20 @@ export async function fill(tabId, ref, value) {
     if (!ok) throw new Error(`No option “${value}”`);
     return;
   }
-  if (kind === 'check') {
-    const checked = await callOn(tabId, ref, function () { return this.checked; });
-    if (checked !== /^(true|on|yes|1|checked)$/i.test(String(value))) await click(tabId, ref);
+  if (kind === 'check' || kind === 'aria-check') {
+    const want = /^(true|on|yes|1|checked)$/i.test(String(value));
+    const now = () => callOn(tabId, ref, kind === 'check' ? function () { return this.checked; }
+      : function () { return Element.prototype.getAttribute.call(this, 'aria-checked') === 'true'; });
+    if ((await now()) === want) return;
+    // Clicked as a person ticks it (§ Where a press lands: its label when the page hides the box itself).
+    await click(tabId, ref);
+    for (const end = Date.now() + SET_MS; (await now()) !== want && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
+    if ((await now()) !== want) {
+      throw new Error(`The click left it ${want ? 'still unticked' : 'still ticked'}: the page kept it as it was (take_snapshot${want ? '' : '; a radio button is unticked by choosing another'})`);
+    }
     return;
   }
+  if (kind === 'dropdown') return choose(tabId, ref, String(value));
   await send(tabId, 'DOM.focus', { backendNodeId: refOf(ref).node }, refOf(ref).session);
   await callOn(tabId, ref, function () {
     const el = this instanceof Element ? this : this.parentElement;
@@ -644,6 +764,67 @@ export async function fill(tabId, ref, value) {
   });
   if (value === '') await press(tabId, 'Delete');
   else await send(tabId, 'Input.insertText', { text: String(value) });
+  const kept = await callOn(tabId, ref, function () {
+    const el = this instanceof Element ? this : this.parentElement;
+    return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : Reflect.get(HTMLElement.prototype, 'innerText', el);
+  });
+  if (String(value) !== '' && !String(kept ?? '').trim()) throw new Error('The field is still empty: the page did not take the text (take_snapshot)');
+}
+/** How long a fill waits for the page to show what it set (a page that re-renders a box after its click). */
+const SET_MS = 600;
+/** How long a dropdown a page makes may take to show its options. */
+const OPTIONS_MS = 2000;
+
+/**
+ * Runs in the dropdown's isolated world (`this` the combobox): its options shown now, in the listbox it controls or
+ * owns (else anywhere in its document): `wanted` given, the one whose name (or data-value) is it, else null; without,
+ * their names. Read through the prototypes, as DESCRIBE.
+ */
+export function OPTIONS(wanted) {
+  const doc = Reflect.get(Node.prototype, 'ownerDocument', this);
+  const win = Reflect.get(Document.prototype, 'defaultView', doc);
+  const attr = (e, name) => Element.prototype.getAttribute.call(e, name);
+  const ids = `${attr(this, 'aria-controls') ?? ''} ${attr(this, 'aria-owns') ?? ''}`.split(/\s+/).filter(Boolean);
+  const scopes = ids.map((id) => Document.prototype.getElementById.call(doc, id)).filter(Boolean);
+  if (!scopes.some((scope) => Element.prototype.querySelector.call(scope, '[role=option]'))) scopes.splice(0, scopes.length, doc);
+  const shown = (e) => { const r = Element.prototype.getBoundingClientRect.call(e); return r.width > 0 && r.height > 0 && win.getComputedStyle(e).visibility !== 'hidden'; };
+  const name = (e) => (attr(e, 'aria-label') || Reflect.get(HTMLElement.prototype, 'innerText', e) || '').replace(/\s+/g, ' ').trim();
+  const options = scopes.flatMap((scope) => [...(scope instanceof Document ? Document.prototype.querySelectorAll : Element.prototype.querySelectorAll).call(scope, '[role=option]')])
+    .filter((e) => e instanceof HTMLElement && shown(e));
+  if (wanted === undefined) return options.map(name).filter(Boolean).slice(0, 30);
+  const fold = (text) => text.toLowerCase();
+  return options.find((e) => fold(name(e)) === fold(wanted)) ?? options.find((e) => attr(e, 'data-value') === wanted) ?? null;
+}
+
+/** Choose `value` in a dropdown a page makes, as a person does: open it (unless open), click the option, read it back. */
+async function choose(tabId, ref, value) {
+  let option = await nodeFrom(tabId, ref, OPTIONS, [value]);
+  if (!option) {
+    await click(tabId, ref);
+    for (const end = Date.now() + OPTIONS_MS; !option && Date.now() < end;) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      option = await nodeFrom(tabId, ref, OPTIONS, [value]);
+    }
+  }
+  if (!option) {
+    const names = await callOn(tabId, ref, OPTIONS).catch(() => []);
+    await press(tabId, 'Escape').catch(() => {});
+    throw new Error(names.length ? `No option “${value}” (it has ${names.join(', ')})` : 'Clicking it showed no options to choose from: take_snapshot');
+  }
+  const name = await callOn(tabId, option, function () {
+    return (Element.prototype.getAttribute.call(this, 'aria-label') || Reflect.get(HTMLElement.prototype, 'innerText', this) || '').replace(/\s+/g, ' ').trim();
+  });
+  await click(tabId, option);
+  // Shown as chosen: the option says it is selected, or the dropdown's own text (or value) now names it.
+  const selected = () => callOn(tabId, option, function () { return Element.prototype.getAttribute.call(this, 'aria-selected') === 'true'; }).catch(() => false);
+  const named = () => callOn(tabId, ref, function (wanted) {
+    const value = this instanceof HTMLInputElement ? Reflect.get(HTMLInputElement.prototype, 'value', this) : '';
+    const text = this instanceof HTMLElement ? Reflect.get(HTMLElement.prototype, 'innerText', this) : '';
+    return `${Element.prototype.getAttribute.call(this, 'aria-label') ?? ''} ${text} ${value}`.replace(/\s+/g, ' ').toLowerCase().includes(wanted.toLowerCase());
+  }, [name]).catch(() => false);
+  const shows = async () => (await selected()) || (await named());
+  for (const end = Date.now() + SET_MS; !(await shows()) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!(await shows())) throw new Error(`Clicked the option “${name}”, but the dropdown does not show it: take_snapshot`);
 }
 
 // ── files (upload_file) ───────────────────────────────────────────────────
@@ -834,6 +1015,10 @@ export function WATCH() {
   const node = this instanceof Document ? null : this;
   const doc = node ? Node.prototype.getRootNode.call(node, { composed: true }) : this;
   const win = Reflect.get(Document.prototype, 'defaultView', doc);
+  // A press on one of its labels reaches it too (§ Where a press lands: a control the page hides is pressed there).
+  const labelled = node && [HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, HTMLButtonElement, HTMLMeterElement, HTMLOutputElement, HTMLProgressElement]
+    .find((type) => node instanceof type);
+  const labels = labelled ? [...(Reflect.get(labelled.prototype, 'labels', node) ?? [])] : [];
   const near = new Set();
   for (let at = node; at;) { near.add(at); at = Reflect.get(Node.prototype, 'parentNode', at) ?? (at instanceof ShadowRoot ? at.host : null); }
   const seen = { presses: 0, reached: false, landed: '', added: 0, removed: 0, text: 0, attributes: 0, fields: 0 };
@@ -848,7 +1033,7 @@ export function WATCH() {
     if (!event.isTrusted) return;
     seen.presses++;
     const path = event.composedPath();
-    if (node && path.includes(node)) seen.reached = true;
+    if (node && (path.includes(node) || labels.some((label) => path.includes(label)))) seen.reached = true;
     else if (!seen.landed) seen.landed = words(path[0]);
   };
   const field = () => { seen.fields++; };

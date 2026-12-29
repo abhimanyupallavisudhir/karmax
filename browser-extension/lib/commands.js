@@ -462,7 +462,14 @@ export function agentCommands(host) {
         cdp.state(tabId).clicked = String(args.uid);
         // What followed it (driver.js § What followed a click): watched from before the press.
         const watching = await cdp.watch(tabId, target);
-        try { await cdp.click(tabId, target, args.dbl_click ? 2 : 1); } catch (error) { await cdp.followed(tabId, watching, 0).catch(() => {}); throw error; }
+        try { await cdp.click(tabId, target, args.dbl_click ? 2 : 1); } catch (error) {
+          await cdp.followed(tabId, watching, 0).catch(() => {});
+          if (!error?.covered) throw error;
+          // Something covers it (driver.js § Where a press lands): nothing was pressed, and the answer says what is in the way.
+          const result = await pageInfo(tabId, pageId);
+          await logged(site, 'no effect');
+          return { ...result, clicked: described?.label || described?.tag, reached: false, pressed: false, landed_on: error.covered, after: {} };
+        }
         const after = await cdp.followed(tabId, watching);
         const result = await outcome(tabId, pageId);
         const nothing = !Object.keys(after.after).length;
