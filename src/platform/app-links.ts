@@ -24,6 +24,8 @@ export interface AppLinkSettings {
   /** The apps' store listings, shown on /download once published. */
   appStoreUrl?: string;
   playStoreUrl?: string;
+  /** The shared iPhone Shortcut that forwards one-time codes (wiki features/sms-codes): an iCloud link, made once on an Apple device. */
+  smsShortcutUrl?: string;
 }
 
 /**
@@ -40,7 +42,7 @@ export async function appLinkSettings(store: Pick<Store, 'getSettings'>): Promis
   const raw = await store.getSettings(...SETTINGS) ?? {};
   const fingerprints = Array.isArray(raw.androidCertFingerprints) ? raw.androidCertFingerprints.filter((value): value is string => typeof value === 'string') : [];
   const text = (key: string) => typeof raw[key] === 'string' && raw[key] ? { [key]: raw[key] as string } : {};
-  return { androidCertFingerprints: fingerprints, ...text('appleTeamId'), ...text('appStoreUrl'), ...text('playStoreUrl') };
+  return { androidCertFingerprints: fingerprints, ...text('appleTeamId'), ...text('appStoreUrl'), ...text('playStoreUrl'), ...text('smsShortcutUrl') };
 }
 
 /** The store listings, for public pages (GET /api/launch `appStores`). */
@@ -83,8 +85,11 @@ export function parseAppLinkSettings(body: Record<string, unknown>): AppLinkSett
   if (appStoreUrl === false) return 'appStoreUrl must be the app\'s https://apps.apple.com/… listing';
   const playStoreUrl = storeUrl(body.playStoreUrl, 'play.google.com');
   if (playStoreUrl === false) return 'playStoreUrl must be the app\'s https://play.google.com/… listing';
+  const smsShortcutUrl = storeUrl(body.smsShortcutUrl, 'www.icloud.com');
+  if (smsShortcutUrl === false || (smsShortcutUrl && !new URL(smsShortcutUrl).pathname.startsWith('/shortcuts/')))
+    return 'smsShortcutUrl must be the Shortcut\'s https://www.icloud.com/shortcuts/… link';
   return { androidCertFingerprints: fingerprints, ...(team.trim() ? { appleTeamId: team.trim().toUpperCase() } : {}),
-    ...(appStoreUrl ? { appStoreUrl } : {}), ...(playStoreUrl ? { playStoreUrl } : {}) };
+    ...(appStoreUrl ? { appStoreUrl } : {}), ...(playStoreUrl ? { playStoreUrl } : {}), ...(smsShortcutUrl ? { smsShortcutUrl } : {}) };
 }
 
 export async function saveAppLinkSettings(store: Pick<Store, 'setSettings'>, settings: AppLinkSettings): Promise<void> {
