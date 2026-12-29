@@ -135,8 +135,14 @@ followed by a `ts` fence holding the two selected lines of code (`export functio
   text nodes, copied out of the page with their elements (icons included, controls, hidden parts, links, ids and
   data removed) inside a bare copy of the thread, so the conversation's own styles apply. A closed group is its line.
 - **Frame:** a card (16 px radius, hairline edge, soft shadow) on a soft gradient in the brand's colours, with a 28 px margin.
-  Width fits the content between 380 and 640 CSS px. Long code lines wrap, because an image cannot scroll. It is drawn at
-  2× (or devicePixelRatio if higher), so it stays crisp in Slack and on Retina screens.
+  Width fits the content between 380 and 640 CSS px, the measure prose reads best at. A table may widen the card to
+  its natural width, up to 960 px, rather than wrap every header (one that fits in 640 px does not widen it, prose
+  beside it or not); past 960 px its cells wrap. An image cannot scroll, so a card always holds all of what it shows:
+  long code lines wrap, and what cannot wrap (a row of short values, a long formula) widens the card to fit
+  (`fitCard`). A table's wrapper drops the page's inline-size containment in the card, or the table would add nothing
+  to the card's width (29 Dec 2026: a table selected alone came out 380 px wide, its right-hand columns cut off; before
+  and after: `node design/selection-share/table-card.cjs`). It is drawn at 2× (or devicePixelRatio if higher), so it
+  stays crisp in Slack and on Retina screens.
 - **Footer, left:** *who · when* (the message's author(s) and date; for a file, its branch and short commit). Under it
   the source: *project · #num title*. For a file, its path and line range head the card instead.
 - **Footer, right:** the brand lockup, the installation's mark plus **tavya.io**. A self-hosted install shows its own
@@ -145,7 +151,7 @@ followed by a `ts` fence holding the two selected lines of code (`export functio
   becomes the person's display name, since "You" means nothing to whoever receives the image. Same-origin images in
   the selection are embedded. A cross-origin image that forbids it shows its alt text, because a browser cannot draw it.
 - **Light/dark:** follows the page's current theme (the Appearance choice, or the system's).
-- **Size limit:** the card is 380–640 CSS px wide (long lines wrap). Past 4 000 CSS px of selected content, the card is cut
+- **Size limit:** the card is 380–640 CSS px wide (960 for a table; wider only for what cannot wrap). Past 4 000 CSS px of selected content, the card is cut
   there with a fade and keeps its footer. Copy has no limit. It is drawn at 2× (3× on a 3× screen), but never past
   16 M pixels: Safari draws no canvas over 16 777 216 pixels, so a tall card on a 3× iPhone is drawn at about 2.3×
   (`cardScale`).

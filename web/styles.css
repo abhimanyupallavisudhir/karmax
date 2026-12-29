@@ -7541,6 +7541,8 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
     color-mix(in srgb, var(--accent) 8%, var(--paper));
   color: var(--ink); font-family: var(--font-ui); pointer-events: none;
 }
+/* As wide as its content wants, 380–640 px, as prose reads best; a table may widen it
+   to 960 px and what cannot wrap past that (selection-share.js fitCard). */
 .shot-card {
   width: max-content; min-width: 380px; max-width: 640px; box-sizing: border-box; padding: 22px 24px 14px; border-radius: 16px;
   background: var(--surface); color: var(--ink);
@@ -7558,9 +7560,14 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .shot-said time { margin-left: 6px; font-weight: 450; color: var(--ink-3); }
 .shot-body.shot-user { padding: 8px 12px; border-radius: 12px; background: var(--bubble); }
 .shot-link { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .2em; }
-/* An image cannot scroll: long lines wrap. */
-.shot-card .md-code > code, .shot-card .md-scroll { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-mask-image: none; mask-image: none; }
+/* An image cannot scroll: long lines wrap (outranking .msg-text.md .md-code code, which keeps them on one line). */
+.shot-card .md .md-code > code, .shot-card .md-scroll { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-mask-image: none; mask-image: none; }
 .shot-card .md-table :is(th, td):not(.md-nowrap) { min-width: 6em; }
+/* A table sizes the card as a paragraph does: the page's inline-size containment
+   (for its container query) would make it add nothing, leaving the card at 380 px.
+   Its headers may wrap between words, but only once the card is at its widest. */
+.shot-card .md-table-scroll { container-type: normal; }
+.shot-card .md-table th.md-nowrap { white-space: normal; }
 .shot-path { display: flex; align-items: baseline; gap: 8px; margin: -4px 0 12px; font: 500 12px/1.3 var(--font-mono); color: var(--ink-2); overflow-wrap: anywhere; }
 .shot-lines { color: var(--ink-3); white-space: nowrap; }
 .shot-code { padding: 10px 0; border-radius: 10px; background: var(--tint); font-size: 12.5px; overflow: visible; }
