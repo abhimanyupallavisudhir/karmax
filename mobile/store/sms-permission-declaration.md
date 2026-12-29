@@ -25,7 +25,7 @@ tavya runs a person's tasks with AI agents. When a website texts the person a on
 **Instructions for review** (paste; the demo account is in `review-notes.md` § Demo account):
 
 ```
-1. Sign in with the demo account (App access). 2. Profile (avatar) → Agents → Codes from your phone → "Forward from this phone" → allow "Receive SMS". 3. Open the task "Sign in to the shop's analytics" (Needs input: it asks for a code). 4. Text the test phone "Your Example verification code is 482910" (or use the emulator's Extended controls → Phone → Send message). The question answers itself with 482910 and the task continues. 5. A text without a code (e.g. "See you at 7") is not sent: the list's "last text" time does not change.
+1. Sign in with the demo account (App access). 2. Menu → your name → Profile → Agents → Codes from your phone → "Forward from this phone" → Allow. 3. Open the task "Sign in to the shop's analytics" (project Website): it asks for an "Example sign-in code". Tap "Resend code" so the question is fresh (a code answers only a question asked in the last hour). 4. Text the phone "Your Example verification code is 482910" (or the emulator's Extended controls → Phone → Send message). The question answers itself with 482910 and the agent continues. 5. A text without a code ("See you at 7") is not sent: Profile → Agents still shows the last code's time. 6. Remove stops it.
 ```
 
 **Video** (required: a link on YouTube, unlisted, or another host Play accepts; ≤ 1 minute is enough). Record on a real phone or the emulator, with the screen's text readable:
@@ -43,7 +43,7 @@ Before recording, the demo organization needs a task with a code question: creat
 ## Data safety and the privacy policy (change together, before the release that adds it)
 
 - `privacy.md` § What the apps send (the row "Codes from texts") and § Data safety: **Messages → SMS or MMS: Collected, optional, App functionality, not shared**; not processed ephemerally (a code becomes the person's answer in the task).
-- Privacy Policy § Phone apps (`src/launch/legal.ts`): one sentence saying the same, before this release.
+- Privacy Policy § Phone apps (`src/launch/legal.ts`): the bullet "Codes from texts" (policy 2026-12-29.1, live with iPhone forwarding, before any release with the permission).
 
 ## If Google refuses
 
