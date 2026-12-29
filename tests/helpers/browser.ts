@@ -133,7 +133,9 @@ export async function hostedGateway(extra: (fixture: { store: Store; broker: Cre
   const tokens = new TokenAuthority(store), worlds = new WorldRegistry();
   const broker = new CredentialBroker(new Vault(path.join(directory, 'vault')));
   const authorization = await AuthorizationService.create(store);
-  const client = { workflow: { getHandle: () => ({ query: async () => [] }) } } as any;
+  const extras = await extra({ store, broker, directory, url });
+  // A test's own workflow client (one that records signals) serves the API too, so a reply it posts reaches it.
+  const client = extras.client ?? { workflow: { getHandle: () => ({ query: async () => [] }) } } as any;
   // One bus for both, fed every recorded event, as main.ts wires them (the API's task needs watch hears each request).
   const bus = new KarmaxBus();
   store.onEventRecorded((event) => bus.emit(event));
@@ -141,7 +143,7 @@ export async function hostedGateway(extra: (fixture: { store: Store; broker: Cre
   const gateway = await Gateway.create({ store, tokens, worlds, client, api, authorization, identity, hosted: true,
     broker, email: mailer as any, taskQueue: 'test', staticDir: path.resolve('web'), bus,
     contributions: new ContributionRegistry(), overlays: new Overlays(),
-    agentInfo: { provider: 'mock', reason: 'hosted browser journey' }, ...(await extra({ store, broker, directory, url })) });
+    agentInfo: { provider: 'mock', reason: 'hosted browser journey' }, ...extras });
   const server = await gateway.listen(port);
   return { url: server.url, gateway, store, identity, tokens, authorization, broker, mailer, directory, async owner(input) {
     const user = await identity.createUser({ name: input.name, email: input.email, password: input.password });

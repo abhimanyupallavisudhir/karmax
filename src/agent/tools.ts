@@ -32,6 +32,7 @@ import {
 } from '../platform/platform-request.js';
 import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, type SubTaskAction, type TaskView, type Urgency } from '../domain/types.js';
 import { BRAND } from '../domain/brand.js';
+import { BANK_SIGN_IN_STEPS, FILL_FIELD_HELP, FILL_POSITIONS_HELP } from '../domain/fill-positions.js';
 import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
@@ -586,7 +587,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'list_credentials',
     description:
-      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names, effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Authorizer) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
+      'List the accounts and other vault credentials this task is authorized to use, or with query search the whole vault, including items not granted yet (granted: false; get, fill or request them by item id and the human is asked). Query words match label, domains, username and tags, e.g. "aws" or "github totp". Returns non-secret metadata: item id, label, type, domains, username, stored field names (a bank login\'s PIN, memorable word… by name only; fill them with fill_credential {field}), effective use/reveal policy. Search before concluding a credential is missing: a one-time-code seed is often its own item, such as "totp/aws", with no domains. Each item says whose it is (owner: the organization, a project, or a person — you: true when it is the person this task acts for). A person\'s own item is decided by that person (or their Authorizer) alone: name it by item id only when you mean theirs; by site, the task\'s own person\'s, the project\'s and the organization\'s come before anyone else\'s. An approval not used yet shows as `once` on its item (what it covers, and when).',
     parameters: {
       type: 'object',
       properties: {
@@ -620,15 +621,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'fill_credential',
     description:
-      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. Your own browser then keeps that field masked (a Show password is undone) and refuses evaluate_script while the page holds the value: carry on with click, fill and take_snapshot. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
+      `Type a vault credential into a field WITHOUT the secret ever entering your context: ${BRAND} resolves it and types it, verifying first that the field's page is on one of the credential's domains. Where: selector → your own browser (the chrome-devtools tools' page, typed over CDP; no manual Chrome launch needed); uid (+ page_id, person, browser) → a field in a person's browser, the uid from person_browser take_snapshot (their tavya extension, or tavya's browser on their computer with browser: "computer", types it, checking the field's own frame as it writes; only items that person may see themselves — otherwise use your own browser). Call this per field (username, password, then totp if the site asks for a code). An API key's secret or an SSH key's privateKey is typed into a field (e.g. a CI secret form) the same way: never copy a key into a login item to fill it. ${BANK_SIGN_IN_STEPS} Your own browser then keeps that field masked (a Show password is undone) and refuses evaluate_script while the page holds the value: carry on with click, fill and take_snapshot. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.`,
     parameters: {
       type: 'object',
       properties: {
         item_id: { type: 'string' },
         domain: { type: 'string', description: 'Alternative to item_id: the site domain.' },
-        field: { type: 'string', enum: ['username', 'password', 'totp', 'secret', 'privateKey'], description: 'Default: the item\'s secret (password, secret or privateKey). totp types the current one-time code.' },
-        selector: { type: 'string', description: 'Your own browser: CSS selector of the input element to fill.' },
-        uid: { type: 'string', description: 'A person’s browser: the field’s uid from person_browser take_snapshot (instead of selector).' },
+        field: { type: 'string', description: FILL_FIELD_HELP },
+        positions: { type: 'array', items: { anyOf: [{ type: 'integer' }, { type: 'string' }] }, description: FILL_POSITIONS_HELP },
+        selector: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Your own browser: CSS selector of the field to fill, or one per position.' },
+        uid: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'A person’s browser: the field’s uid from person_browser take_snapshot (instead of selector), or one per position.' },
         page_id: { type: 'number', description: 'With uid: the person_browser page (default: the last one used).' },
         person: { type: 'string', description: 'With uid: whose browser (as person_browser’s person).' },
         browser: { type: 'string', enum: ['extension', 'computer'], description: 'With uid: which of their browsers (as person_browser’s browser).' },
@@ -638,13 +640,13 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'get_credential',
     description:
-      'Reveal a vault secret in plaintext (API key, password, SSH key, .env contents). Default login reveal includes notes; field note retrieves notes alone. Field totp returns only the current one-time code (never the seed) under the item\'s blind-use policy, no reveal approval needed; it is the default for a login that holds only a TOTP seed. Plaintext reveal is the audited last resort — prefer fill_credential for browser logins and rely on spawn-time env injection for keys. Returns granted with the value, or needs_approval/denied per the item\'s reveal policy, or not_in_vault. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.',
+      'Reveal a vault secret in plaintext (API key, password, SSH key, .env contents). Default login reveal includes notes; field note retrieves notes alone; a login\'s named field (a PIN, a memorable word) by its name — fill it instead; a sign-in card\'s number and expiry are never revealed. Field totp returns only the current one-time code (never the seed) under the item\'s blind-use policy, no reveal approval needed; it is the default for a login that holds only a TOTP seed. Plaintext reveal is the audited last resort — prefer fill_credential for browser logins and rely on spawn-time env injection for keys. Returns granted with the value, or needs_approval/denied per the item\'s reveal policy, or not_in_vault. A needs_approval response already parks the approval request for the human (its requestId is returned) — do NOT also call request_credential; just wait for the decision, which resumes the task.',
     parameters: {
       type: 'object',
       properties: {
         item_id: { type: 'string' },
         domain: { type: 'string' },
-        field: { type: 'string', description: 'password | totp | secret | privateKey | env | note (defaults to the item type\'s main field). totp returns the current one-time code.' },
+        field: { type: 'string', description: 'password | totp | secret | privateKey | env | note, or a login\'s named field (defaults to the item type\'s main field). totp returns the current one-time code. A sign-in card\'s number and expiry are never revealed: fill them.' },
       },
     },
   },
@@ -2123,8 +2125,9 @@ export function platformToolHandlers(
       if ((args?.uid === undefined || args?.uid === null || args?.uid === '') && isComputerless(world?.handle?.kind))
         return JSON.stringify({ status: 'refused', code: 'bad_request', reason: `${NO_COMPUTER_MESSAGE} Give a uid: a field in the person’s browser (person_browser take_snapshot).` });
       return JSON.stringify(await platformRequest('POST', '/api/vault/fill', {
-        itemId: args?.item_id, domain: args?.domain, field: args?.field,
-        ...(args?.uid !== undefined ? { uid: String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser } : { selector: String(args?.selector ?? '') }),
+        itemId: args?.item_id, domain: args?.domain, field: args?.field, ...(args?.positions !== undefined ? { positions: args.positions } : {}),
+        ...(args?.uid !== undefined ? { uid: Array.isArray(args.uid) ? args.uid.map(String) : String(args.uid), page_id: args?.page_id, person: args?.person, browser: args?.browser }
+          : { selector: Array.isArray(args?.selector) ? args.selector.map(String) : String(args?.selector ?? '') }),
       }));
     },
     async get_credential(args) {

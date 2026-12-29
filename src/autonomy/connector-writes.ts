@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { CredentialBroker } from './broker.js';
-import type { VaultFieldName } from './vault-items.js';
+import type { ItemFieldKey } from './vault-items.js';
 
 /** Routing metadata only. Creation payloads remain encrypted in the vault. */
 export interface PendingConnectorWrite {
@@ -8,7 +8,7 @@ export interface PendingConnectorWrite {
   connector: string;
   itemId: string;
   externalId: string;
-  field?: VaultFieldName;
+  field?: ItemFieldKey;
   target: string;
   snapshotHandle?: string;
   attempts: number;

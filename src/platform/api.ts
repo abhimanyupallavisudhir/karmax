@@ -75,7 +75,7 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { ANSWER_REF, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
+import { ANSWER_REF, RESEND_ANSWERS, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { noteTabLinks, resolveTaskTabLinks, tabAttachment } from './browser-pages.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
@@ -227,7 +227,7 @@ import { OWN_AGENT, statusTask, statusWaitsOn, todoClosed, waitsOnTask, type Sta
 import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
 import { vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { approverName, money as askMoney, offeredOwners, personalRequestTitle, spendAskTitle, taskRequests, type RawRequest } from './task-asks.js';
-import { askClosuresKey, askDismissalsKey, askOpen, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
+import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
 import { credentialFill } from '../domain/credential-fill.js';
@@ -5950,6 +5950,8 @@ export class KarmaxApi {
     const project = await this.deps.store.getProject(task.projectId).catch(() => undefined);
     const organizationId = project?.organizationId ?? 'org_personal';
     const notNowRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/todos/${encodeURIComponent(itemId)}/dismiss` });
+    // A time-limited ask's built-in Resend (resendAsk): one call, wherever its button shows.
+    const resendRoute = (itemId: string): TodoRoute => ({ method: 'POST', path: `/api/tasks/${encodeURIComponent(task.id)}/asks/${encodeURIComponent(itemId)}/resend`, body: {} });
     const requests = await taskRequests(this.deps.store, organizationId, task.id,
       reader ? (raw) => this.decideTaskRequest(token, reader, task, organizationId, raw, notNowRoute) : undefined,
       { authorization: async (request) => (await this.authorizationAskOf(request, task, { token })).question,
@@ -5997,7 +5999,7 @@ export class KarmaxApi {
     return { path: await this.todoTaskPath(task), requests, dismissals: await this.askDismissals(task.id), ...(artifacts ? { artifacts } : {}),
       closures: readAskClosures(closureRecord), ...(readAsksOpenFrom(closureRecord) !== undefined ? { openFrom: readAsksOpenFrom(closureRecord) } : {}),
       answeringTasks, question, review, ...(responderAnswers ? { responderAnswers } : {}),
-      ...(reader && reader.taskId !== task.id ? { notNowRoute } : {}) };
+      ...(reader && reader.taskId !== task.id ? { notNowRoute, resendRoute } : {}) };
   }
 
   /**
@@ -6477,6 +6479,36 @@ export class KarmaxApi {
     const openFrom = readAsksOpenFrom(record);
     return withFormAnswerRef({ messages: view.messages, waitingFor: view.waitingFor, status: view.status ?? 'active' }, message,
       { closed: readAskClosures(record), answeringTasks: await this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) });
+  }
+
+  /**
+   * A time-limited ask's built-in "send it again" (wiki features/time-limited-asks
+   * § Resend; `POST /api/tasks/:id/asks/:itemId/resend`): a reply from the caller,
+   * headed by the ask, that asks its agent for a new code or prompt. The ask stays
+   * open and its time limit restarts (conversationAsks' `resentAt`); the person
+   * types the new code into it. Whoever may answer the task may press it. Pressed
+   * again before the agent has said anything since, it sends nothing more
+   * (`already`): a row and a notification pressed together ask once. 409 when the
+   * ask was answered, replaced or withdrawn, or the task ended.
+   */
+  async resendAsk(token: string, taskId: string, itemId: string): Promise<{ ok: true; already?: true; message?: SentMessage }> {
+    const task = await this.deps.store.getTask(taskId);
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    await this.requireMessage(token, task);
+    const view = task.lastView;
+    const record = await this.askClosureRecord(task.id);
+    const openFrom = readAsksOpenFrom(record);
+    const asks = view ? conversationAsks({ messages: view.messages ?? [], waitingFor: view.waitingFor, status: view.status ?? 'active' },
+      { closed: readAskClosures(record), answeringTasks: await this.answeringTasks(task), ...(openFrom !== undefined ? { openFrom } : {}) }) : [];
+    const ask = asks.find((candidate) => candidate.id === itemId);
+    if (!ask) throw new NotFoundError(`no ask ${itemId} in this task`);
+    if (!ask.resend) throw new ValidationError(`${itemId} is not time-limited: answer it instead`);
+    if (!askOpen(ask) || this.ended(task)) throw new ConflictError('Already answered');
+    const spokeSince = (at: number) => (view?.messages ?? []).some((message) => message.role === 'agent' && message.ts > at);
+    if (ask.resentAt && !spokeSince(ask.resentAt)) return { ok: true, already: true };
+    const posted = await this.postTaskMessage(token, task.id, { text: `> Re: Question · ${ask.id}\n\n${RESEND_ANSWERS[ask.resend].reply}`,
+      ...(this.sharedConversation(task) ? { to: [agentSelector(ask.asker ?? MAIN_AGENT)] } : {}) });
+    return { ok: true, ...(posted.message ? { message: posted.message } : {}) };
   }
 
   /** A task's record of the questions its asker withdrew or replaced (kv `todo-asks-closed:<task>`), as stored. */
@@ -8712,21 +8744,22 @@ export class KarmaxApi {
    * past `turnsSeen` is one it has not read, and would wake it.
    */
   private withAgentQuestion(task: TaskRecord, view: TaskView, callerRole: string | undefined, text: string, audience: string[],
-    attachments?: Message['attachments']): { view: TaskView; role: AgentRole; message: Message } | undefined {
+    attachments?: Message['attachments'], expiresInMinutes?: number): { view: TaskView; role: AgentRole; message: Message } | undefined {
     const role: AgentRole = callerRole && callerRole !== 'do' && view.transcripts?.some((t) => t.role === callerRole)
       ? callerRole as AgentRole : 'do';
     const said = role === 'do' ? view.messages : view.transcripts?.find((t) => t.role === role)?.messages ?? [];
     const last = said.findLast((m) => m.role === 'agent');
     if (last?.text.trim() === text.trim()) {
-      // Already said: its evidence goes on that message, which is the question.
-      if (!attachments?.length) return undefined;
-      const message: Message = { ...last, attachments };
+      // Already said: its evidence (and time limit) go on that message, which is the question.
+      if (!attachments?.length && !expiresInMinutes) return undefined;
+      const message: Message = { ...last, ...(attachments?.length ? { attachments } : {}), ...(expiresInMinutes ? { expiresInMinutes } : {}) };
       const replace = (messages: Message[]) => messages.map((candidate) => (candidate.id === last.id ? message : candidate));
       return { view: { ...view, messages: replace(view.messages),
         ...(view.transcripts ? { transcripts: view.transcripts.map((t) => ({ ...t, messages: replace(t.messages) })) } : {}) }, role, message };
     }
     const message: Message = { id: `ask-${randomUUID()}`, role: 'agent', text, ts: Date.now(), asks: true,
-      ...(this.sharedConversation(task) ? { author: MAIN_AGENT, to: audience } : {}), ...(attachments?.length ? { attachments } : {}) };
+      ...(this.sharedConversation(task) ? { author: MAIN_AGENT, to: audience } : {}), ...(attachments?.length ? { attachments } : {}),
+      ...(expiresInMinutes ? { expiresInMinutes } : {}) };
     const next = this.withConversationMessage(view, role, message);
     const seen = view.state?.turnsSeen;
     if (role === 'do' && typeof seen === 'number' && seen >= view.messages.length)
@@ -9186,7 +9219,7 @@ export class KarmaxApi {
     token: string,
     caller: ScopedToken,
     args: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; ringAsk?: string;
-      replaces?: string; attachments?: unknown; tab?: unknown;
+      replaces?: string; attachments?: unknown; tab?: unknown; expiresInMinutes?: unknown;
       /** Run once the ask is valid, before anything stops the asking turn (and its token). */
       beforeAsking?: () => Promise<void> },
   ): Promise<TaskView> {
@@ -9272,6 +9305,8 @@ export class KarmaxApi {
     if (!ownQuestion && ((args.attachments !== undefined && args.attachments !== null) || (args.tab !== undefined && args.tab !== null)))
       throw new ValidationError('attachments go with a question about your own task');
     const evidence = ownQuestion ? await this.askEvidence(task, args.attachments, args.replaces, args.tab) : undefined;
+    // A time-limited ask in prose keeps its limit on the question (and so its built-in Resend; a form says its own).
+    const limit = ownQuestion ? askMinutes(args.expiresInMinutes) : undefined;
     await args.beforeAsking?.();
 
     let held: TaskView;
@@ -9285,7 +9320,7 @@ export class KarmaxApi {
       // the conversation too (once, waking nobody), as the first asking was.
       const message: Message | undefined = caller.taskId === taskId ? { id: `ask-${randomUUID()}`, role: 'agent', text: detail, ts: Date.now(),
         author: caller.participant && isParticipantKey(caller.participant) ? caller.participant : MAIN_AGENT, to: audience,
-        ...(evidence ? { attachments: evidence } : {}) } : undefined;
+        ...(evidence ? { attachments: evidence } : {}), ...(limit ? { expiresInMinutes: limit } : {}) } : undefined;
       // A task passing on the question asked of it keeps that question: its note is context.
       const question = own ? detail : escalatedQuestion(view.waitingFor?.detail, await this.taskWords(caller.taskId), detail);
       await (await this.workflowHandle(taskId)).signal('reroute', { audience: audience.filter((selector) => !selector.startsWith('avatar:')).length
@@ -9300,7 +9335,7 @@ export class KarmaxApi {
       }
     } else {
       await this.stopTaskActivity(task, view, `Escalated to ${audience.join(', ')}`);
-      const asked = caller.taskId === taskId ? this.withAgentQuestion(task, view, caller.role, detail, audience, evidence) : undefined;
+      const asked = caller.taskId === taskId ? this.withAgentQuestion(task, view, caller.role, detail, audience, evidence, limit) : undefined;
       held = await this.startTransitionReplacement(task, asked?.view ?? view, view.stage, true, { audience, detail });
       if (asked) await this.publishConversationMessage(taskId, asked.role, asked.message);
     }
