@@ -1,13 +1,13 @@
 // Screenshot of a table selected on its own (owner's report, 29 Dec 2026): the
 // overlay on the real console (fake API) at 1280×800 light and dark and on a
 // 390 px phone. Run from a checkout:
-//   node design/selection-share/table-card.cjs <outDir> [prefix]
+//   node design/selection-share/table-card.cjs [outDir] [prefix]
 // (run it from an older checkout's copy for "before" shots).
 const fs = require('node:fs');
 const path = require('node:path');
 const { fakeConsole, launch, taskView } = require('../../tests/helpers/fake-console.cjs');
 
-const OUT = process.argv[2] || path.join(__dirname, 'table-card');
+const OUT = process.argv[2] || path.join(__dirname, '..', '..', 'docs', 'screenshots', 'table-card');
 const PREFIX = process.argv[3] || '';
 const T0 = Date.parse('2026-12-29T15:04:00Z');
 const text = `Search still hasn't recovered, and the newsletter now brings more visitors than search does. I pulled these numbers from both dashboards just now; the latest full day is 21 Nov.
@@ -57,7 +57,8 @@ async function shoot(browser, name, { width, height, scheme, phone = false }) {
   await img.waitFor();
   await img.evaluate((el) => el.decode());
   await page.waitForTimeout(300);
-  await page.screenshot({ path: path.join(OUT, `${PREFIX}${name}.png`) });
+  // A phone shows its whole screen; a desktop, the dialog.
+  await (phone ? page : page.locator('.shot-dialog')).screenshot({ path: path.join(OUT, `${PREFIX}${name}.png`) });
   await context.close();
 }
 
