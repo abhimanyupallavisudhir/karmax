@@ -20,7 +20,7 @@
 import { parseForm } from './message-forms.js';
 import type { TodoAction, TodoItemView, TodoRoute } from './todos.js';
 import type { DecisionKind } from './decision-kinds.js';
-import { cleanWords } from './alert-text.js';
+import { cleanWords, verbatimLine } from './alert-text.js';
 
 export interface AskAnswer {
   /** Stable within its ask while the ask stands: what an answer call names. */
@@ -33,6 +33,12 @@ export interface AskAnswer {
   /** Grants money, an identity or access, or lands work: given from a notification only on a device the
    *  platform makes its person unlock first (§ Unlock). */
   unlock?: true;
+  /** Lends or grants what its ask's title names (an identity, access, a permission): a notification gives it only
+   *  under that title, verbatim (notificationAnswers), so the person sees what Allow lends. */
+  grants?: true;
+  /** Moves money (Pay, Approve a payment, Raise limit and pay): never on a notification, whose words never carry
+   *  an amount or merchant (alert-text.ts), so it could not say what it pays. */
+  pays?: true;
   /** The label is the agent's words, shown on a notification only when clean (notificationAnswers). */
   agentWords?: true;
   /** The option it chooses was marked recommended. */
@@ -79,7 +85,8 @@ export function actionAnswers(kind: DecisionKind | undefined, actions: readonly 
     out.push({ id, label: action.label, route: action.route,
       ...(action.primary ? { primary: true as const } : {}),
       ...(NEGATIVE.has(action.label) ? { negative: true as const } : {}),
-      ...(kind && UNLOCK_KINDS.has(kind) && !GRANTS_NOTHING.has(action.label) ? { unlock: true as const } : {}),
+      ...(kind && UNLOCK_KINDS.has(kind) && !GRANTS_NOTHING.has(action.label)
+        ? { unlock: true as const, ...(kind === 'spend' ? { pays: true as const } : { grants: true as const }) } : {}),
       ...(action.tip ? { tip: action.tip } : {}),
       ...(action.reason ? { reason: action.reason, ...(action.reasonInitial ? { reasonInitial: action.reasonInitial } : {}) } : {}) });
   }
@@ -148,13 +155,17 @@ export function cleanOptionLabel(label: string): boolean {
 
 /**
  * What a notification offers of an ask's answers, best first: the primary, then the one that says no, then
- * the rest, at most NOTIFICATION_ANSWERS_MAX; a surface shows the first that fit. None that ask why. A quick
- * question's options only all together (`whole`: a surface that cannot show them all shows none), and only if
- * every label is clean: an agent's words on a notification are scrubbed of codes, amounts and links, and an
- * option scrubbed would answer something else than it says. `unlock`: some answer grants something (§ Unlock).
+ * the rest, at most NOTIFICATION_ANSWERS_MAX; a surface shows the first that fit. None that ask why, and none that
+ * pay (`pays`: a notification can never say how much, or to whom). A quick question's options only all together
+ * (`whole`: a surface that cannot show them all shows none), and only if every label is clean: an agent's words on
+ * a notification are scrubbed of codes, amounts and links, and an option scrubbed would answer something else than
+ * it says. An answer that lends or grants (`grants`) only under its ask's own title (`title`, which the notification
+ * then shows as its title), and only when that title is clean as it stands: scrubbed, it could no longer say what
+ * Allow lends, so the notification only opens the ask. `unlock`: some answer grants something (§ Unlock).
  */
-export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>>): { answers: PushAnswer[]; whole?: true; unlock?: true } {
-  const usable = answers.filter((answer) => !answer.reason);
+export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>>, askTitle?: string):
+  { answers: PushAnswer[]; whole?: true; unlock?: true; title?: string } {
+  const usable = answers.filter((answer) => !answer.reason && !answer.pays);
   if (!usable.length) return { answers: [] };
   const push = (answer: Omit<AskAnswer, 'route'>): PushAnswer => ({ id: answer.id, label: answer.label,
     ...(answer.primary ? { primary: true as const } : {}), ...(answer.negative ? { negative: true as const } : {}),
@@ -164,11 +175,18 @@ export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'rout
     if (options.length > NOTIFICATION_ANSWERS_MAX || !options.every((answer) => cleanOptionLabel(answer.label))) return { answers: [] };
     return { answers: options.map(push), whole: true };
   }
+  const title = verbatimLine(askTitle, ASK_TITLE_MAX);
   const rank = (answer: Omit<AskAnswer, 'route'>) => (answer.primary ? 0 : answer.negative ? 1 : 2);
-  const chosen = usable.map((answer, index) => ({ answer, index }))
-    .sort((a, b) => rank(a.answer) - rank(b.answer) || a.index - b.index).slice(0, NOTIFICATION_ANSWERS_MAX).map(({ answer }) => push(answer));
-  return { answers: chosen, ...(chosen.some((answer) => answer.unlock) ? { unlock: true as const } : {}) };
+  const ranked = usable.map((answer, index) => ({ answer, index }))
+    .sort((a, b) => rank(a.answer) - rank(b.answer) || a.index - b.index).slice(0, NOTIFICATION_ANSWERS_MAX).map(({ answer }) => answer);
+  const grants = ranked.some((answer) => answer.grants);
+  if (grants && !title) return { answers: [] };
+  const chosen = ranked.map(push);
+  return { answers: chosen, ...(chosen.some((answer) => answer.unlock) ? { unlock: true as const } : {}), ...(grants ? { title } : {}) };
 }
+
+/** The longest ask title a notification shows as its title (alert-text's own title limit). */
+export const ASK_TITLE_MAX = 80;
 
 /**
  * The answer sets a phone app knows before any notification arrives (iOS notification categories, which must be
@@ -178,9 +196,8 @@ export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'rout
  */
 export const ANSWER_SETS: ReadonlyArray<readonly string[]> = [
   ['Allow', 'Deny'], ['Allow', 'Decline', 'Always'], ['Allow', 'Decline'], ['Approve', 'Deny'], ['Give access', 'Deny'],
-  ['Accept', 'Decline'], ['Apply', 'Decline'], ['Pay', 'Deny'], ['Pay once', 'Deny', 'This task'], ['Pay once', 'Deny'],
-  ['Raise limit and pay'], ['Add funds and pay'], ['Charged'], ['Confirm'], ['Done'], ['Resend code'], ['Send again'],
-  ['Allow'], ['Approve'], ['Pay'], ['Deny'],
+  ['Accept', 'Decline'], ['Apply', 'Decline'], ['Charged'], ['Confirm'], ['Done'], ['Resend code'], ['Send again'],
+  ['Allow'], ['Approve'], ['Deny'],
 ];
 
 /** A category's id: `tavya.` and its answers' ids (`tavya.allow.deny`). */

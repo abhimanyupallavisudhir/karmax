@@ -6011,7 +6011,7 @@ export class KarmaxApi {
    * Status item's, read with a short-lived token of theirs that never leaves the server (as autoApproverToken), so
    * what it offers is exactly what their row and click would. None for a notice, or an ask with none.
    */
-  async inboxAnswers(inbox: InboxItem): Promise<{ item: string; answers: NonNullable<TodoItemView['inlineAnswers']> } | undefined> {
+  async inboxAnswers(inbox: InboxItem): Promise<{ item: string; title: string; answers: NonNullable<TodoItemView['inlineAnswers']> } | undefined> {
     if (inbox.subject || !['approval-requested', 'needs-you', 'escalated', 'review-requested'].includes(inbox.kind)) return undefined;
     const task = await this.deps.store.getTask(inbox.taskId);
     if (!task) return undefined;
@@ -6021,7 +6021,7 @@ export class KarmaxApi {
       const list = await this.listTodos(token, task.id, { answers: true });
       const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
       const item = this.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
-      return item?.inlineAnswers?.length ? { item: item.id, answers: item.inlineAnswers } : undefined;
+      return item?.inlineAnswers?.length ? { item: item.id, title: item.title, answers: item.inlineAnswers } : undefined;
     } finally {
       await this.deps.tokens.revoke(token).catch(() => undefined);
     }

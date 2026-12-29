@@ -82,7 +82,9 @@ describe('answering an ask from its notification', () => {
     expect(answered.body.outcome).toBe('answered');
     expect(await statusOf(first.request.id)).toBe('denied');
     expect(await statusOf(second.id)).toBe('pending');
-    expect(answered.body.next).toMatchObject({ unlock: true, item: `permission:${second.id}`, ask: first.inbox.id,
+    // A grant's buttons stand under what it grants: the request's own title, the task under it.
+    expect(answered.body.next).toMatchObject({ title: `Let #${first.task.num}'s agent write GitHub issues?`, body: `#${first.task.num} · Two asks`,
+      unlock: true, item: `permission:${second.id}`, ask: first.inbox.id,
       answers: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }] });
     expect(answered.body.next.url).toContain(`item=${second.id}`);
     // Its own buttons answer it; then nothing is left to show.

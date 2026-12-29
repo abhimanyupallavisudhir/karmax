@@ -25,12 +25,16 @@ function message(num: number, title: string, kind: any, urgency: any, event: any
   const answers = itemAnswers(task.id, item, { confirm: true }).map(({ route: _r, ...a }) => a);
   return pushMessage({ inbox: { id: `inbox_${num}`, organizationId: 'org', userId: 'u', eventSeq: 1, taskId: task.id, kind, urgency,
     unread: true, actionable: true, createdAt: 0 }, task, alert: alertText({ kind, task, event, siteName: 'tavya' }) },
-  { organization: { name: 'Northwind', slug: 'northwind' }, project: { name: 'Launch' }, siteName: 'tavya', answers, item: item.id });
+  { organization: { name: 'Northwind', slug: 'northwind' }, project: { name: 'Launch' }, siteName: 'tavya', answers, item: item.id, itemTitle: item.title });
 }
 const ALL = [
-  message(1731, 'Book the venue for the offsite', 'approval-requested', 'critical', { type: 'vault.approval-requested' },
+  message(1731, 'Book the venue for the offsite', 'approval-requested', 'critical', { type: 'credential.approval-requested', payload: { itemType: 'login' } },
     { id: 'credential:vreq_1', kind: 'credential', requestId: 'vreq_1', section: 'you', title: 'Use your Hall & Co. login', mayDecide: true, open: true,
       actions: [{ label: 'Allow', primary: true, route: route('/x', { action: 'task' }) }, { label: 'Deny', route: route('/x', { action: 'deny' }) }] }),
+  // A payment: a notification can never say how much or to whom, so Pay stays on the task (Deny goes from here).
+  message(1738, 'Order the venue deposit', 'approval-requested', 'critical', { type: 'spend.approval-requested' },
+    { id: 'spend:sreq_1', kind: 'spend', requestId: 'sreq_1', section: 'you', title: 'Pay $6.85 to Hall & Co.', mayDecide: true, open: true,
+      actions: [{ label: 'Approve', primary: true, route: route('/x/approve') }, { label: 'Deny', route: route('/x/deny') }] }),
   message(1852, 'Answer asks straight from notifications', 'review-requested', 'normal', { type: 'task.review-requested' },
     { id: 'review:task_1852', kind: 'review', requestId: 'task_1852', section: 'you', title: 'Review and confirm', mayDecide: true, open: true }),
   message(1744, 'Refresh the landing page', 'escalated', 'critical', { type: 'task.escalated', payload: { headline: 'Which hero image?' } },

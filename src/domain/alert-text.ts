@@ -83,6 +83,22 @@ export function cleanWords(line: string): string {
   return words.join(' ').replace(/\s+([,.;:!?])/g, '$1').replace(/^[\s,.;:!?–—-]+|[\s,;:–—-]+$/g, '').trim();
 }
 
+/**
+ * A request's title as a notification may show it, only as it stands: the line when clean (cleanWords would leave it
+ * unchanged), at least three letters, at most `max` characters, else ''. Nothing is scrubbed or clipped away, since
+ * the title is what says what its answer grants. A task's number (#1731, #1731's) and a site's bare name (hallandco.com, no
+ * digits) may stand in it: tavya's own templates show both ("Lend hallandco.com to #1731").
+ */
+export function verbatimLine(text: unknown, max: number): string {
+  const line = plainLine(text).replace(/\s+/g, ' ').trim();
+  if (!line || [...line].length > max || (line.match(/\p{L}/gu) ?? []).length < 3) return '';
+  const masked = line.split(' ').map((word) => {
+    const [, core = word, tail = ''] = /^(.*?)([?!.,;:)]*)$/.exec(word) ?? [];
+    return /^#\d+(?:['’]s)?$/.test(core) || /^(?:[a-z-]+\.)+[a-z]{2,}$/i.test(core) ? `Allowedword${tail}` : word;
+  }).join(' ');
+  return cleanWords(masked) === masked ? line : '';
+}
+
 /** A task's own title, as a notification's body: links, email addresses and phone numbers out. */
 export function scrubTaskTitle(text: unknown): string {
   return plainLine(text).replace(URL_RE, '').replace(EMAIL_RE, '').replace(PHONE_RE, '')

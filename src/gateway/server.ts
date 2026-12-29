@@ -19410,7 +19410,7 @@ export class Gateway {
     const opens = alert && item.requestId && item.requestId !== next.taskId ? { ...alert, item: item.requestId } : alert;
     return pushMessage({ inbox: next, ...(task ? { task } : {}), ...(opens ? { alert: opens } : {}) },
       { ...(organization ? { organization } : {}), ...(project ? { project } : {}), siteName: await this.siteName,
-        answers: item.inlineAnswers!, item: item.id });
+        answers: item.inlineAnswers!, item: item.id, itemTitle: item.title });
   }
 
   /** `method target` as the caller of `req`, through this gateway's front door (as asCaller), answered to us. */

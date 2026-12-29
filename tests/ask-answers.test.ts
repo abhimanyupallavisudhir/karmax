@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { itemAnswers, notificationAnswers, cleanOptionLabel, actionAnswers, answerId } from '../src/domain/ask-answers.js';
-import { pushAnswers, linkedPushMessage } from '../src/collaboration/push-delivery.js';
+import { pushAnswers, pushMessage, linkedPushMessage } from '../src/collaboration/push-delivery.js';
 import type { TodoItemView } from '../src/domain/todos.js';
 
 // #1852: one list of an ask's one-tap answers for its task-list row and every notification.
@@ -14,7 +14,9 @@ describe('itemAnswers: what one tap answers', () => {
       { label: 'Approve', primary: true, route: route('approve') }, { label: 'Deny', route: route('deny') },
       { label: 'Add funds', href: 'https://stripe.example' } as never, { label: 'Later', disabled: true, route: route('later') } as never] });
     expect(strip(itemAnswers('t1', spend))).toEqual([
-      { id: 'approve', label: 'Approve', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }]);
+      { id: 'approve', label: 'Approve', primary: true, unlock: true, pays: true }, { id: 'deny', label: 'Deny', negative: true }]);
+    const lend = item({ id: 'credential:c1', kind: 'credential', open: true, mayDecide: true, actions: [{ label: 'Allow', primary: true, route: route('approve') }] });
+    expect(strip(itemAnswers('t1', lend))).toEqual([{ id: 'allow', label: 'Allow', primary: true, unlock: true, grants: true }]);
     const charged = item({ id: 'spend:s2', kind: 'spend', open: true, mayDecide: true, actions: [{ label: 'Charged', route: route('kept') }, { label: 'No charge', route: route('release') }] });
     expect(itemAnswers('t1', charged).map((a) => [a.id, !!a.unlock])).toEqual([['charged', false], ['no-charge', false]]);
   });
@@ -84,6 +86,38 @@ describe('notificationAnswers: what a notification offers', () => {
       expect(notificationAnswers(opts(['Yes', dirty])).answers).toEqual([]);
     // A question's Resend code rides only on its row when it has options: a notification shows the options.
     expect(notificationAnswers([...opts(['Yes', 'No']), { id: 'resend-code', label: 'Resend code' }]).answers.map((a) => a.id)).toEqual(['o0', 'o1']);
+  });
+
+  it('never one that pays: a notification cannot say how much, or to whom (Deny and Charged stay)', () => {
+    expect(notificationAnswers(answers(['Pay', 'Deny'], { Pay: { primary: true, unlock: true, pays: true }, Deny: { negative: true } })))
+      .toEqual({ answers: [{ id: 'deny', label: 'Deny', negative: true }] });
+    expect(notificationAnswers(answers(['Raise limit and pay'], { 'Raise limit and pay': { primary: true, unlock: true, pays: true } })).answers).toEqual([]);
+    expect(notificationAnswers(answers(['Charged'])).answers.map((a) => a.id)).toEqual(['charged']);
+  });
+
+  it('a grant only under its own title, as it stands: what Allow lends is on the notification, else it only opens', () => {
+    const lend = answers(['Allow', 'Deny'], { Allow: { primary: true, unlock: true, grants: true }, Deny: { negative: true } });
+    expect(notificationAnswers(lend, 'Use your Hall & Co. login')).toMatchObject({ title: 'Use your Hall & Co. login', unlock: true,
+      answers: [{ id: 'allow' }, { id: 'deny' }] });
+    expect(notificationAnswers(lend, 'Let agents use hallandco.com as you?').title).toBe('Let agents use hallandco.com as you?');
+    expect(notificationAnswers(lend, "Let #12's agent write GitHub issues?").title).toBe("Let #12's agent write GitHub issues?");
+    // No title, or one the scrub would change (a code, an amount, a link, an email), or too long to show whole: open-only.
+    for (const vague of [undefined, '', 'Use the 4242 card', 'Sign in at https://x.io', 'Use me@x.io', 'Use '.repeat(30)])
+      expect(notificationAnswers(lend, vague)).toEqual({ answers: [] });
+    // Answers that grant nothing keep the notification's own words.
+    expect(notificationAnswers(answers(['Done'], { Done: { primary: true } }), 'Plug in the key')).toEqual({ answers: [{ id: 'done', label: 'Done', primary: true }] });
+  });
+
+  it('pushMessage: a grant\'s notification says what it grants, the task under it with its number', () => {
+    const envelope = { inbox: { id: 'i1', kind: 'approval-requested', taskId: 't1', userId: 'u1', organizationId: 'o1', urgency: 'critical', actionable: true },
+      task: { id: 't1', num: 1731, title: 'Book the venue for the offsite' } } as never;
+    const lend = [{ id: 'allow', label: 'Allow', primary: true as const, unlock: true as const, grants: true as const }, { id: 'deny', label: 'Deny', negative: true as const }];
+    const said = pushMessage(envelope, { siteName: 'tavya', answers: lend, item: 'credential:c1', itemTitle: 'Use your Hall & Co. login' });
+    expect(said).toMatchObject({ title: 'Use your Hall & Co. login', body: '#1731 · Book the venue for the offsite', item: 'credential:c1' });
+    expect(said).not.toHaveProperty('said');
+    const vague = pushMessage(envelope, { siteName: 'tavya', answers: lend, item: 'credential:c1', itemTitle: 'Use card 4242' });
+    expect(vague).toMatchObject({ title: 'Approve a request for #1731', body: 'Book the venue for the offsite' });
+    expect(vague).not.toHaveProperty('answers');
   });
 
   it('cleanOptionLabel', () => {
