@@ -184,6 +184,10 @@ export const SIG = {
   keepOwnResources: 'keepOwnResources',
   /** A CI hold (`waitingFor.reason` `ci`): send the failure to the agent to repair. */
   repairCi: 'repairCi',
+  /** A landing hold reads GitHub again now and decides afresh if what it was
+   * about has moved on (a new run attempt, head or check result). Harmless
+   * anywhere else; how tasks parked before holds watched GitHub are woken (#1861). */
+  recheckLanding: 'recheckLanding',
 } as const;
 
 /** Activity → owning workflow transition after host agent-slot admission. */

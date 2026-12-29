@@ -1548,14 +1548,134 @@ describe('GitHub-authoritative merge activity', () => {
     await expect(land()).resolves.toMatchObject({ status: 'waiting', detail: 'Rerunning CI' });
     expect(reruns).toEqual([1, 2]);
 
-    // A rerun GitHub refuses goes back to the person, with GitHub's answer.
+    // A rerun GitHub refuses goes back to the person as a CI hold, with
+    // GitHub's answer and what to do there; it is not asked again until the
+    // next Confirm.
     attempt = 3;
     refuse = true;
     await land();
     (await confirm());
-    await expect(land()).resolves.toMatchObject({ status: 'needs-human',
-      detail: expect.stringMatching(/GitHub rejected the automatic rerun.*account locked/s) });
+    let refusals = 0;
+    const refusing = actions.rerun;
+    actions.rerun = async () => { refusals++; return refusing(); };
+    const refused = { status: 'needs-human', waitReason: 'GitHub refused the CI rerun', ci: expect.any(Object),
+      detail: expect.stringMatching(/GitHub refused to rerun the failed jobs: “account locked”.*rerun the failed jobs yourself at https:\/\/github\.test\/run\/39673410455.*Retry CI/s) };
+    await expect(land()).resolves.toMatchObject(refused);
+    await expect(land()).resolves.toMatchObject(refused);
+    expect(refusals).toBe(1);
     expect(reruns).toEqual([1, 2]);
+    (await core.store.close());
+  });
+
+  // #1861 (2026-12-29): two failing checks of one pull request reconciled to
+  // the same run (a check of an older duplicate run is classified by the
+  // newest). Landing asked GitHub to rerun that run once per check; GitHub
+  // started the first and answered the second "403 This workflow is already
+  // running", which parked the task on its owner for 18 h, while the rerun went
+  // on to fail on the change's own account.
+  it('follows a run GitHub is already rerunning, then sends its repeated failure to Do', async () => {
+    let attempt = 1;
+    let running = false;
+    let pending = false;
+    const posts: number[] = [];
+    const fetcher = (async (input: string | URL | Request, init: RequestInit = {}) => {
+      const url = new URL(String(input));
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      if ((init.method ?? 'GET') === 'GET' && url.pathname.endsWith('/pulls/115')) return Response.json({
+        number: 115, node_id: 'PR_race', html_url: 'https://github.test/acme/widgets/pull/115', state: 'open',
+        merged: false, head: { ref: 'tavya/task_race', sha: 'pr-head' }, base: { ref: 'main' },
+      });
+      if (url.pathname === '/graphql' && String(body.query).includes('PullRequestReadiness'))
+        return Response.json({ data: { repository: { pullRequest: {
+          id: 'PR_race', url: 'https://github.test/acme/widgets/pull/115', state: 'OPEN', isDraft: false,
+          merged: false, headRefOid: 'pr-head', baseRefOid: 'base-head', viewerCanEnableAutoMerge: false,
+          viewerCanMergeAsAdmin: false, mergeable: 'MERGEABLE', mergeStateStatus: pending ? 'BLOCKED' : 'UNSTABLE',
+          statusCheckRollup: { state: pending ? 'PENDING' : 'FAILURE', contexts: { nodes: pending ? [] : [
+            { __typename: 'CheckRun', databaseId: 701, name: 'tests 20/24', status: 'COMPLETED', conclusion: 'FAILURE',
+              detailsUrl: 'https://github.com/acme/widgets/actions/runs/52443428585/job/701' },
+            { __typename: 'CheckRun', databaseId: 702, name: 'workflows + typecheck', status: 'COMPLETED', conclusion: 'FAILURE',
+              detailsUrl: 'https://github.com/acme/widgets/actions/runs/52443428000/job/702' },
+          ] } },
+        } } } });
+      if ((init.method ?? 'GET') === 'GET' && /\/check-runs\/70\d$/.test(url.pathname))
+        return Response.json({ output: { title: '', summary: '' } });
+      return Response.json({ message: `unexpected ${init.method ?? 'GET'} ${url.pathname}` }, { status: 500 });
+    }) as typeof fetch;
+    const run = (id: number, runAttempt: number, created: string) => ({
+      id, name: 'CI', workflowId: 9, runNumber: id === 52443428585 ? 5528 : 5527, attempt: runAttempt,
+      event: 'pull_request', status: 'completed', conclusion: 'failure', branch: 'tavya/task_race',
+      headSha: 'pr-head', url: `https://github.test/acme/widgets/actions/runs/${id}`,
+      createdAt: created, updatedAt: created, pullRequests: [{ number: 115, headSha: 'pr-head' }],
+    });
+    const newest = () => run(52443428585, attempt, '2026-12-29T03:46:10Z');
+    const older = run(52443428000, 1, '2026-12-29T03:45:00Z');
+    const actions = {
+      inspectFailure: async (_slug: string, id: number) => ({
+        run: id === older.id ? older : newest(),
+        jobs: [], artifacts: [], notices: [],
+        failedJobs: [{ id: 701, name: 'tests 20/24', status: 'completed', conclusion: 'failure', url: '',
+          steps: [{ number: 1, name: 'Run npm test -- --shard=20/24', status: 'completed', conclusion: 'failure' }],
+          log: { excerpt: 'FAIL tests/default-organization-ui.test.ts > the organization home\nReferenceError: takePushOpen is not defined\n' } }],
+      }),
+      listRuns: async () => ({ total: 2, page: 1, perPage: 100, runs: [newest(), older] }),
+      // GitHub starts the first request's rerun and refuses every other one
+      // while it runs, as it did.
+      rerun: async (_slug: string, id: number) => {
+        posts.push(id);
+        if (running) throw new GithubActionsApiError(403, 'GitHub Actions API request failed (403): This workflow is already running');
+        running = true;
+        return { accepted: true as const, action: 'rerun-failed' as const };
+      },
+    };
+    const app = {
+      activeUserAccountId: () => 'owner-account',
+      repositoryPermission: async () => ({ slug: SLUG, permission: 'write', canMerge: true }),
+      userAccessToken: async () => 'owner-token',
+      installationToken: async () => 'installation-token',
+      actions: () => actions,
+    };
+    const core = await coreFor({ options: { apiBase: 'https://api.github.test', fetch: fetcher } }, app);
+    (await core.store.claimPersonalOrganization('owner'));
+    const project = (await core.store.createProject('Rerun race', { landingAuthority: 'auto' }));
+    const connection = (await core.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'race', accountLogin: 'acme', accountType: 'Organization' }));
+    const repository = (await core.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'race-repo', owner: 'acme', name: 'widgets', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await core.store.attachProjectRepository({ projectId: project.id, repositoryId: repository.id }));
+    const task = (await core.store.createTask({ projectId: project.id, title: 'Race', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', _githubAccountId: 'owner-account' },
+      createdBy: { kind: 'user', userId: 'owner' } }));
+    (await core.store.appendEvent({ taskId: task.id, type: 'task.confirmation-voted',
+      ts: Date.now(), payload: { userId: 'owner', satisfied: true, githubMergeAuthorized: true,
+        githubMergeIntentAuthorized: true, githubPrHeads: [{ slug: SLUG, number: 115, headSha: 'pr-head' }] } }));
+    const handle = { id: task.id, kind: 'worktree', branch: 'tavya/task_race', base: 'main', repo: tmp, root: tmp } as any;
+    const refs: TaskPullRequest[] = [{ repo: 'widgets', slug: SLUG, number: 115, nodeId: 'PR_race',
+      url: 'https://github.test/acme/widgets/pull/115', state: 'open', headSha: 'pr-head' }];
+    const land = () => core.mergeGithubPrs(handle, refs, { mode: 'preflight', authority: 'auto' });
+
+    // A test the change does not touch failed: rerun once first. Both failing
+    // checks are the same run: one rerun, and no person.
+    await expect(land()).resolves.toMatchObject({ status: 'waiting' });
+    expect(posts).toEqual([52443428585]);
+    // Before GitHub shows attempt 2, a look asks nothing again.
+    await expect(land()).resolves.toMatchObject({ status: 'waiting' });
+    // While attempt 2 runs, landing waits for it.
+    pending = true;
+    await expect(land()).resolves.not.toMatchObject({ status: 'needs-human' });
+    expect(posts).toEqual([52443428585]);
+
+    // Attempt 2 fails the same way: the change's own failure goes to Do.
+    attempt = 2;
+    running = false;
+    pending = false;
+    await expect(land()).resolves.toMatchObject({ status: 'needs-revision',
+      detail: expect.stringContaining('takePushOpen is not defined') });
+    const events = await core.store.eventsSince(task.id, 0);
+    expect(events.filter((event) => event.type === 'github.ci.rerun-requested').map((event) => event.payload))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ runId: 52443428585, observedAttempt: 1, reason: 'flake-check' })]));
+    expect(events.some((event) => event.type === 'github.ci.held' || event.type === 'github.ci.rerun-refused')).toBe(false);
+    expect(posts).toEqual([52443428585]);
     (await core.store.close());
   });
 

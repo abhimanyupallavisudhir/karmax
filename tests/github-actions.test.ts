@@ -4,6 +4,7 @@ import {
   GithubActionsApiError,
   actionLogExcerpt,
   classifyGithubActionsFailure,
+  classifyRerunRefusal,
   classifyGithubCheckStates,
   githubActionsRunIdFromUrl,
   githubRequiredCheckKey,
@@ -505,5 +506,36 @@ describe('listing a run GitHub cannot list in large pages', () => {
     // Only the smallest page is waited for and asked again.
     expect(calls.filter((call) => call.includes('per_page=1&'))).toHaveLength(3);
     expect(delays).toEqual([1000, 1000, 3000]);
+  });
+});
+
+// #1861: GitHub's 403 "This workflow is already running" to a rerun request
+// parked a task on its owner; a run already rerunning is no refusal.
+describe('what a refused rerun means', () => {
+  const context = { slug: 'acme/app', runId: 42, runUrl: 'https://github.com/acme/app/actions/runs/42', app: 'tavya' };
+  const failed = (status: number, said: string) =>
+    new GithubActionsApiError(status, `GitHub Actions API request failed (${status}): ${said}`);
+
+  it('treats a run already running or queued as underway, whatever the status says', () => {
+    for (const error of [failed(403, 'This workflow is already running'), failed(409, 'Workflow run is already queued'),
+      failed(422, 'This workflow run is not completed'), failed(403, 'The workflow run is still in progress')])
+      expect(classifyRerunRefusal(error, context)).toEqual({ kind: 'underway' });
+  });
+
+  it('says what a person must do on GitHub when it is really refused', () => {
+    const permission = classifyRerunRefusal(failed(403, 'Resource not accessible by integration'), context);
+    expect(permission).toMatchObject({ kind: 'refused' });
+    expect(permission.kind === 'refused' && permission.advice).toMatch(/“Actions: Read and write” permission on acme\/app.*Configure.*rerun the failed jobs yourself at https:\/\/github\.com\/acme\/app\/actions\/runs\/42.*Retry CI/s);
+    const gone = classifyRerunRefusal(failed(404, 'Not Found'), context);
+    expect(gone.kind === 'refused' && gone.advice).toMatch(/no longer finds run 42.*start a new run.*Retry CI/s);
+    const old = classifyRerunRefusal(failed(422, 'Unable to retry this workflow run because it was created over a month ago'), context);
+    expect(old.kind === 'refused' && old.advice).toMatch(/created over a month ago.*Re-run all jobs at https:\/\/github\.com\/acme\/app\/actions\/runs\/42/s);
+    const locked = classifyRerunRefusal(failed(403, 'account locked'), context);
+    expect(locked.kind === 'refused' && locked.advice).toMatch(/“account locked”.*Fix what GitHub says, or rerun the failed jobs yourself/s);
+  });
+
+  it('leaves GitHub outages and other errors to a later try', () => {
+    expect(classifyRerunRefusal(failed(502, 'Bad gateway'), context)).toEqual({ kind: 'transient' });
+    expect(classifyRerunRefusal(new Error('socket hang up'), context)).toEqual({ kind: 'transient' });
   });
 });
