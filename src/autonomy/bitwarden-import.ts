@@ -1,5 +1,6 @@
 import { VaultFieldName, VaultItemPolicy, VaultItems, VaultItemType } from './vault-items.js';
 import { hostOf } from './pass-path.js';
+import { bitwardenNamed } from './connectors.js';
 
 export interface BitwardenImportItem {
   externalId: string;
@@ -9,6 +10,8 @@ export interface BitwardenImportItem {
   domains: string[];
   folder: string;
   secrets: Partial<Record<VaultFieldName, string>>;
+  /** A login's custom fields (a PIN, a memorable word): hidden ones secret. */
+  named?: Array<{ name: string; value: string; secret: boolean }>;
 }
 
 export interface BitwardenImportResult {
@@ -61,6 +64,7 @@ export function parseBitwardenExport(value: unknown): BitwardenImportResult {
     const secrets: Partial<Record<VaultFieldName, string>> = {};
     let username: string | undefined;
     let domains: string[] = [];
+    let named: BitwardenImportItem['named'];
 
     if (item.type === 1) {
       type = 'login';
@@ -72,6 +76,7 @@ export function parseBitwardenExport(value: unknown): BitwardenImportResult {
       domains = unique((Array.isArray(item.login?.uris) ? item.login.uris : [])
         .map((entry: any) => webHost(entry?.uri))
         .filter(Boolean));
+      named = bitwardenNamed(item.fields);
     } else if (item.type === 2) {
       type = 'note';
       const note = stringValue(item.notes);
@@ -97,6 +102,7 @@ export function parseBitwardenExport(value: unknown): BitwardenImportResult {
       domains,
       folder: folders.get(item.folderId) ?? '',
       secrets,
+      ...(named ? { named } : {}),
     });
   }
   return result;
@@ -124,6 +130,7 @@ export async function importBitwardenExport(
         policy,
       } : {}),
       secrets: item.secrets,
+      ...(item.named ? { named: item.named } : {}),
       provenance: { source: 'import:bitwarden', externalId: item.externalId },
     }));
     if (existing) updated++;

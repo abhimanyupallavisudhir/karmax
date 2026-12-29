@@ -21,13 +21,21 @@
  * value into ordinary text, and screenshots of another frame. Every screenshot of the field itself shows discs, from
  * any tool: the browser paints it masked.
  *
+ * `only` (a character of a PIN or memorable word typed into a box of its own, or a dropdown a secret chose; wiki
+ * features/blind-use § Bank sign-ins): one character is in far too many fields to look for, so only the filled field is
+ * guarded, and so that the accessibility tree (an agent's snapshot) does not read it either: an input becomes
+ * `type=password` (read as •), a dropdown shows no choice (its text transparent) and leaves the tree (`aria-hidden`,
+ * after losing focus, which Chrome would otherwise keep it in for), a textarea or editable element is drawn as discs
+ * and leaves the tree.
+ *
  * Shared by tavya's fills: the agent's own browser (src/autonomy/fill.ts, and cdp-fill.mjs in a cloud computer, where
  * it is shipped beside it as keep-masked.mjs) and the person's (driver.js, the extension and tavya's browser on their
  * computer).
  */
-export function KEEP_MASKED(value) {
+export function KEEP_MASKED(value, only) {
   const field = this;
   if (typeof value !== 'string' || !value || !(field instanceof Element)) return { guarded: false };
+  const isSelect = (el) => el instanceof HTMLSelectElement;
   const doc = field.ownerDocument;
   const MARK = 'data-tavya-filled';
   const MAX_UNDONE = 20;
@@ -36,28 +44,41 @@ export function KEEP_MASKED(value) {
   const isInput = (el) => el instanceof HTMLInputElement;
   const isControl = (el) => isInput(el) || el instanceof HTMLTextAreaElement;
   const held = (el) => {
+    // A dropdown holds its choice while it is on the page.
+    if (isSelect(el)) return el.selectedIndex >= 0;
     const text = isControl(el) ? el.value : el.isContentEditable ? el.textContent : '';
     return typeof text === 'string' && text.includes(value);
   };
   const clear = (el) => {
-    if (isControl(el)) Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, '');
+    if (isSelect(el)) el.selectedIndex = -1;
+    else if (isControl(el)) Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, '');
     else el.textContent = '';
     el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
   // An input becomes (or stays) a password field, except the filled field when it was a plain text field to begin with
   // (an API key's box): that one, and a textarea or editable element, is drawn as discs.
-  const masked = (el) => (isInput(el) && (el !== field || wasPassword) ? el.type === 'password'
-    : el.style.getPropertyValue('-webkit-text-security') === 'disc' && el.style.getPropertyPriority('-webkit-text-security') === 'important');
+  const important = (el, property, value) => el.style.getPropertyValue(property) === value && el.style.getPropertyPriority(property) === 'important';
+  const masked = (el) => only
+    ? (isSelect(el) ? important(el, 'color', 'transparent') && el.getAttribute('aria-hidden') === 'true'
+      : isInput(el) ? el.type === 'password' : important(el, '-webkit-text-security', 'disc') && el.getAttribute('aria-hidden') === 'true')
+    : (isInput(el) && (el !== field || wasPassword) ? el.type === 'password' : important(el, '-webkit-text-security', 'disc'));
   const mask = (el) => {
-    if (isInput(el) && (el !== field || wasPassword)) el.type = 'password';
+    if (only && isSelect(el)) el.style.setProperty('color', 'transparent', 'important');
+    else if (isInput(el) && (only || el !== field || wasPassword)) { el.type = 'password'; return; }
     else el.style.setProperty('-webkit-text-security', 'disc', 'important');
+    if (only) {
+      // Chrome keeps a focused element in the accessibility tree whatever aria-hidden says.
+      if (el.ownerDocument.activeElement === el || el.matches(':focus-within')) el.blur();
+      el.setAttribute('aria-hidden', 'true');
+    }
   };
   const roots = new Set([doc]);
   const root = field.getRootNode();
   if (root !== doc && root instanceof ShadowRoot) roots.add(root);
   const candidates = () => {
     const out = new Set([field]);
+    if (only) return out;
     for (const at of roots) for (const el of at.querySelectorAll('input, textarea, [contenteditable]')) out.add(el);
     return out;
   };
@@ -88,7 +109,7 @@ export function KEEP_MASKED(value) {
   check();
   requestAnimationFrame(frame);
   observer = new MutationObserver(check);
-  const watch = { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'style', 'class', 'hidden', MARK],
+  const watch = { subtree: true, childList: true, attributes: true, attributeFilter: ['type', 'style', 'class', 'hidden', 'aria-hidden', MARK],
     characterData: field.isContentEditable === true };
   for (const at of roots) observer.observe(at === doc ? doc.documentElement : at, watch);
   return { guarded: true };

@@ -239,7 +239,7 @@ import { AGENT_DIAGNOSTIC_ROLES, readAgentDiagnostics } from '../agent/home-diag
 import { LocalObjectStore, type ObjectStore } from '../store/objects.js';
 import { PersonBrowserUploads } from '../platform/person-browser-uploads.js';
 import { ConversationExportExpired, createCodexConversationExport, readCodexConversationExport } from '../store/conversation-exports.js';
-import type { AccessMode, AccessStatus, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
+import type { AccessMode, AccessStatus, ItemFieldKey, VaultFieldName, VaultItem, VaultItemType } from '../autonomy/vault-items.js';
 import { localTaskBrowserUrl, WORLD_CDP_URL } from '../autonomy/task-browser.js';
 import { newId } from '../util/id.js';
 import { DurableEventFanout, MAX_RESUME_EVENTS, type FanoutAudience, type FanoutSubscription } from './fanout.js';
@@ -281,7 +281,7 @@ import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGat
 import { proxyModelGateway } from './model-gateway-proxy.js';
 import type { Effort } from '../agent/effort.js';
 import { credPolicyKey, gatherCredentialSources, parsePolicy, readPolicyLayers, remapCredentialPolicy, type PolicyScope } from '../platform/credential-sources.js';
-import { ITEM_FIELDS, VaultItems, credentialUseText, itemHandle, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
+import { BUILT_IN_FIELD_NAMES, ITEM_FIELDS, VaultItems, cardFieldOf, credentialUseText, fieldKeyOf, fieldNames, isNamedKey, itemHandle, namedField, namedKey, onceView, loosensPolicy, relatedVaultItems, searchVaultItems, weakensProtection } from '../autonomy/vault-items.js';
 import { MANAGER_NAMES, browseManager, getManager, linkManager, listManagers, managerView, unlinkManager } from '../autonomy/password-managers.js';
 import { INSTALLATION_SCOPE, organizationScope } from '../autonomy/vault-keys.js';
 import { pushEndpointAllowed, pushKeyBytes } from '../collaboration/web-push.js';
@@ -11860,7 +11860,8 @@ export class Gateway {
           ...(item.domains?.length ? { domains: item.domains } : {}),
           ...(item.username ? { username: item.username } : {}),
           ...(item.envVar ? { envVar: item.envVar } : {}),
-          fields: item.fields,
+          // Names only: a login's own named fields (PIN, memorable word…) and its sign-in card's follow the built-in ones.
+          fields: fieldNames(item),
           // Read live from a password manager at each use (never its token).
           ...(item.reference ? { from: MANAGER_NAMES[(await getManager(store, item.reference.managerId))?.kind ?? '1password'] } : {}),
           policy: (await vault.effectivePolicy(callerTaskId, item)),
@@ -12016,6 +12017,11 @@ export class Gateway {
           }
           const refused = (await editRefusal(prior, { policy: b.policy, domains }));
           if (refused) return this.json(res, 403, { error: refused });
+          // The card a login signs in with: typed on that login's sites from then on, so only a person who sees the card links it.
+          if (b.card !== undefined && b.card !== (prior?.card ?? null)) {
+            const cardRefused = await this.signInCardRefusal(b.card, { authRecord, callerTaskId, token, organizationId, itemProjectId: owner });
+            if (cardRefused) return this.json(res, 403, { error: cardRefused });
+          }
           const saved = (await vault.save({
             id: b.id ? String(b.id) : undefined,
             ...(prior ? (moves ? { ownerProjectId: named ?? null } : {}) : owner ? { ownerProjectId: owner } : {}),
@@ -12028,6 +12034,8 @@ export class Gateway {
             ...(typeof b.exclusive === 'boolean' ? { exclusive: b.exclusive } : {}),
             policy: b.policy,
             secrets: b.secrets,
+            ...(b.named !== undefined ? { named: b.named } : {}),
+            ...(b.card !== undefined ? { card: b.card === null || b.card === '' ? null : String(b.card) } : {}),
             ...(b.reference !== undefined ? { reference: b.reference } : {}),
             provenance: { source: 'manual' },
           }));
@@ -12035,12 +12043,12 @@ export class Gateway {
           // agent-created write-back targets (field-level, notes preserved)
           // when the corresponding connector's write-back is on.
           let propagated;
-          if (b.id && b.secrets && Object.keys(b.secrets).length) {
+          if (b.id && changedFieldKeys(b).length) {
             try {
               const { defaultConnectors } = await import('../autonomy/connectors.js');
               propagated = await defaultConnectors(store, vault, this.deps.broker, organizationId,
                 { hostLocal: this.hostLocal, hosted: this.deps.hosted, githubApp: this.deps.githubApp })
-                .propagate(saved.id, Object.keys(b.secrets) as any);
+                .propagate(saved.id, changedFieldKeys(b));
             } catch (e) {
               propagated = { error: `vault updated, but pushing to the source store failed: ${e instanceof Error ? e.message : String(e)}` } as any;
             }
@@ -12071,10 +12079,11 @@ export class Gateway {
             if (breakGlass.length < 10)
               return this.json(res, 400, { error: 'A break-glass reveal needs a reason of at least 10 characters (why you must read this secret).' });
           }
-          const field = String(b.field ?? defaultField(item.type)) as any;
-          if (!ITEM_FIELDS[item.type].includes(field))
-            return this.json(res, 400, { error: `item type ${item.type} has no field ${field}` });
-          if (!item.fields.includes(field))
+          const asked = String(b.field ?? defaultField(item.type));
+          if (cardFieldOf(item, asked)) return this.json(res, 400, { error: CARD_FIELD_NOT_SHOWN });
+          const field = fieldKeyOf(item, asked);
+          if (!field) return this.json(res, 400, { error: `item "${item.label}" has no field ${asked}` });
+          if (!isNamedKey(field) && !item.fields.includes(field))
             return this.json(res, 400, { error: `item "${item.label}" has no stored ${field}` });
           if (breakGlass)
             (await this.deps.authorization!.audit(authRecord!.principal, 'vault.break-glass', `organization:${organizationId}`,
@@ -12143,6 +12152,7 @@ export class Gateway {
               envVar: b.envVar ? String(b.envVar) : undefined,
               policy: b.policy,
               secrets: b.secrets,
+              ...(b.named !== undefined ? { named: b.named } : {}),
               provenance: { source: callerTaskId ? `task:${callerTaskId}` : 'manual', taskId: callerTaskId },
             }));
           } else {
@@ -12161,10 +12171,15 @@ export class Gateway {
             // by gating on reveal.
             if (!(await vault.covered(caps, callerTaskId, prior!)))
               return this.json(res, 403, { error: 'this task was not granted this credential — request_credential first, or create your own item' });
-            const secretFields = Object.keys(b.secrets ?? {});
+            const secretFields = changedFieldKeys(b);
             if (!secretFields.length)
               return this.json(res, 403, { error: 'only the secrets of a granted item can be updated (metadata and policy stay with its owner)' });
-            saved = (await vault.save({ id: prior!.id, type: prior!.type, secrets: b.secrets }));
+            // Values only: which fields an item has, and how each is typed, stay with its owner.
+            const named = Array.isArray(b.named) ? b.named.filter((field: any) => field && typeof field.value === 'string')
+              .map((field: any) => ({ name: String(field.name ?? ''), value: field.value })) : undefined;
+            if (named?.some((field: { name: string }) => !fieldKeyOf(prior!, field.name)))
+              return this.json(res, 403, { error: 'a granted item’s named fields can be rotated, not added (its owner adds them)' });
+            saved = (await vault.save({ id: prior!.id, type: prior!.type, secrets: b.secrets, ...(named ? { named } : {}) }));
             (await store.appendAudit({ principalId: `task:${callerTaskId}`, action: 'vault.rotated',
               detail: { itemId: prior!.id, label: prior!.label, fields: secretFields } }));
           }
@@ -12172,12 +12187,12 @@ export class Gateway {
           // and agent-created write-back targets (§9 updateSecret) — the vault
           // is already correct either way.
           let propagated;
-          if (prior && b.secrets) {
+          if (prior && changedFieldKeys(b).length) {
             try {
               const { defaultConnectors } = await import('../autonomy/connectors.js');
               propagated = await defaultConnectors(store, vault, this.deps.broker, organizationId,
                 { hostLocal: this.hostLocal, hosted: this.deps.hosted, githubApp: this.deps.githubApp })
-                .propagate(saved.id, Object.keys(b.secrets) as any);
+                .propagate(saved.id, changedFieldKeys(b));
             } catch (e) {
               propagated = { error: `vault updated, but pushing to the source store failed: ${e instanceof Error ? e.message : String(e)}` } as any;
             }
@@ -12198,8 +12213,9 @@ export class Gateway {
             }
           }
           // The task knows what it stored; keep it out of what is kept of the task.
-          (await recordSecretRefs(store, callerTaskId, Object.keys(b.secrets ?? {})
-            .filter((field): field is VaultFieldName => saved.fields.includes(field as VaultFieldName)).map((field) => handleRef(itemHandle(saved.id, field)))));
+          (await recordSecretRefs(store, callerTaskId, changedFieldKeys(b)
+            .filter((field) => isNamedKey(field) ? !!saved.named?.some((named) => namedKey(named.name) === field) : saved.fields.includes(field as VaultFieldName))
+            .map((field) => handleRef(itemHandle(saved.id, field)))));
           return this.json(res, 200, { id: saved.id, label: saved.label, type: saved.type, fields: saved.fields,
             ...(propagated ? { propagated } : {}), ...(writeBack?.length ? { writeBack } : {}) });
         }
@@ -12208,104 +12224,155 @@ export class Gateway {
         // so it is blind use (§5B) like a browser fill, not a reveal.
         if (p === '/api/vault/resolve' && method === 'POST') {
           const b = await this.body(req);
-          const item = (await findItem(b, b.field));
-          if (!item) return this.json(res, 200, (await missing(b, (b.field as VaultFieldName) ?? 'password')));
+          const asked = b.field !== undefined && b.field !== null && String(b.field).trim() ? String(b.field).trim() : undefined;
+          const builtIn = !asked || (Object.values(ITEM_FIELDS).flat() as string[]).includes(asked);
+          const item = (await findItem(b, builtIn ? asked : undefined));
+          if (!item) return this.json(res, 200, (await missing(b, (builtIn ? asked as VaultFieldName : undefined) ?? 'password')));
+          // A sign-in card's number is typed on the login's sites, never shown (wiki features/blind-use § Bank sign-ins).
+          if (asked && cardFieldOf(item, asked)) return this.json(res, 400, { error: `${CARD_FIELD_NOT_SHOWN}: type it with fill_credential {itemId, field: "${asked}"}` });
           const seedOnly = item.type === 'login' && !item.fields.includes('password') && item.fields.includes('totp');
-          const field = (b.field as any) ?? (seedOnly ? 'totp' : defaultField(item.type));
-          if (!ITEM_FIELDS[item.type].includes(field)) return this.json(res, 400, { error: `item type ${item.type} has no field ${field}` });
-          if (!item.fields.includes(field)) return this.json(res, 200, (await missing(b, field, item)));
+          const own = asked ? fieldKeyOf(item, asked) : undefined;
+          if (asked && !builtIn && !own) return this.json(res, 200, { status: 'not_in_vault', itemId: item.id, fields: fieldNames(item),
+            reason: `"${item.label}" has no field "${asked}". Its fields: ${fieldNames(item).join(', ') || 'none'}.` });
+          const field: ItemFieldKey = own ?? (asked as VaultFieldName | undefined) ?? (seedOnly ? 'totp' : defaultField(item.type) as VaultFieldName);
+          if (!isNamedKey(field) && !ITEM_FIELDS[item.type].includes(field)) return this.json(res, 400, { error: `item type ${item.type} has no field ${field}` });
+          if (!isNamedKey(field) && !item.fields.includes(field)) return this.json(res, 200, (await missing(b, field, item)));
           const mode: AccessMode = field === 'totp' ? 'use' : 'reveal';
+          // A named field is called by its name, in the answer and in the ask a person sees.
+          const fieldName = isNamedKey(field) ? namedField(item, field.slice('named:'.length))?.name ?? field : field;
           const decision = (await vault.access(caps, callerTaskId, item, mode, { consume: true }));
           if (decision.status !== 'granted')
-            return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field, mode, why: b.why })));
+            return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: fieldName, mode, why: b.why })));
           const value = field === 'totp'
             ? (await vault.totp(item, { taskId: callerTaskId, principal }))
             : (await vault.resolveField(item, field, { taskId: callerTaskId, principal, mode: 'reveal' }));
           const notes = b.field == null && mode === 'reveal' && item.type === 'login' && item.fields.includes('note')
             ? (await vault.resolveField(item, 'note', { taskId: callerTaskId, principal, mode: 'reveal' })) : undefined;
-          return this.json(res, 200, { status: 'granted', itemId: item.id, field, ...(item.username ? { username: item.username } : {}), value, ...(notes !== undefined ? { notes } : {}) });
+          return this.json(res, 200, { status: 'granted', itemId: item.id, field: fieldName, ...(item.username ? { username: item.username } : {}), value, ...(notes !== undefined ? { notes } : {}) });
         }
         // Zero-exposure browser fill (§5B) — the secret goes gateway → CDP,
         // never through the agent. `username` fills metadata; `totp` fills the
         // current code computed broker-side from the stored seed.
         if (p === '/api/vault/fill' && method === 'POST') {
           const b = await this.body(req);
-          const asked = b.field ? String(b.field) : undefined;
-          const item = (await findItem(b, asked === 'username' ? undefined : asked ?? 'password'));
-          if (!item) return this.json(res, 200, (await missing(b, (asked && asked !== 'username' ? asked : 'password') as VaultFieldName)));
+          const asked = b.field !== undefined && b.field !== null && String(b.field).trim() ? String(b.field).trim() : undefined;
+          // A built-in field's name (note, env, privateKey…): never a named field's (namedFieldError).
+          const builtIn = !asked || BUILT_IN_FIELD_NAMES.includes(asked.toLowerCase().replace(/\s+/g, ''));
+          const item = (await findItem(b, asked === 'username' || !builtIn ? undefined : asked ?? 'password'));
+          if (!item) return this.json(res, 200, (await missing(b, (asked && builtIn && asked !== 'username' ? asked : 'password') as VaultFieldName)));
           // A key is pasted into a page as often as a password is typed (a CI
           // secret, a provider's settings): refusing it made agents copy keys
           // into login items just to fill them (tavya.error 4d9a1394a8db6a67).
           const fillable = BROWSER_FILL_FIELDS[item.type] ?? [];
+          // A login's own named field (a PIN, a memorable word, a customer number…) or its sign-in card's number or
+          // expiry, by name (wiki features/blind-use § Bank sign-ins).
+          const ownKey = asked && !fillable.includes(asked) ? fieldKeyOf(item, asked) : undefined;
+          const namedAsked = ownKey && isNamedKey(ownKey) ? namedField(item, ownKey.slice('named:'.length))! : undefined;
+          const cardAsked = asked && !fillable.includes(asked) && !namedAsked ? cardFieldOf(item, asked) : undefined;
           const field = asked ?? fillable.find((f) => f !== 'username') ?? 'password';
-          if (!fillable.includes(field))
+          if (!namedAsked && !cardAsked && !fillable.includes(field)) {
+            if (!builtIn) return this.json(res, 200, { status: 'not_in_vault', itemId: item.id, fields: fieldNames(item),
+              reason: `"${item.label}" has no field "${asked}". Its fields: ${fieldNames(item).join(', ') || 'none'}. A person adds one on the Vault page (or in the password manager it comes from).` });
             return this.json(res, 400, { error: `browser fill types ${Object.entries(BROWSER_FILL_FIELDS).map(([type, fields]) => `${type}: ${fields.join(', ')}`).join('; ')} — "${item.label}" is a ${item.type}` });
-          if (field !== 'username' && !item.fields.includes(field as VaultFieldName)) return this.json(res, 200, (await missing(b, field as VaultFieldName, item)));
+          }
+          if (!namedAsked && !cardAsked && field !== 'username' && !item.fields.includes(field as VaultFieldName)) return this.json(res, 200, (await missing(b, field as VaultFieldName, item)));
           // The page origin is checked against the item's domains; an item without
           // any cannot be typed safely, but its one-time code can still be read.
           if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
           // A site many people's sites share (github.io), saved before saving refused one (src/domain/site-domains.ts).
           const sharedSite = sharedSiteRefusal(item.label, item.domains);
           if (sharedSite) return this.json(res, 400, { error: sharedSite });
+          // Where: one field, or (with positions) one per character. Some characters of the value, when the page asks
+          // for them ("the 2nd, 4th and 6th digits of your PIN"): never the characters back, only that they were typed.
+          const { parsePositions, fillText } = await import('../domain/fill-positions.js');
+          let places: ReturnType<typeof parsePositions> | undefined;
+          try { places = b.positions === undefined || b.positions === null ? undefined : parsePositions(b.positions); }
+          catch (e) { return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) }); }
+          const targetsOf = (given: unknown) => Array.isArray(given) ? given.map((target) => String(target ?? '').trim())
+            : given === undefined || given === null || !String(given).trim() ? [] : [String(given).trim()];
+          const uids = targetsOf(b.uid);
+          const selectors = targetsOf(b.selector);
+          if (uids.length && selectors.length)
+            return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
+          const targets = uids.length ? uids : selectors;
+          if (!targets.length)
+            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
+          if (targets.some((target) => !target)) return this.json(res, 400, { error: 'one of the fields named is empty' });
+          if (targets.length > 1 && !places)
+            return this.json(res, 400, { error: 'several fields take one character each: give positions too, e.g. positions: [2, 4, 6] with one field per position' });
+          if (places && targets.length !== 1 && targets.length !== places.length)
+            return this.json(res, 400, { error: `give one field for all ${places.length} characters, or one field per position (${places.length} positions, ${targets.length} fields)` });
+          if (places && field === 'totp' && !namedAsked) return this.json(res, 400, { error: 'a one-time code is typed whole: leave out positions' });
+          const label = cardAsked ?? namedAsked?.name ?? field;
+          // A secret is masked once typed and kept from the browser's answers; some characters of one, and a dropdown
+          // it chooses, guard their own field alone (keep-masked.js `only`). A username is not secret, nor a plain named field.
+          const secret = cardAsked ? true : namedAsked ? namedAsked.secret : field !== 'username';
+          const only = !!places && secret;
           // A "once" that covers one turn covers this one (the turn the token is for).
           const turn = authRecord?.executionId;
+          if (field === 'username' && !namedAsked && !cardAsked && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
+          // The value, resolved once (a once approval is spent once) and only when the first field was found fillable.
+          let resolved: Promise<string> | undefined;
+          const value = () => resolved ??= (async () => {
+            if (field === 'username' && !namedAsked && !cardAsked) return item.username!;
+            const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
+            if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
+            if (cardAsked) return this.signInCardValue(item, cardAsked, { taskId: callerTaskId, principal, organizationId });
+            if (namedAsked) return vault.resolveField(item, namedKey(namedAsked.name), { taskId: callerTaskId, principal, mode: 'use' });
+            return field === 'totp'
+              ? await vault.totp(item, { taskId: callerTaskId, principal })
+              : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
+          })();
+          // What target `index` gets: the value, its characters at the positions (all of them in one field, else that
+          // field's one), or the dropdown's option that stands for it.
+          const textFor = async (index: number, options?: Array<{ value: string; text: string; disabled?: boolean }>) =>
+            fillText(await value(), { places, fields: targets.length, index, what: label, ...(options ? { options } : {}) });
+          const several = targets.length > 1 ? { fields: targets.length } : {};
           // A person's own browser (a uid from person_browser): the value goes to their tavya extension only,
           // which checks the field's own frame against the item's domains as it writes (wiki features/browser-extension § Vault logins).
-          const uid = b.uid === undefined || b.uid === null ? '' : String(b.uid).trim();
-          if (uid && String(b.selector ?? '').trim())
-            return this.json(res, 400, { error: 'give a uid (a field in a person’s browser, from person_browser take_snapshot) or a selector (your own browser), not both' });
-          if (!uid && !String(b.selector ?? '').trim())
-            return this.json(res, 400, { error: 'say where to type it: a selector (your own browser) or a uid (a field in a person’s browser, from person_browser take_snapshot)' });
-          if (uid) {
+          if (uids.length) {
             if (!callerTaskId) return this.json(res, 400, { error: 'fill_credential with a uid is a task agent’s: call it with a task’s token' });
             await this.authz.requireCapability(token, 'connection:use', requestedScope);
-            if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no username` });
             const role = callerIdentity.actor.kind === 'task-agent' ? String(callerIdentity.actor.role ?? 'do') : 'do';
             const abort = new AbortController();
             res.once('close', () => { if (!res.writableEnded) abort.abort(); });
-            const answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
-              participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
-              args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}), ...(b.browser ? { browser: b.browser } : {}) } }, {
-              domains: item.domains, secret: field !== 'username',
-              mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
-              access: async () => {
-                const decision = await vault.access(caps, callerTaskId, item, 'use', { turn });
-                if (decision.status === 'granted') return undefined;
-                return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
-              },
-              resolve: async () => {
-                if (field === 'username') return item.username!;
-                const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
-                if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
-                return field === 'totp'
-                  ? await vault.totp(item, { taskId: callerTaskId, principal })
-                  : await vault.resolveField(item, field as VaultFieldName, { taskId: callerTaskId, principal, mode: 'use' });
-              },
-            });
-            return this.json(res, 200, { ...answer, itemId: item.id });
+            let answer: Record<string, unknown> = {};
+            for (const [index, uid] of uids.entries()) {
+              answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
+                participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
+                args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}), ...(b.browser ? { browser: b.browser } : {}) } }, {
+                domains: item.domains, secret, ...(only ? { only } : {}),
+                mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
+                // The vault's policy is asked before the first field; the value it gave serves the others.
+                access: async () => {
+                  if (index > 0) return undefined;
+                  const decision = await vault.access(caps, callerTaskId, item, 'use', { turn });
+                  if (decision.status === 'granted') return undefined;
+                  return await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why }) as Record<string, unknown>;
+                },
+                resolve: (checked) => textFor(index, Array.isArray(checked?.options) ? checked.options as Array<{ value: string; text: string }> : undefined),
+              });
+              if (answer.status !== 'done') return this.json(res, 200, { ...answer, itemId: item.id,
+                ...(index ? { typed: index, note: `${index} of the ${uids.length} fields ${index === 1 ? 'was' : 'were'} typed before this one; the rest were not.` } : {}) });
+            }
+            return this.json(res, 200, { ...answer, itemId: item.id, ...several });
           }
           const decision = (await vault.access(caps, callerTaskId, item, 'use', { turn }));
           if (decision.status !== 'granted')
             return this.json(res, 200, (await this.autoRaiseCredential(vault, decision, { token, caps, taskId: callerTaskId, projectId: authRecord?.projectId, item, field: b.field, mode: 'use', why: b.why })));
-          if (field === 'username' && !item.username) return this.json(res, 400, { error: `item "${item.label}" has no ${field}` });
-          const resolveText = async () => {
-            if (field === 'username') return item.username!;
-            const granted = await vault.access(caps, callerTaskId, item, 'use', { consume: true, turn });
-            if (granted.status !== 'granted') throw new Error('credential approval is no longer available');
-            return field === 'totp'
-              ? await vault.totp(item, { taskId: callerTaskId, principal })
-              : await vault.resolveField(item, field as any, { taskId: callerTaskId, principal, mode: 'use' });
-          };
-          try {
-            // A username is not secret, and a one-time code is spent within the minute: redacting
-            // either from the browser's answers would hide ordinary text and protect nothing.
-            const origin = await this.fillCredential(callerTaskId, {
-              selector: String(b.selector ?? ''), expectDomains: item.domains, resolveText, secret: field !== 'username' && field !== 'totp',
-            });
-            return this.json(res, 200, { status: 'granted', itemId: item.id, filled: true, origin });
-          } catch (e) {
-            return this.json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+          let origin = '';
+          for (const [index, selector] of selectors.entries()) {
+            try {
+              // A username is not secret, and a one-time code is spent within the minute: redacting
+              // either from the browser's answers would hide ordinary text and protect nothing.
+              origin = await this.fillCredential(callerTaskId, { selector, expectDomains: item.domains, resolveText: (checked) => textFor(index, checked?.options),
+                secret: secret && field !== 'totp', only });
+            } catch (e) {
+              return this.json(res, 400, { error: e instanceof Error ? e.message : String(e),
+                ...(index ? { typed: index, note: `${index} of the ${selectors.length} fields ${index === 1 ? 'was' : 'were'} typed before this one; the rest were not.` } : {}) });
+            }
           }
+          return this.json(res, 200, { status: 'granted', itemId: item.id, filled: true, origin, ...several });
         }
         if (p === '/api/vault/requests' && method === 'GET') {
           const requests = (await vault.requests({
@@ -16067,16 +16134,25 @@ export class Gateway {
         // An agent acting for the person may add a private item, update one, or narrow it; never widen.
         // Nor add one from their password manager: it would read a secret it never knew, asking nobody.
         if (b.reference !== undefined) return onlyYou('add an item from your password manager');
+        // Nor link a card: its number would be typed on the login's sites.
+        if (b.card !== undefined) return onlyYou('choose the card a login signs in with');
         const widens = prior ? widensSharing(prior.sharing!, sharing) ?? weakensProtection(prior, { policy: b.policy, domains })
           : sharing.visibility === 'organization' || sharing.people ? 'share it'
           : loosensPolicy({ use: 'auto', reveal: 'ask' }, b.policy) ? 'loosen its policy' : undefined;
         if (widens) return onlyYou(widens);
+      }
+      // Your own cards only: a login of yours signs in with a card of yours.
+      if (b.card !== undefined && b.card !== null && b.card !== '' && b.card !== prior?.card) {
+        const card = await store.getCard(String(b.card));
+        if (!card || card.scope !== 'user' || card.scopeId !== userId) return this.json(res, 400, { error: 'that is not one of your cards (Profile → Vault & payments)' });
       }
       const saved = await vault.save({
         id: prior?.id, type: b.type === undefined ? undefined : vaultItemType(b.type), label: b.label === undefined ? undefined : String(b.label),
         domains, username: b.username !== undefined ? String(b.username) : undefined,
         tags: Array.isArray(b.tags) ? b.tags.map(String) : undefined, envVar: b.envVar !== undefined ? String(b.envVar) : undefined,
         policy: b.policy, sharing, secrets: b.secrets, provenance: { source: 'manual' },
+        ...(b.named !== undefined ? { named: b.named } : {}),
+        ...(b.card !== undefined ? { card: b.card === null || b.card === '' ? null : String(b.card) } : {}),
         ...(b.reference !== undefined ? { reference: b.reference } : {}),
       });
       (await store.appendAudit({ principalId: actorPrincipal(identity.actor), action: prior ? 'vault.personal.updated' : 'vault.personal.created',
@@ -16089,8 +16165,10 @@ export class Gateway {
       if (method !== 'POST') return this.json(res, 405, { error: 'POST /api/user/vault/items/:id/reveal' });
       if (!interactive) return onlyYou('reveal your items');
       const b = await this.body(req);
-      const field = String(b.field ?? ({ login: 'password', 'api-key': 'secret', 'ssh-key': 'privateKey', env: 'env', passkey: 'passkey', session: 'session', note: 'note' } as Record<string, string>)[item.type]) as VaultFieldName;
-      if (!item.fields.includes(field)) return this.json(res, 400, { error: `item "${item.label}" has no stored ${field}` });
+      const asked = String(b.field ?? ({ login: 'password', 'api-key': 'secret', 'ssh-key': 'privateKey', env: 'env', passkey: 'passkey', session: 'session', note: 'note' } as Record<string, string>)[item.type]);
+      if (cardFieldOf(item, asked)) return this.json(res, 400, { error: CARD_FIELD_NOT_SHOWN });
+      const field = fieldKeyOf(item, asked);
+      if (!field || (!isNamedKey(field) && !item.fields.includes(field))) return this.json(res, 400, { error: `item "${item.label}" has no stored ${asked}` });
       const value = await vault.resolveField(item, field, { principal: `user:${userId}`, mode: 'reveal' });
       res.setHeader('cache-control', 'private, no-store');
       return this.json(res, 200, { itemId: item.id, field, value });
@@ -16496,9 +16574,13 @@ export class Gateway {
   }
 
   private async fillCredential(callerTaskId: string | undefined, args: {
-    selector: string; expectDomains?: string[]; resolveText: () => string | Promise<string>;
+    selector: string; expectDomains?: string[];
+    /** The value to type, given the field's dropdown options when it is one (then the value of one of them). */
+    resolveText: (field: { options?: Array<{ value: string; text: string; disabled?: boolean }> }) => string | Promise<string>;
     /** No browser tool answer may carry the value (browser-secrets.mjs). */
     secret?: boolean;
+    /** With `secret`: guard that field alone (some characters of a value: fill.ts `only`). */
+    only?: boolean;
   }): Promise<string> {
     const handle = await this.taskWorldHandle(callerTaskId);
     if (handle && this.agentRunsInWorld(handle)) {
@@ -16508,14 +16590,14 @@ export class Gateway {
         const world = access?.world ?? await this.deps.worlds.open(handle);
         const { fillInWorld } = await import('../autonomy/world-fill.js');
         return (await fillInWorld(world, { selector: args.selector, expectDomains: args.expectDomains, cdpUrl: WORLD_CDP_URL, resolveText: args.resolveText,
-          secret: args.secret })).origin;
+          secret: args.secret, only: args.only })).origin;
       } finally {
         await access?.release();
       }
     }
     const { fillViaCdp } = await import('../autonomy/fill.js');
     return (await fillViaCdp({ cdpUrl: localTaskBrowserUrl(callerTaskId), selector: args.selector, resolveText: args.resolveText, expectDomains: args.expectDomains,
-      secret: args.secret })).origin;
+      secret: args.secret, only: args.only })).origin;
   }
 
   /** A page session in the task world's browser, holding the world open until it closes. */
@@ -19088,6 +19170,47 @@ export class Gateway {
     };
   }
 
+  /**
+   * A login's sign-in card number or expiry (`VaultItem.card`, wiki features/blind-use § Bank sign-ins), for
+   * fill_credential only, never revealed: read from the card now, once the login's own use was granted and its page
+   * checked. The card must still be where it was linked from (the login's organization or project, or the login's
+   * person's own). The task's transcript is kept free of the number from now on, as fill_payment_card keeps it.
+   */
+  private async signInCardValue(item: VaultItem, field: import('../autonomy/vault-items.js').CardSignInField,
+    ctx: { taskId?: string; principal: string; organizationId: string }): Promise<string> {
+    const card = item.card ? await this.deps.store.getCard(item.card).catch(() => undefined) as import('../autonomy/payments.js').Card | undefined : undefined;
+    const where = !card ? false : item.ownerUserId ? card.scope === 'user' && card.scopeId === item.ownerUserId
+      : (await this.cardInOrganization(card, ctx.organizationId)) && (card.scope !== 'project' || card.scopeId === item.ownerProjectId);
+    if (!card || card.status === 'canceled' || !where)
+      throw new Error(`the card "${item.label}" signs in with is no longer in tavya: a person links another on the Vault page`);
+    const provider = this.deps.paymentRegistry?.forCard(card);
+    if (!provider?.retrieveCardDetails) throw new Error(`the ${card.provider} card “${card.label}” holds no number tavya can type`);
+    const details = await provider.retrieveCardDetails(card.id);
+    const { cardRef, recordSecretRefs } = await import('../autonomy/task-secrets.js');
+    await recordSecretRefs(this.deps.store, ctx.taskId, [cardRef(card.id)]);
+    await this.deps.store.appendAudit({ principalId: ctx.principal, action: 'vault.used',
+      detail: { itemId: item.id, label: item.label, field, cardId: card.id, ...(ctx.taskId ? { taskId: ctx.taskId } : {}) } });
+    return field === 'card number' ? details.number : `${String(details.expMonth).padStart(2, '0')}/${String(details.expYear).slice(-2)}`;
+  }
+
+  /**
+   * Why the caller may not make a login sign in with the card `cardId` (undefined: they may; null unlinks). Its number
+   * is then typed on that login's sites (wiki features/blind-use § Bank sign-ins), so only a person links one, a card
+   * of this organization they can see: the organization's, or the login's own project's.
+   */
+  private async signInCardRefusal(cardId: unknown, ctx: { authRecord?: ScopedToken; callerTaskId?: string; token: string; organizationId: string;
+    itemProjectId?: string }): Promise<string | undefined> {
+    if (cardId === null || cardId === '') return undefined;
+    if (ctx.callerTaskId || !ctx.authRecord?.humanSubject) return 'only a person links the card a login signs in with: its number is then typed on the login’s sites';
+    const card = await this.deps.store.getCard(String(cardId)) as import('../autonomy/payments.js').Card | undefined;
+    if (!card || card.status === 'canceled' || !(await this.cardInOrganization(card, ctx.organizationId))) return `no active card ${String(cardId)} in this organization`;
+    if (card.scope === 'project' && card.scopeId !== ctx.itemProjectId) return `“${card.label}” is a project’s card: link it to a login of that project`;
+    try {
+      await this.authz.requireCapability(ctx.token, 'payment:read', { organizationId: ctx.organizationId, ...(card.scope === 'project' ? { projectId: card.scopeId } : {}) });
+    } catch { return `you cannot see the card “${card.label}”`; }
+    return undefined;
+  }
+
   /** Whether `/api/cards/:id` (revoke, raise its limit) reaches `card` from `organizationId`: the organization's own
    * cards and its projects' (the legacy global card in the personal one); never a person's (Profile → Vault & payments). */
   private async cardInOrganization(card: import('../autonomy/payments.js').Card, organizationId: string): Promise<boolean> {
@@ -19348,6 +19471,17 @@ export class Gateway {
 
 /** What `POST /api/error-reports` reads; anything else is named back as ignored. */
 const REPORT_FIELDS = new Set(['kind', 'message', 'title', 'description', 'where', 'note', 'taskId']);
+
+/** The fields a save's body changes values of: its `secrets` and the named fields it gives a value. */
+function changedFieldKeys(b: { secrets?: unknown; named?: unknown }): ItemFieldKey[] {
+  const secrets = b.secrets && typeof b.secrets === 'object' ? Object.keys(b.secrets) as VaultFieldName[] : [];
+  const named = Array.isArray(b.named) ? b.named.filter((field) => field && typeof field.name === 'string' && typeof field.value === 'string' && field.value.trim() && !field.remove)
+    .map((field) => namedKey(field.name)) : [];
+  return [...secrets, ...named];
+}
+
+/** Why a linked card's number or expiry is never shown, to anyone: it is typed on the login's sites only. */
+const CARD_FIELD_NOT_SHOWN = 'a card’s number and expiry are typed by fill_credential on this login’s sites, never shown: see the card itself (Payments) for its last four digits';
 
 /** What `/api/vault/fill` may type into a page, per item type. */
 const BROWSER_FILL_FIELDS: Partial<Record<VaultItemType, string[]>> = {

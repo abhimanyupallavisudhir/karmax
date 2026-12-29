@@ -90,6 +90,13 @@ const PAGES: Record<string, string> = {
   // scripts do (a framework's render, a payment provider's tokenizing); a tab behind another one draws no frame.
   'shop.example/finalize': `<!doctype html><title>Checkout</title><h1>Your order summary</h1>
     <button onclick="requestAnimationFrame(() => { document.title = 'Ordered (' + document.visibilityState + ')'; })">Finalize Order</button>`,
+  // tavya-error c088491cb43daf3e: Gmail's create-filter panel, reduced. Its checkboxes are 1×1 px inputs far off the left
+  // edge, shown as their labels; any press outside the panel closes it (Gmail's own, measured on mail.google.com).
+  'mail.example/filter': `<!doctype html><title>Filter</title><style>.standin{position:absolute;left:-9743px;width:1px;height:1px;margin:0}
+    #panel{position:absolute;top:60px;left:200px;width:400px;padding:12px;border:1px solid #888}</style>
+    <div id="panel"><div><input type="checkbox" class="standin" id="spam"><label for="spam">Never send it to Spam</label></div>
+    <button onclick="document.title = 'Created: ' + document.getElementById('spam').checked">Create filter</button></div>
+    <script>document.addEventListener('mousedown', (e) => { if (!panel.contains(e.target)) { panel.remove(); document.title = 'Closed'; } }, true);</script>`,
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
   // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true. In the
@@ -551,6 +558,28 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Ordered (visible)'), 3_000, 'the order to go on');
   });
 
+  // tavya-error c088491cb43daf3e: in Gmail's create-filter panel, a click on "Never send it to Spam" pressed outside the
+  // window (the input the page hides), on <html>: the panel closed, the answer said no_effect, and fill said done.
+  it('ticks a checkbox the page hides behind its label, in a tab behind another: the panel stays open and the filter is made', async () => {
+    const own = await task(ABHI, 'Make a Gmail filter');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://mail.example:${sitePort}/filter` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: opened.page_id });
+    const spam = uidOf(snapshot.snapshot, /checkbox "Never send it to Spam"/);
+    const create = uidOf(snapshot.snapshot, /button "Create filter"/);
+    expect(spam && create).toBeTruthy();
+    await personBrowser(token, { action: 'new_page', url: `http://mybank.example:${sitePort}/` });
+    const ticked = await personBrowser(token, { action: 'click', uid: spam, page_id: opened.page_id });
+    expect(ticked, JSON.stringify(ticked)).toMatchObject({ status: 'done', reached: true, clicked: 'Never send it to Spam' });
+    expect(ticked.landed_on).toBeUndefined();
+    // fill reads it back: already ticked, nothing to do; unticked and ticked again through its label.
+    expect(await personBrowser(token, { action: 'fill', uid: spam, value: 'false', page_id: opened.page_id })).toMatchObject({ status: 'done' });
+    expect(await personBrowser(token, { action: 'fill', uid: spam, value: 'true', page_id: opened.page_id })).toMatchObject({ status: 'done' });
+    expect(await personBrowser(token, { action: 'click', uid: create, page_id: opened.page_id })).toMatchObject({ status: 'done', reached: true });
+    await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Created: true'), 5_000, 'the filter');
+  });
+
   // tavya-error 1e384b0e56bc63fa (#1519): Google's payment form is a frame of another site, so a process of its own that
   // the page's session neither read nor heard. The agent reached its Buy button only by Tab and Enter, and the
   // "Verify it's you" window it opened was not in list_pages: the page said "Please switch to the popup window".
@@ -937,10 +966,10 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
       expect(coupon.note).toMatch(/Never press a pay, order or send button again/);
       // Each mouse event answered at once (they waited 5 s apiece in a tab not drawn): about the 2 s it watched.
       expect(Date.now() - started).toBeLessThan(4500);
-      // A button under a banner: the click landed on the banner, and says so.
+      // A button under a banner: never pressed (the banner would take the press), and the answer says what covers it.
       const gift = await personBrowser(token, { action: 'click', uid: uidOf(after, /button "Gift options"/), page_id: pageId });
-      expect(gift, JSON.stringify(gift)).toMatchObject({ status: 'no_effect', reached: false });
-      expect(gift.note).toMatch(/did not reach “Gift options”: it landed on div “Cookie banner”/);
+      expect(gift, JSON.stringify(gift)).toMatchObject({ status: 'no_effect', reached: false, pressed: false, landed_on: 'div “Cookie banner”', after: {} });
+      expect(gift.note).toMatch(/Not pressed: div “Cookie banner” is over “Gift options”/);
 
       // The browser's log says which click did nothing.
       expect(relayOutput).toMatch(/browser  click  shop\.example  no effect\n/);

@@ -462,7 +462,14 @@ export function agentCommands(host) {
         cdp.state(tabId).clicked = String(args.uid);
         // What followed it (driver.js § What followed a click): watched from before the press.
         const watching = await cdp.watch(tabId, target);
-        try { await cdp.click(tabId, target, args.dbl_click ? 2 : 1); } catch (error) { await cdp.followed(tabId, watching, 0).catch(() => {}); throw error; }
+        try { await cdp.click(tabId, target, args.dbl_click ? 2 : 1); } catch (error) {
+          await cdp.followed(tabId, watching, 0).catch(() => {});
+          if (!error?.covered) throw error;
+          // Something covers it (driver.js § Where a press lands): nothing was pressed, and the answer says what is in the way.
+          const result = await pageInfo(tabId, pageId);
+          await logged(site, 'no effect');
+          return { ...result, clicked: described?.label || described?.tag, reached: false, pressed: false, landed_on: error.covered, after: {} };
+        }
         const after = await cdp.followed(tabId, watching);
         const result = await outcome(tabId, pageId);
         const nothing = !Object.keys(after.after).length;
@@ -491,7 +498,7 @@ export function agentCommands(host) {
         const described = await describe(tabId, target).catch(() => undefined);
         if (!described) throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         const value = typeof args.value === 'string' ? args.value : null;
-        const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true);
+        const written = await cdp.writeSecret(tabId, target, domains, value, args.secret === true, args.only === true);
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
         if (written?.error === 'no_option') throw refuse('That dropdown has no option with the value tavya sent.', { code: 'bad_request' });
@@ -501,7 +508,8 @@ export function agentCommands(host) {
             { code: 'origin_mismatch', origin: written?.origin ?? '' });
         }
         if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin, ...(written.options ? { options: written.options } : {}) };
-        if (args.secret === true && !written.chosen) await cdp.remember(tabId, target, value);
+        // A character in a box (or a dropdown) of its own is remembered too: snapshots mask it, scripts are refused.
+        if (args.secret === true && (!written.chosen || args.only === true)) await cdp.remember(tabId, target, value);
         await logged(site);
         return { ...(await pageInfo(tabId, pageId)), filled: true, origin: written.origin, ...(written.masked ? { masked: true } : {}) };
       }

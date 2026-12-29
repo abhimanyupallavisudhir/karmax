@@ -21,6 +21,9 @@
  *   --secret                the value is secret: the browser's tool launcher is told it first
  *                           (browser-secrets.mjs, shipped beside this file), so no tool answer carries it,
  *                           and the field stays masked on the page (keep-masked.mjs, beside it too)
+ *   --only                  with --secret: guard the filled field alone, from screenshots and the accessibility tree
+ *                           (keep-masked `only`: one character of a PIN in a box of its own); a dropdown always is
+ * --check prints the dropdown's options too ({"origin", "options"}), of which the value must then be one.
  * On success prints {"origin":"https://..."} to stdout; on failure prints
  * {"error":"..."} and exits 1.
  *
@@ -273,8 +276,8 @@ async function main() {
     };
     // A check only reads: it never moves focus, so @tab's target is not known yet.
     if (checkOnly) {
-      const { origin } = await inPage(selector === '@tab' ? null : selector, null);
-      process.stdout.write(JSON.stringify({ origin }));
+      const { origin, options } = await inPage(selector === '@tab' ? null : selector, null);
+      process.stdout.write(JSON.stringify({ origin, ...(options ? { options } : {}) }));
       return;
     }
     if (selector === '@tab') {
@@ -287,7 +290,8 @@ async function main() {
       await registerBrowserSecrets(new URL(cdpUrl).port, [secret]);
     }
     const target = selector === '@tab' ? '@focused' : selector;
-    const { origin } = await inPage(target, secret);
+    const { origin, options } = await inPage(target, null);
+    await inPage(target, secret);
     // A secret stays masked while it is on the page, whatever the page's own Show password does
     // (keep-masked.mjs, shipped beside this file: browser-extension/lib/keep-masked.js).
     if (flags.includes('--secret')) {
@@ -297,7 +301,8 @@ async function main() {
           ? '(() => { let el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; return el; })()'
           : `document.querySelector(${JSON.stringify(target)})`;
         const objectId = (await session.call('Runtime.evaluate', { contextId, expression }))?.result?.objectId;
-        if (objectId) await session.call('Runtime.callFunctionOn', { objectId, functionDeclaration: KEEP_MASKED.toString(), arguments: [{ value: secret }] });
+        if (objectId) await session.call('Runtime.callFunctionOn', { objectId, functionDeclaration: KEEP_MASKED.toString(),
+          arguments: [{ value: secret }, { value: flags.includes('--only') || !!options }] });
       } catch { /* typed; the screenshot guard is best effort */ }
     }
     process.stdout.write(JSON.stringify({ origin }));
