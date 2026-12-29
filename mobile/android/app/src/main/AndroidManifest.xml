@@ -171,6 +171,18 @@
             android:name="com.google.firebase.messaging.default_notification_color"
             android:resource="@color/tavya_notification" />
 
+        <!-- Codes texted to this phone reach the person's tasks (SmsForwarding, wiki features/sms-codes).
+             Disabled until the person switches forwarding on; only the system may send it texts. -->
+        <receiver
+            android:name=".SmsReceiver"
+            android:enabled="false"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -202,6 +214,12 @@
     <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
     <!-- WorkManager's network constraint (Wi-Fi only = unmetered). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Codes from texts (SmsForwarding): asked only when the person turns forwarding on. Google Play allows it
+         only with its permissions declaration (cross-device SMS sync: mobile/store/sms-permission-declaration.md),
+         so a release build leaves it out unless built with -PtavyaSms=true (src/withoutSms). -->
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <!-- Phones without telephony (tablets) can install the app too. -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <!-- Voice is optional: don't hide the app from devices without a microphone. -->
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 

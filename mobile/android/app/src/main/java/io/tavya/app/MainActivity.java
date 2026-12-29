@@ -25,6 +25,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(TavyaOfflineFilesPlugin.class);
         registerPlugin(TavyaCameraBackupPlugin.class);
         registerPlugin(TavyaAccountsPlugin.class);
+        registerPlugin(TavyaSmsPlugin.class);
         // An instance registers after the plugin classes from capacitor.plugins.json,
         // so this replaces the stock PushNotifications plugin (same JS name).
         bridgeBuilder.addPluginInstance(new TavyaPushNotificationsPlugin());

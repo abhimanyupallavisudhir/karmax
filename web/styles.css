@@ -3204,6 +3204,19 @@ button.profile-plan-head:hover .profile-plan-org { color:var(--accent); }
 .verify-dismiss:hover { color: var(--ink-1); }
 /* Announcements (wiki features/announcements): the banner's Read dialog, and Installation → Announcements. */
 .announcement-card { width: min(560px, calc(100vw - 32px)); display: grid; gap: 12px; }
+/* Codes from your phone (wiki features/sms-codes): the set-up steps, the test, and a texted code on a code form. */
+.sms-setup { width: min(520px, calc(100vw - 32px)); display: grid; gap: 12px; }
+.sms-setup .modal-head, .sms-setup .modal-actions { display: flex; align-items: center; gap: 8px; }
+.sms-setup .label-row-fill { flex: 1; }
+.sms-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.sms-step { display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: baseline; line-height: 1.5; }
+.sms-n { width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 12px; font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.sms-test p { margin: 6px 0; }
+.sms-test .chip.mono, .sms-offer .mono { font-family: var(--mono, ui-monospace, monospace); letter-spacing: .04em; }
+.sms-add { display: inline-flex; align-items: center; gap: 6px; }
+.sms-offer { display: flex; align-items: center; gap: 8px; margin: 2px 0 6px; }
+
 .announcement-card .modal-head, .announcement-card .modal-actions { display: flex; align-items: center; gap: 8px; }
 .announcement-card .label-row-fill { flex: 1; }
 .announcement-body { max-height: 60vh; overflow: auto; font-size: var(--fs-14); line-height: 1.55; }

@@ -39,12 +39,15 @@ const styles = fs.readFileSync(`${__dirname}/styles.css`, 'utf8');
     await page.locator('.app-links-fingerprints').fill('aa:bb\ncc:dd');
     await page.locator('.app-links-team').fill('ABCDE12345');
     await page.locator('.app-links-ios').fill('https://apps.apple.com/app/tavya/id1');
+    // The iPhone codes Shortcut's iCloud link (wiki features/sms-codes).
+    await page.locator('.app-links-shortcut').fill('https://www.icloud.com/shortcuts/0123abcd');
     if (process.env.SCREENSHOT_DIALOG) await page.screenshot({ path: process.env.SCREENSHOT_DIALOG });
     await page.getByRole('button', { name: 'Save' }).click();
     await page.waitForFunction(() => !document.querySelector('.modal-overlay'));
     const put = (await page.evaluate(() => window.requests)).find((request) => request.method === 'PUT');
     assert.deepEqual(put, { url: '/api/settings/app-links', method: 'PUT', body: { androidCertFingerprints: ['aa:bb', 'cc:dd'],
-      appleTeamId: 'ABCDE12345', appStoreUrl: 'https://apps.apple.com/app/tavya/id1', playStoreUrl: null } });
+      appleTeamId: 'ABCDE12345', appStoreUrl: 'https://apps.apple.com/app/tavya/id1', playStoreUrl: null,
+      smsShortcutUrl: 'https://www.icloud.com/shortcuts/0123abcd' } });
     await box.locator('a', { hasText: 'App Store' }).waitFor();
     assert.equal(await box.locator('.chip.done').count(), 2);
     if (process.env.SCREENSHOT) await page.screenshot({ path: process.env.SCREENSHOT });
