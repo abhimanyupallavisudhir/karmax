@@ -102,6 +102,14 @@ export function namedFromStore(fields: Array<{ name: string; value: string; secr
   return out.length ? out : undefined;
 }
 
+/** The key a store is told: a named field's with its own capitals (`named:PIN`), so a field the store lacks is added as
+ *  its person named it. Stores match a named key in any case. */
+function storeKey(item: { named?: Array<{ name: string }> }, field: ItemFieldKey): ItemFieldKey {
+  if (!isNamedKey(field)) return field;
+  const own = item.named?.find((candidate) => namedKey(candidate.name) === field);
+  return own ? `named:${own.name}` : field;
+}
+
 /** A pass entry as the vault takes it: its path's site and username first (as before), else what its lines say; a
  *  typed entry tavya wrote says its own. */
 function passExternal(path: { domains?: string[]; username?: string }, parsed: PassItem): Omit<PassItem, 'domains' | 'username'> & { domains: string[]; username?: string } {
@@ -211,7 +219,7 @@ export class BitwardenConnector implements CredentialConnector {
       // A custom field keeps its type (hidden stays hidden); a new one is hidden, as a secret is.
       const name = field.slice('named:'.length);
       const fields: any[] = Array.isArray(item.fields) ? item.fields : [];
-      const target = fields.find((candidate) => String(candidate?.name ?? '').trim().toLowerCase() === name && candidate?.type !== 3);
+      const target = fields.find((candidate) => String(candidate?.name ?? '').trim().toLowerCase() === name.toLowerCase() && candidate?.type !== 3);
       if (target) target.value = value;
       else fields.push({ name, value, type: 1 });
       item.fields = fields;
@@ -515,7 +523,7 @@ export class OnePasswordSdkConnector implements CredentialConnector {
     if (isNamedKey(field)) {
       // A named field is one in a section (onePasswordSdkNamed); a new one goes in a section of its own, concealed.
       const name = field.slice('named:'.length);
-      const existing = (item.fields ?? []).find((candidate: any) => !onePasswordSdkBuiltIn(candidate) && String(candidate.title ?? '').trim().toLowerCase() === name);
+      const existing = (item.fields ?? []).find((candidate: any) => !onePasswordSdkBuiltIn(candidate) && String(candidate.title ?? '').trim().toLowerCase() === name.toLowerCase());
       if (existing) item.fields = item.fields.map((candidate: any) => candidate === existing ? { ...candidate, value } : candidate);
       else {
         const sectionId = 'tavyafields';
@@ -2141,7 +2149,7 @@ export class Connectors {
             throw new Error('The item binding changed; the pending write requires review');
           if (!connector.updateSecret) throw new Error('Connector cannot update existing items');
           const value = await this.items.readSecret(item, write.field);
-          if (value !== undefined) await connector.updateSecret(externalId, write.field, this.storeValue(item, write.connector, write.field, value));
+          if (value !== undefined) await connector.updateSecret(externalId, storeKey(item, write.field), this.storeValue(item, write.connector, write.field, value));
         } else {
           if (!connector.push) throw new Error('Connector cannot create external items');
           if (item.provenance.source.startsWith('connector:') || item.provenance.source.startsWith('import:'))
@@ -2151,7 +2159,7 @@ export class Connectors {
             if (!connector.updateSecret) throw new Error('Connector cannot update an existing export');
             for (const field of fieldKeys(item)) {
               const value = await this.items.readSecret(item, field);
-              if (value !== undefined) await connector.updateSecret(bound, field, this.storeValue(item, write.connector, field, value));
+              if (value !== undefined) await connector.updateSecret(bound, storeKey(item, field), this.storeValue(item, write.connector, field, value));
             }
             (await this.saveWrite(write, true));
             return { externalId: bound };
@@ -2172,7 +2180,7 @@ export class Connectors {
             const before = isNamedKey(field) ? snapshot.named?.find((candidate) => namedKey(candidate.name) === field)?.value : snapshot.secrets[field];
             if (value !== undefined && value !== before) {
               if (!connector.updateSecret) throw new Error('Connector cannot update an existing export');
-              await connector.updateSecret(externalId, field, this.storeValue(current, write.connector, field, value));
+              await connector.updateSecret(externalId, storeKey(current, field), this.storeValue(current, write.connector, field, value));
             }
           }
         }
@@ -2401,7 +2409,7 @@ export class Connectors {
       if (!(await this.config(name)).writeBack) return [];
       pending.fields = Object.fromEntries(Object.keys(values).map(field => [field, revision]));
       (await this.store.kvSet(this.pendingKey(itemId), JSON.stringify(pending)));
-      await connector.updateSecrets(externalId, values, revision);
+      await connector.updateSecrets(externalId, Object.fromEntries(Object.entries(values).map(([field, value]) => [storeKey(item, field as ItemFieldKey), value])), revision);
       (await this.store.kvSet(this.pendingKey(itemId), JSON.stringify({ fields: {}, generation: randomUUID() })));
       return Object.keys(values) as ItemFieldKey[];
     });

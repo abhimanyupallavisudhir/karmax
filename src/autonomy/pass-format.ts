@@ -184,7 +184,7 @@ function replaceNoteKeepingFields(body: string, note: string): string {
 
 /** What one field of a pass entry holds now (a named field by its key). */
 export function passFieldValue(body: string, field: ItemFieldKey): string | undefined {
-  if (isNamedKey(field)) return passFieldLines(body).find((candidate) => namedKey(candidate.name) === field)?.value;
+  if (isNamedKey(field)) return passFieldLines(body).find((candidate) => namedKey(candidate.name) === namedKey(field.slice('named:'.length)))?.value;
   return (parsePassItem(body).secrets as Record<string, string | undefined>)[field];
 }
 
@@ -226,7 +226,8 @@ export function updatePassSecret(body: string, field: ItemFieldKey, value: strin
     return createPassItem({ ...typed, secrets: { ...typed.secrets, [field]: value } });
   }
   if (isNamedKey(field)) {
-    const named = passFieldLines(body).find((candidate) => namedKey(candidate.name) === field);
+    // The key may carry the field's own capitals (`named:PIN`, Connectors.storeKey): a new line is written so.
+    const named = passFieldLines(body).find((candidate) => namedKey(candidate.name) === namedKey(field.slice('named:'.length)));
     return updatePassField(body, named?.name ?? field.slice('named:'.length), value);
   }
   const { first, note } = split(body);
