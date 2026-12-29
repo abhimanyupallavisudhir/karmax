@@ -128,11 +128,14 @@ export function itemAnswers(taskId: string, item: TodoItemView, context: { confi
     return item.mayDecide === true && context.confirm && item.requestId === taskId ? confirmAnswers(taskId) : [];
   }
   if (item.kind) {
-    // Only its decider's: the reader the API says may decide it (an ask nobody judged offers nothing).
-    if (item.open === false || item.mayDecide !== true) return [];
-    // A question: its options, then its own actions (a time-limited ask's Resend code, src/domain/resend-ask.ts).
-    const own = item.actions?.length ? actionAnswers(item.kind, item.actions) : [];
-    return item.kind === 'question' ? [...quickAnswers(taskId, item), ...own] : own;
+    if (item.open === false || item.mayDecide === false) return [];
+    // A question: its options only for whom it asks (the API judged this reader: its wait's question), then its own
+    // actions, which the server gave this reader (a time-limited ask's Resend code, src/domain/resend-ask.ts: still
+    // its asker's to ask for once the agent waits on a timer and the question is no longer its wait, #1853).
+    if (item.kind === 'question') return [...(item.mayDecide === true ? quickAnswers(taskId, item) : []),
+      ...(item.actions?.length ? actionAnswers(item.kind, item.actions) : [])];
+    // A request: only its decider's (the reader the API says may decide it; one nobody judged offers nothing).
+    return item.mayDecide === true && item.actions?.length ? actionAnswers(item.kind, item.actions) : [];
   }
   return item.section === 'you' ? stepAnswers(taskId, item.id) : [];
 }

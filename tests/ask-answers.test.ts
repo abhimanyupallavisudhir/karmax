@@ -39,6 +39,10 @@ describe('itemAnswers: what one tap answers', () => {
     const q = item({ id: 'form:m1:0', kind: 'question', open: true, mayDecide: true, form: '{"fields": [{"name": "code", "label": "Code", "type": "code"}]}',
       actions: [{ label: 'Resend code', route: { method: 'POST', path: '/api/tasks/t1/asks/form:m1:0/resend', body: {} } }] });
     expect(strip(itemAnswers('t1', q))).toEqual([{ id: 'resend-code', label: 'Resend code' }]);
+    // No longer the task's wait (the agent waits on a timer): nobody is judged, its Resend still stands; never options.
+    const later = { ...q, mayDecide: undefined, form: '{"fields": [{"name": "r", "type": "choice", "options": ["a", "b"]}]}' };
+    expect(itemAnswers('t1', later).map((a) => a.id)).toEqual(['resend-code']);
+    expect(itemAnswers('t1', { ...later, mayDecide: false })).toEqual([]);
   });
 
   it('a Needs-you step: Done; a Review: Confirm only when the API says one tap confirms it', () => {

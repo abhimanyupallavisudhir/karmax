@@ -11006,9 +11006,12 @@ const CONNECTION_KINDS = new Set(['connection', 'account', 'project-account']);
 // Which of a task's Status asks its row shows: what the reader decides or answers there (an answer, a fill-in
 // card), a question or Review with its evidence, and a request of theirs that opens on the task.
 function rowShowsAsk(loaded, item) {
-  if (!item.open || rowAnswered.has(item.id) || rowAnswered.has(item.requestId) || item.mayDecide !== true) return false;
-  if (CONNECTION_KINDS.has(item.kind) && !item.inlineAnswers?.length) return false; // its own row: signing in
-  if (item.inlineAnswers?.length || (item.fill && item.fillRoute)) return true;
+  if (!item.open || rowAnswered.has(item.id) || rowAnswered.has(item.requestId) || item.mayDecide === false) return false;
+  // One-tap answers are the server's per reader (src/domain/ask-answers.ts): a question no longer the task's wait
+  // still offers its asker Resend code (#1853). Anything else only to whom it asks.
+  if (item.inlineAnswers?.length) return true;
+  if (item.mayDecide !== true || CONNECTION_KINDS.has(item.kind)) return false; // a connection's own row: signing in
+  if (item.fill && item.fillRoute) return true;
   if (item.kind === 'question' || todoIsReview(item)) return !!item.attachments?.length || rowReviewArtifacts(loaded, item).length > 0;
   return todoIsDerived(item);
 }
@@ -24855,7 +24858,7 @@ function answeredText(action) {
   const label = String(action?.label || '');
   // A question's option: what was said.
   if (action?.agentWords) return `Answered: ${label}`;
-  return /^Confirm\b/.test(label) ? 'Confirmed' : /^Done\b/.test(label) ? 'Done' : /^Resend|^Send again/.test(label) ? 'Sent again' : /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
+  return /^Confirm\b/.test(label) ? 'Confirmed' : /^Done\b/.test(label) ? 'Done' : /^Resend code\b/.test(label) ? 'Asked for a new code' : /^Send again\b/.test(label) ? 'Asked again' : /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
     : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
