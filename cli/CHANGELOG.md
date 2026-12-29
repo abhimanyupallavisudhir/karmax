@@ -3,6 +3,17 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.19.1
+
+**Agents tick boxes where you would.** Many sites hide a checkbox itself and
+show its label instead (Gmail's filter options do). An agent's click in
+tavya's browser now lands on that label, so the box is ticked and the panel
+it is in stays open; before, the click fell outside the page and Gmail closed
+its panel. A button covered by something else (a cookie banner, a dialog) is
+no longer pressed through it: the agent is told what is in the way. And when
+an agent sets a checkbox or picks from a site's own dropdown (a birthday's
+Month, say), tavya checks the page took it instead of reporting it done.
+
 ## 1.19.0
 
 **tavya's browser stays behind your windows.** New agent pages open in a tab
