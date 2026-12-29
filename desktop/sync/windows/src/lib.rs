@@ -13,6 +13,7 @@ pub mod identity;
 pub mod index;
 pub mod names;
 pub mod plan;
+pub mod retry;
 pub mod roots;
 pub mod saves;
 pub mod window;
