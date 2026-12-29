@@ -6753,6 +6753,9 @@ Inspect the complete current diff and specifically compare its delta from the re
         ...(s.params ? { params: s.params } : {}),
         // A queued draft: its saved record is prepared, not a new one.
         ...(s.draftTaskId ? { draftTaskId: s.draftTaskId } : {}),
+        // What its agent attached (create_sub_task's `files`): an argument too, never a command.
+        ...(s.images?.length ? { images: s.images } : {}),
+        ...(s.files?.length ? { files: s.files } : {}),
       };
       let childInput: Awaited<ReturnType<coreActivities['prepareChildTask']>>;
       // A sub-task that cannot be prepared (its parent's data cannot be saved,

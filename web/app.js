@@ -5542,6 +5542,7 @@ function formatAttachmentBytes(bytes) {
 const INLINE_FILE_LIMITS = { bytes: 25 * 1024 * 1024, files: 8, total: 50 * 1024 * 1024 }; // src/store/attachments.ts
 const INLINE_IMAGES_MAX = 8; // MAX_IMAGES_PER_MESSAGE
 // `inline`: the files travelling with the message already (FileRefs, or uploads with `bytes`).
+// An agent's files follow the same rule (src/agent/attach-files.ts attachmentRoute).
 function attachmentRoute(size, inline) {
   const bytes = inline.reduce((sum, ref) => sum + Number(ref.bytes || 0), 0);
   return size <= INLINE_FILE_LIMITS.bytes && inline.length < INLINE_FILE_LIMITS.files && bytes + size <= INLINE_FILE_LIMITS.total ? 'inline' : 'data';

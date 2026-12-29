@@ -34,6 +34,7 @@ import { SUB_TASK_ACTIONS, URGENCY_LEVELS, type AgentWait, type AskAttachment, t
 import { BRAND } from '../domain/brand.js';
 import { BANK_SIGN_IN_STEPS, FILL_FIELD_HELP, FILL_POSITIONS_HELP } from '../domain/fill-positions.js';
 import { TASK_DATA_TOOL_TEXT } from '../domain/task-data.js';
+import { ATTACH_FILES_TOOL_TEXT, ATTACH_FILES_SHORT_TEXT, attachWorldFiles, attachedRefs, attachedText, type AttachTransport } from './attach-files.js';
 import { REPLY_ONCE } from './turn-answer.js';
 import { WIKI_ATTEMPT_DESCRIPTION, WIKI_TASK_DESCRIPTION, wikiToolAnswer, wikiVersionQuery } from '../domain/wiki-versions.js';
 import { type FormerMemoryTool, LONG_RUNNING_DESCRIPTION, LONG_RUNNING_WORKING_MEMORY_DESCRIPTION, MEMORY_PATH_DESCRIPTION, MEMORY_TOOL_ALIASES, formerNameDescription, READ_MEMORY_DESCRIPTION, READ_WORKING_MEMORY_DESCRIPTION, SEARCH_MEMORY_DESCRIPTION, UPDATE_WORKING_MEMORY_DESCRIPTION, WORKING_MEMORY_AGENT_DESCRIPTION, WORKING_MEMORY_CONTENT_DESCRIPTION, memoryContextOf, workingMemoryArg } from '../domain/memory-tools.js';
@@ -252,15 +253,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     name: 'create_sub_task',
     description:
       'Delegate to a child task. It branches off your current work and merges back into YOUR branch (not main), and YOU are its confirmer: when it reaches Review or gets stuck it will raise to you (surfaced as a message) and you answer with respond_to_sub_task. It starts when your current turn ends, and first saves this task\'s writable project data for it to start from: stop anything writing into it (a server, a job, an open SQLite database) before you call it, or the save fails and no sub-task is created. You manage your children to completion before you finish. '
-      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (the sizes it names, over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields, the computer and its data (`params.data`, below) can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority, including whatever you are granted later, so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
+      + 'It runs your agent on a computer like yours (your own Computer: provider and size) unless `params` choose others: create_task\'s task-form fields, e.g. {"agent_do": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}}, {"agent_do": {"avatarId": "…"}} or {"computer": {"cpu": 2, "memoryMb": 4096, "diskGb": 30}} (over yours; "provider": "any" lets the platform pick whichever connected or managed computer fits and has room, a named provider such as "aws" pins it). Only the agent fields, the computer and its data (`params.data`, below) can be set; the branch and project stay yours. `agent_do` is the task form\'s `agent:do` field: write it without the colon (some models cannot write a key that holds one). It acts with your authority (also what you are granted later), so there is nothing to grant it. An invalid or unavailable choice is refused and nothing is created. '
       + 'With `draft: true` it is saved now and not started, and its task id returned: start it later with queue_task (people can also start it from your Sub-tasks). It then branches off your work as it is at that moment. Plan many sub-tasks as drafts and start them in batches when they should not all run at once (e.g. a cloud provider\'s machine limits).',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string' },
         prompt: { type: 'string' },
-        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do), "computer" and "data" for the child, as in create_task; omit to run your agent on a computer like yours. ' + TASK_DATA_TOOL_TEXT },
-        draft: { type: 'boolean', description: 'Save it without starting it; start it later with queue_task.' },
+        params: { type: 'object', description: 'Task-form agent fields ("agent_do", the form\'s agent:do), "computer" and "data" for the child, as in create_task. ' + TASK_DATA_TOOL_TEXT },
+        draft: { type: 'boolean' },
+        files: { type: 'array', items: { type: 'string' }, description: ATTACH_FILES_SHORT_TEXT },
       },
       required: ['title', 'prompt'],
     },
@@ -877,6 +879,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         prompt: { type: 'string' },
         workflow: { type: 'string' },
         memory_context: { type: 'array', items: { type: 'string' } },
+        files: { type: 'array', items: { type: 'string' }, description: ATTACH_FILES_TOOL_TEXT },
         draft: { type: 'boolean' },
         priority: { type: 'string', enum: [...PRIORITY_NAMES] },
         tags: { type: 'array', items: { type: 'string' } },
@@ -1190,7 +1193,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'message_agent',
     description: 'Message another task\'s agent — any task you may read, or one that wrote to yours (to answer it, by the name its message gave): name it by id, #N (your project) or <project>#N. It reads it as from your task ("Task #N", or "Task <your project>#N" in another project): at once if working, else it wakes.',
-    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, message: { type: 'string' } }, required: ['task_id', 'message'] },
+    parameters: { type: 'object', properties: { task_id: { type: 'string', description: TASK_REF }, role: { type: 'string' }, message: { type: 'string' },
+      files: { type: 'array', items: { type: 'string' }, description: ATTACH_FILES_SHORT_TEXT } }, required: ['task_id', 'message'] },
   },
   {
     name: 'request_agent_action',
@@ -1686,6 +1690,14 @@ export function platformToolHandlers(
     if (!ctx.platformRequest) throw new Error(`${BRAND} gateway is unavailable to this agent`);
     return ctx.platformRequest(method, requestPath, body);
   };
+  /** The gateway for files an agent attaches (src/agent/attach-files.ts). */
+  const gateway: AttachTransport = { request: platformRequest,
+    ...(ctx.platformUpload ? { upload: (...upload: Parameters<NonNullable<AttachTransport['upload']>>) => ctx.platformUpload!(...upload) } : {}),
+    ...(ctx.platformDownload ? { download: (where: string) => ctx.platformDownload!(where) } : {}) };
+  const projectOfTaskRecord = async (ref: string) => String((await platformRequest('GET', `/api/tasks/${encodeURIComponent(ref)}/address`) as { projectId?: string })?.projectId ?? '');
+  const ownProject = () => projectOfTaskRecord(ctx.taskId ?? world.handle.id);
+  /** A task's project; one this agent may message but not read (it wrote to this task) is taken to be in this task's. */
+  const projectOfTask = async (ref: string) => (await projectOfTaskRecord(ref).catch(() => '')) || ownProject();
   /** `pause`'s needs-input fields: who to ask, what, and how loudly. Routes are
    * checked against the ones escalate_to_human offers, so a typo cannot park the
    * task on an ask nobody receives. Authorizers answer through escalate_to_human. */
@@ -1790,13 +1802,15 @@ export function platformToolHandlers(
     },
     async create_sub_task(args) {
       const draft = args?.draft === true;
+      // Its files go to this task's project, where it runs.
+      const attached = args?.files?.length ? await attachWorldFiles(world, gateway, await ownProject(), args.files) : undefined;
       const created = await ctx.createSubTask({ title: String(args?.title ?? 'sub-task'), prompt: String(args?.prompt ?? ''),
-        ...(args?.params !== undefined ? { params: args.params } : {}), ...(draft ? { draft } : {}) });
+        ...(args?.params !== undefined ? { params: args.params } : {}), ...(draft ? { draft } : {}), ...attachedRefs(attached) });
       const id = created?.id;
       const data = created?.dataChoices?.length ? `\nData it gets:\n${created.dataChoices.map((line) => `- ${line}`).join('\n')}` : '';
       return (draft
         ? `draft sub-task ${id} saved, not started: start it with queue_task("${id}") (you are its confirmer)`
-        : 'sub-task queued: it starts when this turn ends (branches off your work; you are its confirmer)') + data;
+        : 'sub-task queued: it starts when this turn ends (branches off your work; you are its confirmer)') + data + attachedText(attached);
     },
     async queue_task(args) {
       const id = String(args?.task_id ?? '');
@@ -2362,14 +2376,15 @@ export function platformToolHandlers(
         if (index > 0) priority = index;
       }
       const tags = Array.isArray(args?.tags) && args.tags.length ? args.tags : undefined;
+      const attached = args?.files?.length ? await attachWorldFiles(world, gateway, String(args?.project_id ?? ''), args.files) : undefined;
       const created: any = await platformRequest('POST', `/api/projects/${projectId}/tasks`, {
         title: args?.title, prompt: args?.prompt, workflow: args?.workflow,
         wikiContext: memoryContextOf(args), draft: args?.draft, params: args?.params,
         authorization: args?.authorization, credentialGrants: args?.credential_grants, credentialPolicies: args?.credential_policies, holdForAuthorization: true,
         authorizationAudience: args?.authorization_audience, authorizationReason: args?.authorization_reason,
-        ...(priority !== undefined ? { priority } : {}), ...(tags ? { tags } : {}),
+        ...(priority !== undefined ? { priority } : {}), ...(tags ? { tags } : {}), ...attachedRefs(attached),
       });
-      return JSON.stringify(created);
+      return JSON.stringify(attached ? { ...created, attached: attached.lines } : created);
     },
     async emit_event(args) {
       return JSON.stringify(await platformRequest('POST', `/api/projects/${encodeURIComponent(String(args?.project_id ?? ''))}/events`, {
@@ -2576,8 +2591,10 @@ export function platformToolHandlers(
     },
     async message_agent(args) {
       const taskId = encodeURIComponent(String(args?.task_id ?? ''));
-      const sent = await platformRequest('POST', `/api/tasks/${taskId}/messages`, { role: args?.role ?? 'do', text: args?.message }) as { continuedIn?: { id: string; num?: number }; message?: { queued?: boolean } } | undefined;
-      return continuedReply(sent?.continuedIn, sent?.message?.queued);
+      // Its files go to the project of the task it is for (yours, for a task you may answer but not read).
+      const attached = args?.files?.length ? await attachWorldFiles(world, gateway, await projectOfTask(String(args?.task_id ?? '')), args.files) : undefined;
+      const sent = await platformRequest('POST', `/api/tasks/${taskId}/messages`, { role: args?.role ?? 'do', text: args?.message, ...attachedRefs(attached) }) as { continuedIn?: { id: string; num?: number }; message?: { queued?: boolean } } | undefined;
+      return continuedReply(sent?.continuedIn, sent?.message?.queued) + attachedText(attached);
     },
     async request_agent_action(args) {
       return JSON.stringify(await platformRequest('POST', '/api/agent/collaboration/request', {

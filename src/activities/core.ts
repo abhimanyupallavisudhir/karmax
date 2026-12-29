@@ -226,6 +226,7 @@ import { assembleTaskInput } from '../platform/params.js';
 import { inputParamValues } from '../platform/effective-params.js';
 import { startedLandingAuthority } from '../platform/task-start.js';
 import { childComputer, childPriceBy, inheritedAgent, subTaskParams } from '../platform/agent-params.js';
+import { subTaskAttachments } from '../platform/prompt-files.js';
 import { allows, attenuate, CHILD_TASK_CEILING, IRREVERSIBLE_CAPABILITIES, withoutCapabilities } from '../platform/capabilities.js';
 import { Provider, Message, TaskInput, TaskView, AgentRole, remotePolicyOf, type Repository, type TaskPullRequest,
   type GitHubMergeAuthorization, type GithubLandingParticipant, type LandingAuthority, type UpstreamProposal, type SubTaskRequest, type SubTaskResponse, type TaskRecord, type WorldHandleRef, type AdoptedRepositories, type KeptWorkspace, type FileRef, type ImageRef } from '../domain/types.js';
@@ -899,6 +900,9 @@ export interface PrepareChildArgs {
   /** A queued draft sub-task: its saved record is prepared (its title, prompt
    *  and agent fields as they are now), instead of a new one created. */
   draftTaskId?: string;
+  /** Pictures and files attached to its prompt (create_sub_task's `files`): checked, then its first message carries them. */
+  images?: SubTaskRequest['images'];
+  files?: SubTaskRequest['files'];
 }
 
 /** Side-effecting activities the workflows drive (SPEC §3.1). */
@@ -2868,8 +2872,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const { prompt, ...fields } = draft.params;
       const ownFields = Object.fromEntries(Object.entries(fields).filter(([name]) => name.startsWith('agent:') || name === 'computer'));
       args = { ...args, title: draft.title, prompt: String(prompt ?? ''),
-        ...(Object.keys(ownFields).length ? { params: ownFields as SubTaskRequest['params'] } : {}) };
+        ...(Object.keys(ownFields).length ? { params: ownFields as SubTaskRequest['params'] } : {}),
+        // What its agent attached when it saved it (checked then; a person may have changed them since).
+        ...(Array.isArray(fields.images) && fields.images.length ? { images: fields.images as unknown as SubTaskRequest['images'] } : {}),
+        ...(Array.isArray(fields.files) && fields.files.length ? { files: fields.files as unknown as SubTaskRequest['files'] } : {}) };
     }
+    // Its attachments are its parent's agent's word until checked here, as a message's are at the gateway.
+    const attached = await subTaskAttachments(store, args.projectId, { images: args.images, files: args.files })
+      .catch((error: unknown) => { throw ApplicationFailure.create({ message: error instanceof Error ? error.message : String(error), type: 'invalid-attachments', nonRetryable: true }); });
     const parent = (await store.getTask(args.parentTaskId));
     // It runs on its parent's own Computer unless it chose another: a parent
     // that sized itself for the work gives its sub-tasks the same machine, not
@@ -2923,7 +2933,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (info.workflowExecution) idempotencyKey = `${args.parentTaskId}:${info.workflowExecution.runId}:${info.activityId}`;
     } catch { /* Direct calls represent distinct requests. */ }
     // The child's own agent fields first: its prompt and the parent's branch always win.
-    const childParams = { ...args.params, prompt: args.prompt, base: args.base, target: args.target,
+    const childParams = { ...args.params, prompt: args.prompt, ...attached, base: args.base, target: args.target,
       [REPOSITORY_BRANCHES_RESOLVED_PARAM]: true,
       ...(Object.keys(resourceRevisions).length ? { [PARENT_RESOURCES_PARAM]: resourceRevisions } : {}),
       // Stored so a replacement run of this child, which is rebuilt from
@@ -2992,6 +3002,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       projectId: args.projectId,
       title: args.title,
       prompt: args.prompt,
+      ...attached,
       base: args.base,
       target: args.target,
       parentTaskId: args.parentTaskId,
@@ -5919,7 +5930,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ? {
                 ...turnPlatformAccess({ token, signal }),
                 createSubTaskDraft: async (t: SubTaskRequest) => (await turnPlatformRequest({ token, method: 'POST',
-                  path: `/api/tasks/${encodeURIComponent(args.taskId)}/sub-tasks`, body: { title: t.title, prompt: t.prompt, params: t.params },
+                  path: `/api/tasks/${encodeURIComponent(args.taskId)}/sub-tasks`, body: { title: t.title, prompt: t.prompt, params: t.params,
+                    ...(t.images?.length ? { images: t.images } : {}), ...(t.files?.length ? { files: t.files } : {}) },
                   signal }) as { id: string; dataChoices?: string[] }),
               }
             : {}),

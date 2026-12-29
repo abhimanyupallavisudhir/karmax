@@ -9725,7 +9725,8 @@ export class Gateway {
           });
           return this.json(res, 200, { ok: true, ...posted });
         }
-        const sent = await api.messageAgent(token, messageMatch[1]!, String(b.text ?? ''), b.role);
+        const sent = await api.messageAgent(token, messageMatch[1]!, String(b.text ?? ''), b.role,
+          { ...(Array.isArray(b.images) ? { images: b.images } : {}), ...(Array.isArray(b.files) ? { files: b.files } : {}) });
         return this.json(res, 200, { ok: true, ...sent, ...(sent.message ? { role: b.role ?? 'do' } : {}) });
       }
       const mergeEligibilityMatch = p.match(/^\/api\/tasks\/([^/]+)\/merge-eligibility$/);
