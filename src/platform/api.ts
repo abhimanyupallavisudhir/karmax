@@ -75,7 +75,7 @@ import {
 import { templateContent, templateName, templateParams, templateAuthorization } from '../domain/task-templates.js';
 import { derivedTaskTitle, forkSourceId, givenTaskTitle, taskNaming, type ForkSource } from '../domain/task-title.js';
 import { landsByPushOnTavya } from '../domain/hosted-repository.js';
-import { ANSWER_REF, RESEND_ANSWERS, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
+import { RESEND_ANSWERS, askMinutes, askTimeLimit, assertMessageForms, formFences, formMediaRefs, parseForm } from '../domain/message-forms.js';
 import { noteTabLinks, resolveTaskTabLinks, tabAttachment } from './browser-pages.js';
 import { TaskRecord, TaskView, AttentionAsk, Message, Project, TaskInput, ImageRef, FileRef, Tag, SavedView, TaskTemplate, TaskQuery, AgentRole, AgentSpec, AgentAuthority, FieldSpec, Provider, PrincipalRef, ConfirmationPolicy, OrganizationExecutionPolicy, Stage, StageTransition, TaskRecoveryCheckpoint, AuthorizationSelection, mergeQueueDomains, Urgency, DEFAULT_URGENCY, normalizeUrgency, remotePolicyOf, ResourceAccess, ResourceTarget, type Avatar, type InheritedConversation, type TaskNeeds, type TaskCreatedVia, type TaskCreator, type ConfirmConfig, type Repository, type WorldHandleRef, type TaskShipment } from '../domain/types.js';
 import { TASK_DATA_PARAM } from '../domain/task-data.js';
@@ -114,8 +114,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { paths } from '../config/paths.js';
 import { defaultProvider } from '../agent/adapters.js';
-import { MAX_FILE_BYTES, MAX_FILES_BYTES_PER_MESSAGE, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName } from '../store/attachments.js';
-import { isDataFileRef, messageAttachmentsData, validDataFileRef } from '../domain/message-attachments.js';
+import { isDataFileRef } from '../domain/message-attachments.js';
+import { checkFileRefs, checkPromptFiles, checkPromptImages, subTaskAttachments } from './prompt-files.js';
 import { WikiScope, wikiRoot, listWiki, readWikiPage, writeWikiPage, deleteWikiPage, moveWikiPage, collectDefaultPages, isDefaultDelivered, searchWiki, suggestWiki, safeWikiPath, parseFrontmatter, renderWikiToc, resolveBuiltins, BUILTIN_WIKI_ENTRIES, BUILTIN_WIKI_PREFIX, WikiConflict } from '../wiki/wiki.js';
 import { NOTES_MAX_CHARS, longRunningOn, longRunningSwitchedText, notesAgent, notesPageAgent, notesPageContent, notesPath, pageBodyOf, taskLabel } from '../domain/long-running.js';
 import { longRunningToldKey, notesNoticeKey, notesWrittenKey } from '../activities/long-running.js';
@@ -2210,42 +2210,14 @@ export class KarmaxApi {
     return files;
   }
 
-  /** What a sender attached in one send. The limits bind only the files that travel with the message: one kept in
-   * the project's Files (`FileRef.data`, wiki features/message-attachments) is any size, and as many as are sent. */
+  /** What a sender attached in one send (src/platform/prompt-files.ts). */
   private async validatePromptFiles(projectId: string, files: FileRef[]): Promise<void> {
-    const inline = files.filter((file) => !isDataFileRef(file));
-    if (inline.length > MAX_FILES_PER_MESSAGE) throw new Error(`a prompt can attach at most ${MAX_FILES_PER_MESSAGE} files`);
-    const total = inline.reduce((sum, file) => sum + Number(file.bytes || 0), 0);
-    if (total > MAX_FILES_BYTES_PER_MESSAGE)
-      throw new Error(`attached files exceed the ${MAX_FILES_BYTES_PER_MESSAGE / 1024 / 1024} MiB prompt limit`);
-    // A new reference names a file of this project's Attachments only: what its sender uploaded there (a reference
-    // grants nothing — the agent reads it through Files as its task — but never points an agent anywhere else in the project).
-    for (const file of files.filter(isDataFileRef)) {
-      const place = validDataFileRef(file) && file.data.projectId === projectId ? await this.deps.store.getResourceAttachment(file.data.place) : undefined;
-      if (!place || place.projectId !== projectId || !messageAttachmentsData(place) || place.target.kind !== 'path'
-        || !file.data.path.startsWith(`${place.target.path}/`))
-        throw new Error(`file attachment is not in this project's Attachments: ${file.name}`);
-    }
-    (await this.validateFileRefs(projectId, files));
+    await checkPromptFiles(this.deps.store, projectId, files);
   }
 
   /** Each reference well-formed, and its file readable in the project. */
   private async validateFileRefs(projectId: string, files: FileRef[]): Promise<void> {
-    for (const file of files) {
-      // Kept in Files: well-formed (its id the hash of where it is); read through Files as the task, so nothing to grant.
-      if (isDataFileRef(file)) {
-        if (!validDataFileRef(file)) throw new Error('invalid file attachment reference');
-        continue;
-      }
-      if (!file || !/^[a-f0-9]{64}$/.test(String(file.id)) || typeof file.name !== 'string'
-        || sanitizeAttachmentName(file.name) !== file.name || typeof file.mediaType !== 'string'
-        || !/^[a-z0-9][a-z0-9!#$&^_.+\-]*\/[a-z0-9][a-z0-9!#$&^_.+\-]*$/.test(file.mediaType)
-        || !Number.isInteger(file.bytes) || file.bytes <= 0 || file.bytes > MAX_FILE_BYTES
-        || (file.answer !== undefined && (typeof file.answer !== 'string' || !ANSWER_REF.test(file.answer))))
-        throw new Error('invalid file attachment reference');
-      if (!(await this.deps.store.attachmentAllowed(file.id, projectId)))
-        throw new Error(`file attachment is not available in this project: ${file.name}`);
-    }
+    await checkFileRefs(this.deps.store, projectId, files);
   }
 
   /** Validate configured repository selections without making repositories a
@@ -4304,7 +4276,7 @@ export class KarmaxApi {
    * queued, off its parent's work as it is then (`queueSubTaskDraft`). Its
    * params take only agent fields, as create_sub_task's do. */
   async createSubTaskDraft(token: string, parentTaskId: string,
-    input: { title?: unknown; prompt?: unknown; params?: unknown }): Promise<TaskRecord & { dataChoices?: string[] }> {
+    input: { title?: unknown; prompt?: unknown; params?: unknown; images?: unknown; files?: unknown }): Promise<TaskRecord & { dataChoices?: string[] }> {
     const parent = (await this.deps.store.getTask(parentTaskId));
     if (!parent) throw new NotFoundError(`no task ${parentTaskId}`);
     const caller = (await this.require(token, 'create_sub_task', { projectId: parent.projectId, taskId: parentTaskId }));
@@ -4319,6 +4291,8 @@ export class KarmaxApi {
     const title = givenTitle ?? derivedTaskTitle({ prompt });
     const { params, dataChoices } = (await subTaskParams(this.deps.store, { projectId: parent.projectId, parentTaskId, params: input.params,
       agentCreated: caller.kind === 'agent', ...(this.deps.providerConnections ? { computers: this.deps.providerConnections } : {}) }));
+    // What its agent attached (create_sub_task's `files`), kept on the draft as a task form keeps a person's.
+    const attached = await subTaskAttachments(this.deps.store, parent.projectId, input);
     // The draft shows the machine it will run on: its parent's own Computer,
     // with what it chose over it (a person can still change it before it runs).
     const computer = childComputer(parent.params, params?.computer);
@@ -4331,7 +4305,7 @@ export class KarmaxApi {
       titleManual: !!givenTitle,
       workflow: 'software-dev',
       workflowVersion: parent.workflowVersion ?? '1.0.0',
-      params: { ...params, ...(computer ? { computer } : {}), prompt, draft: true,
+      params: { ...params, ...(computer ? { computer } : {}), prompt, ...attached, draft: true,
         ...withPriceBy(childPriceBy(computer, await this.priceSetter(caller))) },
       parentTaskId,
       createdBy: ownAgent ? parentAgent : (await this.taskCreator(caller, parent.projectId)) ?? parentAgent,
@@ -13635,12 +13609,16 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     }
   }
 
-  async messageAgent(token: string, ref: string, text: string, role?: string): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
+  async messageAgent(token: string, ref: string, text: string, role?: string,
+    /** Files attached to it (message_agent's `files`, uploaded to the task's project first). */
+    attached: { images?: ImageRef[]; files?: FileRef[] } = {}): Promise<{ message?: SentMessage; continuedIn?: TaskLink }> {
     const task = await this.messageableByRef(token, ref);
     const taskId = task.id;
     const caller = task ? (await this.requireMessage(token, task)) : undefined;
+    const images = attached.images?.length ? attached.images : undefined, files = attached.files?.length ? attached.files : undefined;
+    if (images) await checkPromptImages(this.deps.store, task.projectId, images);
     const agent = task && caller && this.continues(caller, task) ? this.continuingAgent(task, [agentSelector(role ?? MAIN_AGENT)]) : undefined;
-    if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, agent })) };
+    if (agent) return { continuedIn: taskLink(await this.continueTask(token, taskId, { text, ...(images ? { images } : {}), ...(files ? { files } : {}), agent })) };
     // Another task's agent or a person says it as themselves. One of the
     // task's own agents other than the main one (its Responder, a Reviewer, an
     // agent called in) says it as itself, to the agent it names: unsigned, a
@@ -13652,7 +13630,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       ? { role: 'agent' as const, author: caller.participant, to: [agentSelector(role ?? MAIN_AGENT)] } : undefined;
     const from = caller && !own ? await this.speaker(caller, task.projectId) : colleague;
     const message = await this.deliverSignal('message_agent', token, taskId, SIG.followUp, text, role,
-      undefined, undefined, undefined, undefined, from);
+      images, files, undefined, undefined, from);
     return message ? { message } : {};
   }
 

@@ -2896,6 +2896,10 @@ export interface SubTaskRequest {
   title: string;
   prompt: string;
   params?: SubTaskParams;
+  /** Pictures and files attached to its prompt (create_sub_task's `files`, uploaded to the project by the tool):
+   *  its first message carries them, as a person's form does. References only. */
+  images?: ImageRef[];
+  files?: FileRef[];
   /** What it gets of each data resource, in words (`describeTaskData`), for the
    *  creating agent's tool result; not stored. */
   dataChoices?: string[];

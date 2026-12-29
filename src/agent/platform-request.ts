@@ -82,16 +82,19 @@ export async function turnPlatformDownload(options: { token: string; path: strin
 /** How long a stream to the gateway may go: a release asset of up to 2 GiB. */
 const PLATFORM_UPLOAD_TIMEOUT_MS = 2 * 60 * 60_000;
 
+/** How an upload is sent besides its bytes: a resumable upload's part is a PATCH, with its offset and protocol headers. */
+export interface PlatformUploadOptions { method?: 'POST' | 'PATCH'; headers?: Record<string, string> }
+
 /** POST bytes to the gateway as a stream (a release asset from the world), under the turn's token: no JSON body limit applies. */
 export async function turnPlatformUpload(options: { token: string; path: string; body: AsyncIterable<Uint8Array>; size: number;
-  contentType?: string; signal?: AbortSignal }): Promise<unknown> {
+  contentType?: string; signal?: AbortSignal } & PlatformUploadOptions): Promise<unknown> {
   if (!options.path.startsWith('/api/')) throw new Error('platform path must start with /api/');
   const base = process.env.KARMAX_GATEWAY_URL ?? 'http://127.0.0.1:4505';
   const body = ReadableStream.from(options.body as AsyncIterable<Uint8Array>);
   const response = await fetch(`${base}${options.path}`, {
-    method: 'POST', duplex: 'half', body,
+    method: options.method ?? 'POST', duplex: 'half', body,
     signal: AbortSignal.any([AbortSignal.timeout(PLATFORM_UPLOAD_TIMEOUT_MS), ...(options.signal ? [options.signal] : [])]),
-    headers: { authorization: `Bearer ${options.token}`, 'content-type': options.contentType ?? 'application/octet-stream',
+    headers: { ...options.headers, authorization: `Bearer ${options.token}`, 'content-type': options.contentType ?? 'application/octet-stream',
       'content-length': String(options.size) },
   } as RequestInit);
   const text = await response.text();
@@ -106,7 +109,7 @@ export function turnPlatformAccess(options: { token: string; signal?: AbortSigna
   return {
     platformRequest: (method: string, path: string, body?: unknown) => turnPlatformRequest({ ...options, method, path, body }),
     platformDownload: (path: string) => turnPlatformDownload({ ...options, path }),
-    platformUpload: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string) =>
-      turnPlatformUpload({ ...options, path, body, size, ...(contentType ? { contentType } : {}) }),
+    platformUpload: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string, upload?: PlatformUploadOptions) =>
+      turnPlatformUpload({ ...options, ...upload, path, body, size, ...(contentType ? { contentType } : {}) }),
   };
 }

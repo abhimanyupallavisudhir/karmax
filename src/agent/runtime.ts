@@ -105,7 +105,7 @@ export interface RunTurnDeps {
   pullSecretEnv?: () => Promise<Record<string, string>>;
   platformRequest?: (method: string, path: string, body?: unknown) => Promise<unknown>;
   platformDownload?: (path: string) => Promise<import('./platform-request.js').PlatformDownload>;
-  platformUpload?: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string) => Promise<unknown>;
+  platformUpload?: (path: string, body: AsyncIterable<Uint8Array>, size: number, contentType?: string, options?: import('./platform-request.js').PlatformUploadOptions) => Promise<unknown>;
   /** Ask the task's workflow to ship one branch as its own pull request (SPEC
    *  §11.1). It answers once the sub-task owning it exists, or with why not. */
   shipBranch?: (request: ShipBranchRequest) => Promise<ShipBranchOutcome>;
@@ -123,6 +123,11 @@ export const SECRET_ENV_POLL_MS = 5_000;
 /** Mirror project-settings changes into the turn's shared secret record and tell
  * the adapter, which rewrites whatever its harness re-reads per command. A failed
  * pull or delivery is retried on the next tick; it never fails the turn. */
+/** A sub-task's attached pictures and files, as its request carries them (only those given). */
+function attachedTo(t: SubTaskRequest): Pick<SubTaskRequest, 'images' | 'files'> {
+  return { ...(t.images?.length ? { images: t.images } : {}), ...(t.files?.length ? { files: t.files } : {}) };
+}
+
 function pollSecretEnv(live: Record<string, string>, pull: () => Promise<Record<string, string>>,
   listeners: Set<() => void | Promise<void>>): () => void {
   const serialize = (env: Record<string, string>) => JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b)));
@@ -377,13 +382,13 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       // of this turn's is journaled for it.
       if (t.draft) {
         if (!deps.createSubTaskDraft) throw new Error('draft sub-tasks are unavailable in this turn');
-        return deps.createSubTaskDraft({ title: t.title, prompt: t.prompt, ...(t.params !== undefined ? { params: t.params } : {}) });
+        return deps.createSubTaskDraft({ title: t.title, prompt: t.prompt, ...(t.params !== undefined ? { params: t.params } : {}), ...attachedTo(t) });
       }
       // Unvalidated params never reach a child: without a validator, refuse them.
       // With one, it runs even without params: it chooses the child's data.
       if (t.params !== undefined && !deps.subTaskParams) throw new Error('sub-task params are unavailable in this turn');
       const { params, dataChoices } = deps.subTaskParams ? (await deps.subTaskParams(t.params)) : { params: undefined, dataChoices: [] };
-      addOnce(subTasks, { title: t.title, prompt: t.prompt, ...(params ? { params } : {}) });
+      addOnce(subTasks, { title: t.title, prompt: t.prompt, ...(params ? { params } : {}), ...attachedTo(t) });
       await journal();
       return { dataChoices };
     },
@@ -483,9 +488,9 @@ export async function runTurn(input: TurnInput, deps: RunTurnDeps): Promise<Turn
       if (!deps.platformDownload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
       return deps.platformDownload(path);
     },
-    async platformUpload(path, body, size, contentType) {
+    async platformUpload(path, body, size, contentType, options) {
       if (!deps.platformUpload) throw new Error(`${BRAND} gateway is unavailable to this turn`);
-      return deps.platformUpload(path, body, size, contentType);
+      return deps.platformUpload(path, body, size, contentType, options);
     },
     fillPaymentCard: deps.fillPaymentCard,
     emit(text, source) { output.emit(text, source); },
