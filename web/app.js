@@ -50845,15 +50845,21 @@ async function renderSitePage(path = '/docs') {
 function downloadTarget(agent = navigator.userAgent, platform = navigator.platform || '') {
   if (/iPhone|iPad|Android/i.test(agent)) return null;
   if (/Macintosh|Mac OS X/.test(agent)) return { file: 'tavya-mac.dmg', label: 'Download for Mac' };
-  if (/Windows NT/.test(agent)) return { file: 'tavya-windows-x64.exe', label: 'Download for Windows' };
+  if (/Windows NT/.test(agent)) return { file: 'tavya-windows-x64.exe', label: 'Direct download', store: MICROSOFT_STORE_URL };
   if (!/Linux|X11/.test(agent)) return null;
   const arch = /aarch64|arm64|armv8/i.test(`${platform} ${agent}`) ? 'arm64' : 'x64';
   // Debian and Ubuntu say so in some browsers' user agent; otherwise the AppImage runs anywhere.
   return /Ubuntu|Debian/i.test(agent) ? { file: `tavya-linux-${arch}.deb`, label: 'Download for Linux', detail: '.deb' }
     : { file: `tavya-linux-${arch}.AppImage`, label: 'Download for Linux', detail: 'AppImage' };
 }
-// The Windows installer is unsigned until the Microsoft Store listing signs tavya (desktop/README.md § Windows signing):
-// SmartScreen stops a new unsigned file once. Said in an ⓘ beside each Windows download, not on the page.
+// Windows: the Microsoft Store copy first (Microsoft signs it); the installer is unsigned (desktop/README.md § Windows signing):
+// SmartScreen stops a new unsigned file once. Said in an ⓘ beside each installer link, not on the page.
+const MICROSOFT_STORE_URL = 'https://apps.microsoft.com/detail/9N2M2T8X46HM?referrer=appbadge&mode=direct';
+// Microsoft's own badge, unaltered (get.microsoft.com/images): its dark one on a light page, its light one on a dark page.
+function microsoftStoreBadge(id = '') {
+  return `<a href="${MICROSOFT_STORE_URL}" class="store-badge"${id ? ` id="${id}"` : ''} target="_blank" rel="noopener noreferrer">${
+    [['light', 'dark'], ['dark', 'light']].map(([look, art]) => `<img class="lp-${look}" src="/media/badges/microsoft-store-${art}.svg" alt="${look === 'light' ? 'Download from the Microsoft Store' : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="161" height="44">`).join('')}</a>`;
+}
 const WINDOWS_UNSIGNED_TIP = 'Windows SmartScreen may stop the installer at first, as it does for apps it doesn’t know yet: choose More info → Run anyway.';
 async function enhanceDownloadPage() {
   const article = $('.docs-page');
@@ -50861,6 +50867,7 @@ async function enhanceDownloadPage() {
   for (const link of article.querySelectorAll('a[href="/download/desktop/tavya-windows-x64.exe"]')) {
     if (!link.nextElementSibling?.classList.contains('info-dot')) link.insertAdjacentHTML('afterend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
   }
+  for (const link of article.querySelectorAll('a[href^="https://apps.microsoft.com/detail/9N2M2T8X46HM"]')) link.outerHTML = microsoftStoreBadge();
   const stores = S.launch?.appStores || {};
   const badges = [stores.ios && `<a href="${esc(stores.ios)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/app-store.svg" alt="Download on the App Store" height="40"></a>`,
     stores.android && `<a href="${esc(stores.android)}" class="store-badge" target="_blank" rel="noopener noreferrer"><img src="/media/badges/google-play.png" alt="Get it on Google Play" height="58"></a>`].filter(Boolean);
@@ -50876,20 +50883,26 @@ async function enhanceDownloadPage() {
     `<img class="lp-${look}" src="/media/download/desktop-${look}.webp" alt="${look === 'light' ? 'The tavya desktop app: the tasks waiting for you' : ''}"${look === 'dark' ? ' aria-hidden="true"' : ''} width="1600" height="1000" decoding="async">`).join('')}</figure>`);
   const target = downloadTarget();
   if (!target) return;
-  lede.insertAdjacentHTML('afterend', `<div class="download-hero"><a class="landing-start lp-large" id="download-this" href="/download/desktop/${target.file}">${esc(target.label)}</a>
+  // Windows: the Store's badge is the button; the installer a small link beside the version.
+  lede.insertAdjacentHTML('afterend', target.store ? `<div class="download-hero">${microsoftStoreBadge('download-store')}
+    <span class="download-version" id="download-version"></span></div>`
+    : `<div class="download-hero"><a class="landing-start lp-large" id="download-this" href="/download/desktop/${target.file}">${esc(target.label)}</a>
     <span class="download-version" id="download-version">${target.detail ? esc(target.detail) : ''}</span></div>`);
   const latest = await fetch('/download/desktop/latest.json').then((response) => response.ok ? response.json() : null).catch(() => null);
   const version = $('#download-version');
   if (!version) return;
-  // No release yet; or, for Windows (which joined after the first releases), none with its installer yet: coming soon.
-  if (latest && (!latest.version || (target.file === 'tavya-windows-x64.exe' && !latest.files?.[target.file]))) {
+  if (target.store) {
+    // The Store is always there; the installer only with a release that has one.
+    if (latest?.version && latest.files?.[target.file]) version.innerHTML = `${esc(`Version ${latest.version}`)} · <a href="/download/desktop/${target.file}" id="download-this">${esc(target.label)}</a> ${policyTip(WINDOWS_UNSIGNED_TIP)}`;
+    return;
+  }
+  // No release yet: coming soon.
+  if (latest && !latest.version) {
     $('#download-this')?.replaceWith(Object.assign(document.createElement('span'), { className: 'landing-sign-in lp-large', textContent: 'Coming soon' }));
     version.textContent = '';
     return;
   }
   if (latest?.version) version.textContent = [`Version ${latest.version}`, target.detail].filter(Boolean).join(' · ');
-  // Inside the version's line, so the ⓘ never wraps alone onto a line of its own.
-  if (target.file === 'tavya-windows-x64.exe') version.insertAdjacentHTML('beforeend', ` ${policyTip(WINDOWS_UNSIGNED_TIP)}`);
 }
 
 async function renderLegalPage(slug) {

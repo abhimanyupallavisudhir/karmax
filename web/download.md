@@ -8,7 +8,9 @@ tavya in its own window on your Mac, Windows or Linux computer: what's for you i
 
 ## Windows
 
-[Download for Windows](/download/desktop/tavya-windows-x64.exe) — Windows 10 and 11, 64-bit. Your projects' files show in File Explorer.
+[Download from the Microsoft Store](https://apps.microsoft.com/detail/9N2M2T8X46HM?referrer=appbadge&mode=direct)
+
+Windows 10 and 11, 64-bit. Your projects' files show in File Explorer. Or [download the installer](/download/desktop/tavya-windows-x64.exe).
 
 ## Linux
 

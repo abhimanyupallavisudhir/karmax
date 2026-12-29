@@ -3752,6 +3752,15 @@ html[data-theme="dark"] .lp-shot img.lp-light, html[data-theme="dark"] .lp-light
 .store-badges { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
 .store-badge { display:inline-flex; }
 .store-badge img { display:block; width:auto; }
+.docs-page a.store-badge { text-decoration:none; }
+/* Two copies of a badge, one per look (Microsoft's): .store-badge img's display would show both. */
+.store-badge img.lp-dark { display:none; }
+html[data-theme="dark"] .store-badge img.lp-dark { display:block; }
+html[data-theme="dark"] .store-badge img.lp-light { display:none; }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .store-badge img.lp-dark { display:block; }
+  html:not([data-theme="light"]) .store-badge img.lp-light { display:none; }
+}
 .docs-page h2 { margin:40px 0 10px; color:var(--l-ink); font-size:20px; line-height:1.3; letter-spacing:-.02em; scroll-margin-top:16px; }
 .docs-page h3 { margin:28px 0 8px; color:var(--l-ink); font-size:16px; scroll-margin-top:16px; }
 .docs-page h1 + .md-p { color:var(--l-ink-2); font-size:18px; }

@@ -164,11 +164,13 @@ const site = globalThis.KarmaxSite;
     await context.route('http://console.test/download/desktop/latest.json', (route) => route.fulfill({ json: { version: '1.2.0', files: {} } }));
     await context.route('http://console.test/media/download/*', (route) => route.fulfill({ contentType: 'image/webp',
       body: fs.readFileSync(path.join(__dirname, 'media', 'download', path.basename(new URL(route.request().url()).pathname))) }));
+    await context.route('http://console.test/media/badges/*', (route) => route.fulfill({ contentType: 'image/svg+xml',
+      body: fs.readFileSync(path.join(__dirname, 'media', 'badges', path.basename(new URL(route.request().url()).pathname))) }));
     await page.goto('http://console.test/download');
     await page.locator('#download-this').waitFor();
     assert.equal(await page.locator('#download-this').getAttribute('href'), '/download/desktop/tavya-linux-x64.AppImage');
     await page.locator('#download-version', { hasText: 'Version 1.2.0 · AppImage' }).waitFor();
-    assert.deepEqual(await page.locator('.store-badge img').evaluateAll((images) => images.map((image) => image.alt)), ['Download on the App Store'],
+    assert.deepEqual(await page.locator('.store-badges .store-badge img').evaluateAll((images) => images.map((image) => image.alt)), ['Download on the App Store'],
       'only the stores the installation has links for');
     // The app's picture, in the page's look, loaded.
     const shot = page.locator('.download-shot img.lp-light');
@@ -176,10 +178,15 @@ const site = globalThis.KarmaxSite;
     assert.ok(await shot.evaluate((image) => image.decode().then(() => image.naturalWidth)) === 1600, 'the picture loads');
     assert.ok(await page.locator('.download-shot + .download-hero, .download-hero + .download-shot').count() === 1, 'beside the button');
     if (shots) await page.screenshot({ path: path.join(shots, 'download.png'), fullPage: true });
-    // The page names all three, and Windows' own section links its installer with the same ⓘ.
+    // The page names all three. Windows' own section: Microsoft's badge first (one copy per look, the page's shown),
+    // then its installer with the same ⓘ.
     assert.match(await page.locator('.docs-page h1 + .md-p').innerText(), /Mac, Windows or Linux/);
+    const storeBadge = page.locator('.docs-page h2#windows ~ * a.store-badge[href^="https://apps.microsoft.com/detail/9N2M2T8X46HM"]').first();
+    assert.deepEqual(await storeBadge.locator('img').evaluateAll((images) => images.map((image) => [image.getAttribute('src'), image.alt, getComputedStyle(image).display !== 'none'])),
+      [['/media/badges/microsoft-store-dark.svg', 'Download from the Microsoft Store', true], ['/media/badges/microsoft-store-light.svg', '', false]]);
+    assert.ok(await storeBadge.locator('img.lp-light').evaluate((image) => image.decode().then(() => image.naturalWidth > 0)), 'the badge loads');
     const windowsLink = page.locator('.docs-page h2#windows ~ * a[href="/download/desktop/tavya-windows-x64.exe"]').first();
-    assert.equal(await windowsLink.innerText(), 'Download for Windows');
+    assert.equal(await windowsLink.innerText(), 'download the installer');
     assert.match(await windowsLink.locator('xpath=following-sibling::button[contains(@class, "info-dot")][1]').getAttribute('title'), /SmartScreen/);
     const mac = await browser.newContext({ serviceWorkers: 'block', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36' });
     await fakeConsole(mac, { project: { id: 'p', organizationId: 'o', name: 'Website', config: {} }, async api(p) { if (p === '/api/launch') return { policyVersion: '1', policies, pricingCatalog: [] }; } });
@@ -188,21 +195,29 @@ const site = globalThis.KarmaxSite;
     await macPage.goto('http://console.test/download');
     await macPage.locator('.download-hero', { hasText: 'Coming soon' }).waitFor();
     assert.equal(await macPage.locator('#download-this').count(), 0, 'before the first release, no dead button');
-    assert.equal(await macPage.locator('.store-badge').count(), 0, 'no stores without links');
-    // Windows: its installer by the stable name; a release without one (the releases before Windows) is coming soon.
+    assert.equal(await macPage.locator('.store-badges').count(), 0, 'no phone stores without links');
+    // Windows: the Microsoft Store's badge is the button, always; the installer (stable name) a small link beside the
+    // version, only with a release that has one.
     const windows = await browser.newContext({ serviceWorkers: 'block', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36' });
     await fakeConsole(windows, { project: { id: 'p', organizationId: 'o', name: 'Website', config: {} }, async api(p) { if (p === '/api/launch') return { policyVersion: '1', policies, pricingCatalog: [] }; } });
     let windowsFiles = {};
     await windows.route('http://console.test/media/download/*', (route) => route.fulfill({ contentType: 'image/webp',
       body: fs.readFileSync(path.join(__dirname, 'media', 'download', path.basename(new URL(route.request().url()).pathname))) }));
+    await windows.route('http://console.test/media/badges/*', (route) => route.fulfill({ contentType: 'image/svg+xml',
+      body: fs.readFileSync(path.join(__dirname, 'media', 'badges', path.basename(new URL(route.request().url()).pathname))) }));
     await windows.route('http://console.test/download/desktop/latest.json', (route) => route.fulfill({ json: { version: '1.2.0', files: windowsFiles } }));
     const windowsPage = await windows.newPage();
     await windowsPage.goto('http://console.test/download');
-    await windowsPage.locator('.download-hero', { hasText: 'Coming soon' }).waitFor();
+    await windowsPage.locator('.download-hero #download-store img[alt="Download from the Microsoft Store"]').waitFor();
+    assert.equal(await windowsPage.locator('#download-store').getAttribute('href'), 'https://apps.microsoft.com/detail/9N2M2T8X46HM?referrer=appbadge&mode=direct');
+    await windowsPage.waitForLoadState('networkidle');
+    assert.equal(await windowsPage.locator('.download-hero', { hasText: 'Coming soon' }).count(), 0, 'the Store is never coming soon');
+    assert.equal(await windowsPage.locator('#download-this').count(), 0, 'no installer link without an installer');
     windowsFiles = { 'tavya-windows-x64.exe': { name: 'tavya-1.3.0-setup-x64.exe', size: 1 } };
     await windowsPage.goto('http://console.test/download');
-    await windowsPage.locator('#download-this', { hasText: 'Download for Windows' }).waitFor();
+    await windowsPage.locator('#download-version #download-this', { hasText: 'Direct download' }).waitFor();
     assert.equal(await windowsPage.locator('#download-this').getAttribute('href'), '/download/desktop/tavya-windows-x64.exe');
+    assert.match(await windowsPage.locator('#download-version').innerText(), /^Version 1\.2\.0 · Direct download/);
     // The installer is unsigned until the Microsoft Store listing: an ⓘ beside each Windows download says what
     // SmartScreen shows and how to go on (hover: its title; tap: a toast), never visible text.
     const unsigned = /SmartScreen[^]*More info → Run anyway/;
