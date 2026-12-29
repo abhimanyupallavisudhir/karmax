@@ -218,7 +218,8 @@ it('notifies over the app\'s own connection, badges the For-me count, opens link
         answers: [{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }] });
       await page.evaluate(`${desktop}.emit('notificationAction', { tag: ${JSON.stringify(pushTag(asking.id))}, answer: 'deny' })`);
       await expect.poll(async () => (await requests.requests({ taskId: asking.id }))[0]?.status).toBe('denied');
-      expect((await g.store.alertReceiptsFor(user.id, row.id)).map((r) => `${r.surface}:${r.outcome}`)).toContain('push:answered');
+      // The receipt is written after the answer's own call returns, so it can trail the request's new status.
+      await expect.poll(async () => (await g.store.alertReceiptsFor(user.id, row.id)).map((r) => `${r.surface}:${r.outcome}`)).toContain('push:answered');
       // Back on the first task's page, where the next step starts.
       await page.goto(`${g.url}/bureau/website/tasks/${task.num}/status`);
       await expect.poll(() => sockets.connected(device!.id), { timeout: SOCKET_UP }).toBe(1);
