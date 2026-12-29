@@ -302,8 +302,9 @@ describe('pass connector', () => {
     const [pulled] = (await c.pull(['github.com'])).items;
     expect(pulled!.secrets.password).toBe('hunter2');
     expect(pulled!.secrets.totp).toContain('otpauth://');
-    expect(pulled!.secrets.note).toBe('username: alice\nsome random note\notpauth://totp/x?secret=SEED\nmore notes');
-    expect(pulled!.username).toBeUndefined();
+    // The username line is the login's username (the path names none), not note.
+    expect(pulled!.secrets.note).toBe('some random note\notpauth://totp/x?secret=SEED\nmore notes');
+    expect(pulled!.username).toBe('alice');
   });
   it('surfaces a clear unlock hint when GPG is locked', async () => {
     const exec: Exec = async (cmd) => {
@@ -1068,9 +1069,9 @@ describe('pass notes preservation and migration', () => {
     expect(writes).toEqual(['pw\n' + note, 'pw\n' + note]);
   });
 
-  it('keeps arbitrary trailing content and CRLF verbatim without parsing Username', () => {
+  it('keeps arbitrary trailing content and CRLF verbatim; a `Key: value` line is a field, not note', () => {
     expect(passSecrets('pw\r\nUsername: administrator\r\n\r\n  recovery text  \r\n'))
-      .toEqual({ password: 'pw', note: 'Username: administrator\r\n\r\n  recovery text  \r\n' });
+      .toEqual({ password: 'pw', note: '\r\n  recovery text  \r\n' });
     expect(passSecrets('pw')).toEqual({ password: 'pw', note: '' });
   });
 
@@ -1616,5 +1617,116 @@ describe.each(['LOGIN', 'SECURE_NOTE'])('1Password CLI %s notes', (category) => 
     expect((await service.sync('1password', ['entry'])).count).toBe(1);
     expect((await items.get(item.id))!.fields).not.toContain('note');
     expect(await items.readSecret((await items.get(item.id))!, 'note')).toBeUndefined();
+  });
+});
+
+// Bank sign-ins (wiki features/blind-use § Bank sign-ins): a PIN, a memorable word, a customer number come from the
+// password manager a person already keeps them in, as named fields, and go back to it in the same form.
+describe('named fields from password managers', () => {
+  const BANK_ENTRY = 'pw\nurl: https://www.northwind.example/logon\nlogin: 20481357\nPIN: 394817\nMemorable word: Kensington\nCall them before travelling.\n';
+
+  it('pass: a later `Key: value` line is a field — url/login metadata, the rest secret — and the rest stays note', async () => {
+    const exec = scriptedExec({ 'find -L': `${path.join(os.tmpdir(), 'password-store', 'banks', 'northwind.gpg')}\0`, 'pass show banks/northwind': BANK_ENTRY });
+    const [pulled] = (await new PassConnector(exec, path.join(os.tmpdir(), 'password-store')).pull(['banks/northwind'])).items;
+    expect(pulled).toMatchObject({ username: '20481357', domains: ['www.northwind.example'],
+      named: [{ name: 'url', value: 'https://www.northwind.example/logon', secret: false }, { name: 'login', value: '20481357', secret: false },
+        { name: 'PIN', value: '394817', secret: true }, { name: 'Memorable word', value: 'Kensington', secret: true }] });
+    expect(pulled!.secrets).toEqual({ password: 'pw', note: 'Call them before travelling.\n' });
+  });
+
+  it('pass: writing a field back changes its line alone; a new one is added as its person named it', async () => {
+    let body = BANK_ENTRY;
+    const exec: Exec = async (cmd, args, opts) => {
+      if (args[0] === 'show') return body;
+      if (args[0] === 'insert') { body = opts!.input!; return ''; }
+      throw new Error(`unexpected: ${[cmd, ...args].join(' ')}`);
+    };
+    const c = new PassConnector(exec);
+    await c.updateSecret('banks/northwind', 'named:pin', '602153');
+    expect(body).toBe(BANK_ENTRY.replace('PIN: 394817', 'PIN: 602153'));
+    await c.updateSecret('banks/northwind', 'named:Sort code', '12-34-56');
+    expect(body).toBe(BANK_ENTRY.replace('PIN: 394817', 'PIN: 602153').replace('Kensington\n', 'Kensington\nSort code: 12-34-56\n'));
+  });
+
+  it('Bitwarden: custom fields, hidden ones secret; a linked one is not a value', async () => {
+    const exec = scriptedExec({ 'bw status': JSON.stringify({ status: 'unlocked' }), 'bw list items': JSON.stringify([
+      { id: 'bw1', type: 1, name: 'Northwind', login: { username: '20481357', password: 'pw', uris: [{ uri: 'https://www.northwind.example' }] },
+        fields: [{ name: 'PIN', value: '394817', type: 1 }, { name: 'Customer number', value: '20481357', type: 0 },
+          { name: 'Paperless', value: 'true', type: 2 }, { name: 'Linked', value: null, type: 3, linkedId: 100 }] }]) });
+    const [pulled] = (await new BitwardenConnector(() => 'sess', exec).pull(['bw1'])).items;
+    expect(pulled!.named).toEqual([{ name: 'PIN', value: '394817', secret: true }, { name: 'Customer number', value: '20481357', secret: false },
+      { name: 'Paperless', value: 'true', secret: false }]);
+  });
+
+  it('Bitwarden: writing one back keeps its type; a new one is hidden', async () => {
+    const edits: any[] = [];
+    const exec: Exec = async (cmd, args, opts) => {
+      const key = [cmd, ...args].join(' ');
+      if (key.startsWith('bw get item bw1')) return JSON.stringify({ id: 'bw1', type: 1, name: 'N', login: { password: 'pw' }, fields: [{ name: 'Customer number', value: '1', type: 0 }] });
+      if (key === 'bw edit item bw1') { edits.push(JSON.parse(Buffer.from(opts!.input!, 'base64').toString())); return '{}'; }
+      throw new Error(`unexpected: ${key}`);
+    };
+    const c = new BitwardenConnector(() => 'sess', exec);
+    await c.updateSecret('bw1', 'named:customer number', '2');
+    expect(edits[0].fields).toEqual([{ name: 'Customer number', value: '2', type: 0 }]);
+    await c.updateSecret('bw1', 'named:PIN', '394817');
+    expect(edits[1].fields).toContainEqual({ name: 'PIN', value: '394817', type: 1 });
+    expect(JSON.stringify(edits[1].login)).toBe('{"password":"pw"}');
+  });
+
+  it('1Password (op CLI): fields in sections, CONCEALED ones secret; the built-ins and one-time codes are not', async () => {
+    const exec = scriptedExec({
+      'op whoami': '{"user_uuid":"x"}',
+      'op item list': JSON.stringify([{ id: 'op1', title: 'Northwind', category: 'LOGIN', urls: [{ href: 'https://www.northwind.example' }] }]),
+      'op item get op1': JSON.stringify({ id: 'op1', title: 'Northwind', category: 'LOGIN', urls: [{ href: 'https://www.northwind.example' }], fields: [
+        { id: 'username', purpose: 'USERNAME', value: '20481357' }, { id: 'password', purpose: 'PASSWORD', type: 'CONCEALED', value: 'pw' },
+        { id: 'notesPlain', purpose: 'NOTES', value: 'n' }, { id: 'otp', type: 'OTP', value: 'JBSWY3DPEHPK3PXP' },
+        { id: 'a1', label: 'PIN', type: 'CONCEALED', section: { id: 's1' }, value: '394817' },
+        { id: 'a2', label: 'Customer number', type: 'STRING', section: { id: 's1' }, value: '20481357' }] }),
+    });
+    const [pulled] = (await new OnePasswordConnector(() => 'tok', exec).pull(['op1'])).items;
+    expect(pulled!.named).toEqual([{ name: 'PIN', value: '394817', secret: true }, { name: 'Customer number', value: '20481357', secret: false }]);
+  });
+
+  it('1Password (SDK): section fields, Concealed ones secret; a new one written back goes in a section of its own', async () => {
+    const full = { id: 'op1', vaultId: 'v', title: 'Northwind', category: 'Login', websites: [{ url: 'https://www.northwind.example' }], sections: [{ id: 's1', title: 'Bank' }],
+      fields: [{ id: 'username', value: '20481357', fieldType: 'Text' }, { id: 'password', value: 'pw', fieldType: 'Concealed' },
+        { id: 'pin', title: 'PIN', sectionId: 's1', value: '394817', fieldType: 'Concealed' },
+        { id: 'branch', title: 'Branch', sectionId: 's1', value: 'Leeds', fieldType: 'Text' },
+        { id: 'code', title: 'one-time password', sectionId: 's1', value: 'otpauth://totp/x?secret=S', fieldType: 'Totp' }] };
+    const puts: any[] = [];
+    const client = { vaults: { list: async () => [{ id: 'v', title: 'Private' }] },
+      items: { list: async () => [{ ...full, fields: undefined }], get: async () => structuredClone(full), put: async (item: any) => { puts.push(item); return item; } } };
+    const c = new OnePasswordSdkConnector(() => 'ops_token', async () => client);
+    const [pulled] = (await c.pull(['op1'])).items;
+    expect(pulled!.named).toEqual([{ name: 'PIN', value: '394817', secret: true }, { name: 'Branch', value: 'Leeds', secret: false }]);
+    await c.updateSecret('op1', 'named:pin', '602153');
+    expect(puts[0].fields.find((field: any) => field.id === 'pin')).toMatchObject({ title: 'PIN', value: '602153', fieldType: 'Concealed' });
+    await c.updateSecret('op1', 'named:Memorable word', 'Kensington');
+    expect(puts[1].fields.at(-1)).toMatchObject({ title: 'Memorable word', value: 'Kensington', fieldType: 'Concealed', sectionId: 'tavyafields' });
+    expect(puts[1].sections).toContainEqual({ id: 'tavyafields', title: '' });
+  });
+
+  it('a sync brings them into the vault, and an entry synced before named fields existed is read again by itself', async () => {
+    const { items, store, broker } = makeVault();
+    let body = 'pw\nPIN: 394817\n';
+    const connectors = new Connectors(store, items, broker);
+    connectors.register(new BitwardenConnector(() => 'sess', scriptedExec({})));
+    // An item an earlier release mirrored from pass (its note held every line, and its record says the older format).
+    const old = await items.save({ type: 'login', label: 'northwind', secrets: { password: 'pw', note: 'PIN: 394817\n' },
+      provenance: { source: 'connector:pass', externalId: 'northwind', syncedAt: Date.now() + 60_000, passNotesVersion: 2 } as any });
+    connectors.register(new PassConnector(async (_cmd, args) => {
+      if (args[0] === 'show') return body;
+      return `${path.join(os.tmpdir(), 'password-store', 'northwind.gpg')}\0`;
+    }, path.join(os.tmpdir(), 'password-store')));
+    await connectors.sync('pass', ['northwind']);
+    const synced = (await items.get(old.id))!;
+    expect(synced.named).toEqual([{ name: 'PIN', secret: true }]);
+    expect(await items.resolveField(synced, 'named:pin', { mode: 'use' })).toBe('394817');
+    expect(await items.readSecret(synced, 'note')).toBe('');
+    // A field its store drops is dropped here too.
+    body = 'pw\n';
+    await connectors.sync('pass', ['northwind']);
+    expect((await items.get(old.id))!.named ?? []).toEqual([]);
   });
 });

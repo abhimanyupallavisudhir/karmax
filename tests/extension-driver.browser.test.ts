@@ -152,3 +152,148 @@ it('takes a screenshot from a screencast frame, and from Chrome’s picture whil
     (globalThis as any).chrome.debugger.sendCommand = (_target: unknown, method: string, params: object) => cdp.send(method as any, params);
   }
 });
+
+// ── where a press lands (tavya-error c088491cb43daf3e) ────────────────────
+// Gmail's create-filter panel: its checkboxes are native inputs the page hides (1×1 px, 9,743 px off the left edge)
+// and shows their <label>s instead, and the panel closes on any press outside it. A click at the input's own centre
+// pressed outside the window, on <html>: the panel closed and nothing was ticked (#1839's focus fix did not help).
+const PANEL = `<style>body{margin:0;height:2000px} .standin{position:absolute;left:-9743px;width:1px;height:1px;margin:0}
+  #panel{position:absolute;top:60px;left:200px;width:400px;padding:12px;border:1px solid #888;background:#fff}
+  label{display:flex;padding:4px}</style>
+  <div id="panel">
+    <div><input type="checkbox" class="standin" id="spam"><label for="spam">Never send it to Spam</label></div>
+    <div><label><input type="checkbox" class="standin" id="star">Star it</label></div>
+    <button id="create">Create filter</button>
+  </div>
+  <script>
+    window.presses = [];
+    document.addEventListener('mousedown', (event) => {
+      window.presses.push(event.target.id || event.target.tagName);
+      if (!document.getElementById('panel').contains(event.target)) document.getElementById('panel').remove();
+    }, true);
+  </script>`;
+
+const presses = () => page.evaluate(() => (globalThis as any).presses as string[]);
+const exists = (selector: string) => page.evaluate((s) => !!(globalThis as any).document.querySelector(s), selector);
+const checked = (selector: string) => page.evaluate((s) => !!(globalThis as any).document.querySelector(s).checked, selector);
+
+it('ticks a checkbox the page hides and shows a label for, where a person would click (its label), and the panel stays open', async () => {
+  await load(PANEL);
+  await driver.click(TAB, await node(`document.getElementById('spam')`));
+  expect(await exists('#panel')).toBe(true);
+  expect(await checked('#spam')).toBe(true);
+  // An input inside its label: the label too.
+  await driver.click(TAB, await node(`document.getElementById('star')`));
+  expect(await exists('#panel')).toBe(true);
+  expect(await checked('#star')).toBe(true);
+  expect(await presses()).not.toContain('HTML');
+});
+
+it('fill ticks and unticks such a checkbox, and says so when the page keeps it as it was', async () => {
+  await load(PANEL);
+  const spam = await node(`document.getElementById('spam')`);
+  await driver.fill(TAB, spam, 'true');
+  expect(await checked('#spam')).toBe(true);
+  expect(await exists('#panel')).toBe(true);
+  await driver.fill(TAB, spam, 'false');
+  expect(await checked('#spam')).toBe(false);
+  // A page that refuses the change (its handler prevents it): never "done".
+  await page.evaluate(() => (globalThis as any).document.getElementById('spam').addEventListener('click', (event: any) => event.preventDefault()));
+  await expect(driver.fill(TAB, spam, 'true')).rejects.toThrow(/still unticked/);
+  expect(await checked('#spam')).toBe(false);
+});
+
+it('never presses what covers an element: the click is refused, naming what is over it', async () => {
+  await load(`<button id="buy" style="position:absolute;top:100px;left:100px;width:120px;height:40px">Buy</button>
+    <div id="cookies" style="position:fixed;inset:0;background:rgba(0,0,0,.4)">We use cookies <button>Accept</button></div>
+    <script>window.presses = []; document.addEventListener('mousedown', (e) => window.presses.push(e.target.id || e.target.tagName), true);</script>`);
+  await expect(driver.click(TAB, await node(`document.getElementById('buy')`))).rejects.toThrow(/div “We use cookies Accept” is over it/);
+  expect(await presses()).toEqual([]);
+});
+
+it('never presses outside the window: an element with no visible part is refused, nothing pressed', async () => {
+  await load(`<input type="checkbox" id="lost" style="position:absolute;left:-9999px;width:1px;height:1px">
+    <script>window.presses = []; document.addEventListener('mousedown', (e) => window.presses.push(e.target.id || e.target.tagName), true);</script>`);
+  await expect(driver.click(TAB, await node(`document.getElementById('lost')`))).rejects.toThrow(/not visible/);
+  expect(await presses()).toEqual([]);
+});
+
+it('presses the part of an element that is in view, scrolling a box it is clipped in, and inside a frame of the page', async () => {
+  await load(`<div id="box" style="height:100px;overflow:hidden;margin-top:30px"><div style="height:400px"></div>
+      <button id="deep" onclick="this.textContent='pressed'">Deep</button></div>
+    <button id="wide" style="position:absolute;left:1000px;top:300px;width:900px" onclick="this.textContent='pressed'">Wide</button>
+    <iframe style="position:absolute;left:300px;top:400px;width:300px;height:150px;border:7px solid #000"
+      srcdoc="<body style='margin:0'><div style='height:60px'></div><button id=inner onclick=&quot;this.textContent='pressed'&quot;>Inner</button></body>"></iframe>`);
+  await driver.click(TAB, await node(`document.getElementById('deep')`));
+  expect(await page.textContent('#deep')).toBe('pressed');
+  await driver.click(TAB, await node(`document.getElementById('wide')`));
+  expect(await page.textContent('#wide')).toBe('pressed');
+  const frame = (await cdp.send('Page.getFrameTree')).frameTree.childFrames![0]!.frame.id;
+  await page.frames()[1]!.waitForSelector('#inner');
+  const inner = await node(`document.querySelector('iframe').contentDocument.getElementById('inner')`);
+  await driver.click(TAB, { node: inner, frame });
+  expect(await page.frames()[1]!.textContent('#inner')).toBe('pressed');
+});
+
+// Google's sign-up birthday: Month and Gender are dropdowns the page makes (role=combobox, its options a listbox it
+// shows on a click), not <select>s. fill typed into them, said done, and set nothing.
+const DROPDOWN = `<div id="month" role="combobox" tabindex="0" aria-haspopup="listbox" aria-controls="months" aria-expanded="false"
+    style="width:200px;border:1px solid #888;padding:8px"><span id="shown">Month</span></div>
+  <ul id="months" role="listbox" hidden style="margin:0;padding:0;list-style:none;border:1px solid #888;width:200px">
+    ${['January', 'February', 'March'].map((m, i) => `<li role="option" data-value="${i + 1}" style="padding:6px">${m}</li>`).join('')}
+  </ul>
+  <div id="plain">Just text</div>
+  <script>
+    const box = document.getElementById('month'), list = document.getElementById('months');
+    box.addEventListener('click', () => { list.hidden = !list.hidden; box.setAttribute('aria-expanded', String(!list.hidden)); });
+    for (const option of list.children) option.addEventListener('click', () => {
+      document.getElementById('shown').textContent = option.textContent; list.hidden = true;
+      for (const o of list.children) o.setAttribute('aria-selected', String(o === option));
+    });
+  </script>`;
+
+it('fill chooses an option of a dropdown the page makes (a combobox and its listbox), as a person does: open it, click the option', async () => {
+  await load(DROPDOWN);
+  const month = await node(`document.getElementById('month')`);
+  await driver.fill(TAB, month, 'February');
+  expect(await page.textContent('#shown')).toBe('February');
+  expect(await page.isHidden('#months')).toBe(true);
+  await expect(driver.fill(TAB, month, 'Smarch')).rejects.toThrow(/No option “Smarch” \(it has January, February, March\)/);
+  expect(await page.textContent('#shown')).toBe('February');
+});
+
+it('fill refuses what takes no typed text, instead of saying done', async () => {
+  await load(DROPDOWN);
+  await expect(driver.fill(TAB, await node(`document.getElementById('plain')`), 'hello')).rejects.toThrow(/takes no typed text/);
+});
+
+it('names a checkbox by its label, not its form value ("on")', async () => {
+  await load(PANEL);
+  expect(await describe(`document.getElementById('spam')`)).toMatchObject({ tag: 'input', inputType: 'checkbox', label: 'Never send it to Spam' });
+});
+
+// A bank sign-in in a person's browser (wiki features/blind-use § Bank sign-ins): some characters of a secret, each in
+// a box or a dropdown of its own. The extension guards that box alone (keep-masked.js `only`): a plain text box becomes
+// a password box, a dropdown draws no choice and leaves the accessibility tree.
+it('guards a character box and a character dropdown a secret wrote, on a bank-style page', async () => {
+  const fs = await import('node:fs');
+  const http = await import('node:http');
+  const server = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(fs.readFileSync('tests/fixtures/bank/sign-in.html')); });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await page.goto(`http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/sign-in`);
+    driver.state(TAB).mainFrameId = (await cdp.send('Page.getFrameTree')).frameTree.frame.id;
+    expect(await driver.writeSecret(TAB, await node(`document.getElementById('pass-1')`), ['127.0.0.1'], '5', true, true)).not.toHaveProperty('error');
+    expect(await page.inputValue('#pass-1')).toBe('5');
+    expect(await page.getAttribute('#pass-1', 'type')).toBe('password');
+    const chosen = await driver.writeSecret(TAB, await node(`document.getElementById('mw-1')`), ['127.0.0.1'], 'k', true, true);
+    expect(chosen).toMatchObject({ chosen: true });
+    expect(await page.inputValue('#mw-1')).toBe('k');
+    expect(await page.evaluate(`getComputedStyle(document.getElementById('mw-1')).color`)).toBe('rgba(0, 0, 0, 0)');
+    expect(await page.getAttribute('#mw-1', 'aria-hidden')).toBe('true');
+    expect(await page.getAttribute('html', 'data-tavya-filled')).toBe('');
+    // A card's month, which a payment fill chooses, is no secret's character: drawn as it is.
+    expect(await driver.writeSecret(TAB, await node(`document.getElementById('mw-3')`), ['127.0.0.1'], 'n', true, false)).toMatchObject({ chosen: true });
+    expect(await page.getAttribute('#mw-3', 'aria-hidden')).toBeNull();
+  } finally { server.close(); }
+});

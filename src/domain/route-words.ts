@@ -48,7 +48,7 @@ export const ROUTE_WORDS: ReadonlySet<string> = new Set([
   'read', 'read-grant', 'readiness', 'ready', 'ready-image', 'rebuild', 'receipts', 'recent', 'recheck', 'reconcile',
   'recover', 'refresh', 'refresh-from-github', 'refresh-upstream', 'refs', 'registry', 'relay', 'relay-settings',
   'release', 'release-asset', 'release-computer', 'remote-access', 'renew', 'reorder', 'repositories',
-  'repository-access-requests', 'repository-sources', 'request', 'requests', 'reset', 'resolve',
+  'repository-access-requests', 'repository-sources', 'request', 'requests', 'resend', 'reset', 'resolve',
   'resource-candidates', 'resource-drivers', 'resource-uploads', 'resources', 'responses', 'responsibility',
   'restore', 'resume', 'retry-writes', 'reuse-user', 'reveal', 'review-action', 'review-info.html', 'review-shares',
   'revisions', 'revoke', 'roles', 'rotate', 'route', 'run-again', 'run-now', 'runner-pools', 'runs', 'save', 'scan',

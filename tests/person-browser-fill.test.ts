@@ -90,9 +90,9 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     // The extension, standing in: one browser per person; what it was sent; how it answers.
     const sent: Array<{ userId: string } & Command> = [];
     const browsers = new Map<string, any>();
-    const browser = (userId: string, credentials = true) => {
-      const connection = { id: `c-${userId}`, userId, grantId: `g-${userId}`, device: { id: `d-${userId}`, browser: 'Chrome', version: credentials ? '1.3.0' : '1.2.0' },
-        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, pending: new Map(), alive: true, lastHeard: Date.now(),
+    const browser = (userId: string, credentials = true, characters = true) => {
+      const connection = { id: `c-${userId}`, kind: 'extension', userId, grantId: `g-${userId}`, device: { id: `d-${userId}`, browser: 'Chrome', version: characters ? '1.8.0' : credentials ? '1.3.0' : '1.2.0' },
+        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, characters, pending: new Map(), alive: true, lastHeard: Date.now(),
         connectedAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
       browsers.set(userId, connection);
       return connection;
@@ -218,7 +218,7 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
 
   it('an extension too old to type vault values is told to update, truthfully; nothing resolved or sent', async () => {
     const f = await setup();
-    f.browser('ada', false);
+    f.browser('ada', false, false);
     const own = await f.task('ada');
     const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '12' });
     expect(answer.body).toMatchObject({ status: 'refused', code: 'update_extension' });
@@ -304,5 +304,64 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     expect(f.sent.at(-1)?.args.value).toBe(ADA_PASSWORD);
     expect(await f.elicitations().records(own.id)).toEqual([]);
     await nowhere(f, ADA_PASSWORD, [answer.text]);
+  });
+
+  // Bank sign-ins (wiki features/blind-use § Bank sign-ins): a named field, some of its characters, one box each.
+  it('types the characters a bank asks for, one per box, from a named field; the agent never gets one back', async () => {
+    const f = await setup();
+    f.browser('ada');
+    const vault = VaultItems.personal(f.store, (f.gateway as any).deps.broker, 'ada');
+    const bank = await vault.save({ id: f.own.id, type: 'login', named: [{ name: 'PIN', value: '394817' }, { name: 'Customer number', value: '20481357', secret: false }] });
+    const own = await f.task('ada');
+    const answer = await f.fill(own.id, { itemId: bank.id, field: 'pin', positions: [2, 4, 6], uid: ['21', '22', '23'] });
+    expect(answer.body).toMatchObject({ status: 'done', filled: true, fields: 3 });
+    // Each box checked, then written its own character, guarded alone (`only`); the access asked once.
+    expect(f.sent.filter((s) => s.args.value !== undefined).map((s) => [s.args.uid, s.args.value, s.args.secret, s.args.only])).toEqual([
+      ['21', '9', true, true], ['22', '8', true, true], ['23', '7', true, true]]);
+    // A plain field is typed whole and unguarded; the agent names it in any case.
+    f.sent.length = 0;
+    expect((await f.fill(own.id, { itemId: bank.id, field: 'Customer Number', uid: '20' })).body).toMatchObject({ status: 'done' });
+    expect(f.sent.at(-1)!.args).toMatchObject({ value: '20481357', secret: false });
+    expect(f.sent.at(-1)!.args.only).toBeUndefined();
+    // A dropdown per character: it gets the option standing for its character.
+    f.sent.length = 0;
+    f.respondWith((command) => command.args.value === undefined
+      ? { ok: true, data: { page_id: 1, url: 'https://shop.example.com/login', site: 'example.com', checked: true, origin: 'https://shop.example.com',
+        options: [{ value: '', text: '-' }, ...'0123456789'.split('').map((digit) => ({ value: `d${digit}`, text: digit }))] } }
+      : fillable(command));
+    expect((await f.fill(own.id, { itemId: bank.id, field: 'PIN', positions: ['last'], uid: '24' })).body).toMatchObject({ status: 'done' });
+    expect(f.sent.at(-1)!.args).toMatchObject({ value: 'd7', only: true });
+    await nowhere(f, '394817', [answer.text]);
+  });
+
+  it('says what it needs: an unknown field’s names, a position the value lacks, one box per position, a whole one-time code', async () => {
+    const f = await setup();
+    f.browser('ada');
+    const vault = VaultItems.personal(f.store, (f.gateway as any).deps.broker, 'ada');
+    const bank = await vault.save({ id: f.own.id, type: 'login', secrets: { totp: 'JBSWY3DPEHPK3PXP' }, named: [{ name: 'PIN', value: '394817' }] });
+    const own = await f.task('ada');
+    const unknown = await f.fill(own.id, { itemId: bank.id, field: 'Memorable word', uid: '21' });
+    expect(unknown.body).toMatchObject({ status: 'not_in_vault', fields: ['password', 'totp', 'PIN'] });
+    expect((await f.fill(own.id, { itemId: bank.id, field: 'PIN', positions: [2, 4], uid: ['21', '22', '23'] })).status).toBe(400);
+    expect((await f.fill(own.id, { itemId: bank.id, field: 'PIN', uid: ['21', '22'] })).body.error).toMatch(/give positions too/);
+    expect((await f.fill(own.id, { itemId: bank.id, field: 'PIN', positions: [0], uid: '21' })).body.error).toMatch(/counted from 1/);
+    expect((await f.fill(own.id, { itemId: bank.id, field: 'totp', positions: [1], uid: '21' })).status).toBe(400);
+    // The second box's position is past the PIN's end: the first was typed, and the answer says so, without the value.
+    const short = await f.fill(own.id, { itemId: bank.id, field: 'PIN', positions: [2, 9], uid: ['21', '22'] });
+    expect(short.body).toMatchObject({ typed: 1 });
+    expect(JSON.stringify(short.body)).toMatch(/position 9/);
+    await nowhere(f, '394817', [unknown.text, short.text]);
+  });
+
+  it('an extension too old for character boxes is told to update; nothing resolved or sent', async () => {
+    const f = await setup();
+    f.browser('ada', true, false);
+    const vault = VaultItems.personal(f.store, (f.gateway as any).deps.broker, 'ada');
+    const bank = await vault.save({ id: f.own.id, type: 'login', named: [{ name: 'PIN', value: '394817' }] });
+    const own = await f.task('ada');
+    const answer = await f.fill(own.id, { itemId: bank.id, field: 'PIN', positions: [2], uid: '21' });
+    expect(answer.body).toMatchObject({ status: 'refused', code: 'update_browser' });
+    expect(answer.body.reason).toMatch(/tavya extension \(1\.3\.0\) is too old to type some characters.*Version 1\.8\.0 can/);
+    expect(f.sent.filter((s) => s.args.value !== undefined)).toEqual([]);
   });
 });

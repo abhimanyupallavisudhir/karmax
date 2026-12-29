@@ -52,6 +52,12 @@ export interface CdpFillArgs {
    * A masked field's value is secret too.
    */
   secret?: boolean;
+  /**
+   * With `secret`: guard this field alone, from screenshots and the accessibility tree (keep-masked.js `only`): some
+   * characters of a value in a box of their own (wiki features/blind-use § Bank sign-ins). A dropdown a secret chose is
+   * always guarded so.
+   */
+  only?: boolean;
   /** How long `@tab` waits for a checkout to move focus by itself. */
   advanceWaitMs?: number;
 }
@@ -188,15 +194,16 @@ export async function fillViaCdp(args: CdpFillArgs): Promise<{ origin: string; f
     if (args.secret || args.mask) await registerBrowserSecrets(new URL(args.cdpUrl).port, [text]);
     const { origin } = await inPage(selector, text);
     let masked: boolean | undefined;
-    // A dropdown shows its choice, not typed text: nothing to mask (a card's number and CVC are never one).
-    if (options) masked = undefined;
+    // A dropdown shows its choice, not typed text: a card's (its number and CVC are never one) is not masked; one a
+    // secret chose (a PIN's digit) shows no choice (keep-masked.js `only`).
+    if (options && !args.secret) masked = undefined;
     else if (args.mask) {
       masked = !!field && await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: MASK_FIELD })
         .then(() => true, () => false);
     } else if (args.secret && field) {
       // A password stays masked while it is on the page, whatever the page's own Show password does (keep-masked.js).
-      await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: KEEP_MASKED.toString(), arguments: [{ value: text }] })
-        .catch(() => undefined);
+      masked = await session.call('Runtime.callFunctionOn', { objectId: field.objectId, functionDeclaration: KEEP_MASKED.toString(),
+        arguments: [{ value: text }, { value: !!(args.only || options) }] }).then(() => true, () => false);
     }
     return { origin, ...(field?.id !== undefined ? { field: field.id } : {}), ...(masked !== undefined ? { masked } : {}) };
   } finally {

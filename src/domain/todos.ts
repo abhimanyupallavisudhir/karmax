@@ -184,6 +184,11 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   /** A request decided right on the item: its answers, each through the
    *  request's own route (a person's relay: Allow, Always, Decline). */
   actions?: TodoAction[];
+  /** A time-limited ask's built-in "send it again" (RESEND_ANSWERS, wiki features/time-limited-asks § Resend):
+   *  which one it carries. Its button is the `actions` entry the list adds for whoever may answer it. */
+  resend?: import('./message-forms.js').ResendKind;
+  /** When a person last asked for it again: its time limit counts from then, and it stays open. */
+  resentAt?: number;
   /** Put aside without an answer ("Not now"): folded with the done ones. */
   dismissed?: { by: string; at: number; byLabel?: string };
   /** For this reader (seen is per person): whether it is new to them. Only
