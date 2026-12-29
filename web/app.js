@@ -6713,8 +6713,9 @@ function consoleRevisionChanged(current, next) {
 // sidebar's head; a phone's bar; beside ☰ with the sidebar folded) until the
 // page is reloaded — unless nobody would notice a reload (reloadWhenSafe).
 // `compact`: ↻ alone, under the folded sidebar's button, where only it fits.
-function outdatedChipHtml(compact = false, tip = `${siteName()} was updated since this page opened. Reload to see the current version; your unsent messages are kept.`) {
+function outdatedChipHtml(compact = false, tip = '') {
   if (!S.consoleOutdated) return '';
+  tip ||= `${siteName()} was updated since this page opened. Reload to see the current version; your unsent messages are kept.`;
   return `<button type="button" class="outdated-chip${compact ? ' compact' : ''}" data-reload-console title="${esc(`Outdated. ${tip}`)}" aria-label="${esc(`Outdated. ${tip}`)}">${compact ? '↻' : 'Outdated · Reload'}</button>`;
 }
 function outdatedSlotHtml(cls = '', compact = false) {
