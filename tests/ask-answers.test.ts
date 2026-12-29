@@ -15,8 +15,8 @@ describe('itemAnswers: what one tap answers', () => {
       { label: 'Add funds', href: 'https://stripe.example' } as never, { label: 'Later', disabled: true, route: route('later') } as never] });
     expect(strip(itemAnswers('t1', spend))).toEqual([
       { id: 'approve', label: 'Approve', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }]);
-    const charged = item({ id: 'spend:s2', kind: 'spend', open: true, mayDecide: true, actions: [{ label: 'Charged', route: route('kept') }, { label: 'Not charged', route: route('release') }] });
-    expect(itemAnswers('t1', charged).map((a) => [a.id, !!a.unlock])).toEqual([['charged', false], ['not-charged', false]]);
+    const charged = item({ id: 'spend:s2', kind: 'spend', open: true, mayDecide: true, actions: [{ label: 'Charged', route: route('kept') }, { label: 'No charge', route: route('release') }] });
+    expect(itemAnswers('t1', charged).map((a) => [a.id, !!a.unlock])).toEqual([['charged', false], ['no-charge', false]]);
   });
 
   it('nobody else\'s: not its decider, closed, done, put aside or replaced → none', () => {

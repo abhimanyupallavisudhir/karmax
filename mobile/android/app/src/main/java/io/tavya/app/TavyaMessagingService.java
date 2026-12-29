@@ -33,6 +33,11 @@ public class TavyaMessagingService extends MessagingService {
             return;
         }
         if (!forAccountHere(Accounts.of(this), message.getData().get("user"))) return;
+        // An ask with its answers as buttons (#1852): drawn here, since a notification message carries none.
+        if (AskNotification.isAsk(message.getData())) {
+            AskNotification.show(this, message.getMessageId(), message.getData());
+            return;
+        }
         super.onMessageReceived(message);
     }
 

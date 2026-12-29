@@ -350,7 +350,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
           // as mail apps do, since one person's accounts often share a name.
           const person = device.alongside && await store.pushTokenPeople(device.token) > 1 ? await store.findPerson({ id: userId }) : undefined;
           const account = person?.email || person?.name || undefined;
-          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS, { user: userId, ...(account ? { account } : {}) });
+          const { outcome, detail } = await native!.send(device.token, message, PUSH_TTL_SECONDS, { user: userId, ...(account ? { account } : {}),
+            platform: device.platform, ...(device.answers ? { answers: true } : {}) });
           if (outcome === 'sent') {
             await store.markPushed(device.id);
             // Its home-screen widget's count, which an alert alone does not wake the app to update.

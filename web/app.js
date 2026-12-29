@@ -44101,8 +44101,10 @@ async function enableNativePush() {
 // This phone's current FCM token, as its device (the one it had is replaced).
 async function saveNativePushToken(token) {
   const previous = nativePushDeviceId();
+  const features = await nativePushFeatures();
   const device = await api('/api/user/push-subscriptions', { method: 'POST', body: JSON.stringify({ kind: 'fcm', token,
     platform: nativePlatform() === 'ios' ? 'ios' : 'android', label: deviceLabel(), ...(previous ? { replaces: previous } : {}),
+    ...(features.answers ? { answers: true } : {}),
     // An app that can hold several accounts: this account's row sits beside the others' for the phone's one token.
     ...(appAccounts() ? { alongside: true } : {}) }) });
   try { localStorage.setItem(NATIVE_PUSH_DEVICE, device.id); } catch {}
@@ -44355,7 +44357,10 @@ async function wireNativeApp() {
   // The desktop app rings for asks from sign-in on, unless the person turned it off here (started
   // before anything is awaited, so Profile's switch, painted later, waits for it).
   if (desktopShell() && pushSupported() && !desktopPushState().off) registeringPush(enableDesktopPush());
-  if (storeApp() && S.meta?.nativePush && nativePlugin('PushNotifications')) registeringPush(startNativePush(nativePlugin('PushNotifications')));
+  if (storeApp() && S.meta?.nativePush && nativePlugin('PushNotifications')) {
+    registeringPush(startNativePush(nativePlugin('PushNotifications')));
+    registerAnswerCategories().catch(() => {});
+  }
   await desktopShell()?.addListener('open', (link) => consoleReady.then(() => openAppLink(link || {})));
   await desktopShell()?.addListener('updateStatus', (status) => paintAppUpdate(status));
   // Capacitor's App plugin, where a phone shell has it, hands over the links it was opened with.
@@ -44371,8 +44376,12 @@ async function wireNativeApp() {
   const push = nativePlugin('PushNotifications');
   if (!push) return;
   // A push names the account it is for (`user`): with several here, it opens in that one.
-  await push.addListener('pushNotificationActionPerformed', ({ notification }) => {
-    const { url, user } = notification?.data || {};
+  await push.addListener('pushNotificationActionPerformed', async ({ actionId, notification }) => {
+    const data = notification?.data || {};
+    const { url, user } = data;
+    // One of its buttons (iOS: the action; Android: `answer`, AskNotification.java): answered here, and the app stays put.
+    const answer = actionId && actionId !== 'tap' && actionId !== 'dismiss' ? actionId : data.answer;
+    if (typeof answer === 'string' && answer && typeof data.ask === 'string' && await answerFromAppNotification(answer, data)) return;
     if (typeof url !== 'string') return;
     if (!appAccounts()) return openPushedUrl(url);
     try {
@@ -44384,6 +44393,35 @@ async function wireNativeApp() {
   await push.addListener('registration', ({ value }) => {
     if (value && nativePushDeviceId() && !nativePushEnabling) saveNativePushToken(value).catch(() => {});
   });
+}
+// A notification's button in the phone app (#1852, src/domain/ask-answers.ts): its answer, given by this console —
+// the person's own browser session, the only thing that decides (#1816) — as the service worker gives a browser's.
+// Answered (or already): said, and the notification goes; anything else, or another account's ask: false, and the
+// tap opens the ask instead.
+async function answerFromAppNotification(answer, data) {
+  const signedIn = typeof S.user === 'string' ? S.user : S.user?.id;
+  if (data.user && signedIn && data.user !== signedIn) return false;
+  let result = null;
+  try {
+    result = await api(`/api/inbox/${encodeURIComponent(data.ask)}/answer`, { method: 'POST',
+      body: JSON.stringify({ answer, ...(data.item ? { item: data.item } : {}), surface: 'push' }) });
+  } catch {}
+  if (result?.outcome !== 'answered' && result?.outcome !== 'already') { toast('Didn\u2019t go through', true); return false; }
+  toast(result.outcome === 'already' ? 'Already answered' : answeredText({ label: result.label, agentWords: result.agentWords }));
+  // Android leaves a notification whose button opened the app (iOS takes it away itself).
+  if (nativePlatform() === 'android' && data.tag) nativePlugin('PushNotifications')?.removeDeliveredNotifications({ notifications: [{ id: 0, tag: data.tag, data: {} }] }).catch(() => {});
+  return true;
+}
+// What this app's notifications can do (TavyaPhone.pushFeatures; an older app has no such method): an ask's answers
+// as buttons. Said at registration, so only such an app gets them (Android draws them from a data message).
+async function nativePushFeatures() {
+  return (await nativePlugin('TavyaPhone')?.pushFeatures?.().catch(() => null)) || {};
+}
+// iOS shows a notification's buttons only from categories registered ahead: the server's fixed answer sets, at each start.
+async function registerAnswerCategories() {
+  if (nativePlatform() !== 'ios' || !(await nativePushFeatures()).answers) return;
+  const { categories } = await api('/api/push/answer-categories');
+  await nativePlugin('TavyaPhone').setAnswerCategories({ categories });
 }
 // At each start: a phone with push on registers again (a rotated token replaces its row);
 // one never registered registers if the phone already allows it (Android before 13), else is asked once.

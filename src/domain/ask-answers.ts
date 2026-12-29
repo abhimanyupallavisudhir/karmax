@@ -54,7 +54,7 @@ export interface PushAnswer { id: string; label: string; primary?: true; negativ
 const UNLOCK_KINDS: ReadonlySet<DecisionKind> = new Set<DecisionKind>(['permission', 'authorization', 'credential', 'connection',
   'account', 'project-account', 'spend', 'repository-access', 'elicitation', 'relay', 'environment', 'review', 'review-named']);
 /** Answers that refuse, or only record what happened, and so grant nothing. */
-const GRANTS_NOTHING = new Set(['Deny', 'Decline', 'Charged', 'Not charged', 'Resend code', 'Send again']);
+const GRANTS_NOTHING = new Set(['Deny', 'Decline', 'Charged', 'No charge', 'Resend code', 'Send again', 'Done']);
 const NEGATIVE = new Set(['Deny', 'Decline']);
 
 /** The most answers a notification carries; each surface shows what fits (web: Notification.maxActions). */
@@ -168,4 +168,38 @@ export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'rout
   const chosen = usable.map((answer, index) => ({ answer, index }))
     .sort((a, b) => rank(a.answer) - rank(b.answer) || a.index - b.index).slice(0, NOTIFICATION_ANSWERS_MAX).map(({ answer }) => push(answer));
   return { answers: chosen, ...(chosen.some((answer) => answer.unlock) ? { unlock: true as const } : {}) };
+}
+
+/**
+ * The answer sets a phone app knows before any notification arrives (iOS notification categories, which must be
+ * registered ahead: KarmaxApi's console registers them at each start from this list, NOTIFICATION_CATEGORIES). Fixed
+ * words only: a quick question's options are never one (iOS shows them open-only). A notification whose answers are
+ * not a set here takes the longest set its first answers are, or none.
+ */
+export const ANSWER_SETS: ReadonlyArray<readonly string[]> = [
+  ['Allow', 'Deny'], ['Allow', 'Decline', 'Always'], ['Allow', 'Decline'], ['Approve', 'Deny'], ['Give access', 'Deny'],
+  ['Accept', 'Decline'], ['Apply', 'Decline'], ['Pay', 'Deny'], ['Pay once', 'Deny', 'This task'], ['Pay once', 'Deny'],
+  ['Raise limit and pay'], ['Add funds and pay'], ['Charged'], ['Confirm'], ['Done'], ['Resend code'], ['Send again'],
+  ['Allow'], ['Approve'], ['Pay'], ['Deny'],
+];
+
+/** A category's id: `tavya.` and its answers' ids (`tavya.allow.deny`). */
+export function categoryId(labels: readonly string[]): string {
+  return `tavya.${labels.map(answerId).join('.')}`;
+}
+
+/** What a phone registers: each set as a category of buttons (a refusal shown as destructive). */
+export const NOTIFICATION_CATEGORIES: ReadonlyArray<{ id: string; actions: Array<{ id: string; label: string; destructive?: true }> }> =
+  ANSWER_SETS.map((labels) => ({ id: categoryId(labels),
+    actions: labels.map((label) => ({ id: answerId(label), label, ...(NEGATIVE.has(label) ? { destructive: true as const } : {}) })) }));
+
+/** The category a notification's answers show as on a phone that knows only fixed sets (iOS), and the answers it shows. */
+export function answerCategory(answers: readonly PushAnswer[], whole?: boolean): { id: string; answers: PushAnswer[] } | undefined {
+  if (whole) return undefined;
+  for (let n = Math.min(answers.length, NOTIFICATION_ANSWERS_MAX); n > 0; n--) {
+    const labels = answers.slice(0, n).map((answer) => answer.label);
+    if (ANSWER_SETS.some((set) => set.length === n && set.every((label, i) => label === labels[i])))
+      return { id: categoryId(labels), answers: answers.slice(0, n) };
+  }
+  return undefined;
 }

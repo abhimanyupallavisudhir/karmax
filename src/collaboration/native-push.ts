@@ -3,6 +3,7 @@ import type { CredentialBroker } from '../autonomy/broker.js';
 import { INSTALLATION_SCOPE } from '../autonomy/vault-keys.js';
 import { GoogleAccessTokens, parseGoogleServiceAccount, type GoogleServiceAccount } from '../integrations/google-service-account.js';
 import type { PushMessage } from './push-delivery.js';
+import { answerCategory } from '../domain/ask-answers.js';
 
 /**
  * Native push for the phone apps (wiki features/phone-apps): one FCM HTTP v1
@@ -32,17 +33,38 @@ const collapseId = (tag: string) => crypto.createHash('sha256').update(tag).dige
  * The FCM v1 `messages:send` body for one device. Asks (high, critical) ring
  * and are delivered at once; the rest arrive quietly when the device is next
  * awake. `data.url` is the console path the app opens when it is tapped.
+ *
+ * An ask's one-tap answers (#1852, src/domain/ask-answers.ts) ride as buttons, each opening the app, whose
+ * console (the person's browser session: only it decides, #1816) gives the answer (`data.ask`, `data.item`):
+ * - iOS: a category the app registered at start (NOTIFICATION_CATEGORIES), its buttons fixed words; a press
+ *   opens the app, so the phone is unlocked first. A quick question's options: none (iOS needs them ahead).
+ * - Android, an app that says it draws them (`to.answers`): a data message its messaging service makes into the
+ *   notification itself, buttons and all (a notification message has none, and an older app would show no data
+ *   message, so only such an app gets one). A press of one that grants something asks to unlock the phone.
  */
 /** `to.user`: the person it is for (the app opens it in that account); `to.account`: their name, shown when the
- *  phone holds several accounts (iOS: the subtitle; Android: the start of the text). */
-export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: number, now = Date.now(), to: { user?: string; account?: string } = {}): object {
+ *  phone holds several accounts (iOS: the subtitle; Android: the start of the text); `to.platform` and
+ *  `to.answers`: the device, and whether its app draws answers (NativePushDevice.answers). */
+export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: number, now = Date.now(),
+  to: { user?: string; account?: string; platform?: 'android' | 'ios'; answers?: boolean } = {}): object {
   const loud = message.urgency === 'high' || message.urgency === 'critical';
   const account = to.account?.trim().slice(0, 60);
+  const answers = message.answers?.length && message.ask ? message.answers : undefined;
+  const ask = answers ? { ask: message.ask!, ...(message.item ? { item: message.item } : {}) } : {};
+  const data = { url: message.url, tag: message.tag, urgency: message.urgency, ...(to.user ? { user: to.user } : {}), ...ask };
+  const android = { priority: loud ? 'HIGH' : 'NORMAL', ttl: `${ttlSeconds}s`, collapse_key: collapseId(message.tag) };
+  if (answers && to.platform === 'android' && to.answers) {
+    return { message: { token, android, data: { ...data, type: 'ask', title: message.title, body: account ? `${account} · ${message.body}` : message.body,
+      answers: JSON.stringify(answers.map(({ id, label, primary, negative, unlock }) => ({ id, label, ...(primary ? { primary } : {}),
+        ...(negative ? { negative } : {}), ...(unlock ? { unlock } : {}) }))),
+      ...(message.whole ? { whole: '1' } : {}), ...(loud ? { sound: '1' } : {}), ...(message.image ? { image: message.image } : {}) } } };
+  }
+  const category = answers && to.platform !== 'android' ? answerCategory(answers, message.whole) : undefined;
   return { message: {
     token,
     notification: { title: message.title, body: message.body },
-    data: { url: message.url, tag: message.tag, urgency: message.urgency, ...(to.user ? { user: to.user } : {}) },
-    android: { priority: loud ? 'HIGH' : 'NORMAL', ttl: `${ttlSeconds}s`, collapse_key: collapseId(message.tag),
+    data,
+    android: { ...android,
       // The tag (one per task) replaces its earlier notification instead of stacking.
       notification: { tag: message.tag, ...(loud ? { sound: 'default' } : {}), ...(account ? { body: `${account} · ${message.body}` } : {}),
         // The question's picture, shown expanded (iOS would need a notification service extension the app does not have).
@@ -50,7 +72,8 @@ export function fcmRequestBody(token: string, message: PushMessage, ttlSeconds: 
     apns: {
       headers: { 'apns-priority': loud ? '10' : '5', 'apns-push-type': 'alert',
         'apns-expiration': String(Math.floor(now / 1000) + ttlSeconds), 'apns-collapse-id': collapseId(message.tag) },
-      payload: { aps: { ...(loud ? { sound: 'default' } : {}), ...(account ? { alert: { title: message.title, subtitle: account, body: message.body } } : {}) } },
+      payload: { aps: { ...(loud ? { sound: 'default' } : {}), ...(account ? { alert: { title: message.title, subtitle: account, body: message.body } } : {}),
+        ...(category ? { category: category.id } : {}) } },
     },
   } };
 }
@@ -106,7 +129,7 @@ export class NativePush {
   }
 
   /** Send one message to one device. Throws only when native push is not configured. */
-  async send(token: string, message: PushMessage, ttlSeconds: number, to: { user?: string; account?: string } = {}): Promise<FcmOutcome> {
+  async send(token: string, message: PushMessage, ttlSeconds: number, to: Parameters<typeof fcmRequestBody>[4] = {}): Promise<FcmOutcome> {
     return this.post(fcmRequestBody(token, message, ttlSeconds, Date.now(), to));
   }
 

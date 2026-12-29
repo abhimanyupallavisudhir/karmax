@@ -1,5 +1,6 @@
 import Capacitor
 import Foundation
+import UserNotifications
 
 /// The phone's own surfaces, for the console (web/app.js `// ── the phone apps`;
 /// wiki features/phone-apps § Entry points). Same methods as Android's.
@@ -9,6 +10,9 @@ import Foundation
 ///   finishShare({id})
 ///   setContext({organizationId|null, forMe}) — the organization Siri asks in
 ///   assistant() → {available: false}: iOS has no assistant role (Siri asks tavya through App Shortcuts)
+///   pushFeatures() → {answers}: this build shows an ask's answers as notification buttons
+///   setAnswerCategories({categories: [{id, actions: [{id, label, destructive?}]}]}) — the server's fixed answer sets
+///     (src/domain/ask-answers.ts NOTIFICATION_CATEGORIES), registered ahead as iOS needs: a push names one (`aps.category`)
 @objc(TavyaPhonePlugin)
 public class TavyaPhonePlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "TavyaPhonePlugin"
@@ -19,7 +23,9 @@ public class TavyaPhonePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "finishShare", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setContext", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "assistant", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "openAssistantSettings", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "openAssistantSettings", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "pushFeatures", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setAnswerCategories", returnType: CAPPluginReturnPromise)
     ]
 
     static let maxChunkBytes = 1024 * 1024
@@ -70,6 +76,31 @@ public class TavyaPhonePlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func openAssistantSettings(_ call: CAPPluginCall) {
         call.reject("iPhone has no assistant app setting; ask Siri “Ask tavya”", "unavailable")
+    }
+
+    @objc func pushFeatures(_ call: CAPPluginCall) {
+        call.resolve(["answers": true])
+    }
+
+    /// An ask's answers as its notification's buttons (#1852, wiki features/push-and-voice § Answers in a notification).
+    /// Every button opens the app (`.foreground`, so the phone is unlocked first; `.authenticationRequired` says so
+    /// outright), whose console — the person's own browser session, the only thing that decides (#1816) — gives the
+    /// answer it names (`pushNotificationActionPerformed`'s `actionId`). A refusal shows as destructive.
+    @objc func setAnswerCategories(_ call: CAPPluginCall) {
+        guard let list = call.getArray("categories") as? [[String: Any]] else { return call.reject("categories is required") }
+        let categories = Set(list.compactMap { entry -> UNNotificationCategory? in
+            guard let id = entry["id"] as? String, id.hasPrefix("tavya."), let actions = entry["actions"] as? [[String: Any]] else { return nil }
+            let buttons = actions.prefix(3).compactMap { action -> UNNotificationAction? in
+                guard let answer = action["id"] as? String, let label = action["label"] as? String,
+                      !answer.isEmpty, !label.isEmpty, label.count <= 40 else { return nil }
+                var options: UNNotificationActionOptions = [.foreground, .authenticationRequired]
+                if action["destructive"] as? Bool == true { options.insert(.destructive) }
+                return UNNotificationAction(identifier: answer, title: label, options: options)
+            }
+            return buttons.isEmpty ? nil : UNNotificationCategory(identifier: id, actions: buttons, intentIdentifiers: [], options: [])
+        })
+        UNUserNotificationCenter.current().setNotificationCategories(categories)
+        call.resolve()
     }
 }
 

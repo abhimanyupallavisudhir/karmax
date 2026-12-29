@@ -57,7 +57,9 @@ public final class PushTokenWorker extends Worker {
         }, (slot, value) -> {
             try {
                 TavyaServer.forSlot(context, slot).post("/api/user/push-subscriptions",
-                    new JSONObject().put("kind", "fcm").put("platform", "android").put("token", value).put("rotated", true));
+                    new JSONObject().put("kind", "fcm").put("platform", "android").put("token", value).put("rotated", true)
+                        // This app draws an ask's answers as its notification's buttons (AskNotification).
+                        .put("answers", true));
             } catch (JSONException e) {
                 throw new IllegalStateException(e);
             }

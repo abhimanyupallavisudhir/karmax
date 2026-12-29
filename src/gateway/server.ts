@@ -98,6 +98,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { validTimeZone } from '../domain/ring-policy.js';
 import { pushTag } from '../domain/alert-text.js';
+import { NOTIFICATION_CATEGORIES } from '../domain/ask-answers.js';
 import { pushMessage, type PushMessage } from '../collaboration/push-delivery.js';
 import type { TodoItemView, TodoList } from '../domain/todos.js';
 import { fileURLToPath } from 'node:url';
@@ -523,7 +524,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/chat-links' || p === '/api/chat-links/pending' || /^\/api\/user\/chat-links(?:\/[^/]+)?$/.test(p)) return 'none';
   // A person's own devices, and the public key they subscribe with.
   if (p === '/api/push/key' || /^\/api\/user\/push-subscriptions(?:\/[^/]+)?$/.test(p) || p === '/api/user/push-sends' || p === '/api/user/push-test'
-    || p === '/api/push/open-tags' || p === '/api/push/events') return 'none';
+    || p === '/api/push/open-tags' || p === '/api/push/events' || p === '/api/push/answer-categories') return 'none';
   // The person's own sessions and work; the handler requires unscoped personal access.
   if (p === '/api/user/sign-out-everywhere') return 'none';
   // A person's own alert state (#1596): the tip about a missed ask, what their alerts did, their test ask,
@@ -6408,6 +6409,8 @@ export class Gateway {
         if (!this.deps.pushKeys) return this.json(res, 404, { error: 'Push notifications are not available on this installation.' });
         return this.json(res, 200, { publicKey: (await this.deps.pushKeys()).publicKey });
       }
+      // The fixed answer sets a phone app registers ahead (#1852: iOS notification categories, src/domain/ask-answers.ts).
+      if (p === '/api/push/answer-categories' && method === 'GET') return this.json(res, 200, { categories: NOTIFICATION_CATEGORIES });
       // What the person's devices should still show (#1546): the service worker and every page close the rest.
       if (p === '/api/push/open-tags' && method === 'GET') {
         const subject = requireHumanSubject(callerIdentity);
@@ -6547,6 +6550,9 @@ export class Gateway {
             if (b.replaces !== undefined && typeof b.replaces !== 'string') return this.json(res, 400, { error: 'replaces must be a device id' });
             if (b.alongside !== undefined && typeof b.alongside !== 'boolean') return this.json(res, 400, { error: 'alongside must be true or false' });
             if (b.rotated !== undefined && typeof b.rotated !== 'boolean') return this.json(res, 400, { error: 'rotated must be true or false' });
+            // An app that draws an ask's answers as buttons (#1852): only such an app gets them (in a data message on Android).
+            if (b.answers !== undefined && typeof b.answers !== 'boolean') return this.json(res, 400, { error: 'answers must be true or false' });
+            const answers = typeof b.answers === 'boolean' ? { answers: b.answers } : {};
             // An app holding several accounts (wiki features/apps-multi-account): this account's row beside the phone's
             // others, lasting as long as this sign-in. Its page (a cookie) and the app (the grant's device token) name the
             // same one: the console session the app grant stands for.
@@ -6554,11 +6560,11 @@ export class Gateway {
             // The phone's token rotated while this account was not on screen: the app moves this sign-in's row, if it has one.
             if (b.rotated) {
               if (!signIn) return this.json(res, 400, { error: 'rotated needs an app sign-in' });
-              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
+              const moved = await store.rotatePushDevice(subject.userId, { token, platform: b.platform, signIn, ...answers, ...(typeof b.label === 'string' ? { label: b.label } : {}) });
               return moved ? this.json(res, 200, shown(moved)) : this.json(res, 404, { error: 'Push is not on for this account on this phone.' });
             }
             return this.json(res, 200, shown(await store.savePushSubscription(subject.userId,
-              { kind: 'fcm', token, platform: b.platform, label: b.label, ...(b.replaces ? { replaces: b.replaces } : {}),
+              { kind: 'fcm', token, platform: b.platform, label: b.label, ...answers, ...(b.replaces ? { replaces: b.replaces } : {}),
                 ...(b.alongside ? { alongside: true, ...(signIn ? { signIn } : {}) } : {}) })));
           }
           // A desktop app (wiki features/desktop-apps): reached over its own /ws connection while it runs.
@@ -19186,7 +19192,7 @@ export class Gateway {
    * ago: a second tap is harmless); one that still waits but no longer offers this answer is `changed`.
    */
   private async answerAsk(req: http.IncomingMessage, token: string, taskId: string, itemId: string, answerId: string, reason?: string):
-    Promise<{ status: number; body: { outcome: 'answered' | 'already' | 'changed'; label?: string; error?: string; code?: string; url?: string } }> {
+    Promise<{ status: number; body: { outcome: 'answered' | 'already' | 'changed'; label?: string; agentWords?: true; error?: string; code?: string; url?: string } }> {
     const api = this.deps.api;
     const found = await api.inlineAnswer(token, taskId, itemId, answerId);
     if (found.state === 'answered') return { status: 200, body: { outcome: 'already' } };
@@ -19195,7 +19201,8 @@ export class Gateway {
     if (answer.reason && !reason?.trim()) return { status: 400, body: { outcome: 'changed', error: `${answer.reason} (reason is required)` } };
     const made = await this.callAs(req, answer.route.method, answer.route.path,
       { ...answer.route.body, ...(answer.reason && reason?.trim() ? { reason: reason.trim() } : {}) });
-    if (made.status >= 200 && made.status < 300) return { status: 200, body: { outcome: 'answered', label: answer.label } };
+    if (made.status >= 200 && made.status < 300)
+      return { status: 200, body: { outcome: 'answered', label: answer.label, ...(answer.agentWords ? { agentWords: true } : {}) } };
     // Refused because someone answered it meanwhile (or a second tap): it no longer waits.
     const after = await api.inlineAnswer(token, taskId, itemId, answerId).catch(() => undefined);
     if (after?.state === 'answered') return { status: 200, body: { outcome: 'already' } };
@@ -19211,7 +19218,7 @@ export class Gateway {
    * ask of theirs with one-tap answers (another ask the same row stands for, or another row's), to show in its place.
    */
   private async answerFromNotification(req: http.IncomingMessage, userId: string, inboxId: string, answerId: string, itemId?: string):
-    Promise<{ status: number; body: { outcome: string; error?: string; label?: string; next?: PushMessage } }> {
+    Promise<{ status: number; body: { outcome: string; error?: string; label?: string; agentWords?: true; next?: PushMessage } }> {
     const { store } = this.deps;
     const inbox = await store.inboxItem(userId, inboxId);
     if (!inbox || inbox.subject) return { status: 200, body: { outcome: 'already' } };
@@ -19224,10 +19231,10 @@ export class Gateway {
     }
     if (!ask) return { status: 200, body: { outcome: 'already' } };
     const made = await this.callAs(req, 'POST', `${target}/asks/${encodeURIComponent(ask)}/answer`, { answer: answerId });
-    const body = (made.body ?? {}) as { outcome?: string; error?: string; label?: string };
+    const body = (made.body ?? {}) as { outcome?: string; error?: string; label?: string; agentWords?: boolean };
     if (made.status !== 200 || body.outcome !== 'answered') return { status: made.status, body: { outcome: body.outcome ?? 'changed', ...(body.error ? { error: body.error } : {}) } };
     const next = await this.nextAskPush(req, inbox, ask).catch(() => undefined);
-    return { status: 200, body: { outcome: 'answered', ...(body.label ? { label: body.label } : {}), ...(next ? { next } : {}) } };
+    return { status: 200, body: { outcome: 'answered', ...(body.label ? { label: body.label } : {}), ...(body.agentWords ? { agentWords: true } : {}), ...(next ? { next } : {}) } };
   }
 
   /** The caller's Status list of a task with its one-tap answers; undefined: not theirs to read; null: unreadable. */
