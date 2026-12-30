@@ -598,7 +598,31 @@
     if (math && frame.querySelector('.md-math') && typeset) await typeset(frame);
     await Promise.all([...frame.querySelectorAll('img')].map((img) => (img.complete ? null : new Promise((done) => { img.onload = img.onerror = done; }))));
     await document.fonts?.ready;
+    fitCard(frame);
     return frame;
+  }
+
+  // A table may widen a card to this (CSS px) rather than wrap its headers; prose stays at 640 (styles.css .shot-card).
+  const WIDE_CARD = 960;
+  /**
+   * Widens a laid-out card for what prose's 640 px cannot hold: a table, to its
+   * natural width up to WIDE_CARD (past it, its cells wrap); then whatever still
+   * cannot wrap (a row of short values, a long formula), to hold all of it. An
+   * image cannot scroll, so nothing in a card is ever cut off.
+   */
+  function fitCard(frame) {
+    const card = frame.querySelector('.shot-card');
+    const content = card.querySelector('.shot-content');
+    const edges = card.offsetWidth - content.clientWidth;
+    let wants = 0;
+    for (const table of content.querySelectorAll('.md-table')) {
+      table.style.width = 'max-content';
+      wants = Math.max(wants, table.getBoundingClientRect().right - content.getBoundingClientRect().left);
+      table.style.width = '';
+    }
+    if (wants > content.clientWidth) card.style.maxWidth = `${Math.min(WIDE_CARD, Math.ceil(wants) + edges)}px`;
+    const over = content.scrollWidth - content.clientWidth;
+    if (over > 0) { card.style.maxWidth = 'none'; card.style.minWidth = `${card.offsetWidth + over}px`; }
   }
 
   // A card holds at most this much of the selection (CSS px; styles.css .shot-cut): past it, a fade.
