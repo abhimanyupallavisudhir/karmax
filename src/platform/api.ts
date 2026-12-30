@@ -230,11 +230,11 @@ import { approverName, money as askMoney, offeredOwners, personalRequestTitle, s
 import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
-import { ASK_TITLE_MAX, itemAnswers, type AskAnswer } from '../domain/ask-answers.js';
+import { askAlertTitle, itemAnswers, type AskAnswer } from '../domain/ask-answers.js';
 import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
-import { headlineOf, verbatimLine } from '../domain/alert-text.js';
+import { headlineOf } from '../domain/alert-text.js';
 import { louder, passedLoudness } from '../domain/ask-loudness.js';
 import { MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey } from '../domain/model-login-sign-in.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
@@ -6005,8 +6005,7 @@ export class KarmaxApi {
       const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
       const item = this.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
       // Its own words for a notification, when its title will not do there (a login labelled with digits; a site on another domain).
-      const title = item?.alertTitle && verbatimLine(item.alertTitle, ASK_TITLE_MAX) ? item.alertTitle : item?.title;
-      return item?.inlineAnswers?.length ? { item: item.id, title: title!, answers: item.inlineAnswers } : undefined;
+      return item?.inlineAnswers?.length ? { item: item.id, title: askAlertTitle(item), answers: item.inlineAnswers } : undefined;
     } finally {
       await this.deps.tokens.revoke(token).catch(() => undefined);
     }

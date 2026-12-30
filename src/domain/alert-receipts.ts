@@ -9,7 +9,8 @@
  * answered from one of its buttons (`answered`: the server records it as the answer is made).
  *
  * Minimal by design: the ask's id, the surface, the outcome, whether the page
- * was visible and focused, and how long until close. No ask text, no
+ * was visible and focused, how long until close, and how many answer buttons
+ * it put up (#1883). No ask text, no
  * addresses; kept 30 days and erased with the person.
  *
  * On Linux, Chrome reports every close by the desktop's notification server
@@ -32,6 +33,8 @@ export interface AlertReceiptInput {
   focused?: boolean;
   /** How long a notification stood before it closed (outcome `closed`). */
   closeMs?: number;
+  /** How many answer buttons it put up (outcome `shown`; src/domain/ask-answers.ts): 0, it only opens the ask. */
+  buttons?: number;
 }
 
 /** A stored receipt: what a page or worker reported, or the server's own `inbox` `asked`. */
@@ -67,7 +70,8 @@ export function parseAlertReceipts(body: unknown): AlertReceiptInput[] {
     out.push({ inboxId: r.inboxId, surface: r.surface as AlertReceiptInput['surface'], outcome: r.outcome as AlertReceiptInput['outcome'],
       ...(typeof r.visible === 'boolean' ? { visible: r.visible } : {}),
       ...(typeof r.focused === 'boolean' ? { focused: r.focused } : {}),
-      ...(r.outcome === 'closed' && Number.isFinite(closeMs) && closeMs >= 0 ? { closeMs: Math.min(Math.round(closeMs), 86_400_000) } : {}) });
+      ...(r.outcome === 'closed' && Number.isFinite(closeMs) && closeMs >= 0 ? { closeMs: Math.min(Math.round(closeMs), 86_400_000) } : {}),
+      ...(r.outcome === 'shown' && Number.isInteger(r.buttons) && Number(r.buttons) >= 0 && Number(r.buttons) <= 6 ? { buttons: Number(r.buttons) } : {}) });
   }
   return out;
 }

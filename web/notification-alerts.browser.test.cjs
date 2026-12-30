@@ -29,9 +29,9 @@ function statement(prefix) {
   return src.slice(start, src.indexOf(';\n', start) + 1);
 }
 const code = [
-  statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const alertsHere = '), statement('const liveInboxItem = '), statement('let pushTagsUnread = '),
+  statement('const URGENCY_LEVELS = '), statement('const NOTIFY_DEFAULTS = '), statement('const alertsHere = '), statement('const liveInboxItem = '), statement('let pushTagsUnread = '), statement('const ALERT_ANSWER_KINDS = '),
   ...['urgencyRank', 'isInboxNotice', 'forMeCount', 'inboxRowLabel', 'notifyPrefs', 'inboxArrivals', 'inboxListedAt', 'arrivalGroup',
-    'announceInbox', 'notifyLevel', 'inboxTitle', 'showVisualNotification', 'syncNotificationAlerts', 'updateBell',
+    'announceInbox', 'notifyLevel', 'inboxTitle', 'showVisualNotification', 'alertAnswers', 'drawAlertAnswers', 'syncNotificationAlerts', 'updateBell',
     'markInboxItemReadLocally', 'markInboxItemRead', 'isNewTabClick', 'loadInbox', 'linkedInboxItem', 'inboxState', 'resyncPushNotifications',
     'pageAlertState'].map(fn),
   // Receipts go nowhere here; no desktop or phone app; an ask opens nowhere in particular.

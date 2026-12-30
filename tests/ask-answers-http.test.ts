@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { appGrantFixture, type AppGrantFixture } from './helpers/app-grants.js';
 import { PermissionRequests } from '../src/platform/permission-requests.js';
+import { VaultItems } from '../src/autonomy/vault-items.js';
+import { lentSites } from '../src/platform/lent.js';
 
 /**
  * #1852: a notification's button answers the ask it is about (POST /api/inbox/:id/answer), as its task-list row
@@ -115,5 +117,71 @@ describe('answering an ask from its notification', () => {
 
   it('someone else\'s inbox row, or none: "already", and nothing else said', async () => {
     expect((await f.call('POST', '/api/inbox/inbox_nope/answer', undefined, { answer: 'allow' })).body).toEqual({ outcome: 'already' });
+  });
+});
+
+/**
+ * #1883: the page's own alert (the banner a tavya page shows while it is in sight, in place of the held ring) offers
+ * what a notification of the ask offers (GET /api/inbox/:id/answers: pushAnswers → notificationAnswers), read as the
+ * person, and answers through the notification's own call with surface in-app. The owner's case: «indike»-org #96's
+ * "Let agents use sshoc.eu as you?" showed only an open link.
+ */
+describe('the page\'s own alert answers as a notification does (#1883)', () => {
+  async function waitingTask(title: string, text: string) {
+    const { store } = f.g;
+    const task = await store.createTask({ projectId: f.site.id, title, workflow: 'software-dev', workflowVersion: '1',
+      params: { prompt: title }, createdBy: { kind: 'user', userId: f.user.id } } as never);
+    const ask = { id: `ask-${task.id}`, role: 'agent', text, ts: Date.now(), asks: true };
+    await store.saveView(task.id, { taskId: task.id, title, workflow: 'software-dev', stage: 'do', status: 'waiting',
+      waitingFor: { kind: 'human', audience: ['@creator'], detail: text }, messages: [ask], actions: [], state: {}, updatedAt: Date.now() } as never);
+    await store.appendEvent({ taskId: task.id, type: 'task.escalated', ts: Date.now(), payload: { audience: ['@creator'], detail: text, urgency: 'critical' } });
+    const inbox = (await store.listInbox(f.user.id, f.organization.id)).find((row) => row.taskId === task.id && row.kind === 'escalated')!;
+    expect(inbox, 'its inbox row').toBeTruthy();
+    return { task, inbox, ask };
+  }
+  const form = (body: unknown) => `\`\`\`form\n${JSON.stringify(body)}\n\`\`\``;
+
+  it('a grant: Allow and Deny under the ask\'s own title; given from the page, as the person; then nothing is left', async () => {
+    const { store } = f.g;
+    const task = await store.createTask({ projectId: f.site.id, title: 'Search visibility', workflow: 'software-dev', workflowVersion: '1',
+      params: { prompt: 'look' }, createdBy: { kind: 'user', userId: f.user.id } } as never);
+    const asked = await new VaultItems(store, undefined, undefined, f.organization.id, undefined, f.site.id)
+      .requestSite({ taskId: task.id, projectId: f.site.id, owner: f.user.id, site: { site: 'sshoc.eu', reason: 'signed-in' } });
+    expect(asked.status).toBe('needs_approval');
+    const inbox = (await store.listInbox(f.user.id, f.organization.id)).find((row) => row.taskId === task.id && row.kind === 'approval-requested')!;
+    const offered = await f.call('GET', `/api/inbox/${inbox.id}/answers`);
+    expect(offered.status, JSON.stringify(offered.body)).toBe(200);
+    expect(offered.body).toEqual({ item: `credential:${(asked as { requestId: string }).requestId}`, title: 'Let agents use sshoc.eu as you?', unlock: true,
+      answers: [{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }] });
+    // Only the person's browser decides (#1816): their CLI is offered nothing.
+    const cli = await f.deviceLogin();
+    expect((await f.call('GET', `/api/inbox/${inbox.id}/answers`, { bearer: cli.access_token })).body).toEqual({ answers: [] });
+
+    const answered = await f.call('POST', `/api/inbox/${inbox.id}/answer`, undefined, { answer: 'allow', item: offered.body.item, surface: 'in-app' });
+    expect(answered.body, JSON.stringify(answered.body)).toMatchObject({ outcome: 'answered', label: 'Allow' });
+    expect((await lentSites(store, f.user.id)).map((lent) => lent.site)).toContain('sshoc.eu');
+    expect((await store.alertReceiptsFor(f.user.id, inbox.id)).map((r) => `${r.surface}:${r.outcome}`)).toContain('in-app:answered');
+    expect((await f.call('GET', `/api/inbox/${inbox.id}/answers`)).body).toEqual({ answers: [] });
+  });
+
+  it('a quick question: its options, all of them; answered, the agent is told the choice', async () => {
+    const { task, inbox, ask } = await waitingTask('Hero image', `Which hero image?\n\n${form({ label: 'Which hero image?', options: ['Skyline', 'Workshop'] })}`);
+    const offered = await f.call('GET', `/api/inbox/${inbox.id}/answers`);
+    expect(offered.body).toEqual({ item: `form:${ask.id}:0`, whole: true, answers: [{ id: 'o0', label: 'Skyline' }, { id: 'o1', label: 'Workshop' }] });
+    const answered = await f.call('POST', `/api/inbox/${inbox.id}/answer`, undefined, { answer: 'o1', item: offered.body.item, surface: 'in-app' });
+    expect(answered.body, JSON.stringify(answered.body)).toMatchObject({ outcome: 'answered', label: 'Workshop', agentWords: true });
+    void task;
+  });
+
+  it('a code ask: the code needs words, so nothing but its Resend code (the row\'s and the notification\'s rule)', async () => {
+    const { inbox } = await waitingTask('Sign in', `Google texted you a code.\n\n${form({ title: 'Google code', fields: [{ name: 'code', label: 'Code', type: 'code' }] })}`);
+    const offered = await f.call('GET', `/api/inbox/${inbox.id}/answers`);
+    expect(offered.body.answers.map((a: any) => a.label)).toEqual(['Resend code']);
+  });
+
+  it('a question that needs words, a notice, or someone else\'s row: none', async () => {
+    const { inbox } = await waitingTask('Why', `Why did the deploy fail?\n\n${form({ fields: [{ name: 'why', label: 'Why', type: 'paragraph' }] })}`);
+    expect((await f.call('GET', `/api/inbox/${inbox.id}/answers`)).body).toEqual({ answers: [] });
+    expect((await f.call('GET', '/api/inbox/inbox_nope/answers')).body).toEqual({ answers: [] });
   });
 });
