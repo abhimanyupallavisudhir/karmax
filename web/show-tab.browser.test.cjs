@@ -1,8 +1,10 @@
 // Show tab (task #1758, wiki features/browser-extension § Show tab): admin-docs #12
 // told its person to "finish signup in the open Tello tab", and he could not find
 // it. Now a task that waits on its person while it has pages open in their browser
-// shows Show tab on its ask in the conversation, on its Status card and on its For
-// you row; an agent's link to one of its pages (`#tab-<page>`) is the same button.
+// shows Show tab on its ask in the conversation and on its Status card; an agent's
+// link to one of its pages (`#tab-<page>`) is the same button. Never in a task list
+// (the owner, 2026-12-29: "Show tab shouldn't be in the task lists"): the task's
+// own page is where it is answered.
 // A click asks tavya to bring that tab to the front and shows it live here (a
 // window can stay behind others: Linux and Wayland let no program raise its own;
 // on a phone the computer is elsewhere); when it cannot, it says why in one line
@@ -50,7 +52,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
     const task = { id: 't', projectId: 'p', num: 1, title: 'Sign up for Trello', workflow: 'software-dev', params: {}, tags: [], lastView: waiting };
     const open = async ({ pages = [TRELLO], shown = () => ({ shown: true, page: 2, browser: 'Chrome on macOS' }), path = '/org/workspace/tasks/1', phone = false, text = ASK, attachments,
       viewOf = (query) => ({ shown: true, page: Number(query.get('page')), browser: 'tavya’s browser on ThinkPad', image: picture, title: 'Create your Trello account', site: 'trello.com', at: Date.now() }),
-      userAgent = IPHONE, drive } = {}) => {
+      userAgent = IPHONE, drive, api: more } = {}) => {
       const messages = [
         { id: 'm0', role: 'user', text: 'Sign me up for Trello', ts: T0, author: 'user:u' },
         { id: 'm1', role: 'agent', text, ts: T0 + 3000, asks: true },
@@ -64,8 +66,12 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
         ...(phone ? { userAgent, isMobile: true, hasTouch: true } : {}) });
       const sent = [];
       const viewed = [];
+      const reads = [];
       const state = { pages };
-      await fakeConsole(context, { project, tasks: [task], async api(p, request) {
+      await fakeConsole(context, { project, tasks: [task], async api(p, request, url) {
+        const answer = await more?.(p, request, url);
+        if (answer !== undefined) return answer;
+        if (p === '/api/user/browser/pages') reads.push(p);
         if (p === '/api/user/browser/pages') return { tasks: state.pages.length ? { t: state.pages } : {}, paths: state.pages.length ? { t: '/org/workspace/tasks/1' } : {} };
         if (p === '/api/user/browser/pages/show') {
           const body = request.postDataJSON();
@@ -104,7 +110,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
       await page.goto(`http://console.test${path}`);
-      return { context, page, errors, sent, viewed, said, tabViews };
+      return { context, page, errors, sent, viewed, said, tabViews, reads };
     };
     /** The live view opened on that page, then closes. */
     const liveView = async (page, viewed, n) => {
@@ -228,16 +234,51 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       await context.close();
     }
 
-    // ── A task row that waits on you (For you, any list) ──
-    {
-      const { context, page, errors, sent, viewed } = await open({ path: '/org/workspace' });
+    // ── Never in a task list: not on a row that waits on you, nor as its ask's chip; the list reads no pages ──
+    for (const [where, path] of [['a project list', '/org/workspace'], ['For me', '/org']]) {
+      const tab = { kind: 'open', label: 'Create your Trello account', target: 'http://console.test/org/workspace/tasks/1#tab-2' };
+      const check = { kind: 'run', label: 'Check the form', command: 'echo ok' };
+      const ask = { id: 'question:m1', kind: 'question', owner: 'you', title: 'Finish signup in the Trello tab', open: true, mayDecide: true, done: false,
+        createdBy: 'system:asks', createdAt: T0 + 3000, updatedAt: T0 + 3000, messageId: 'm1', attachments: [tab, check] };
+      const { context, page, errors, reads } = await open({ path, api: (p) => {
+        if (p === '/api/organizations/o/search') return { tasks: [task], total: 1, offset: 0, limit: 200, tags: [], mine: { t: ['escalated'] },
+          projects: [{ id: 'p', name: 'Workspace', organizationId: 'o' }] };
+        if (p === '/api/tasks/t/status' && path === '/org') return { items: [ask], reviewsForYou: [] };
+        return undefined;
+      } });
       const row = page.locator('.task-row[data-id="t"]');
-      await row.locator('.show-tab').waitFor();
-      if (shots) await page.screenshot({ path: `${shots}/row-desktop.png` });
-      await row.locator('.show-tab').click();
-      await liveView(page, viewed, 2);
-      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
-      assert.ok(!/\/tasks\//.test(page.url()), 'the row did not open');
+      await row.waitFor();
+      if (path === '/org') {
+        // The ask's other evidence stays on its row; its tab does not.
+        await row.locator('.row-evidence .status-att-chip').waitFor();
+        assert.deepEqual((await row.locator('.row-evidence .status-att-chip').allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim()), ['⚡ Check the form'], `${where}: the ask's other evidence`);
+      } else await page.waitForTimeout(500);
+      if (shots) await page.screenshot({ path: `${shots}/row-${path === '/org' ? 'for-me' : 'project'}-desktop.png` });
+      assert.equal(await page.locator('#main .show-tab, #main .show-tab-menu, #main .show-tab-link').count(), 0, `${where}: no Show tab`);
+      assert.deepEqual(reads, [], `${where}: a list reads no browser pages`);
+      // Its own page still has it.
+      await row.locator('a.row-link').click({ force: true });
+      await page.locator('#ck-thread .msg-show-tab .show-tab').waitFor();
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    // An ask whose only evidence is its tab: its row offers nothing to open, so it shows no ask at all.
+    {
+      const tab = { kind: 'open', label: 'Create your Trello account', target: 'http://console.test/org/workspace/tasks/1#tab-2' };
+      const ask = { id: 'question:m1', kind: 'question', owner: 'you', title: 'Finish signup in the Trello tab', open: true, mayDecide: true, done: false,
+        createdBy: 'system:asks', createdAt: T0 + 3000, updatedAt: T0 + 3000, messageId: 'm1', attachments: [tab] };
+      const statusReads = [];
+      const { context, page, errors } = await open({ path: '/org', api: (p) => {
+        if (p === '/api/organizations/o/search') return { tasks: [task], total: 1, offset: 0, limit: 200, tags: [], mine: { t: ['escalated'] },
+          projects: [{ id: 'p', name: 'Workspace', organizationId: 'o' }] };
+        if (p === '/api/tasks/t/status') { statusReads.push(p); return { items: [ask], reviewsForYou: [] }; }
+        return undefined;
+      } });
+      await page.locator('.task-row[data-id="t"]').waitFor();
+      await page.waitForFunction(() => !document.querySelector('[data-row-decisions][data-loading]'));
+      assert.ok(statusReads.length > 0, 'the row read its asks');
+      assert.equal(await page.locator('.task-row[data-id="t"] .row-decision').count(), 0);
+      assert.equal(await page.locator('#main .show-tab-link').count(), 0);
       assert.deepEqual(errors, []);
       await context.close();
     }

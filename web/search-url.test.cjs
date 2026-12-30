@@ -314,6 +314,7 @@ eval(extractFn('setQuery'));
   global.applyRoute = async () => {};
   global.closeTaskFormPage = () => {};
   global.publicRouteAllowed = () => true;
+  global.loadNewConsoleAt = () => false; // a current console: navigation stays in place
   eval(extractConst('ORIGIN_PARAM'));
   for (const fn of ['taskLikeRoute', 'originPath', 'taskOrigin', 'pageScroller', 'hereOrigin', 'linkOrigin', 'originHref',
     'adoptOriginParam', 'taskBackRoute', 'closeTask', 'spaNavigate']) eval(extractFn(fn));
