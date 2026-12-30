@@ -491,7 +491,9 @@ export function agentCommands(host) {
         // item's domains, checked in that frame at the moment of writing. Refused → the value is dropped, nothing typed.
         // Without `value`, only checked (tavya then resolves the value and sends it).
         const { tabId, pageId } = await host.pages.get(task, args.page_id);
-        const { site } = await checkPage(tabId);
+        // The tab's own address goes with a refusal (`page`): tavya asks to add the field's site to the login only when
+        // its frame is of the same site as the tab (wiki features/login-sites § Adding a site).
+        const { site, url: page } = await checkPage(tabId);
         const target = await node(tabId, args.uid);
         const domains = Array.isArray(args.domains) ? args.domains.map(String).filter(Boolean) : [];
         if (!domains.length) throw refuse('No domains to check the field against.', { code: 'bad_request' });
@@ -502,10 +504,10 @@ export function agentCommands(host) {
         if (written?.error === 'page_changed') throw refuse('The page changed since your snapshot: take_snapshot again.', { code: 'stale_uid' });
         if (written?.error === 'not_text') throw refuse('That element is not a text field.', { code: 'bad_request' });
         if (written?.error === 'no_option') throw refuse('That dropdown has no option with the value tavya sent.', { code: 'bad_request' });
-        if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin });
+        if (written?.error === 'insecure') throw refuse(`Refused: the field's page (${written.origin}) is not https.`, { code: 'origin_mismatch', origin: written.origin, page });
         if (written?.error || !written?.origin) {
           throw refuse(`Refused: the field is on ${written?.origin ?? 'another page'}, which is not one of the credential's sites (${domains.join(', ')}).`,
-            { code: 'origin_mismatch', origin: written?.origin ?? '' });
+            { code: 'origin_mismatch', origin: written?.origin ?? '', page });
         }
         if (value === null) return { ...(await pageInfo(tabId, pageId)), checked: true, origin: written.origin, ...(written.options ? { options: written.options } : {}) };
         // A character in a box (or a dropdown) of its own is remembered too: snapshots mask it, scripts are refused.

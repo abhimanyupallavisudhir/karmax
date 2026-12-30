@@ -75,6 +75,16 @@ export async function fillInWorld(world: World, args: {
   return { origin: parsed.origin };
 }
 
+/** `locateFillPage` (fill.ts) in a remote world's browser: the helper's `--locate` mode, run inside the world. */
+export async function locateInWorld(world: World, args: { selector: string; cdpUrl: string; timeoutMs?: number }): Promise<string | undefined> {
+  await world.writeFile(HELPER_REL, HELPER_SOURCE);
+  const res = await world.exec('node', [HELPER_REL, '--locate', args.selector, args.cdpUrl], { cwd: world.handle.root, input: '', timeoutMs: args.timeoutMs ?? 30_000 });
+  try {
+    const origin = JSON.parse(res.stdout || '{}').origin;
+    return res.code === 0 && typeof origin === 'string' && origin ? origin : undefined;
+  } catch { return undefined; }
+}
+
 const HOST_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const shellQuote = (value: string) => `'${value.replace(/'/g, `'"'"'`)}'`;
 

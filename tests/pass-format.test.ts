@@ -166,6 +166,13 @@ describe('named fields: `Key: value` lines (wiki features/blind-use § Bank sign
       secrets: { password: 'hunter2', note: 'Call 0800 if locked out\nhttps://bank.example/help\n' },
     });
   });
+  it('takes every url: line as a site (browserpass): the first is the url field, the others stay in the note', () => {
+    const body = 'pw\nurl: https://digidocs.natwest.com/\nCRN: 1234567890\nURL: www.onlinebanking.natwest.com/login\nurl: "https://digidocs.natwest.com/x"\nurl://odd\n';
+    const parsed = parsePassItem(body);
+    expect(parsed.domains).toEqual(['digidocs.natwest.com', 'www.onlinebanking.natwest.com']);
+    expect(parsed.named).toEqual([{ name: 'url', value: 'https://digidocs.natwest.com/', secret: false }, { name: 'CRN', value: '1234567890', secret: true }]);
+    expect(parsed.secrets.note).toBe('URL: www.onlinebanking.natwest.com/login\nurl: "https://digidocs.natwest.com/x"\nurl://odd\n');
+  });
   it('keys are case-insensitive, the first of each wins, and lines that do not parse stay in the note', () => {
     const body = 'pw\npin: 1111\nPIN: 2222\n  indented: no\n# comment: no\nempty:\n- item: no\nUrl://odd\n';
     const parsed = parsePassItem(body);

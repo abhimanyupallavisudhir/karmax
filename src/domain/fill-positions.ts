@@ -1,3 +1,4 @@
+import { BRAND } from './brand.js';
 /**
  * Some characters of a vault value, for sign-ins that ask for them ("enter the 2nd, 4th and 6th digit of your PIN",
  * "the last four digits of your card"): wiki features/blind-use § Bank sign-ins. Pure: the gateway resolves the value,
@@ -82,3 +83,6 @@ export const FILL_FIELD_HELP = 'Default: the item\'s secret (password, secret or
 
 /** The `positions` parameter of fill_credential. */
 export const FILL_POSITIONS_HELP = 'Only these characters of the value, 1-based in the order the page asks: [2, 4, 6]; "last", "last-1"… count from the end (the last 4 digits: ["last-3", "last-2", "last-1", "last"]). In a grouped number (a card number, a sort code) only digits count. Give one selector/uid for them all or one per position.';
+
+/** What a fill on a site the login does not list does (wiki features/login-sites § Adding a site): the tools say it. */
+export const SITE_NOT_LISTED_NOTE = `A field on a site the login does not list (or a login with no sites) is refused, and ${BRAND} itself asks to add that site to the login (needs_approval, code site_not_listed): do not ask for it in a message or put a step for it on your Status card; you are resumed with the answer, then fill again.`;

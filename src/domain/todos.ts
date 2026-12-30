@@ -160,6 +160,9 @@ export interface TodoItemView extends Omit<TodoItem, 'section'> {
   requestId?: string;
   /** One short plain line under its title wherever it shows (For you, the Status card): a reported payment's agent's words. */
   line?: string;
+  /** What a notification shows instead of the title, when that is clean (KarmaxApi.inboxAnswers): a site request whose title
+   *  names a login by what a notification may not show (`NATWEST 9352`), or asks for a site on another domain. */
+  alertTitle?: string;
   /** The ask the task's current wait is (its waiting card). */
   wait?: boolean;
   /** Whether the reader may decide it (task #1093's rule, the same as its

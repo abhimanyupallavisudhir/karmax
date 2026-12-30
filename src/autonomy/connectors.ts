@@ -110,12 +110,13 @@ function storeKey(item: { named?: Array<{ name: string }> }, field: ItemFieldKey
   return own ? `named:${own.name}` : field;
 }
 
-/** A pass entry as the vault takes it: its path's site and username first (as before), else what its lines say; a
- *  typed entry tavya wrote says its own. */
+/** A pass entry as the vault takes it: its path's username first (as before), else what its lines say; its sites, the
+ *  path's and every `url:` line's (browserpass's convention: one line per site). A typed entry tavya wrote says its own. */
 function passExternal(path: { domains?: string[]; username?: string }, parsed: PassItem): Omit<PassItem, 'domains' | 'username'> & { domains: string[]; username?: string } {
   if (parsed.type !== 'login') return { ...parsed, domains: parsed.domains ?? path.domains ?? [], ...(parsed.username ?? path.username ? { username: parsed.username ?? path.username } : {}) };
   const username = path.username ?? parsed.username;
-  return { ...parsed, domains: path.domains?.length ? path.domains : parsed.domains ?? [], ...(username ? { username } : {}) };
+  const domains = [...new Set([...(path.domains ?? []), ...(parsed.domains ?? [])].map((domain) => domain.toLowerCase()))];
+  return { ...parsed, domains, ...(username ? { username } : {}) };
 }
 
 /**
@@ -655,8 +656,9 @@ function itemFieldsFor(type: VaultItemType): VaultFieldName[] {
 
 /** The import format an item was read with (`provenance.passNotesVersion` / `connectorFormatVersion`): an item read
  * with an earlier one is read again by its next sync, unchanged or not. pass 2: the complete note; pass 3 and the
- * others' 2: named fields (wiki features/blind-use § Bank sign-ins). */
-export const PASS_FORMAT_VERSION = 3;
+ * others' 2: named fields (wiki features/blind-use § Bank sign-ins); pass 4: every `url:` line a site (wiki
+ * features/login-sites § Synced items). */
+export const PASS_FORMAT_VERSION = 4;
 export const CONNECTOR_FORMAT_VERSION = 2;
 
 /** Folder of entries the vault exports into a password store. Earlier releases

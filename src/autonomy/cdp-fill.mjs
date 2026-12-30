@@ -311,9 +311,43 @@ async function main() {
   }
 }
 
+// Identical to LOCATE_IN_PAGE in fill.ts: whether the page's own document holds the field a selector names.
+const LOCATE_IN_PAGE = `(selector) => {
+  let target = selector === '@focused' || selector === '@tab' ? document.activeElement : document.querySelector(selector);
+  while ((selector === '@focused' || selector === '@tab') && target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
+  const field = !!target && target !== document.body && target.tagName !== 'IFRAME' && target.tagName !== 'FRAME'
+    && (target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement || target.isContentEditable
+      || (target instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(target.type)));
+  return { origin: location.origin, found: field };
+}`;
+
+/**
+ * `--locate <selector> <cdpUrl>`: the origin of the page that holds the field (a fill was refused there: wiki
+ * features/login-sites § Adding a site), the first such page in the browser's order, read in an isolated world.
+ * Types nothing, reads no secret. Prints {"origin"} or {"error"}.
+ */
+async function locate(target, locateCdpUrl) {
+  const base = assertLoopback(locateCdpUrl || cdpUrl);
+  const list = await (await fetch(new URL('/json/list', base), { signal: AbortSignal.timeout(TIMEOUT) })).json();
+  for (const page of list.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl && /^https?:/i.test(String(t.url)))) {
+    let session;
+    try {
+      session = await connect(page.webSocketDebuggerUrl);
+      const frameId = (await session.call('Page.getFrameTree'))?.frameTree?.frame?.id;
+      const contextId = (await session.call('Page.createIsolatedWorld', { frameId, worldName: 'karmax-locate' }))?.executionContextId;
+      if (!contextId) continue;
+      const value = (await session.call('Runtime.evaluate', { returnByValue: true, contextId,
+        expression: `(${LOCATE_IN_PAGE})(${JSON.stringify(target)})` }))?.result?.value;
+      if (value?.found) { process.stdout.write(JSON.stringify({ origin: String(value.origin) })); return; }
+    } catch { /* the next page */ } finally { session?.close(); }
+  }
+  fail(`no open page holds ${target}`);
+}
+
 // The sign-in handover helper (session-handover.mjs) imports this file for its
 // CDP client and sets the flag first: as a library it runs nothing.
 export { wsClient, findPage, assertLoopback };
 if (globalThis.KARMAX_CDP_FILL_LIBRARY) { /* imported */ }
+else if (process.argv[2] === '--locate') locate(process.argv[3] ?? '', process.argv[4] ?? '').then(() => process.exit(0)).catch((e) => fail(e?.message ?? String(e)));
 else if (process.argv[2] === '--bridge') void bridge(process.argv[3] ?? '', process.argv[4] ?? '', process.argv[5] ?? '', process.argv[6] === '--any');
 else main().then(() => process.exit(0)).catch((e) => fail(e?.message ?? String(e)));

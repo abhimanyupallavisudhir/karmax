@@ -3,8 +3,9 @@
 // mock) from the real service worker (web/service-worker.js) and the server's
 // real message (pushMessage with itemAnswers), delivered through DevTools'
 // ServiceWorker.deliverPushMessage. Needs Xvfb and ImageMagick:
-//   xvfb-run -a -s "-screen 0 1280x800x24" npx tsx scripts/push-buttons-shot.mts <out dir>
-// Writes <out dir>/push-chrome-linux.png.
+//   xvfb-run -a -s "-screen 0 1280x800x24" npx tsx scripts/push-buttons-shot.mts <out dir> [messages.json [name]]
+// Writes <out dir>/push-chrome-linux.png, or <name>.png for the messages a test wrote (tests/site-request-shots.browser.test.ts).
+// TAVYA_SHOT_DARK=1 asks Chromium for its dark notifications.
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -27,7 +28,7 @@ function message(num: number, title: string, kind: any, urgency: any, event: any
     unread: true, actionable: true, createdAt: 0 }, task, alert: alertText({ kind, task, event, siteName: 'tavya' }) },
   { organization: { name: 'Northwind', slug: 'northwind' }, project: { name: 'Launch' }, siteName: 'tavya', answers, item: item.id, itemTitle: item.title });
 }
-const ALL = [
+const SAMPLES = [
   message(1731, 'Book the venue for the offsite', 'approval-requested', 'critical', { type: 'credential.approval-requested', payload: { itemType: 'login' } },
     { id: 'credential:vreq_1', kind: 'credential', requestId: 'vreq_1', section: 'you', title: 'Use your Hall & Co. login', mayDecide: true, open: true,
       actions: [{ label: 'Allow', primary: true, route: route('/x', { action: 'task' }) }, { label: 'Deny', route: route('/x', { action: 'deny' }) }] }),
@@ -41,6 +42,9 @@ const ALL = [
     { id: 'form:m:0', kind: 'question', section: 'you', title: 'Which hero image?', mayDecide: true, open: true,
       form: JSON.stringify({ label: 'Which hero image?', options: [{ label: 'Skyline', recommended: true }, 'Workshop'] }) }),
 ];
+const ALL: ReturnType<typeof message>[] = process.argv[3] ? JSON.parse(fs.readFileSync(path.resolve(process.argv[3]), 'utf8')) : SAMPLES;
+const NAME = process.argv[4] || 'push-chrome-linux';
+const DARK = process.env.TAVYA_SHOT_DARK === '1';
 const server = http.createServer((req, res) => {
   const url = new URL(req.url!, 'http://localhost');
   if (url.pathname === '/') { res.setHeader('content-type', 'text/html'); return res.end('<title>tavya</title><body>tavya</body>'); }
@@ -55,7 +59,7 @@ const server = http.createServer((req, res) => {
 });
 await new Promise<void>((done) => server.listen(4917, done));
 const context = await chromium.launchPersistentContext(profile, { headless: false, viewport: { width: 900, height: 600 },
-  args: ['--disable-features=NativeNotifications,SystemNotifications', '--window-position=0,0', '--window-size=900,600', '--host-resolver-rules=MAP tavya.io 127.0.0.1:4917', '--unsafely-treat-insecure-origin-as-secure=http://tavya.io'] });
+  args: [...(DARK ? ['--force-dark-mode'] : []), '--disable-features=NativeNotifications,SystemNotifications', '--window-position=0,0', '--window-size=900,600', '--host-resolver-rules=MAP tavya.io 127.0.0.1:4917', '--unsafely-treat-insecure-origin-as-secure=http://tavya.io'] });
 await context.grantPermissions(['notifications'], { origin: 'http://tavya.io' });
 const page = context.pages()[0] ?? await context.newPage();
 await page.goto('http://tavya.io/');
@@ -71,12 +75,12 @@ const parts: string[] = [];
 for (const [i, m] of ALL.entries()) {
   await cdp.send('ServiceWorker.deliverPushMessage', { origin: 'http://tavya.io', registrationId: reg!.registrationId, data: JSON.stringify({ ...m, urgency: 'critical' }) });
   await page.waitForTimeout(1500);
-  execSync(`import -window root ${profile}/s${i}.png && convert ${profile}/s${i}.png -crop 372x260+908+540 +repage -fuzz 5% -trim +repage -bordercolor '#e9eef3' -border 16 ${profile}/n${i}.png`);
+  execSync(`import -window root ${profile}/s${i}.png && convert ${profile}/s${i}.png -crop 372x260+908+540 +repage -fuzz 5% -trim +repage -bordercolor '${DARK ? '#1f2329' : '#e9eef3'}' -border 16 ${profile}/n${i}.png`);
   parts.push(`${profile}/n${i}.png`);
   await page.evaluate(async () => { for (const n of await (await (globalThis as any).navigator.serviceWorker.ready).getNotifications()) n.close(); });
   await page.waitForTimeout(800);
 }
-execSync(`convert ${parts.join(' ')} -background '#e9eef3' -gravity center -append -resize 200% ${out}/push-chrome-linux.png`);
+execSync(`convert ${parts.join(' ')} -background '${DARK ? '#1f2329' : '#e9eef3'}' -gravity center -append -resize 200% ${out}/${NAME}.png`);
 await context.close();
 server.close();
 fs.rmSync(profile, { recursive: true, force: true });

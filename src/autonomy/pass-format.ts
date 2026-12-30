@@ -111,15 +111,31 @@ export function passSecrets(body: string): Secrets {
   return { ...(!isOtp(first) ? { password: first } : {}), note: noteWithoutFields(body, passFieldLines(body)), ...(totp ? { totp } : {}) };
 }
 
-/** A native login's named fields and what they say of it: the `username` line (else `login`, `user`, `email`) and the
- *  `url` line's host. The `username` line is the username, never a named field of its own. */
+/**
+ * The hosts of every `url:` line after line one, in order, each once: browserpass and passff read an entry's sites so
+ * (one `url:` line per site), and so does tavya. The first stays the `url` named field; the others stay in the note.
+ */
+export function passUrlHosts(body: string): string[] {
+  const hosts: string[] = [];
+  for (const line of body.split(/\r?\n/).slice(1)) {
+    const match = /^url[ \t]*:[ \t]*(.*?)[ \t]*$/i.exec(line);
+    const value = match?.[1]?.replace(/^(["'])(.*)\1$/, '$2').trim();
+    if (!value || value.startsWith('//')) continue;
+    const host = hostOf(value).toLowerCase();
+    if (host && !hosts.includes(host)) hosts.push(host);
+  }
+  return hosts;
+}
+
+/** A native login's named fields and what they say of it: the `username` line (else `login`, `user`, `email`) and
+ *  every `url` line's host. The `username` line is the username, never a named field of its own. */
 export function passNamed(body: string): { named: Array<{ name: string; value: string; secret: boolean }>; username?: string; domains?: string[] } {
   const fields = passFieldLines(body);
   const of = (key: string) => fields.find((field) => field.name.toLowerCase() === key)?.value;
   const username = of('username') ?? of('login') ?? of('user') ?? of('email');
-  const host = hostOf(of('url'));
+  const hosts = passUrlHosts(body);
   return { named: fields.filter((field) => field.name.toLowerCase() !== 'username').map(({ name, value, secret }) => ({ name, value, secret })),
-    ...(username && !/[\r\n]/.test(username) ? { username } : {}), ...(host ? { domains: [host] } : {}) };
+    ...(username && !/[\r\n]/.test(username) ? { username } : {}), ...(hosts.length ? { domains: hosts } : {}) };
 }
 
 /** Rewrite one named field's line: only its value changes; a new field is a line added after the others. */
