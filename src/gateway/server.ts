@@ -281,7 +281,7 @@ import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { answerReport, EmptyAnswerError, EmptyReportError, errorReporter, reportAnswerNotice, reportError, reportFromPerson, reportReceipt, reportsOfKey,
   ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
-import { BROWSER_REPORTS_MAX_BYTES, BROWSER_REPORTS_PATH, readCrashReports, reportCrashes, type CrashReport } from '../platform/browser-crashes.js';
+import { BROWSER_REPORTS_MAX_BYTES, BROWSER_REPORTS_PATH, consoleOrigins, readCrashReports, reportCrashes, type CrashReport } from '../platform/browser-crashes.js';
 import { errorReportSettings, reportStatus, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
 import { deleteModelGateway, GATEWAY_PROXY_PATH, modelGatewaysView, saveModelGateway } from '../agent/model-gateways.js';
@@ -3168,12 +3168,13 @@ export class Gateway {
     // A console tab that crashed, as the browser reports it (the Reporting API,
     // src/platform/browser-crashes.ts): sent without credentials, so no sign-in,
     // and before the cross-origin guard, which protects a session this never
-    // reads (a page at an address other than KARMAX_PUBLIC_URL, the phone
-    // app's or a proxy's, still reports). Answered 204 whatever it held, so a
-    // browser never retries a report.
+    // reads. What it may count is decided by the report itself: a page of this
+    // console's own origin, and nothing a sender chooses kept as text.
+    // Answered 204 whatever it held, so a browser never retries a report.
     if (p === BROWSER_REPORTS_PATH && req.method === 'POST') {
       let reports: CrashReport[] | null = null;
-      try { reports = readCrashReports(JSON.parse((await this.rawBody(req, BROWSER_REPORTS_MAX_BYTES)).toString('utf8'))); } catch { /* not a list of reports */ }
+      const origins = consoleOrigins(process.env.KARMAX_PUBLIC_URL?.trim() || undefined, req.headers.host);
+      try { reports = readCrashReports(JSON.parse((await this.rawBody(req, BROWSER_REPORTS_MAX_BYTES)).toString('utf8')), { origins }); } catch { /* not a list of reports */ }
       if (reports?.length && this.errorReportAdmission.admit(`browser-crash:${this.clientAddress(req)}`))
         await reportCrashes(reports).catch((error) => console.warn(`[browser-reports] could not count a crash: ${error instanceof Error ? error.message : String(error)}`));
       res.writeHead(204, { 'cache-control': 'no-store' });

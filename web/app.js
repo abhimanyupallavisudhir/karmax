@@ -5480,6 +5480,8 @@ function postAttachment(kind, body, projectId, upload) {
 // reports the crash (src/platform/browser-crashes.ts) with the keys the page
 // set (Chrome's window.crashReport): so the heavy steps say what they are
 // while they run. `doing(what)` returns the function that says it is over.
+// `what` must be one of CRASH_DOING (src/platform/browser-crashes.ts): the
+// server keeps no other words (anyone can post a report), and a test checks it.
 const doingNow = new Map();
 let crashKeys = null;
 function doing(what) {
