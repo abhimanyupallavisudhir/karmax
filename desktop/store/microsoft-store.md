@@ -116,7 +116,9 @@ In this order, with captions:
 
 ## Age rating (IARC questionnaire)
 
-Category: **Productivity / utility app (not a game)**. Answers: no violence, fear, sexuality, gambling, crude humour, drugs, language. "Users can interact or exchange content": **Yes** — only with members and agents of their own organization, no public profiles or chat with strangers. "Shares the user's location": No. "Digital purchases": **Yes** (plans and credit, through tavya's own checkout). "Unrestricted internet access" (a browser): No. Expected: **3+ / Everyone**, with notices "Users Interact" and "In-App Purchases".
+Answered 2026-12-27 (IARC 10.4): App type **All Other App Types**. Downloaded content with sex, violence or language: No. User Content Sharing: users interact or exchange content **Yes**; shared user content is the primary source of content **Yes** (a project's tasks, files and messages are its members' and agents'); public sharing of nudity or graphic violence No; block users Yes; report users No; chat moderation No; limited to invited friends **Yes** (only members of the same organization). Online content not in the package: Yes, with violence, sexuality, language and drugs all No. Age-restricted products: No. Location shared with other users: No. Digital purchases: **Yes** (plans and credit, tavya's own checkout); random items (loot boxes): No. Cash rewards: No. Browser or search engine: No. News or educational: No. Ratings board or physical media: No.
+
+Result: **IARC 12+**, ESRB **Teen**, PEGI **!** (Parental Guidance), USK 12, Microsoft 12+, with "Users Interact" and "In-App Purchases". The 12+ comes from "user content is the primary source": a 3+ rating would need answering that No.
 
 ## Pricing and availability
 
@@ -151,13 +153,13 @@ tavya is a desktop (Win32/Electron) app packaged with MSIX. It needs runFullTrus
 
 ## Notes for certification (2000)
 
-The sign-in email and password are the App Review demo account's (vault item `vi_mx0tt0gkc3d08d90ad`, `mobile/store/review-notes.md` § Demo account): paste them where the block says, at submission time, never into this file.
+Partner Center keeps these under **Additional Testing Information** (product menu → Supplemental info), not in the submission: the block goes in Description, and the App Review demo account's email and password (vault item `vi_mx0tt0gkc3d08d90ad`, `mobile/store/review-notes.md` § Demo account) as two entries under **Credentials**, since the description must not hold credentials. Never paste them into this file.
 
 ```
 tavya is a to-do list where AI agents do the tasks; the app shows the tavya console (https://tavya.io) and adds File Explorer sync, a tray icon, a global Ask shortcut and notifications.
 
 SIGN IN
-Click "Sign in": the default browser opens tavya.io. Enter the demo account below, then click "Allow"; the browser hands back to the app. Email: <EMAIL> Password: <PASSWORD>. The account has a demo organization (Harbor Studio) with sample projects and tasks; nothing needs buying.
+Click "Sign in": the default browser opens tavya.io. Sign in with the demo account under Credentials, then click "Allow"; the browser hands back to the app. The account has a demo organization (Harbor Studio) with sample projects and tasks; nothing needs buying.
 
 WHERE EACH FEATURE IS
 - File Explorer: Files (menu) → project "Research" → the view menu at the top → "Add to File Explorer". Research appears in File Explorer's navigation pane; files download when opened. "Remove from File Explorer" in the same menu takes it out.
@@ -177,7 +179,7 @@ runFullTrust: see the justification. The startup task ("tavya") starts the File 
 2. The Privacy Policy `2026-12-18.2` is live at https://tavya.io/legal/privacy (it mentions File Explorer).
 3. Bump `version` in `desktop/package.json`, merge, run Desktop with **release** — the release carries the package, `tavya-<version>-x64.appx`. Its Windows job must be green (MSIX installed, self-test inside it, Open at login on and off, the manifest check).
 4. Sign in to the demo account once: answer or archive what the last reviewer left; check project Research has files.
-5. Partner Center → tavya → Start submission: Pricing and availability, Properties, Age ratings (IARC), Packages (upload the .appx), Store listings (English), Submission options (runFullTrust text, notes for certification with the demo credentials). Submit.
+5. Partner Center → tavya → Start submission: Pricing and availability (price: type 0 in the base price, there is no "Free" entry), Properties, Age ratings (IARC; agree to IARC's terms and Save), Packages (upload the .appx: **Store listings unlock only after a package**, which gives them their languages), Store listings (English), Submission options (runFullTrust text). Notes for certification and the demo credentials are on Additional Testing Information. Submit.
 6. Identity: the publisher account's verification (ID and selfie) is done (2026-12-18); Partner Center may still ask the account holder to confirm something by email or phone during the first certification.
 7. After certification: check the listing at https://apps.microsoft.com/detail/9N2M2T8X46HM, install from the Store on a clean Windows, sign in, add a project to File Explorer. Then a follow-up change can point tavya.io/download's Windows button at the Store listing.
 

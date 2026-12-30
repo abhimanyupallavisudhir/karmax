@@ -105,8 +105,10 @@ describe('Microsoft Store submission (desktop/store/microsoft-store.md)', () => 
     expect(features.length).toBeLessThanOrEqual(20);
     for (const feature of features) expect(length(feature), feature).toBeLessThanOrEqual(200);
     expect(text).not.toMatch(/[$€£]\s?\d|\bper month\b/i);
-    // The demo account's credentials are pasted at submission time, never kept here.
-    expect(block('Notes for certification').join('\n')).toContain('<PASSWORD>');
+    // The demo account's credentials go in Partner Center's Credentials list, never in the notes or here.
+    const notes = block('Notes for certification').join('\n');
+    expect(notes).toContain('under Credentials');
+    expect(notes).not.toMatch(/password:|@agentmail|<PASSWORD>/i);
   });
 
   it('lists only capabilities and extensions the package declares', () => {
