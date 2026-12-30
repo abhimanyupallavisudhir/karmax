@@ -115,6 +115,37 @@ it('never reopens a finished task\'s released world for another task', async () 
   expect(f.create).not.toHaveBeenCalled();
 });
 
+// tavya-error fdf6bf34930fa682 (2026-12-24): a task waiting on a 7-day timer
+// had its computer freed (Free computer) after its last save failed. Its only
+// save was its previous generation's, so the world was marked released, the
+// state of a world whose task ended; six days later its turn could never open
+// it ("world was released when the task ended", five retries, then a person).
+it('brings back a live task\'s released world from its latest save, of an earlier generation', async () => {
+  const f = await fixture();
+  await f.finish('waiting');
+  const second = await f.store.registerWorld({ ...(await f.store.currentWorld(f.task.id))!, generation: 2 }, f.project.id);
+  await f.world.destroy();
+  await f.vanish(2);
+  await f.store.setWorldState(second, 'released');
+  expect((await f.core.commitWork(second as WorldHandle, 'after the free')).committed).toBe(true);
+  expect((await f.store.currentWorld(f.task.id))?.generation).toBe(3);
+  expect(await f.store.worldState(f.task.id)).toBe('ready');
+  expect((await f.store.eventsOfType(f.task.id, 'world.recovering')).at(-1)?.payload).toMatchObject({ reason: 'released' });
+});
+
+it('says a live task\'s released world with no save was freed, not that its task ended', async () => {
+  const f = await fixture();
+  await f.finish('waiting');
+  await f.world.destroy();
+  await f.vanish(1);
+  vi.spyOn(f.store, 'latestWorldCheckpoint').mockResolvedValue(undefined);
+  await f.store.setWorldState((await f.store.currentWorld(f.task.id))!, 'released');
+  f.create.mockClear();
+  await expect(f.core.commitWork((await f.store.currentWorld(f.task.id)) as WorldHandle, 'nothing to restore'))
+    .rejects.toThrow(/computer was freed and none of its files were saved/);
+  expect(f.create).not.toHaveBeenCalled();
+});
+
 it('does not rebuild a finished task\'s world whose sandbox vanished', async () => {
   const f = await fixture();
   await f.world.destroy();

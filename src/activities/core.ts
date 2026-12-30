@@ -2175,7 +2175,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     // A finished task's world was torn down on purpose. Leasing it would mark it
     // ready again and let recovery rebuild it (task #552: about 230 leases an
     // hour for eleven hours, for another task forking its agent).
-    if ((await store.worldState(handle.id)) === 'released') throw new Error(`task ${handle.id}'s world was released when the task ended`);
+    if ((await store.worldState(handle.id)) === 'released') throw new Error(await taskEnded(store, handle.id)
+      ? `task ${handle.id}'s world was released when the task ended`
+      : `task ${handle.id}'s computer was freed and none of its files were saved`);
     const existing = typeof handle.meta?.worldLeaseId === 'string' ? (await store.worldLease(handle.meta.worldLeaseId)) : undefined;
     if (existing?.state === 'active') return { handle };
     const projectId = String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? '');
@@ -2458,12 +2460,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
    * managed-compute § Queue) waiting there for good (pramana#137).
    */
   async function restoreHibernated(handle: WorldHandle, taskId: string): Promise<void> {
-    if (!isRemote(handle.kind) || !deps.checkpoints || (await store.worldState(handle.id)) !== 'hibernated') return;
+    const state = await store.worldState(handle.id);
+    // `released` is for a world whose task ended. A live task's world marked so
+    // was freed by an older release (tavya-error fdf6bf34930fa682: Free computer
+    // after a failed save): it comes back from its latest save like a hibernated one.
+    if (!isRemote(handle.kind) || !deps.checkpoints || (state !== 'hibernated' && state !== 'released')) return;
     if (await taskEnded(store, handle.id)) return;
     const current = ((await store.currentWorld(handle.id)) ?? handle) as WorldHandle;
-    const checkpointId = current.checkpointId;
+    const checkpointId = state === 'hibernated' ? current.checkpointId : (await store.latestWorldCheckpoint(handle.id))?.id;
     if (!checkpointId) return;
-    (await record(taskId, 'world.recovering', { checkpointId, reason: 'hibernated' }));
+    (await record(taskId, 'world.recovering', { checkpointId, reason: state }));
     const restored = await deps.checkpoints.restoreWhereTaskRuns(checkpointId, current);
     (await record(taskId, 'world.recovered', { checkpointId, generation: restored.generation, provider: restored.kind }));
   }
