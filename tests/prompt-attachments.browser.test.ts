@@ -138,10 +138,13 @@ describe('prompt attachments', () => {
     expect(pngBytes).toBeGreaterThan(2 * 1024 * 1024);
 
     await paste(prompt, png);
-    // Seen at once, before a byte has arrived: a preview with progress.
+    // Seen before a byte has arrived (the upload is held): a preview with progress,
+    // from a small copy made in the page (web/app.js thumbAttrs; never the full picture: #1878).
     const pending = chips.locator('.img-chip[data-upload]');
     await pending.waitFor();
-    expect(await pending.locator('img').getAttribute('src')).toMatch(/^blob:/);
+    await expect.poll(() => pending.locator('img').getAttribute('src')).toMatch(/^blob:/);
+    expect(await pending.locator('img').evaluate((img: any) => img.decode().then(() => Math.max(img.naturalWidth, img.naturalHeight))))
+      .toBeLessThanOrEqual(480);
     await expect.poll(() => pending.locator('[role="progressbar"]').count()).toBe(1);
     await expect.poll(() => uploads.sent.length).toBe(1);
     // The clipboard's PNG went as WebP, a fraction of its size.

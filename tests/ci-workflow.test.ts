@@ -86,22 +86,171 @@ describe('Docker Hub login', () => {
     expect(step['continue-on-error']).toBe(true);
   });
 
-  // A service whose registry login fails fails the job before any step, with
-  // no anonymous fallback.
-  it('pulls the test shards\' services anonymously', () => {
-    for (const service of Object.values<any>(ci.jobs.test.services))
-      expect(service.credentials).toBeUndefined();
+  it('logs in before the test shards pull PostgreSQL, so its Docker Hub entry pulls authenticated', () => {
+    const steps: Step[] = ci.jobs.test.steps;
+    expect(login(steps)).toBeLessThan(steps.findIndex((step) => step.uses === './.github/actions/pull-image'));
+  });
+});
+
+// A `services:` container is pulled by GitHub from one registry before any
+// step runs: Docker Hub's 429s failed every shard of 13 runs on 2026-12-16
+// (task #1482), ECR Public's "Data limit exceeded" shards from 2026-12-30
+// (task #1880). PostgreSQL now comes from steps, the same digest from the first
+// of several registries that serves it.
+describe('PostgreSQL for the test shards', () => {
+  type Step = { id?: string; name?: string; uses?: string; run?: string; with?: Record<string, string>; env?: Record<string, string> };
+  const test = ci.jobs.test;
+  const steps: Step[] = test.steps;
+  const at = (match: (step: Step) => boolean) => steps.findIndex(match);
+  const pull = steps[at((step) => step.uses === './.github/actions/pull-image')]!;
+  const registries = String(pull?.with?.registries ?? '').split('\n').map((line) => line.trim()).filter(Boolean);
+  const host = (registry: string) => registry.split('/')[0]!;
+
+  it('runs no service container, whose single registry no step can help', () => {
+    expect(test.services).toBeUndefined();
   });
 
-  // So they come from a registry other than Docker Hub: an anonymous service
-  // pull there failed every shard of 13 runs on 2026-12-16 (429 Too Many
-  // Requests, then "authentication required"; task #1482).
-  it('pulls the test shards\' services from outside Docker Hub', () => {
-    for (const service of Object.values<any>(ci.jobs.test.services)) {
-      const registry = String(service.image).split('/')[0]!;
-      expect(registry).toMatch(/\./);
-      expect(registry).not.toMatch(/(^|\.)docker\.io$/);
+  it('pulls the pinned digest from several registries, GHCR first, then three outside GitHub', () => {
+    expect(pull.with?.image).toBe('postgres:16');
+    expect(registries).toEqual(['ghcr.io/${{ github.repository_owner }}/mirror', 'public.ecr.aws/docker/library', 'docker.io/library', 'mirror.gcr.io/library']);
+    expect(new Set(registries.map(host)).size).toBe(registries.length);
+    // GHCR with the job's own read-only token: no anonymous pull limit; a fork's token reads it too.
+    expect(pull.with?.token).toBe('${{ github.token }}');
+    expect(test.permissions).toEqual({ contents: 'read', packages: 'read' });
+    expect(pinnedImages()).toContainEqual(expect.stringMatching(/^postgres:16@sha256:[0-9a-f]{64}$/));
+  });
+
+  it('starts PostgreSQL before the installs and waits for it, over TCP, only before the tests', () => {
+    const start = at((step) => step.name === 'Start PostgreSQL');
+    const wait = at((step) => step.name === 'Wait for PostgreSQL');
+    const install = at((step) => step.uses === './.github/actions/install');
+    const tests = at((step) => step.run?.startsWith('npm test -- --shard=') ?? false);
+    expect(at((step) => step.uses === './.github/actions/pull-image')).toBeLessThan(start);
+    expect(start).toBeLessThan(install);
+    expect(install).toBeLessThan(wait);
+    expect(wait).toBe(tests - 1);
+    const run = steps[start]!;
+    expect(run.env?.IMAGE).toBe('${{ steps.postgres-image.outputs.ref }}');
+    expect(run.run).toContain('-p 127.0.0.1:5432:5432');
+    expect(run.run).toContain("--health-cmd 'pg_isready -h 127.0.0.1 -U karmax_test -d karmax_test'");
+    expect(test.env.KARMAX_TEST_POSTGRES_URL).toBe('postgres://karmax_test:karmax_test@127.0.0.1:5432/karmax_test');
+    expect(steps[wait]!.run).toContain("docker inspect -f '{{.State.Health.Status}}' postgres");
+  });
+});
+
+/** The images CI pulls by digest (.github/ci-images/Dockerfile's FROM lines), as name:tag@sha256:…. */
+function pinnedImages(): string[] {
+  return fs.readFileSync(path.join(repoRoot, '.github', 'ci-images', 'Dockerfile'), 'utf8').split('\n')
+    .map((line) => line.trim().split(/\s+/)).filter(([word]) => word?.toUpperCase() === 'FROM').map(([, image]) => image!);
+}
+
+describe('pulling a pinned image from the first registry that serves it', () => {
+  const script = path.join(repoRoot, '.github', 'actions', 'pull-image', 'pull.sh');
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const REGISTRIES = 'ghcr.io/Acme/mirror\npublic.ecr.aws/docker/library\ndocker.io/library\nmirror.gcr.io/library\n';
+
+  /** pull.sh with a fake docker that refuses every reference containing one of `refuse`. */
+  function pull(refuse: string[], env: Record<string, string> = {}, image = 'postgres:16') {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pull-image-'));
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(dir, 'Dockerfile'), `# pinned\nFROM node:22-slim@sha256:${'b'.repeat(64)}\nFROM postgres:16@${digest}\n`);
+    // Logs every call with the Docker configuration it used and what login read on stdin.
+    fs.writeFileSync(path.join(bin, 'docker'), `#!/usr/bin/env bash
+input=''; [ "$1" = login ] && input=$(cat)
+echo "$* config=\${DOCKER_CONFIG:-default} stdin=$input" >> "${dir}/calls"
+[ "$1" = login ] && { [ -d "$DOCKER_CONFIG" ] && echo "$DOCKER_CONFIG" >> "${dir}/configs"; exit 0; }
+for refused in ${refuse.map((r) => `'${r}'`).join(' ')}; do
+  case "$3" in *"$refused"*) echo "Error response from daemon: error from registry: Data limit exceeded ($refused)"; exit 1 ;; esac
+done
+echo "$3"
+`, { mode: 0o755 });
+    const run = spawnSync(script, [image], {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CI_IMAGES: path.join(dir, 'Dockerfile'),
+        REGISTRIES, PULL_RETRY_DELAYS: '0 0', GITHUB_OUTPUT: path.join(dir, 'output'), GITHUB_STEP_SUMMARY: path.join(dir, 'summary'), ...env },
+      encoding: 'utf8',
+    });
+    const read = (file: string) => fs.existsSync(path.join(dir, file)) ? fs.readFileSync(path.join(dir, file), 'utf8') : '';
+    const result = { ...run, calls: read('calls').split('\n').filter(Boolean), output: read('output'), summary: read('summary'),
+      configs: read('configs').split('\n').filter(Boolean) };
+    fs.rmSync(dir, { recursive: true, force: true });
+    return result;
+  }
+  const pulls = (calls: string[]) => calls.filter((call) => call.startsWith('pull ')).map((call) => call.split(' ')[2]);
+
+  it('takes the first registry, by digest', () => {
+    const run = pull([]);
+    expect(run.status).toBe(0);
+    expect(pulls(run.calls)).toEqual([`ghcr.io/acme/mirror/postgres@${digest}`]);
+    expect(run.output).toBe(`ref=ghcr.io/acme/mirror/postgres@${digest}\n`);
+    expect(run.summary).toContain('postgres:16 pulled from ghcr.io');
+  });
+
+  it('goes down the list past each registry that refuses, in order, with no pause between registries', () => {
+    const run = pull(['ghcr.io', 'public.ecr.aws', 'docker.io'], { PULL_RETRY_DELAYS: '3600' });
+    expect(run.status).toBe(0);
+    expect(pulls(run.calls)).toEqual(['ghcr.io/acme/mirror', 'public.ecr.aws/docker/library', 'docker.io/library', 'mirror.gcr.io/library']
+      .map((registry) => `${registry}/postgres@${digest}`));
+    expect(run.output).toBe(`ref=mirror.gcr.io/library/postgres@${digest}\n`);
+    expect(run.stderr).toContain(`::warning title=Image pull::public.ecr.aws/docker/library/postgres@${digest}: Error response from daemon: error from registry: Data limit exceeded`);
+    expect(run.summary).toMatch(/postgres:16 pulled from mirror\.gcr\.io in \d+ s, after ghcr\.io: .*Data limit exceeded.*; public\.ecr\.aws: .*; docker\.io: /);
+  });
+
+  it('pulls from GHCR with the token through a throwaway configuration, and everything else without it', () => {
+    const run = pull(['ghcr.io'], { GHCR_TOKEN: 'ghs_secret' });
+    expect(run.status).toBe(0);
+    const login = run.calls.find((call) => call.startsWith('login '))!;
+    expect(login).toMatch(/^login ghcr\.io -u token --password-stdin config=\S+ stdin=ghs_secret$/);
+    const config = run.configs[0]!;
+    expect(run.calls.find((call) => call.includes('ghcr.io/acme'))).toContain(`config=${config}`);
+    expect(fs.existsSync(config)).toBe(false);
+    expect(run.calls.find((call) => call.includes('public.ecr.aws'))).toContain('config=default');
+    expect(run.calls.join('\n').split('ghs_secret').length).toBe(2);
+  });
+
+  it('goes through the list again after a pause when every registry refuses, then fails naming each refusal', () => {
+    const run = pull(['/']);
+    expect(run.status).toBe(1);
+    expect(pulls(run.calls)).toHaveLength(12);
+    expect(run.stderr).toContain('every registry refused postgres:16; going through them again in 0s');
+    expect(run.stderr).toMatch(/::error title=Image pull::no registry served postgres:16@sha256:a{64}: .*ghcr\.io: .*mirror\.gcr\.io: /);
+    expect(run.output).toBe('');
+  });
+
+  it('refuses an image that is not pinned by digest', () => {
+    for (const image of ['node:22', 'postgres:1']) {
+      const run = pull([], {}, image);
+      expect(run.status).toBe(2);
+      expect(run.calls).toEqual([]);
+      expect(run.stderr).toContain(`${image} is not pinned by digest`);
     }
+  });
+
+  // Dependabot proposes each new digest of a FROM line, as for the images we build.
+  it('keeps its pins where Dependabot updates them', () => {
+    const dependabot = parse(fs.readFileSync(path.join(repoRoot, '.github', 'dependabot.yml'), 'utf8'));
+    const docker = dependabot.updates.find((update: { 'package-ecosystem': string }) => update['package-ecosystem'] === 'docker');
+    expect(docker.directories).toContain('/.github/ci-images');
+  });
+});
+
+// mirror-images.yml keeps the first registry, GHCR, holding each pinned digest.
+describe('the GHCR mirror of pinned images', () => {
+  const mirror = parse(fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'mirror-images.yml'), 'utf8'));
+  const run: string = mirror.jobs.mirror.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+
+  it('copies each pinned image when the list changes on master, weekly, and on demand', () => {
+    expect(mirror.on.push).toEqual({ branches: ['master'], paths: ['.github/ci-images/**', '.github/workflows/mirror-images.yml'] });
+    expect(mirror.on.schedule).toHaveLength(1);
+    expect(mirror.on).toHaveProperty('workflow_dispatch');
+    expect(mirror.permissions).toEqual({ contents: 'read', packages: 'write' });
+    expect(run).toContain('.github/ci-images/Dockerfile');
+  });
+
+  it('copies by digest, and fails unless GHCR then serves that same digest', () => {
+    expect(run).toContain('docker buildx imagetools create');
+    expect(run).toContain('"$source/$repository@$digest"');
+    expect(run).toContain('[ "$copied" = "$digest" ]');
   });
 });
 
@@ -380,5 +529,76 @@ describe('apt sources', () => {
       }
     }
     expect(checked).toBeGreaterThanOrEqual(4);
+  });
+});
+
+// Every other Docker Hub pull of a job (the Docker suites' node images, the
+// deploy artifacts' bases and stack) gets a second source: the daemon pulls
+// docker.io through mirror.gcr.io, then Docker Hub (CI #5432, #5530: 502s
+// from registry-1.docker.io).
+describe('Docker Hub mirror', () => {
+  const action = path.join(repoRoot, '.github', 'actions', 'docker-hub-mirror');
+
+  /** configure.sh against a fake daemon whose restart fails `failRestarts` times. */
+  function configure(config: string | undefined, failRestarts = 0) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-hub-mirror-'));
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    const daemon = path.join(dir, 'daemon.json');
+    if (config !== undefined) fs.writeFileSync(daemon, config);
+    fs.writeFileSync(path.join(dir, 'fails'), String(failRestarts));
+    fs.writeFileSync(path.join(bin, 'sudo'), '#!/usr/bin/env bash\nexec "$@"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'systemctl'), `#!/usr/bin/env bash
+echo "systemctl $*" >> "${dir}/calls"
+n=$(cat "${dir}/fails"); [ "$n" -gt 0 ] && { echo $((n - 1)) > "${dir}/fails"; exit 1; }
+cp "${daemon}" "${dir}/running"
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'docker'), `#!/usr/bin/env bash
+[ "$1" = info ] || exit 1
+[ -f "${dir}/running" ] || exit 1
+[ $# -eq 1 ] && exit 0
+jq -c '."registry-mirrors" // []' "${dir}/running"
+`, { mode: 0o755 });
+    const run = spawnSync(path.join(action, 'configure.sh'), {
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, DOCKER_DAEMON_CONFIG: daemon }, encoding: 'utf8' });
+    const read = (file: string) => fs.existsSync(path.join(dir, file)) ? fs.readFileSync(path.join(dir, file), 'utf8') : '';
+    const result = { ...run, daemon: read('daemon.json'), calls: read('calls').split('\n').filter(Boolean) };
+    fs.rmSync(dir, { recursive: true, force: true });
+    return result;
+  }
+
+  it('adds mirror.gcr.io before any other mirror, keeps the runner\'s settings, and restarts the daemon', () => {
+    const run = configure('{"exec-opts":["native.cgroupdriver=cgroupfs"],"cgroup-parent":"/actions_job","registry-mirrors":["https://other.example"]}');
+    expect(run.status).toBe(0);
+    expect(JSON.parse(run.daemon)).toEqual({ 'exec-opts': ['native.cgroupdriver=cgroupfs'], 'cgroup-parent': '/actions_job',
+      'registry-mirrors': ['https://mirror.gcr.io', 'https://other.example'] });
+    expect(run.calls).toEqual(['systemctl restart docker']);
+    expect(run.stdout).toContain('Docker Hub pulls go through https://mirror.gcr.io, then Docker Hub');
+  });
+
+  it('writes a configuration when the runner has none', () => {
+    const run = configure(undefined);
+    expect(run.status).toBe(0);
+    expect(JSON.parse(run.daemon)).toEqual({ 'registry-mirrors': ['https://mirror.gcr.io'] });
+  });
+
+  it('puts the previous configuration back when the daemon will not take the mirror', () => {
+    const before = '{"cgroup-parent":"/actions_job"}';
+    const run = configure(before, 1);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('::warning title=Docker Hub mirror::');
+    expect(JSON.parse(run.daemon)).toEqual(JSON.parse(before));
+    expect(run.calls).toEqual(['systemctl restart docker', 'systemctl restart docker']);
+  });
+
+  it('runs before anything in the test shards and deploy artifacts touches Docker', () => {
+    type Step = { uses?: string; run?: string; if?: string };
+    const first = (steps: Step[]) => steps.findIndex((step) => step.uses === './.github/actions/docker-hub-mirror');
+    const docker = (step: Step) => /docker|deploy\/karmax up/.test(`${step.uses ?? ''} ${step.run ?? ''}`) && step.uses !== './.github/actions/docker-hub-mirror';
+    for (const name of ['test', 'deploy-artifacts']) {
+      const steps: Step[] = ci.jobs[name].steps;
+      expect(first(steps), name).toBeGreaterThanOrEqual(0);
+      expect(steps.findIndex(docker), name).toBeGreaterThan(first(steps));
+    }
   });
 });

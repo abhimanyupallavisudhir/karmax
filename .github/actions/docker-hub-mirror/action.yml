@@ -1,0 +1,12 @@
+name: Docker Hub mirror
+description: >-
+  Give every Docker Hub pull of the job a second source: the runner's Docker
+  daemon pulls docker.io images through mirror.gcr.io (Google's cache of
+  Docker Hub) and falls back to Docker Hub itself when the mirror lacks one.
+  Run it first: it restarts the daemon, which stops running containers.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: '"$GITHUB_ACTION_PATH/configure.sh"'
