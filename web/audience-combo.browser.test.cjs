@@ -1,4 +1,4 @@
-// Real browser regression: "Who confirms" / "Who responds" take a comma-separated
+// Real browser regression: "Who finishes" / "Who responds" take a comma-separated
 // list, so suggestions must follow the entry under the cursor, not the whole value.
 // APP_SOURCE can test the baseline.
 const { chromium } = require('playwright');
@@ -51,7 +51,7 @@ const root = __dirname;
     }, { record });
 
     // Each route is one compact row: who (human or agent) beside whom.
-    for (const [selector, label] of [['.confirmer-field .cf-layer-head', 'Who confirms'], ['.responder-field .route-row', 'Who responds']]) {
+    for (const [selector, label] of [['.confirmer-field .cf-layer-head', 'Who finishes'], ['.responder-field .route-row', 'Who responds']]) {
       const row = page.locator(selector).first();
       await row.waitFor({ state: 'visible' });
       assert.equal(await row.locator('.cf-audience').getAttribute('aria-label'), label);
@@ -99,6 +99,6 @@ const root = __dirname;
     await page.locator('.confirmer-field .cf-add').click();
     await rebuilt('after adding a step');
     assert.deepEqual(errors, []);
-    console.log('PASS: Who confirms / Who responds suggest and complete every comma-separated entry');
+    console.log('PASS: Who finishes / Who responds suggest and complete every comma-separated entry');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exit(1); });

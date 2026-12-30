@@ -15,7 +15,7 @@ const record = { id: 'fixture', projectId: 'p1', workflow: 'software-dev', workf
 const view = {
   taskId: 'fixture', title: 'Fix', workflow: 'software-dev', stage: 'merge', status: 'waiting', agents: {}, updatedAt: 1710000000000,
   messages: [{ id: 'm1', role: 'user', text: 'Fix', ts: 1 }], prs: [],
-  actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'followUp', kind: 'signal', label: 'Send follow-up', roles: ['do'], enabled: true }],
+  actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }, { name: 'followUp', kind: 'signal', label: 'Send follow-up', roles: ['do'], enabled: true }],
   waitingFor: { kind: 'human', audience: ['@creator'], reason: 'merge', summary: 'Open the pull request on GitHub',
     detail: `[Open the pull request on acme/widgets](${compare})\n\nTo skip this step next time, [save a GitHub token](/profile#github-token).` },
 } as Record<string, unknown>;

@@ -79,7 +79,7 @@ it('combines conflicting resource files through the agent, at Confirm and before
   await confirmLater.handle.signal('confirm');
   await done(confirmLater.handle);
   const confirmed = await view(confirmLater.handle);
-  const asked = confirmed.messages.find((m: any) => m.text.startsWith('This task is confirmed, but publishing its resources needs you first.'));
+  const asked = confirmed.messages.find((m: any) => m.text.startsWith('This task\'s Review is finished, but publishing its resources needs you first.'));
   expect(asked?.text).toContain('- index.txt (both edited it; the line merge conflicts)');
   expect(asked?.text).not.toContain('notes.txt');
   expect(confirmed.messages.some((m: any) => m.role === 'agent' && /combined resource files/.test(m.text))).toBe(true);

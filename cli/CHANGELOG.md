@@ -3,6 +3,14 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.21.0
+
+**`tavya task finish`.** The button that ends a task's Review is now called
+Finish (it was Confirm), and so is the command: `tavya task finish [<task>]`
+lands the task's work, or accepts its report, and ends the task. `tavya task
+confirm` still works, so scripts that use it need no change; it is just no
+longer listed in the help or offered by Tab.
+
 ## 1.20.0
 
 **Bank sign-ins in tavya's browser.** When a bank asks for "the 2nd, 4th and

@@ -20,8 +20,8 @@ import { seedProfiles } from '../src/agent/profiles.js';
  * features/task-status): what the agent writes shows in the rail by section,
  * a person ticks, marks seen and adds items there, another tab sees it
  * without a reload, the old /todos routes still answer, and once nothing is
- * open and the Review waits on them, the card's Confirm PR is the Review's own
- * Confirm signal.
+ * open and the Review waits on them, the card's Finish is the Review's own
+ * `confirm` signal.
  */
 it('ticks, marks seen, adds and confirms from the Status card through the real API, live in a second tab', async () => {
   const priorHome = process.env.KARMAX_HOME;
@@ -110,16 +110,17 @@ it('ticks, marks seen, adds and confirms from the Status card through the real A
     // The agent finishes and opens its PR; the Review waits on this person.
     for (const entry of (await api.listTodos(agent, task.id)).items.filter((item) => item.section === 'work')) await api.updateTodo(agent, task.id, entry.id, { status: 'done' });
     await store.saveView(task.id, { ...base, stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] }, updatedAt: 20,
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }] });
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }, { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }] });
     await page.reload();
     const confirm = card.locator('#todo-confirm');
     await confirm.waitFor();
-    expect(await confirm.innerText()).toBe('Confirm PR');
+    expect(await confirm.innerText()).toBe('Finish');
+    expect(await confirm.getAttribute('title')).toBe('Approve and merge the PR');
     const screenshots = process.env.KARMAX_SCREENSHOT_DIR;
     if (screenshots) await page.locator('#tp-rail').screenshot({ path: path.join(screenshots, 'task-status-confirm.png') });
     await confirm.click();
     await expect.poll(() => signals.map((signal) => signal.name)).toEqual(['confirm']);
-    expect(await page.locator('.toast').first().textContent()).toContain('Confirmed');
+    expect(await page.locator('.toast').first().textContent()).toContain('Finished');
     expect(errors).toEqual([]);
   } finally {
     await browser.close();

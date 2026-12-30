@@ -66,15 +66,15 @@ async function renderTask(page: Page, kind: 'review' | 'answer', tip: Tip | null
     const review = kind === 'review';
     const v = { taskId: 'task_1', projectId: 'proj_app', stage: review ? 'review' : 'do', status: 'waiting',
       waitingFor: { kind: 'human', audience: ['@creator'], ...(review ? {} : { reason: 'input' }) },
-      reviewInfo: review ? { caption: 'Check the new pricing page in light and dark, then confirm.', actions: [{ kind: 'open', label: 'pricing-light.png', target: 'shots/pricing-light.png' }] } : {},
-      actions: review ? [{ type: 'confirm', label: 'Confirm', enabled: true }] : [],
+      reviewInfo: review ? { caption: 'Check the new pricing page in light and dark, then finish.', actions: [{ kind: 'open', label: 'pricing-light.png', target: 'shots/pricing-light.png' }] } : {},
+      actions: review ? [{ type: 'confirm', label: 'Finish', enabled: true }] : [],
       todos: { reviewsForYou: review ? ['task_1'] : [], items: review ? [] : [{ id: 'question:wait', kind: 'question', wait: true, mayDecide: true, section: 'you', title: 'Which plan should be the default?' }] } };
     S.view = v; S.selected = 'task_1';
     const agent = review
       ? '<div class="msg agent"><div class="role">Agent</div><div class="md"><p>The pricing page is rebuilt with the three plans and the yearly switch. Screenshots are in the review.</p></div></div>'
       : '<div class="msg agent"><div class="msg-meta"><span class="role">Agent</span></div><div class="msg-text md"><p>Should <b>Team</b> or <b>Pro</b> be the plan selected by default on the pricing page?</p></div></div>';
     document.getElementById('thread').innerHTML = agent + (review ? conversationReviewInfo(v, true) : '') + autoTipSlotHtml(v);
-    document.getElementById('tp-foot').innerHTML = review ? '<button class="btn primary">Confirm</button>' : '<button class="btn primary">Send</button>';
+    document.getElementById('tp-foot').innerHTML = review ? '<button class="btn primary">Finish</button>' : '<button class="btn primary">Send</button>';
   })()`), { kind, tip });
 }
 

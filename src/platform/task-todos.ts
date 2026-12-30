@@ -408,13 +408,13 @@ export class TaskTodos {
       ?? view?.subTaskSummaries?.find((child) => child.id === id)?.pullRequest?.checkout;
     const reviewKind = asked.review?.named ? 'review-named' as const : 'review' as const;
     const reviews: TodoAsk[] = reviewsForYou.map((id) => ({ id: `review:${id}`, kind: reviewKind, done: false, createdAt: Number.MAX_SAFE_INTEGER,
-      mayDecide: true, title: id === taskId ? 'Review and confirm' : `Review and confirm ${checkout(id) ?? 'the pull request'}`, requestId: id }));
+      mayDecide: true, title: id === taskId ? 'Review and finish' : `Review and finish ${checkout(id) ?? 'the pull request'}`, requestId: id }));
     // A Review waiting on someone else: listed for the reader as whom it waits on — and, for a
-    // maintainer of its project, theirs to confirm too, though not asked of them (#1704).
+    // maintainer of its project, theirs to finish too, though not asked of them (#1704).
     if (!reviews.length && asked.review?.waitingOn && view?.stage === 'review' && !['done', 'cancelled', 'failed'].includes(view.status ?? ''))
       reviews.push({ id: `review:${taskId}`, kind: reviewKind, done: false, createdAt: Number.MAX_SAFE_INTEGER,
         mayDecide: !!asked.review.asMaintainer, ...(asked.review.asMaintainer ? { asMaintainer: true as const } : {}),
-        waitingOn: asked.review.waitingOn, title: 'Review and confirm', requestId: taskId });
+        waitingOn: asked.review.waitingOn, title: 'Review and finish', requestId: taskId });
     // Oldest ask first; a Review, the last step, last.
     return withDismissals([...questions, ...requests].sort((a, b) => a.createdAt - b.createdAt).concat(reviews)
       .map((ask) => (ask.createdAt === Number.MAX_SAFE_INTEGER ? { ...ask, createdAt: this.now() } : ask)), asked.dismissals ?? {});

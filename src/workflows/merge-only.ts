@@ -453,7 +453,7 @@ async function mergeOnlyImpl(
         if (confirmEpoch !== epoch) { li = 0; continue; } // verdict was about a route since replaced
         if (decision?.action === 'confirm') { li++; continue; }
         if (decision?.action === 'reject') {
-          if (decision.text) msgs.push({ id: `cr${msgs.length}`, role: 'system', text: `Confirm agent rejected: ${decision.text}`, ts: Date.now() });
+          if (decision.text) msgs.push({ id: `cr${msgs.length}`, role: 'system', text: `The Reviewer rejected it: ${decision.text}`, ts: Date.now() });
           cancelled = true;
         } else {
           leftToHuman = true;

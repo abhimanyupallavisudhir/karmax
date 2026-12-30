@@ -16,12 +16,12 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     const commands = [
       { id: 'nav.home', title: 'Go home', keybinding: 'g H', workflow: 'core' },
       { id: 'nav.close', title: 'Close panel', keybinding: 'Escape', workflow: 'core' },
-      { id: 'task.confirm', title: 'Confirm PR', keybinding: 'c', workflow: 'software-dev' },
+      { id: 'task.confirm', title: 'Finish', keybinding: 'c', workflow: 'software-dev' },
     ];
     await fakeConsole(context, { project, tasks: [task], schema, api(p) {
       if (p === '/api/contributions') return { slots: [], commands, events: [] };
       if (p === '/api/user/app-grants') return { grants: [], levels: [] };
-      if (p === '/api/tasks/t') return taskView(task, { actions: [{ name: 'confirm', label: 'Confirm', enabled: true }, { name: 'cancel', label: 'Cancel', enabled: true }] });
+      if (p === '/api/tasks/t') return taskView(task, { actions: [{ name: 'confirm', label: 'Finish', tip: 'End the task', enabled: true }, { name: 'cancel', label: 'Cancel', enabled: true }] });
     } });
     context.setDefaultTimeout(8000);
     const page = await context.newPage();
@@ -88,7 +88,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
     await page.locator('#tp-foot [data-act="cancel"]').click(); // its confirm() dialog is dismissed
     await shows('2', 'Cancel');
     await page.locator('#tp-foot [data-act="confirm"]').click();
-    await shows('c', 'Confirm');
+    await shows('c', 'Finish');
     await page.locator('#tp-back').click();
     await shows('Esc', 'Close panel');
 

@@ -20,7 +20,7 @@ export const TOUCH_KINDS: Readonly<Record<TouchKind, { label: string; tip: strin
   approval: { label: 'Requests', tip: 'Allowing or refusing a permission, secret, repository or app request' },
   spend: { label: 'Spending', tip: 'Approving or funding a payment' },
   connect: { label: 'Sign-ins', tip: 'Connecting an app account or signing in again' },
-  review: { label: 'Reviews', tip: 'Confirming finished work, or asking for changes' },
+  review: { label: 'Reviews', tip: 'Finishing Reviews, or asking for changes' },
   retry: { label: 'Retries', tip: 'Getting a failed or stuck task going again' },
   todo: { label: 'Your steps', tip: 'A step an agent asked you to take outside tavya' },
   message: { label: 'Follow-ups', tip: 'A message nobody asked for: steering or correcting an agent' },
@@ -55,7 +55,7 @@ export const CAUSES = {
   access: { label: 'First access', verdict: 'necessary', tip: 'Letting an agent use an account, secret or permission for the first time' },
   refused: { label: 'Said no', verdict: 'necessary', tip: 'A request a person refused' },
   'authorizer-asked': { label: 'The Authorizer asked you', verdict: 'necessary', tip: 'An Authorizer looked at the request and left it to a person' },
-  review: { label: 'Accepting finished work', verdict: 'necessary', tip: 'Confirming a proposal before it lands' },
+  review: { label: 'Accepting finished work', verdict: 'necessary', tip: 'Finishing a Review so its work lands' },
   'real-world': { label: 'A step outside tavya', verdict: 'necessary', tip: 'Something only a person can do, such as a portal or a phone' },
   direction: { label: 'New direction', verdict: 'necessary', tip: 'More work, or information the agent could not have had' },
   // ── not judged yet ──────────────────────────────────────────────────────

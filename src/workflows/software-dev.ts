@@ -35,6 +35,7 @@ import { editableInFlight } from '../platform/mutability.js';
 import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT, REPORT_REVIEW_NOTE } from '../domain/confirm-prompt.js';
 import { renderRespondPrompt, RESPOND_PROMPT_DEFAULT } from '../domain/respond-prompt.js';
 import { confirmLayersOf } from '../domain/confirm.js';
+import { FINISH_LABEL, finishTip } from '../domain/finish-action.js';
 import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, type FailureCause } from '../domain/escalation.js';
 import {
   MAIN_AGENT, QUIET_NOTICE, addressedTo, agentSelector, calledAgents, callsAgent, enqueueAgents, isParticipantKey, isQuietNotice,
@@ -532,6 +533,8 @@ const HUMAN_STEP_OWN_CONFIRM = 'software-dev-human-step-own-confirm-v1';
 const PERSON_CONFIRMS_LIVE_REVIEW = 'software-dev-person-confirms-live-review-v1';
 /** A maintainer's Confirm of a Review waiting on others is noted in its conversation (#1704). */
 const MAINTAINER_CONFIRMS_NOTE = 'software-dev-maintainer-confirms-note-v1';
+/** A person's Finish of a task's own Review says who, in its conversation ("Finished by Ada."). */
+const PERSON_FINISHED_NOTE = 'software-dev-person-finished-note-v1';
 /** A message to the agent at a failed landing returns the proposal to Do,
  * as at every other Merge wait on people, instead of retrying the merge. */
 const ESCALATED_MERGE_MESSAGE_TO_DO = 'software-dev-escalated-merge-message-to-do-v1';
@@ -717,7 +720,7 @@ const STAGE_PAUSE_RESUMES = 20;
 export function unfinishedWorkNote(titles: readonly string[], severalBranches: boolean): string {
   const shown = titles.slice(0, 10).map((title) => `"${title}"`).join(', ');
   return `Your turn ended without open_pr, a pause or a question while your Status card still lists ${titles.length} item${titles.length === 1 ? '' : 's'} of your work as not done: ${shown}${titles.length > 10 ? ', …' : ''}. `
-    + 'Ending a turn like that hands the whole task to Review, and its Confirm lands it and ends the task, so it was not sent. '
+    + 'Ending a turn like that hands the whole task to Review, and its Finish lands it and ends the task, so it was not sent. '
     + 'Keep working on them now. Waiting on someone: pause with needs_input (or for a job: pause with its id). '
     + (severalBranches ? 'Part of it ready to land: open_pr with that branch, and keep working. ' : '')
     + 'Finished: set each item done, or dropped with a note why, then call open_pr.';
@@ -741,7 +744,7 @@ export function repeatedLandingFailureDetail(detail: string | undefined, ci: boo
   return `The agent's last repair did not change what fails: the pull request's head, its target and the failure are the same as before, so landing stopped instead of repeating it.\n\n${detail?.slice(0, 2_000) ?? 'GitHub did not provide more detail.'}\n\n`
     + `${frontHeld ? 'Its landing slot has been released, so this blocks nothing. ' : 'It is outside every queue and blocks nothing. '}`
     + (ci ? 'Retry CI runs the failed jobs again; Send to the agent asks it for one more repair.'
-      : 'Confirm to send it back to the agent for one more repair, or send the agent guidance.');
+      : 'Authorize GitHub merge sends it back to the agent for one more repair; or send the agent guidance.');
 }
 /**
  * A turn that said nothing and handed nothing over: no text, and none of the
@@ -1143,8 +1146,8 @@ export function landingRepairExhaustionDetail(
 ): string {
   const cause = detail?.slice(0, 2_000) ?? 'GitHub did not provide more detail';
   return `This ${frontHeld ? 'task' : 'pull request'} exhausted ${attempts} substantive automated landing repairs. Last cause: ${repair.kind} — ${cause}. ${frontHeld
-    ? 'Its landing slot has been released so human input blocks nothing. Confirm to authorize another queued repair attempt, or send guidance to the Do agent.'
-    : 'It is outside every queue and blocks nothing. Confirm to authorize another automated repair attempt, or send guidance to the Do agent.'}`;
+    ? 'Its landing slot has been released so human input blocks nothing. Authorize GitHub merge allows another queued repair attempt; or send guidance to the Do agent.'
+    : 'It is outside every queue and blocks nothing. Authorize GitHub merge allows another automated repair attempt; or send guidance to the Do agent.'}`;
 }
 
 /**
@@ -1985,7 +1988,11 @@ async function softwareDevImpl(
     };
     // A report with nothing to propose (EXPLICIT_ASKS) has no PR to confirm.
     const nothingProposed = !!reportedTurn && stage === 'review' && !prs.length && reviewInfo?.changedFiles?.length === 0;
-    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: explicitPrCycle && !nothingProposed ? 'Confirm PR' : 'Confirm', enabled: true };
+    // Finish (the signal keeps its name, `confirm`) ends the Review: it lands the
+    // pull requests, or accepts a report with nothing to land, and ends the task.
+    const tip = finishTip({ nothingToLand: nothingProposed || repositoryless, pullRequests: explicitPrCycle,
+      openPrs: prs.filter((pr) => pr.state === 'open' && !pr.merged).length });
+    const confirm: DeclaredAction = { name: 'confirm', kind: 'signal', label: FINISH_LABEL, tip, enabled: true };
     const openPr: DeclaredAction = { name: 'openPr', kind: 'signal', label: 'Open PR', enabled: true };
     const setTarget: DeclaredAction = {
       name: 'setTarget',
@@ -2022,9 +2029,13 @@ async function softwareDevImpl(
       case 'merge':
         // Backing off GitHub errors for hours (GITHUB_ERROR_BACKOFF): a message returns it to Do.
         if (waitingFor?.kind === 'github' && githubBackoffWait) return [followUp, cancel];
-        // A CI hold: Retry CI (Confirm), Send to the agent, Cancel.
+        // A CI hold: Retry CI (the confirm signal), Send to the agent, Cancel. At Merge
+        // the signal no longer finishes a Review: each hold names what it does.
         return waitingFor?.kind === 'human'
-          ? [confirm, ...(waitingFor.reason === 'ci' ? [{ name: SIG.repairCi, kind: 'signal' as const, label: 'Send to the agent', enabled: true }] : []),
+          ? [{ ...confirm, label: waitingFor.reason === 'ci' ? 'Retry CI' : waitingFor.reason === 'merge' ? 'I opened it' : 'Authorize GitHub merge',
+            tip: waitingFor.reason === 'ci' ? 'Run the failed CI jobs again' : waitingFor.reason === 'merge' ? 'Check the pull request again'
+              : 'Merge it on GitHub as you' },
+            ...(waitingFor.reason === 'ci' ? [{ name: SIG.repairCi, kind: 'signal' as const, label: 'Send to the agent', enabled: true }] : []),
             ...(classifiedGithubStates ? [followUp] : []), cancel]
           : [cancel];
       case 'resolve':
@@ -2032,7 +2043,7 @@ async function softwareDevImpl(
       case 'escalated':
         // Publishing again cannot settle a conflict: someone must choose.
         return [...(resourceConflict ? [keepOwnResources] : [retry]), ...(escalationAction === 'openPr'
-          ? [{ ...openPr, label: 'Commit changes, open & confirm PR' }]
+          ? [{ ...openPr, label: 'Commit changes and open PR' }]
           : escalationAction === 'confirm' ? [confirm] : []), followUp, cancel];
       default:
         return [];
@@ -2088,7 +2099,7 @@ async function softwareDevImpl(
     const t = [{ role: 'do', label: 'Do agent', messages: msgs }];
     if (!explicitPrCycle && mergeMsgs.length) t.push({ role: 'merge', label: 'Merge agent', messages: mergeMsgs });
     if (resolveMsgs.length) t.push({ role: 'resolve', label: 'Resolve agent', messages: resolveMsgs });
-    if (confirmMsgs.length) t.push({ role: 'confirm', label: 'Confirm agent', messages: confirmMsgs });
+    if (confirmMsgs.length) t.push({ role: 'confirm', label: 'Reviewer', messages: confirmMsgs });
     if (responderMsgs.length) t.push({ role: 'responder', label: 'Responder agent', messages: responderMsgs });
     return t;
   }
@@ -2367,7 +2378,7 @@ async function softwareDevImpl(
         else mergeRounds++;
         resourceConflict = false;
         msgs.push({ id: `resource-merge-${msgs.length}`, role: 'user', ts: Date.now(),
-          text: `This task is confirmed, but publishing its resources needs you first.\n${guide}\nDo only that, then end your turn: publishing resumes after it.` });
+          text: `This task's Review is finished, but publishing its resources needs you first.\n${guide}\nDo only that, then end your turn: publishing resumes after it.` });
         mergingResources = true;
         await publish();
         // The proposal is already confirmed: an open_pr in this turn changes nothing.
@@ -2450,7 +2461,7 @@ async function softwareDevImpl(
       if (retry) childLandedSinceRefresh = true;
       msgs.push({ id: `st-${msgs.length}`, role: 'user', ts: Date.now(),
         text: `Could not bring sub-tasks' saved data into your world: ${innermostMessage(err)} It is kept, and ${retry
-          ? 'is tried again before your next turn.' : 'comes in when the next sub-task finishes or when you are confirmed.'}` });
+          ? 'is tried again before your next turn.' : 'comes in when the next sub-task finishes or when your Review is finished.'}` });
       return;
     } finally { refreshingResources = false; }
     refreshRetries = 1;
@@ -2458,7 +2469,7 @@ async function softwareDevImpl(
       // A conflict the agent was already told of, still the same: nothing new.
       if (r.again) continue;
       const text = r.conflicts && r.guide
-        ? `${r.path} was not updated with a sub-task's data.\n${r.guide}\nIt comes in when the next sub-task finishes, or when this task is confirmed.`
+        ? `${r.path} was not updated with a sub-task's data.\n${r.guide}\nIt comes in when the next sub-task finishes, or when this task's Review is finished.`
         : r.conflicts
         ? `${r.path} was not updated with a sub-task's data: ${r.conflicts.length === 1 ? 'a file you changed differs' : `${r.conflicts.length} files you changed differ`} from the sub-task's (${r.conflicts.slice(0, 5).join(', ')}${r.conflicts.length > 5 ? ', …' : ''}). Keep one version (rename or remove yours); it comes in when the next sub-task finishes, and your publication fails until it does.`
         : `${r.path} now includes a sub-task's data: ${r.added} new, ${r.modified} changed, ${r.deleted} removed file${r.deleted === 1 ? '' : 's'}${r.unheldParts
@@ -2567,7 +2578,7 @@ async function softwareDevImpl(
       // A report (EXPLICIT_ASKS) is what the parent reviews: it reads only this.
       const report = reportedTurn?.output;
       await notifyParent(options.raise?.type ?? 'needs_confirmation', report
-        ? `Its Do turn ended without a question, so its report is in Review for you. Confirm to accept it, or comment to send it back.\n\nIts report${alsoSentTo()}:\n${clip(report, PARENT_RAISE_OUTPUT_CHARS)}`
+        ? `Its Do turn ended without a question, so its report is in Review for you. Finish to accept it, or comment to send it back.\n\nIts report${alsoSentTo()}:\n${clip(report, PARENT_RAISE_OUTPUT_CHARS)}`
         : reviewInfo?.summary);
       await publish();
       const repair = await awaitReview(() => confirmed || cancelled || mainUnreadSince(options.messagesSeen));
@@ -2598,7 +2609,7 @@ async function softwareDevImpl(
         if (layerIndex >= gates.length) break;
         if (answerFirst()) return 'do';
         const layer = gates[layerIndex]!;
-        const gateDetail = gates.length > 1 ? `confirm layer ${layerIndex + 1}/${gates.length}` : undefined;
+        const gateDetail = gates.length > 1 ? `Review step ${layerIndex + 1} of ${gates.length}` : undefined;
         const reviewer = reviewerKey(gates.slice(0, layerIndex).filter((candidate) => candidate.kind === 'agent').length);
         const revisionBound = multiAgent && layer.kind === 'agent' && layer.maxRevisions !== undefined
           && (automatedRevisions[reviewer] ?? 0) >= layer.maxRevisions;
@@ -2658,7 +2669,7 @@ async function softwareDevImpl(
           if (decision?.action === 'reject') {
             if (decision.text) msgs.push({
               id: `cr-${msgs.length}`, role: 'system',
-              text: `Confirm agent rejected the work: ${decision.text}`, ts: Date.now(),
+              text: `The Reviewer rejected the work: ${decision.text}`, ts: Date.now(),
             });
             cancelled = true;
             return 'cancelled';
@@ -2682,7 +2693,7 @@ async function softwareDevImpl(
           waitingFor = {
             kind: 'human',
             ...(undecided !== undefined ? { summary: REVIEWER_UNDECIDED, detail: undecided.trim() || `${REVIEWER_UNDECIDED}.` }
-              : revisionBound ? { detail: `${agentLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Confirm, or send guidance.` }
+              : revisionBound ? { detail: `${agentLabel(reviewer)} asked for changes ${automatedRevisions[reviewer]} times in a row. Finish, or send guidance.` }
               : gateDetail ? { detail: gateDetail } : {}),
             audience: layer.kind === 'human' && layer.audience?.length ? layer.audience : ['@creator'],
           };
@@ -2707,7 +2718,10 @@ async function softwareDevImpl(
         // (Only a signal carrying `for` reaches the patch: earlier histories never do.)
         if (confirmedFor && patched(MAINTAINER_CONFIRMS_NOTE))
           msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(),
-            text: `${confirmedBy ?? 'A maintainer'} confirmed it for ${confirmedFor}, as a maintainer of this project.` });
+            text: `Finished by ${confirmedBy ?? 'a maintainer'} for ${confirmedFor}, as a maintainer of this project.` });
+        // Who finished the Review, in its conversation (the last step's person; an earlier step only passes it on).
+        else if (!confirmedFor && confirmedBy && layerIndex === gates.length - 1 && patched(PERSON_FINISHED_NOTE))
+          msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text: `Finished by ${confirmedBy}.` });
         confirmedFor = undefined;
         if (multiPrEnabled && world)
           checkoutApprovals = approveAll(worldRepos(world as any), checkoutHeads, checkoutApprovals);
@@ -3335,7 +3349,7 @@ async function softwareDevImpl(
           (stage !== 'setup' && stage !== 'do' && stage !== 'review')
         )
           throw ApplicationFailure.nonRetryable(
-            'the workflow can only switch between Software Dev and Goal before confirmation begins',
+            'the workflow can only switch between Software Dev and Goal before Review begins',
             'WorkflowModeLocked',
           );
       },
@@ -4630,13 +4644,13 @@ async function softwareDevImpl(
       confirmed = false;
       if (patched(PERSON_CONFIRMS_LIVE_REVIEW)) {
         const by = confirmedBy ?? 'A person';
-        msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text: `${by} confirmed it.` });
+        msgs.push({ id: `review-note-${msgs.length}`, role: 'system', to: [], ts: Date.now(), text: `Finished by ${by}.` });
         // Its request stands in its conversation: withdraw it. A later answer
         // is dropped (the Review no longer names it), never acted on twice.
         await getExternalWorkflowHandle(reviewerTaskId).signal(followUpSignal, {
           id: `${ask.id}-withdrawn`, role: 'user', author: `task:${taskId}`, authorLabel: names.task,
           to: [agentSelector(role)], ts: Date.now(),
-          text: `${by} confirmed ${names.task} "${input.title}" themselves: it no longer needs your review, and needs no answer.`,
+          text: `${by} finished ${names.task} "${input.title}" themselves: it no longer needs your review, and needs no answer.`,
         } satisfies Message, role).catch(() => undefined);
       }
       return 'confirm';
@@ -7322,7 +7336,7 @@ Inspect the complete current diff and specifically compare its delta from the re
         if (carriesApproval && !proposalMatches) {
           msgs.push({
             id: `restore-review-changed-${msgs.length}`, role: 'system', ts: Date.now(),
-            text: 'The pull request identity or head changed while Review was interrupted. The prior confirmation was not applied; the current proposal must pass Review.',
+            text: 'The pull request identity or head changed while Review was interrupted. The prior Finish was not applied; the current proposal must pass Review.',
           });
         }
       } else if (proposalMatches) {
@@ -8080,7 +8094,7 @@ Inspect the complete current diff and specifically compare its delta from the re
             // The parent answers from this text alone, so it carries the child's
             // own last words (its question, or what it says it finished).
             await notifyParent(turn.raise?.type ?? 'needs_confirmation', turn.raise?.detail
-              ?? `Its Do turn ended without opening a PR. Confirm to open the PR if the work is truly complete; otherwise comment.${turn.output?.trim()
+              ?? `Its Do turn ended without opening a PR. Open its PR if the work is truly complete; otherwise comment.${turn.output?.trim()
                 ? `\n\nIts last message${alsoSentTo()}:\n${clip(turn.output.trim(), PARENT_RAISE_OUTPUT_CHARS)}` : silent ? `\n\n${SILENT_TURN_DETAIL}` : ''}`);
             await publish();
             await waitServing(() => prRequested || cancelled || mainUnread());
@@ -9320,7 +9334,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           ...(decision.ci ? { reason: 'ci' as const } : {}),
           ...(decision.waitReason ? { summary: decision.waitReason } : {}),
           detail: `${decision.detail ?? (decision.status === 'needs-authorizer'
-            ? 'A connected human with GitHub merge access must confirm this merge.'
+            ? 'A connected human with GitHub merge access must authorize this merge.'
             : 'The pull request needs human attention on GitHub.')}${exhausted}`,
         };
         const strictReapproval = decision.status === 'needs-human' && /fresh human approval|requires a GitHub review/i.test(decision.detail ?? '');
@@ -9419,7 +9433,7 @@ Inspect the complete current diff and specifically compare its delta from the re
           waitingFor = {
             kind: 'human',
             audience: ['@creator'],
-            detail: `This proposal exhausted ${attempts} substantive merge-conflict or dirty-worktree repairs. Last refusal: ${result.note ?? detail}. It is outside every queue and blocks nothing. Confirm to authorize another automated repair attempt, or send guidance to the Do agent.`,
+            detail: `This proposal exhausted ${attempts} substantive merge-conflict or dirty-worktree repairs. Last refusal: ${result.note ?? detail}. It is outside every queue and blocks nothing. Authorize GitHub merge allows another automated repair attempt; or send guidance to the Do agent.`,
           };
           ciRepairRequested = false;
           await landingHold(waitingFor, patched(LANDING_HOLD_TO_AGENT), false, msgs.length);

@@ -40,7 +40,7 @@ describe('deferred manual PR confirmation', () => {
         taskId: task.id, title: task.title, workflow: task.workflow,
         stage: scenario === 'landing' ? 'merge' : 'review', status: 'waiting',
         waitingFor: scenario === 'agent' ? { kind: 'confirm' } : { kind: 'human', audience: ['@creator'] },
-        actions: [{ name: 'confirm', label: 'Confirm PR', kind: 'signal', enabled: scenario !== 'disabled' }],
+        actions: [{ name: 'confirm', label: 'Finish', kind: 'signal', enabled: scenario !== 'disabled' }],
         prs: [{ repo: 'repo', slug: 'owner/repo', number: 42, headSha: 'reviewed-head',
           url: 'https://github.com/owner/repo/pull/42', state: 'open' }],
         messages: [], state: {}, updatedAt: Date.now(),

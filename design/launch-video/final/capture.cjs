@@ -263,7 +263,7 @@ const AUTOMATIONS = [
     });
     await sleep(400);
     const tile = page.getByRole('button', { name: 'Launch video' }).first();
-    const confirm = page.getByRole('button', { name: /^Confirm/ }).first();
+    const confirm = page.getByRole('button', { name: /^Finish/ }).first();
     await shot('review', { tile, confirm });
     if (want('review')) {
       await tile.click();

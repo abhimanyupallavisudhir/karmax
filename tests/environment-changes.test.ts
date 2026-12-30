@@ -207,7 +207,7 @@ describe.each(storeBackends)('proposing an environment change ($name)', ({ open 
     expect(held).toMatchObject({ status: 'pending', checkState: 'checking', held: 'Applies once its checks pass.', confirmed: { by: 'user:owner' } });
     expect((await f.environments.spec(f.project.id))!.install).toEqual({ paper: ['echo base-install'] });
     // No longer the Review's to exclude.
-    await expect(f.api.setEnvironmentChangeExcluded(await f.person('dev'), f.task.id, held!.id, true)).rejects.toThrow(/before its Review is confirmed/);
+    await expect(f.api.setEnvironmentChangeExcluded(await f.person('dev'), f.task.id, held!.id, true)).rejects.toThrow(/before its Review is finished/);
     close();
     await f.settled();
     expect(await f.only()).toMatchObject({ status: 'applied', checkState: 'passed', resolution: { action: 'apply', by: 'user:owner' } });
@@ -284,7 +284,7 @@ describe.each(storeBackends)('proposing an environment change ($name)', ({ open 
     await g.api.setEnvironmentChangeExcluded(await g.person('dev'), g.task.id, change!.id, false);
     expect(await settleReviewedEnvironmentChanges(g.store, g.task.id)).toHaveLength(1);
     expect((await g.environments.spec(g.project.id))!.setup).toEqual(['echo base-setup', 'echo more']);
-    await expect(g.api.setEnvironmentChangeExcluded(await g.person('dev'), g.task.id, change!.id, true)).rejects.toThrow(/before its Review is confirmed/);
+    await expect(g.api.setEnvironmentChangeExcluded(await g.person('dev'), g.task.id, change!.id, true)).rejects.toThrow(/before its Review is finished/);
   });
 
   it('proposing again supersedes the pending one', async () => {

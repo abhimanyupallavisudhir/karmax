@@ -311,13 +311,13 @@ describe('Review by the agent that created the task (real Temporal + git, mock a
       const done = await view(created);
       // No Reviewer ran: the person's approval passed the step, and says whose it was.
       expect(done.messages.some((m: any) => m.author === 'confirm')).toBe(false);
-      expect(done.messages.filter((m: any) => m.role === 'system' && /confirmed it\.$|approved it\.$/.test(m.text)).map((m: any) => m.text))
-        .toEqual(['Ada Lovelace confirmed it.']);
+      expect(done.messages.filter((m: any) => m.role === 'system' && m.text.startsWith('Finished by ')).map((m: any) => m.text))
+        .toEqual(['Finished by Ada Lovelace.']);
       // Its request is withdrawn in the creator's conversation.
       await expect.poll(async () => asks(await view(creator), t.created.id).length, { timeout: 20_000 }).toBe(2);
       const withdrawn = asks(await view(creator), t.created.id)[1];
       expect(withdrawn.to).toEqual(['agent:do']);
-      expect(withdrawn.text).toMatch(/^Ada Lovelace confirmed Task #\d+ "Created" themselves: it no longer needs your review, and needs no answer\.$/);
+      expect(withdrawn.text).toMatch(/^Ada Lovelace finished Task #\d+ "Created" themselves: it no longer needs your review, and needs no answer\.$/);
       // Its late answer is dropped, neither failing nor acting a second time.
       await creator.signal('followUp', { id: 'late', role: 'user', ts: Date.now(), text: `@respond confirm ${t.created.id}\n@pause 30` });
       await expect.poll(async () => (await h.store.eventsOfType(t.creator.id, 'subtask.response_refused')).length, { timeout: 30_000 }).toBe(1);

@@ -190,8 +190,8 @@ describe('manual PR opening', () => {
     };
     const action = { name: 'openPr', label: 'Open PR' };
 
-    expect(helpers.taskActionLabel({ stage: 'escalated' }, { ...action, label: 'Commit changes, open & confirm PR' }))
-      .toBe('Commit changes, open & confirm PR');
+    expect(helpers.taskActionLabel({ stage: 'escalated' }, { ...action, label: 'Commit changes and open PR' }))
+      .toBe('Commit changes and open PR');
     expect(helpers.taskActionLabel({}, action)).toBe('Manually send to review');
     expect(helpers.taskActionLabel({ pr: { state: 'open', merged: false } }, action)).toBe('Back to review');
     expect(helpers.taskActionLabel({ prs: [{ state: 'closed', merged: false }] }, action)).toBe('Manually send to review');
@@ -199,9 +199,9 @@ describe('manual PR opening', () => {
   });
 
   it('confirms the context-specific action before signaling it', () => {
-    expect(app).toContain('Open and confirm this proposal if you are authorized? Make sure the agent’s work is complete.');
-    expect(app).toContain('Commit all preserved changes, open the PR, and confirm it if you are authorized?');
-    expect(app).toContain('Return this pull request to Review and confirm it if you are authorized? ${siteName()} will first verify that the current proposal is clean and committed.');
+    expect(app).toContain('Open this proposal and finish it if you are authorized? Make sure the agent’s work is complete.');
+    expect(app).toContain('Commit all preserved changes, open the PR, and finish it if you are authorized?');
+    expect(app).toContain('Return this pull request to Review and finish it if you are authorized? ${siteName()} will first verify that the current proposal is clean and committed.');
     expect(handlerAfter('function wireActions(v)')).toContain('if (btn.disabled || !confirmTaskAction(act, v)) return;');
     expect(handlerAfter('async function runDeclaredAction(a)')).toContain('if (!confirmTaskAction(a.name, S.view)) return;');
   });
@@ -313,7 +313,7 @@ describe('copy', () => {
     // "layer" is the internal name for the confirmer stack.
     expect(app).not.toContain('Add layer');
     expect(app).not.toContain('No layers');
-    expect(app).toContain('>Auto-confirms</div>');
+    expect(app).toContain('>Finishes by itself</div>');
     expect(app).not.toContain('No account coordinator running');
   });
 

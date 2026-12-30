@@ -70,7 +70,7 @@ Tasks
            [--max-price <$/h>]           … never on a computer dearer than this an hour of compute credit
            [--dry-run]                   … only say where it would run and what an hour costs
   task list|templates|show|open|logs [-f]|say   Follow and steer tasks; list the templates
-  task confirm|cancel|retry [<task>]     Confirm its Review (it lands), cancel it, or retry a failed step
+  task finish|cancel|retry [<task>]      Finish its Review (its work lands, the task ends), cancel it, or retry a failed step
   task rename [<task>] [<title>]         Rename it, at any stage (no title: named by its prompt again)
   task retire [<task>]                   Stop a CEO for good; it has no cancel
   task files [<task>] [path]             A task's files, read-only, from its latest state (live, else as

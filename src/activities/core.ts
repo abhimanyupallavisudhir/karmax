@@ -8020,11 +8020,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             : 'This task is for nobody who can merge these pull requests.'
           : forLeft ? `${await requesterName(taskFor, task.projectId)}, who this task is for, has left the organization.`
             : sponsor ? `${await requesterName(taskFor, task.projectId)}, who this task is for, cannot merge these pull requests on GitHub.`
-              : 'The reviewed pull request changed since it was confirmed.';
+              : 'The reviewed pull request changed since it was approved.';
         return {
           status: 'needs-authorizer', prs,
           detail: eligibleUserIds.length
-            ? `${why} Ask a listed project member with GitHub merge access to confirm the merge.`
+            ? `${why} Ask a listed project member with GitHub merge access to authorize the merge.`
             : `${why} No connected project member currently has GitHub merge access for every pull request.`,
           eligibleUserIds,
         };
@@ -9109,7 +9109,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           && mirroredReviews.length > 0 && !exactHeadConfirmed) {
           return {
             status: 'needs-human', prs: current, actorUserId,
-            detail: `Repository policy requires a fresh human approval of repaired pull request ${ref.slug}#${ref.number}. This PR is parked outside the provider queue; confirm here after reviewing the current head, or approve it on GitHub and retry.`,
+            detail: `Repository policy requires a fresh human approval of repaired pull request ${ref.slug}#${ref.number}. This PR is parked outside the provider queue; authorize the merge here after reviewing the current head, or approve it on GitHub and retry.`,
             eligibleUserIds: [reviewerUserId],
           };
         }

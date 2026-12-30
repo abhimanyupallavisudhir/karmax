@@ -385,7 +385,7 @@ describe('events in the console', () => {
       await page.waitForTimeout(600); // the page's entrance animation
       await page.screenshot({ path: path.join(process.env.KARMAX_SCREENSHOT_DIR, 'store-tag-tasks-form.png'), fullPage: true });
     }
-    expect(await form.locator('.confirmer-field .cf-empty').isVisible()).toBe(true); // Auto-confirms: it changes no code
+    expect(await form.locator('.confirmer-field .cf-empty').isVisible()).toBe(true); // Finishes by itself: it changes no code
 
     // What may change code is reviewed by an agent, which gives up after three rounds.
     const deps2 = await open('/personal/factory/store/update-dependencies');

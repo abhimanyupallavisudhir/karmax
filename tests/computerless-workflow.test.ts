@@ -83,11 +83,12 @@ describe('a task without a computer', () => {
     await Worker.runReplayHistory({ workflowsPath }, await h.client.workflow.getHandle(task.id).fetchHistory());
   }, 180_000);
 
-  // #1704: a maintainer may confirm a Review that waits on someone else; its conversation says so to them.
-  it('notes a maintainer\'s Confirm for those the Review waited on, and nothing for an ordinary one', async () => {
+  // #1704: a maintainer may finish a Review that waits on someone else; its conversation says so to them.
+  // An ordinary Finish says who finished it.
+  it('notes a maintainer\'s Finish for those the Review waited on, and who finished an ordinary one', async () => {
     const project = await h.store.createProject(newId('Maintained'), { repos: [], worldProvider: 'worktree' });
     const token = (await h.tokens.mintPrincipal('user:a', ['*'], project.id)).token;
-    const notes = async (taskId: string) => (await view(taskId)).messages.filter((message: any) => message.role === 'system' && /confirmed it/.test(message.text))
+    const notes = async (taskId: string) => (await view(taskId)).messages.filter((message: any) => message.role === 'system' && message.text.startsWith('Finished by '))
       .map((message: any) => message.text);
     const run = async (confirm: Record<string, string>) => {
       const task = await h.api.createTask(token, { projectId: project.id, workflow: 'software-dev', params: { computer: { provider: 'none' }, prompt: '@say Done.' } });
@@ -96,8 +97,8 @@ describe('a task without a computer', () => {
       expect(await h.client.workflow.getHandle(task.id).result()).toEqual({ stage: 'done' });
       return notes(task.id);
     };
-    expect(await run({ by: 'Max Maintainer', for: 'Dana Dev' })).toEqual(['Max Maintainer confirmed it for Dana Dev, as a maintainer of this project.']);
-    expect(await run({ by: 'Dana Dev' })).toEqual([]);
+    expect(await run({ by: 'Max Maintainer', for: 'Dana Dev' })).toEqual(['Finished by Max Maintainer for Dana Dev, as a maintainer of this project.']);
+    expect(await run({ by: 'Dana Dev' })).toEqual(['Finished by Dana Dev.']);
   }, 120_000);
 
   it('creates a sub-task, which also runs without a computer (no git snapshot of a world that has none)', async () => {

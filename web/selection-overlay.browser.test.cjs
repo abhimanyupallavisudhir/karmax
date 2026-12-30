@@ -29,7 +29,7 @@ async function open(browser, { width, height, phone = false }) {
   const project = { id: 'p', organizationId: 'o', name: 'Research', config: {} };
   const task = { id: 't', projectId: 'p', num: 1682, title: 'Login fails after sign-in', workflow: 'software-dev', params: {}, tags: [], lastView: { stage: 'review', status: 'waiting' } };
   const view = taskView(task, { num: 1682, messages, stage: 'review', status: 'waiting', waitingFor: { kind: 'human' },
-    reviewInfo: { caption: 'Sign in, reload, still signed in' }, actions: [{ name: 'followUp', label: 'Send', enabled: true }, { name: 'confirm', label: 'Confirm', enabled: true }] });
+    reviewInfo: { caption: 'Sign in, reload, still signed in' }, actions: [{ name: 'followUp', label: 'Send', enabled: true }, { name: 'confirm', label: 'Finish', enabled: true }] });
   await fakeConsole(context, { origin: 'https://tavya.io', project, tasks: [task], api(p) {
     if (p === '/api/meta') return { siteName: 'tavya', hosted: true, consoleRevision: 'one', agent: { provider: 'mock' }, worldProviders: [] };
     if (p === '/api/tasks/t') return view;

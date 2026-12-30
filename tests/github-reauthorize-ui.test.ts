@@ -3,7 +3,7 @@ import { closeConsoleBrowser, consolePage, emptySettings, signedIn, type ApiHand
 
 // The gateway half of these journeys is tested where it lives: the profile
 // return in github-personal-installation.test.ts, permission status in
-// github-app.test.ts, and Confirm PR's label in github-pr-pipeline.test.ts.
+// github-app.test.ts, and Finish's label in github-pr-pipeline.test.ts.
 
 afterAll(closeConsoleBrowser);
 
@@ -137,11 +137,11 @@ describe('GitHub merge authorization UX', () => {
       await ui.run(`document.getElementById('main').innerHTML = conversationReviewInfo(${JSON.stringify(view)}) + taskActions(${JSON.stringify(view)})`);
       return {
         heading: await ui.page.locator('#main .review-info .role').count() ? await ui.page.locator('#main .review-info .role').textContent() : null,
-        buttons: await ui.page.locator('#main .actions button').evaluateAll((buttons) => buttons.map((b) => b.dataset.label)),
+        buttons: await ui.page.locator('#main .actions button[data-act]').evaluateAll((buttons) => buttons.map((b) => b.dataset.label)),
       };
     };
-    const confirm = { name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true };
-    expect(await render({ stage: 'review', status: 'active', actions: [confirm] })).toEqual({ heading: 'Review', buttons: ['Confirm PR'] });
+    const confirm = { name: 'confirm', kind: 'signal', label: 'Finish', enabled: true };
+    expect(await render({ stage: 'review', status: 'active', actions: [confirm] })).toEqual({ heading: 'Review', buttons: ['Finish'] });
     expect(await render({ stage: 'merge', status: 'active', reviewInfo: { caption: 'Done' }, waitingFor: { kind: 'human' },
       // #1592: no "Summary" card outside Review; the caption is in the Status tab's Review section.
       actions: [confirm] })).toEqual({ heading: null, buttons: ['Authorize GitHub merge'] });

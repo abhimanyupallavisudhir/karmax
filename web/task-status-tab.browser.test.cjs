@@ -395,7 +395,7 @@ function fixture() {
     // The tab's foot in Review: the caption and its actions, the PR, the resources to include or exclude.
     extra = { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] },
       reviewInfo: { caption: 'Check the card in the screenshots.', actions: [{ kind: 'open', label: 'Screenshots', target: 'shots/card.png' }], changedFiles: ['web/app.js'], changedFileCount: 1 },
-      actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true }],
+      actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }],
       checkouts: [{ name: 'karmax', branch: 'tavya/t1', base: 'master', target: 'master', pr: { repo: 'karmax', slug: 'o/karmax', number: 1020, url: 'https://github.com/o/karmax/pull/1020', state: 'open' } }] };
     for (const entry of todos.items) if (entry.section === 'work') Object.assign(entry, { status: 'done', done: true });
     for (const entry of todos.items) if (entry.section === 'you') Object.assign(entry, { done: true });

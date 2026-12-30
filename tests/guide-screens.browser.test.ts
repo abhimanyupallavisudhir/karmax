@@ -200,7 +200,7 @@ const SCENES: Record<string, (page: Page) => Promise<void>> = {
   // Let one agent review another: a task waiting in Review, with its changes.
   'agent-review': async (page) => {
     await page.goto(`${org()}/website/tasks/${demo.tasks['Fix the flaky checkout test']}`);
-    await page.getByRole('button', { name: 'Confirm' }).first().waitFor();
+    await page.getByRole('button', { name: 'Finish' }).first().waitFor();
   },
   // Give an agent a card with a budget: Vault & payments.
   'agent-payments': async (page) => {
