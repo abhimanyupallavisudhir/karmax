@@ -258,8 +258,9 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     // The extension matched by suffix (it has no Public Suffix List): a field on anyone's x.blob.core.windows.net passes there, never here.
     f.respondWith((command) => command.name === 'fill_credential' ? { ok: true, data: { page_id: 1, url: 'https://evil.blob.core.windows.net/', site: 'evil.blob.core.windows.net',
       checked: true, origin: 'https://evil.blob.core.windows.net' } } : fillable(command));
+    // Not typed there: tavya asks whether to add that site to the login (#1874), as another domain than its own.
     const refused = await f.fill(boss.id, { itemId: item.id, field: 'password', uid: '12' });
-    expect(refused.body).toMatchObject({ status: 'refused', code: 'origin_mismatch', origin: 'https://evil.blob.core.windows.net' });
+    expect(refused.body).toMatchObject({ status: 'needs_approval', code: 'site_not_listed', site: 'evil.blob.core.windows.net', origin: 'https://evil.blob.core.windows.net' });
     expect(f.sent.every((s) => s.args.value === undefined)).toBe(true);
     // On the item's own site the value goes out with only the host just checked as its site.
     f.sent.length = 0;
@@ -277,13 +278,15 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     f.respondWith((command) => typeof command.args.value === 'string'
       ? { ok: false, error: 'Refused: the field is on https://ads.example.net, which is not one of the credential’s sites (shop.example.com).', code: 'origin_mismatch', origin: 'https://ads.example.net' }
       : fillable(command));
+    // Its page unknown (an extension before 1.8.1 whose pages say none), so nothing is asked either (#1874).
     const answer = await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '30' });
     expect(answer.body).toMatchObject({ status: 'refused', code: 'origin_mismatch', origin: 'https://ads.example.net' });
+    expect(answer.body.reason).toMatch(/does not ask to add it to the login's sites: tavya could not tell which page the field is on/);
     // Refused at the check: never resolved, never sent.
     f.sent.length = 0;
     f.respondWith(() => ({ ok: false, error: 'Refused: the field is on https://ads.example.net…', code: 'origin_mismatch', origin: 'https://ads.example.net' }));
     expect((await f.fill(own.id, { itemId: f.own.id, field: 'password', uid: '30' })).body).toMatchObject({ status: 'refused', code: 'origin_mismatch' });
-    expect(f.sent.map((s) => s.args.value)).toEqual([undefined]);
+    expect(f.sent.filter((s) => s.name === 'fill_credential').map((s) => s.args.value)).toEqual([undefined]);
     // A page that echoes what was typed into what the extension reports: tavya takes it out of the answer.
     f.respondWith((command) => typeof command.args.value === 'string'
       ? { ok: true, data: { page_id: 1, url: 'https://shop.example.com/login', title: `Welcome ${String(command.args.value)}`, filled: true } } : fillable(command));

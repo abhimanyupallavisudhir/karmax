@@ -3,7 +3,9 @@ import { possessive } from '../domain/personal-items.js';
 import { PermissionRequests, type PermissionRequest } from './permission-requests.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
 import { VaultItems, type CredentialAccessRequest, type VaultItem } from '../autonomy/vault-items.js';
-import { vaultAskText, vaultItemName } from '../domain/vault-ask.js';
+import { siteAskAlertText, siteRequestLine, vaultAskText, vaultItemName } from '../domain/vault-ask.js';
+import { verbatimLine } from '../domain/alert-text.js';
+import { ASK_TITLE_MAX } from '../domain/ask-answers.js';
 import { CONNECTION_PREFIX, OPEN_CONNECTION } from '../integrations/connection-requests.js';
 import type { ServiceConnection } from '../integrations/service-connections.js';
 import { taskRepositoryAccessRequests, type RepositoryAccessRequest } from '../integrations/repository-access.js';
@@ -95,11 +97,16 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     const item = request.itemId && !request.site ? await itemOf(request.itemId) : undefined;
     // A person's item says whose it is: "Let Jane's task #42 use Abhimanyu's GitHub login?"
     const title = request.site ? await siteRequestTitle(store, request)
-      : !lean && item?.ownerUserId && request.kind !== 'reset'
+      : !lean && item?.ownerUserId && request.kind !== 'reset' && request.kind !== 'site'
         ? await personalRequestTitle(store, taskId, request.mode, item.ownerUserId, vaultItemName(item.label), item.type)
       : vaultAskText(request, item);
     const fill = credentialFill(request);
-    await push({ kind: 'credential', id: request.id, title,
+    // A site request (wiki features/login-sites § Adding a site): the login's sites under it, a new domain flagged;
+    // and words a notification may show when its title names the login by a label with digits (NATWEST 9352).
+    const site = request.kind === 'site' && request.addSite ? request.addSite : undefined;
+    const siteWords = site && !lean ? { line: siteRequestLine(site, item?.domains),
+      ...(alertTitle(item, site, title) ? { alertTitle: alertTitle(item, site, title) } : {}) } : {};
+    await push({ kind: 'credential', id: request.id, title, ...siteWords,
       ...(request.why ? { why: request.why } : {}), ...(fill ? { fill } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
       ...decided(request.resolution), createdAt: Number((request as { createdAt?: number }).createdAt ?? 0) }, { kind: 'credential', request });
@@ -282,6 +289,9 @@ export function connectionKind(c: Pick<ServiceConnection, 'ownerId' | 'ownerProj
   if (c.ownerId) return 'account';
   return 'connection';
 }
+
+/** A site request's words for a notification, when its question will not do there (src/domain/vault-ask.ts siteAskAlertText). */
+const alertTitle = (item: VaultItem | undefined, site: string, title: string) => siteAskAlertText(item, site, !!verbatimLine(title, ASK_TITLE_MAX));
 
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
 

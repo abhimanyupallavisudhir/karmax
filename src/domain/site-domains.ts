@@ -64,3 +64,44 @@ export function sharedSiteRefusal(label: string, domains: readonly string[]): st
   return `“${label}” is saved for ${shared}, which many people’s sites share, so tavya will not type it on any of them. `
     + `Ask the person to edit its sites in the vault to name their own site (e.g. yours.${shared}).`;
 }
+
+/**
+ * The site a refused fill asks to add to a login (wiki features/login-sites § Adding a site): the host of the
+ * field's page, without a leading `www.` while what is left is still below its registrable domain
+ * (`www.onlinebanking.natwest.com` → `onlinebanking.natwest.com`; `www.example.com` stays). `frame`: the page the
+ * field's frame is in, when it is in one. Nothing is asked, as a fill refuses it outright, for a page that is not https,
+ * an address, a domain many people's sites share, or a frame from another site than its page.
+ */
+export function siteToAdd(origin: string, page?: string): { site: string } | { refusal: string } {
+  let url: URL;
+  try { url = new URL(origin); } catch { return { refusal: 'the field’s page has no address' }; }
+  if (url.protocol !== 'https:') return { refusal: `${url.origin === 'null' ? origin : url.origin} is not https` };
+  const host = bare(url.hostname);
+  const parsed = parse(host, PSL);
+  if (parsed.isIp || !host.includes('.')) return { refusal: `${host} is an address, not a site` };
+  const own = getDomain(host, PSL);
+  if (!own || isSharedDomain(host)) return { refusal: sharedDomainError(host) ?? `${host} is not a site of its own` };
+  if (page) {
+    let top = '';
+    try { top = bare(new URL(page).hostname); } catch { /* compared below */ }
+    if (!top || getDomain(top, PSL) !== own) return { refusal: `the field is in a frame from ${host}, another site than its page${top ? ` (${top})` : ''}` };
+  }
+  const short = host.replace(/^www\./, '');
+  return { site: short !== host && short !== own && short.endsWith(`.${own}`) ? short : host };
+}
+
+/** A site's registrable domain (`onlinebanking.natwest.com` → `natwest.com`), else the site itself (an address, a name). */
+export function registrableDomain(site: string): string {
+  return getDomain(bare(site), PSL) ?? bare(site);
+}
+
+/** How a site stands to a login's sites: the registrable domain it shares with one (`natwest.com`), else none. */
+export function sharedRegistrableDomain(site: string, domains: readonly string[]): string | undefined {
+  const own = getDomain(bare(site), PSL);
+  if (!own) return undefined;
+  return domains.some((domain) => !/^app:/i.test(domain) && getDomain(bare(domain), PSL) === own) ? own : undefined;
+}
+
+/** The one site a login with none is checked against in a fill: matches no page (`.invalid` is reserved, RFC 2606), so
+ *  the fill is refused like one on a site the login does not list, and asks to add the field's site. */
+export const NO_SITE = 'no-site.invalid';

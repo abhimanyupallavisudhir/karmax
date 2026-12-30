@@ -15,7 +15,7 @@ import { MAIN_AGENT, addressedTo, messageAuthor } from './participants.js';
 
 /** A derived "You" item before the reader's labels: what the list shows of an ask. */
 export type TodoAsk = Pick<TodoItemView, 'id' | 'title' | 'body' | 'done' | 'doneBy' | 'doneByLabel' | 'doneAt' | 'createdAt' | 'form'
-  | 'messageId' | 'requestId' | 'line' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'
+  | 'messageId' | 'requestId' | 'line' | 'alertTitle' | 'wait' | 'mayDecide' | 'waitingOn' | 'asMaintainer' | 'linkedDecider' | 'dismiss' | 'dismissRoute' | 'dismissed' | 'replaced' | 'withdrawn' | 'actions' | 'avatarDecision'
   | 'attachments' | 'fill' | 'fillRoute' | 'resend' | 'resentAt'>
   & { kind: TodoAskKind;
     /** The agent that asked it (participant key: `do`, `responder`, `agent-1`…). */
@@ -534,6 +534,8 @@ export interface RequestRecord {
   why?: string;
   /** One short line under its title wherever it shows (For you, the Status card): what a reported payment's agent said. */
   line?: string;
+  /** Words a notification shows instead of the title, when the title will not do there (`TodoItemView.alertTitle`). */
+  alertTitle?: string;
   state: 'open' | 'done' | 'closed';
   decidedBy?: string;
   decidedAt?: number;
@@ -585,6 +587,7 @@ export function requestAsks(requests: readonly RequestRecord[]): TodoAsk[] {
       title: askTitle(request.title) || DECISION_KINDS[request.kind].label,
       ...(request.why || request.declined ? { body: [request.declined ? '**Declined.**' : '', request.why ?? ''].filter(Boolean).join('\n\n') } : {}),
       ...(open && request.line ? { line: request.line } : {}),
+      ...(open && request.alertTitle ? { alertTitle: request.alertTitle } : {}),
       done: !open, ...(request.decidedBy ? { doneBy: request.decidedBy } : {}),
       ...(request.decidedAt ? { doneAt: request.decidedAt } : {}), createdAt: request.createdAt,
       ...(open && request.mayDecide !== undefined ? { mayDecide: request.mayDecide } : {}),

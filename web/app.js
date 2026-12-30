@@ -10969,7 +10969,8 @@ function rowOrganizationId(t) {
 // One answer on a Status ask: a call through its request's route, or a page it
 // opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
 // An ask's one short line under its title (a reported payment: the agent's words, where to look), wherever it shows.
-function askLineHtml(item) { return item?.line ? `<span class="ask-line">${esc(item.line)}</span>` : ''; }
+// A line starting with ⚠ says the riskier case (a site of another domain for a login: wiki features/login-sites § Adding a site).
+function askLineHtml(item) { return item?.line ? `<span class="ask-line${item.line.startsWith('⚠') ? ' ask-line-warn' : ''}">${esc(item.line)}</span>` : ''; }
 function askActionHtml(action, attrs) {
   if (action.href) return `<a class="btn sm${action.primary ? ' primary' : ''}" href="${esc(safeHref(action.href))}" target="_blank" rel="noopener"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)} ↗</a>`;
   return `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" ${attrs}${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`;
@@ -40085,6 +40086,11 @@ function credentialChoices(request, item) {
   })[item?.type] || (request.mode !== 'reveal' && turnDelivered(item)
     // Written into the agent's environment only as a turn starts (#1316).
     ? 'for one turn of the agent: the next one it starts.' : 'for this one use only.');
+  // A site to add to a login (wiki features/login-sites § Adding a site): for good, every task, so only yes or no.
+  if (request.kind === 'site') return [
+    ['always', 'Allow', `Adds ${request.addSite || 'this site'} to ${what}’s sites, for every task.`, 'primary'],
+    ['deny', 'Deny', 'Refuse; the agent is told.'],
+  ];
   // A person's identity (their own item, a site of their Chrome): one yes lends it to the asking person's tasks until revoked.
   const person = request.requester?.name || 'this person';
   if (request.owner || request.site) return [
@@ -40125,13 +40131,15 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.itemId || request.site ? '' : '<span class="chip approval-needed">Not in vault</span>'}
             ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
+          ${request.kind === 'site' && request.line ? `<div class="approval-request-${request.line.startsWith('⚠') ? 'warn' : 'help'}">${esc(request.line)}</div>` : ''}
           ${requestReasonLine(request, request.why, inTask)}
           ${request.site?.note ? `<div class="approval-request-warn caution">${esc(request.site.note)}</div>` : ''}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
           ${request.authorizerRoute?.fallback && !request.decider ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
-            : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
+            : request.kind === 'site' ? ''
+          : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
             : blindUseNote(request, item) ? `<div class="approval-request-warn caution">${esc(blindUseNote(request, item))}</div>` : ''}
           ${deciderLineHtml(request)}
           ${fill && !bound ? credentialFillHtml(fill, request.id, credentialFillPath(request)) : ''}
@@ -40153,7 +40161,8 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${esc(request.itemId ? itemPhrase(request) : request.label || request.site?.site || request.domain || (String(request.name || '').startsWith('vi_') ? '' : request.name) || unnamedVaultItem())}</span>
-        <span class="task-sub">${esc(request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
+        <span class="task-sub">${esc(request.kind === 'site' ? (request.status === 'denied' ? 'Denied' : `Added ${request.addSite || 'a site'}`)
+          : request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
           : ({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
         ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';

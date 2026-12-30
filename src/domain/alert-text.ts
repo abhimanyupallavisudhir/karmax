@@ -176,6 +176,8 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
       // A site of the person's own Chrome, or an app account: lending an identity (wiki features/simple-permissions).
       if (type === 'credential.approval-requested' && typeof payload.site === 'string')
         return payload.site === '*' ? 'Lend your browser to {ref}' : `Lend ${payload.site.replace(/^app:/, '')} to {ref}`;
+      // A site to add to a saved login (wiki features/login-sites § Adding a site).
+      if (type === 'credential.approval-requested' && payload.kind === 'site') return 'Approve a new site for a login of {ref}';
       if (type === 'credential.approval-requested')
         return payload.mode === 'reveal' ? 'Approve showing a secret to {ref}' : `Approve ${secretWord(credentialType ?? payload.itemType)} use for {ref}`;
       if (type === 'connection.requested') return `Connect ${appDisplayName(payload.toolkit) ?? 'an app'} for {ref}`;

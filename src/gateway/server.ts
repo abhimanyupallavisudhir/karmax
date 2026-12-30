@@ -1,6 +1,6 @@
 import { acceptsSniffed, sniffMedia } from '../domain/media-sniff.js';
 import { loopbackPorts } from '../domain/loopback.js';
-import { sharedSiteRefusal } from '../domain/site-domains.js';
+import { NO_SITE, sharedSiteRefusal, siteToAdd } from '../domain/site-domains.js';
 import { Phases, currentPhases, phase, withPhases } from '../util/phases.js';
 import { routeLabel, withAccessCaller } from '../world/access-holders.js';
 import type { HistoryArchive } from '../agent/history-archive.js';
@@ -219,7 +219,7 @@ import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type Authorization
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
 import { offeredOwners, personalRequestTitle, siteRequestTitle } from '../platform/task-asks.js';
-import { isVaultItemId, unnamedVaultItem, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
+import { isVaultItemId, siteRequestLine, unnamedVaultItem, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { appDisplayName } from '../domain/app-catalogue.js';
 import { slug } from '../cli/ref-syntax.js';
@@ -2316,13 +2316,15 @@ export class Gateway {
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
     const owner = personal?.ownerUserId ? { owner: { userId: personal.ownerUserId, name: (await this.deps.store.userDisplayName(personal.ownerUserId)) ?? 'a member' },
       ...(requester ? { requester: { userId: requester, name: (await this.deps.store.userDisplayName(requester)) ?? 'a member' } } : {}),
-      ...(request.kind === 'reset' ? {} : { ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, hidden ? personal.label.replace(/^a /, '') : vaultItemName(personal.label), hidden ? undefined : personal.type) }),
+      ...(request.kind === 'reset' || request.kind === 'site' ? {} : { ask: await personalRequestTitle(this.deps.store, task.id, request.mode, personal.ownerUserId, hidden ? personal.label.replace(/^a /, '') : vaultItemName(personal.label), hidden ? undefined : personal.type) }),
       label: personal.label } : {};
     // Every other request asks in the Vault page's words, its item by name, never its id (src/domain/vault-ask.ts).
     const named = 'ask' in owner ? {} : { ask: vaultAskText(request, hidden ? { type: found?.type } : found),
       ...(found && !hidden ? { label: found.label } : {}) };
+    // A site request: the login's sites now, and whether the new one is of their domain (wiki features/login-sites § Adding a site).
+    const siteLine = request.kind === 'site' && request.addSite ? { line: siteRequestLine(request.addSite, hidden ? [] : found?.domains) } : {};
     const fill = credentialFill(request);
-    return { ...(await withDecisionMaker(this.deps.store, request)), ...named, ...owner, ...(fill ? { fill } : {}), task: taskRef };
+    return { ...(await withDecisionMaker(this.deps.store, request)), ...named, ...owner, ...siteLine, ...(fill ? { fill } : {}), task: taskRef };
   }
 
   private async emitTaskEvent(event: { taskId: string; type: string; ts: number; payload: Record<string, unknown> }): Promise<number> {
@@ -12381,11 +12383,18 @@ export class Gateway {
             });
             return this.json(res, 200, { ...answer, itemId: item.id, ...(places ? { characters: places.length } : {}) });
           }
-          // The page origin is checked against the item's domains; an item without
-          // any cannot be typed safely, but its one-time code can still be read.
-          if (!item.domains?.length) return this.json(res, 400, { error: `browser fill requires credential domains; "${item.label}" has none${field === 'totp' ? ' — read its code with get_credential {itemId, field: "totp"} and type it' : ''}` });
+          // The page origin is checked against the item's domains. An item without any is typed nowhere: its one-time
+          // code can still be read, and a fill of anything else asks to add the field's site (below), as a fill on a
+          // site it does not list does (wiki features/login-sites § Adding a site).
+          const noSites = `browser fill requires credential domains; "${item.label}" has none`;
+          if (!item.domains?.length && field === 'totp') return this.json(res, 400, { error: `${noSites} — read its code with get_credential {itemId, field: "totp"} and type it` });
+          // Only a task's fill asks to add a site: anyone else's fill of an item with none stops here, saying so.
+          if (!item.domains?.length && !callerTaskId) return this.json(res, 400, { error: `${noSites}; add its site in the vault` });
+          const fillDomains = item.domains?.length ? item.domains : [NO_SITE];
+          // A refused fill's answer, with why tavya did not ask to add the site when it could not.
+          const notAsked = (said: string, refusal: string) => `${said} ${BRAND} does not ask to add it to the login's sites: ${refusal}.`;
           // A site many people's sites share (github.io), saved before saving refused one (src/domain/site-domains.ts).
-          const sharedSite = sharedSiteRefusal(item.label, item.domains);
+          const sharedSite = sharedSiteRefusal(item.label, item.domains ?? []);
           if (sharedSite) return this.json(res, 400, { error: sharedSite });
           // Where: one field, or (with positions) one per character. Some characters of the value, when the page asks
           // for them ("the 2nd, 4th and 6th digits of your PIN"): never the characters back, only that they were typed.
@@ -12446,7 +12455,7 @@ export class Gateway {
               answer = await this.personBrowser.fillCredential({ taskId: callerTaskId, role,
                 participant: authRecord?.participant ?? defaultParticipant(role as AgentRole), token, signal: abort.signal,
                 args: { uid, ...(b.page_id !== undefined ? { page_id: b.page_id } : {}), ...(b.person ? { person: b.person } : {}), ...(b.browser ? { browser: b.browser } : {}) } }, {
-                domains: item.domains, secret, ...(only ? { only } : {}),
+                domains: fillDomains, secret, ...(only ? { only } : {}),
                 mayFillFor: (owner, ownerName) => this.personMayFill(item, owner, ownerName, organizationId),
                 // The vault's policy is asked before the first field; the value it gave serves the others.
                 access: async () => {
@@ -12457,8 +12466,16 @@ export class Gateway {
                 },
                 resolve: (checked) => textFor(index, Array.isArray(checked?.options) ? checked.options as Array<{ value: string; text: string }> : undefined),
               });
-              if (answer.status !== 'done') return this.json(res, 200, { ...answer, itemId: item.id,
-                ...(index ? { typed: index, note: `${index} of the ${uids.length} fields ${index === 1 ? 'was' : 'were'} typed before this one; the rest were not.` } : {}) });
+              const typed = index ? { typed: index, note: `${index} of the ${uids.length} fields ${index === 1 ? 'was' : 'were'} typed before this one; the rest were not.` } : {};
+              // The field's site is not one of the login's: tavya asks to add it (wiki features/login-sites § Adding a site).
+              if (answer.status === 'refused' && answer.code === 'origin_mismatch') {
+                const { page, ...said } = answer;
+                const asked = await this.askToAddSite(token, vault, { caps, taskId: callerTaskId, projectId: authRecord?.projectId, turn, item,
+                  origin: typeof answer.origin === 'string' ? answer.origin : undefined, page: typeof page === 'string' ? page : undefined, why: b.why });
+                if ('answer' in asked) return this.json(res, 200, { ...asked.answer, ...(said.origin ? { origin: said.origin } : {}), ...typed });
+                return this.json(res, 200, { ...said, reason: notAsked(item.domains?.length ? String(said.reason ?? '') : `${noSites}.`, asked.refusal), itemId: item.id, ...typed });
+              }
+              if (answer.status !== 'done') return this.json(res, 200, { ...answer, itemId: item.id, ...typed });
             }
             return this.json(res, 200, { ...answer, itemId: item.id, ...several });
           }
@@ -12470,11 +12487,22 @@ export class Gateway {
             try {
               // A username is not secret, and a one-time code is spent within the minute: redacting
               // either from the browser's answers would hide ordinary text and protect nothing.
-              origin = await this.fillCredential(callerTaskId, { selector, expectDomains: item.domains, resolveText: (checked) => textFor(index, checked?.options),
+              origin = await this.fillCredential(callerTaskId, { selector, expectDomains: fillDomains, resolveText: (checked) => textFor(index, checked?.options),
                 secret: secret && field !== 'totp', only });
             } catch (e) {
-              return this.json(res, 400, { error: e instanceof Error ? e.message : String(e),
-                ...(index ? { typed: index, note: `${index} of the ${selectors.length} fields ${index === 1 ? 'was' : 'were'} typed before this one; the rest were not.` } : {}) });
+              const error = e instanceof Error ? e.message : String(e);
+              const typed = index ? { typed: index, note: `${index} of the ${selectors.length} fields ${index === 1 ? 'was' : 'were'} typed before this one; the rest were not.` } : {};
+              // The page holding the field is not on the login's sites: tavya asks to add its site (wiki
+              // features/login-sites § Adding a site). A selector names a field of a page's own document, never a frame's.
+              if (/no open page matches|does not match the expected domains/.test(error)) {
+                // Its page is the one whose own document holds the field.
+                const at = await this.fillPageOrigin(callerTaskId, selector);
+                const asked = await this.askToAddSite(token, vault, { caps, taskId: callerTaskId, projectId: authRecord?.projectId, turn, item,
+                  origin: at, page: at, why: b.why });
+                if ('answer' in asked) return this.json(res, 200, { ...asked.answer, ...typed });
+                return this.json(res, 400, { error: notAsked(item.domains?.length ? error : `${noSites}.`, asked.refusal), ...typed });
+              }
+              return this.json(res, 400, { error, ...typed });
             }
           }
           return this.json(res, 200, { status: 'granted', itemId: item.id, filled: true, origin, ...several });
@@ -16450,7 +16478,12 @@ export class Gateway {
     const item = resolved.itemId ? (await vault.decisionItem(resolved.itemId)) : undefined;
     const label = item?.label ?? resolved.domain ?? 'credential';
     const decidedBy = opts.automatic ? ` Approved automatically for ${opts.automatic}.` : await this.avatarDecisionLine(resolved.taskId, resolved.id, resolved.resolution?.by);
-    const message = `[${(await this.siteName)} credential decision]\n\n` + (action === 'deny'
+    // A site request (wiki features/login-sites § Adding a site): the site is the login's now, for every task.
+    const site = resolved.kind === 'site' ? resolved.addSite : undefined;
+    const message = `[${(await this.siteName)} credential decision]\n\n` + (site ? action === 'deny'
+      ? `Using "${label}" on ${site} was denied.${decidedBy} Do not ask again in this task; continue without it, or explain why the task cannot proceed.`
+      : `${site} was added to the sites of "${label}".${decidedBy} Call fill_credential again on that page.`
+      : action === 'deny'
       ? `Access to "${label}" was denied.${decidedBy} Do not request it again; continue without it or explain why the task cannot proceed.`
       : `Access to "${label}" was approved (${action}).${decidedBy} ${credentialUseText(item, resolved.mode, action)}`);
     const resume = await this.deps.api.resumeAfterCredentialDecision(resolved.taskId, message);
@@ -16460,7 +16493,7 @@ export class Gateway {
         taskId: resolved.taskId,
         type: 'credential.approval-resolved',
         ts: Date.now(),
-        payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed, ...(opts.automatic ? { automatic: true } : {}) },
+        payload: { requestId: resolved.id, itemId: resolved.itemId, action, resumed: resume.resumed, ...(site ? { addSite: site } : {}), ...(opts.automatic ? { automatic: true } : {}) },
       }));
     }
     return { resolved, resume };
@@ -16703,6 +16736,54 @@ export class Gateway {
     const { fillViaCdp } = await import('../autonomy/fill.js');
     return (await fillViaCdp({ cdpUrl: localTaskBrowserUrl(callerTaskId), selector: args.selector, resolveText: args.resolveText, expectDomains: args.expectDomains,
       secret: args.secret, only: args.only })).origin;
+  }
+
+  /** The origin of the page in the calling task's own browser whose document holds the field `selector` names (a fill
+   *  was refused: wiki features/login-sites § Adding a site); undefined when none does or the browser is away. */
+  private async fillPageOrigin(callerTaskId: string | undefined, selector: string): Promise<string | undefined> {
+    try {
+      const handle = await this.taskWorldHandle(callerTaskId);
+      if (handle && this.agentRunsInWorld(handle)) {
+        const access = this.deps.worldAccess ? await this.deps.worldAccess.open(callerTaskId!, handle) : undefined;
+        try {
+          const world = access?.world ?? await this.deps.worlds.open(handle);
+          const { locateInWorld } = await import('../autonomy/world-fill.js');
+          return await locateInWorld(world, { selector, cdpUrl: WORLD_CDP_URL });
+        } finally { await access?.release(); }
+      }
+      const { locateFillPage } = await import('../autonomy/fill.js');
+      return await locateFillPage(localTaskBrowserUrl(callerTaskId), selector);
+    } catch { return undefined; }
+  }
+
+  /**
+   * A fill refused because the field's page is not on the login's sites (or the login has none): tavya itself asks to
+   * add that site to it (wiki features/login-sites § Adding a site), one request decided as a reveal of the item
+   * is, and tells the agent it is open. Nothing is asked, as a fill refuses it outright, for a page that is not https,
+   * an address, a shared domain (github.io) or a field in a frame from another site (`siteToAdd`): then `refusal` says
+   * why. `page`: the tab the field's frame is in (a person's browser), to tell a frame of another site.
+   */
+  private async askToAddSite(token: string, vault: VaultItems, ctx: { caps: string[]; taskId?: string; projectId?: string; turn?: string; item: VaultItem;
+    origin?: string; page?: string; why?: unknown }): Promise<{ answer: Record<string, unknown> } | { refusal: string }> {
+    if (!ctx.taskId) return { refusal: 'only a task’s fill asks to add a site' };
+    if (!ctx.origin) return { refusal: `${BRAND} could not tell which site the field is on` };
+    // The page too: a field in a frame of another site is never asked for, so a field whose page is unknown is not either.
+    if (!ctx.page) return { refusal: `${BRAND} could not tell which page the field is on` };
+    if (ctx.item.type !== 'login' && ctx.item.type !== 'api-key') return { refusal: `a ${ctx.item.type} is not typed into pages by site` };
+    const addition = siteToAdd(ctx.origin, ctx.page);
+    if ('refusal' in addition) return addition;
+    const { site } = addition;
+    const named = vaultItemPhrase(ctx.item);
+    const decision = await this.requestCredential(token, vault, { taskId: ctx.taskId, projectId: ctx.projectId, caps: ctx.caps, itemId: ctx.item.id,
+      kind: 'site', addSite: site, ...(ctx.why != null ? { why: String(ctx.why) } : {}), ...(ctx.turn ? { turn: ctx.turn } : {}) });
+    if (decision.status === 'granted') return { answer: { status: 'granted', itemId: ctx.item.id, site,
+      next: `${named} now lists ${site} among its sites: call fill_credential again.` } };
+    if (decision.status === 'denied') return { answer: { status: 'denied', code: 'site_denied', itemId: ctx.item.id, site,
+      reason: `${decision.reason ?? `a person said no to using ${named} on ${site}`}. Do not ask again in this task; continue without it, or say why the task cannot go on.` } };
+    const current = ctx.item.domains?.length ? `is saved for ${ctx.item.domains.join(', ')}, not ${site}` : `has no sites saved, so not ${site}`;
+    return { answer: { status: 'needs_approval', code: 'site_not_listed', itemId: ctx.item.id, site, requestId: decision.requestId,
+      reason: `${named} ${current}. ${await this.siteName} asked whoever decides it to add ${site} to its sites (request ${decision.requestId}). `
+        + 'You are resumed with the answer: then call fill_credential again. Do not ask for it in a message, and do not put a step for it on your Status card.' } };
   }
 
   /** A page session in the task world's browser, holding the world open until it closes. */

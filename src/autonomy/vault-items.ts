@@ -184,6 +184,10 @@ export interface VaultItem {
   label: string;
   /** Fill/domain-grant matching; a page origin must suffix-match one (§5B). */
   domains?: string[];
+  /** An item a password manager keeps (`provenance.source` connector:…): the sites of `domains` added in tavya (a
+   *  person's edit, an approved site request) that its store does not list. Each sync keeps them beside the store's,
+   *  and drops one once the store lists it too (wiki features/login-sites § Synced items). */
+  addedDomains?: string[];
   username?: string;
   tags?: string[];
   /** api-key: env var carrying the secret at spawn; ssh-key: env var carrying
@@ -270,7 +274,10 @@ export interface CredentialAccessRequest {
    *  stored secret appears WRONG (login rejected it) and the agent cannot
    *  self-reset because recovery goes to the human's own inbox — fix the item
    *  (or send the reset code as a follow-up), then grant to let it retry. */
-  kind?: 'access' | 'reset';
+  kind?: 'access' | 'reset' | 'site';
+  /** `site`: the site a refused fill asks to add to the item (`itemId`) for good, decided as a reveal of it is (wiki
+   *  features/login-sites § Adding a site). Approving adds it; it grants no use by itself. */
+  addSite?: string;
   why?: string;
   /** `withdrawn`: the task that asked took it back (withdraw_ask): nobody decides it any more. */
   status: 'pending' | 'granted' | 'denied' | 'withdrawn';
@@ -303,6 +310,8 @@ export interface CredentialAccessRequest {
   /** Human-facing task metadata added by the gateway; never persisted in the
    * organization-scoped request record. */
   task?: { id: string; num?: number; title: string; projectId: string };
+  /** Added by the gateway too: a site request's line, the login's sites and whether the new one is of their domain. */
+  line?: string;
   /** Added by the gateway too: an open request for an item the vault lacks, its card's fields. */
   fill?: import('../domain/credential-fill.js').CredentialFill;
 }
@@ -364,9 +373,10 @@ export async function releaseReferenceCopies(store: { kvEntries?(prefix: string)
   }
 }
 
-/** A person's decision that answers later asks for the rest of a task. */
+/** A person's decision that answers later asks for the rest of a task. A site request's yes adds a site and grants no
+ *  use (wiki features/login-sites § Adding a site); a reset report's, none either. */
 const forTheTask = (request: CredentialAccessRequest) =>
-  request.status === 'granted' && (request.resolution?.action === 'task' || request.resolution?.action === 'always');
+  request.status === 'granted' && (request.kind ?? 'access') === 'access' && (request.resolution?.action === 'task' || request.resolution?.action === 'always');
 /** A reveal also lets the agent use it without seeing it. */
 const modeCovers = (granted: AccessMode, asked: AccessMode) => granted === asked || granted === 'reveal';
 
@@ -998,8 +1008,25 @@ export class VaultItems {
     // features/browser-secret-redaction § Shared domains. Refused as typed; dropped from what another manager
     // supplies (its sync must go on: the item then has no site to be typed on); one stored before is kept unchanged
     // (a fill refuses it, saying how to fix it).
-    const domains = args.domains !== undefined ? siteList(args.domains, prior?.domains, args.provenance?.externalId !== undefined)
+    let domains = args.domains !== undefined ? siteList(args.domains, prior?.domains, args.provenance?.externalId !== undefined)
       : prior?.domains ?? described?.websites?.filter((site) => !sharedDomainError(site));
+    // An item a password manager keeps: a sync brings the store's sites, and those added in tavya stay beside them; an
+    // edit here names all of them, and those the store does not list are the ones added here (wiki
+    // features/login-sites § Synced items).
+    const mirrored = (prior?.provenance.source ?? args.provenance?.source ?? '').startsWith('connector:');
+    let addedDomains = prior?.addedDomains;
+    if (mirrored && args.domains !== undefined) {
+      const key = (domain: string) => domain.trim().toLowerCase();
+      if (args.provenance?.syncedAt !== undefined) {
+        const stored = new Set((domains ?? []).map(key));
+        addedDomains = (prior?.addedDomains ?? []).filter((domain) => !stored.has(key(domain)));
+        domains = [...(domains ?? []), ...addedDomains];
+      } else {
+        const added = new Set((prior?.addedDomains ?? []).map(key));
+        const stored = new Set((prior?.domains ?? []).map(key).filter((domain) => !added.has(domain)));
+        addedDomains = (domains ?? []).filter((domain) => !stored.has(key(domain)));
+      }
+    }
     // Every granted turn exports it, so a bad name would fail them all. A stored
     // legacy name may be re-sent unchanged (envFor skips it) so other edits work.
     const envVar = args.envVar !== undefined ? args.envVar.trim() : prior?.envVar ?? described?.envVar;
@@ -1043,6 +1070,7 @@ export class VaultItems {
       ...(ownerProjectId && !this.person ? { ownerProjectId } : {}),
       ...(this.person ? { ownerUserId: this.person, sharing } : {}),
       ...(domains?.length ? { domains } : {}),
+      ...(domains?.length && addedDomains?.length ? { addedDomains } : {}),
       ...(username ? { username } : {}),
       ...(tags?.length ? { tags } : {}),
       ...(envVar ? { envVar } : {}),
@@ -1170,6 +1198,33 @@ export class VaultItems {
       (await this.store.kvSet(home.itemsKey, JSON.stringify(all)));
       return item;
     });
+  }
+
+  /**
+   * Add one site to an item's sites, for good (an approved site request: wiki features/login-sites § Synced items): in
+   * its own vault (a person's item, in theirs), and, for an item a password manager keeps, among the sites added in
+   * tavya, so its next sync keeps it. A site it covers already changes nothing.
+   */
+  async addSite(id: string, site: string, by: string): Promise<VaultItem> {
+    const owner = this.person ? undefined : (await this.index()).some((item) => item.id === id) ? undefined : await this.store.kvGet(kvPersonalOwner(id));
+    const home = owner ? VaultItems.personal(this.store, this.broker, owner, this.home) : this;
+    const host = siteHost(site);
+    const shared = sharedDomainError(host);
+    if (!host || shared) throw new ValidationError(shared ?? `“${site}” is not a site`);
+    const added = await this.store.transaction(async () => {
+      await home.lockVault();
+      const all = await home.index();
+      const item = all.find((entry) => entry.id === id);
+      if (!item) throw new NotFoundError(`no vault item ${id}`);
+      if ((item.domains ?? []).some((domain) => siteMatches(host, domain))) return { item, changed: false };
+      item.domains = [...(item.domains ?? []), host];
+      if (item.provenance.source.startsWith('connector:')) item.addedDomains = [...(item.addedDomains ?? []), host];
+      item.updatedAt = Math.max(Date.now(), item.updatedAt + 1);
+      (await this.store.kvSet(home.itemsKey, JSON.stringify(all)));
+      return { item, changed: true };
+    });
+    if (added.changed) (await this.store.appendAudit({ principalId: by, action: 'vault.site.added', detail: { itemId: id, site: host } }));
+    return added.item;
   }
 
   async setPolicy(id: string, patch: Partial<VaultItemPolicy>): Promise<VaultItem> {
@@ -1850,7 +1905,9 @@ export class VaultItems {
    * `raised`: this call raised the request (an identical pending one is joined). */
   /** `turn`: the asking turn's stable id (its token's `executionId`), so an item
    * given at turn start is said to be in this turn's environment or the next's. */
-  async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; turn?: string;
+  async request(args: { taskId: string; projectId?: string; caps: Capability[]; itemId?: string; domain?: string; field?: VaultFieldName; mode?: AccessMode; kind?: 'access' | 'reset' | 'site';
+    /** kind `site`: the site to add to the item (`siteToAdd`, src/domain/site-domains.ts). */
+    addSite?: string; why?: string; urgency?: Urgency; via?: Via; turn?: string;
     /** What to ask a person for when no item matches (request_credential's `item`). */
     wants?: CredentialWants;
     /** Whom the task's Authorizer field asks for an organization's or project's item
@@ -1860,7 +1917,8 @@ export class VaultItems {
     /** Raised without telling anyone, for a person's "Approve all I hold" to decide now (else `announceRequest`). */
     quiet?: boolean }> {
     const mode: AccessMode = args.mode === 'reveal' ? 'reveal' : 'use';
-    const kind = args.kind === 'reset' ? 'reset' : 'access';
+    const kind = args.kind === 'reset' ? 'reset' : args.kind === 'site' ? 'site' : 'access';
+    if (kind === 'site') return this.requestSiteAddition({ ...args, mode });
     const item = args.itemId
       ? (await this.get(args.itemId)) ?? (await this.findByName(args.itemId))
       : args.domain
@@ -1904,6 +1962,31 @@ export class VaultItems {
   }
 
   /**
+   * A refused fill asks to add the page's site to the item (wiki features/login-sites § Adding a site): one
+   * request, routed as a use of it is (the task's Authorizer field; a person's item, its owner) and decided as a reveal
+   * of it is (the engine's credential rule). Granted at once when the item covers the site already; denied when a person
+   * said no to this very site for it in this task (a new task asks anew).
+   */
+  private async requestSiteAddition(args: Parameters<VaultItems['request']>[0] & { mode: AccessMode }):
+    ReturnType<VaultItems['request']> {
+    const item = args.itemId ? await this.get(args.itemId) : undefined;
+    const site = siteHost(args.addSite ?? '');
+    if (!item || !site) throw new ValidationError('a site request names an item and a site');
+    if ((item.domains ?? []).some((domain) => siteMatches(site, domain))) return { status: 'granted', itemId: item.id };
+    if ((await this.requests()).some((r) => r.taskId === args.taskId && r.status === 'denied' && r.kind === 'site' && r.itemId === item.id && r.addSite === site))
+      return { status: 'denied', itemId: item.id, reason: `a person said no to using “${item.label}” on ${site} in this task` };
+    const routed = !item.ownerUserId && args.route ? await args.route(item).catch(() => undefined) : undefined;
+    const parked = await this.park({ taskId: args.taskId, ...(args.projectId ? { projectId: args.projectId } : {}), itemId: item.id, mode: 'use', kind: 'site',
+      addSite: site, ...(args.why ? { why: args.why } : {}), ...(args.urgency ? { urgency: args.urgency } : {}), ...(args.via ? { via: args.via } : {}),
+      ...(item.ownerUserId ? { ownerUserId: item.ownerUserId } : {}),
+      ...(routed?.audience?.length ? { audience: routed.audience } : {}),
+      ...(routed?.authorizerRoute ? { authorizerRoute: routed.authorizerRoute } : {}), ...(routed?.quiet ? { quiet: true } : {}) });
+    (await this.store.appendAudit({ principalId: `task:${args.taskId}`, action: 'vault.requested', detail: { itemId: item.id, kind: 'site', site, status: 'needs_approval' } }));
+    return { status: 'needs_approval', requestId: parked.id, itemId: item.id,
+      ...(this.raised.has(parked) ? { raised: parked, ...(routed?.quiet ? { quiet: true } : {}) } : {}) };
+  }
+
+  /**
    * A task asks to act as `owner` on a site in their own Chrome (wiki features/simple-permissions): granted at once when
    * it is lent already, else one request their Authorizer (then they) decides. Only for a task acting for `owner`.
    */
@@ -1935,14 +2018,14 @@ export class VaultItems {
    * (request_credential, a blocked reveal, fill or session restore): the
    * conversation, the inbox and notifications all learn of it from that event,
    * and a route that forgot to emit it left the ask invisible until a reload. */
-  private async park(args: { taskId: string; projectId?: string; itemId?: string; site?: CredentialAccessRequest['site']; domain?: string; name?: string; field?: VaultFieldName; wants?: CredentialWants; mode: AccessMode; kind?: 'access' | 'reset'; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string;
+  private async park(args: { taskId: string; projectId?: string; itemId?: string; site?: CredentialAccessRequest['site']; domain?: string; name?: string; field?: VaultFieldName; wants?: CredentialWants; mode: AccessMode; kind?: 'access' | 'reset' | 'site'; addSite?: string; why?: string; urgency?: Urgency; via?: Via; asksAgain?: string; ownerUserId?: string;
     audience?: string[]; authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute; quiet?: boolean }): Promise<CredentialAccessRequest> {
     return this.store.transaction(async () => {
     await this.lockVault();
     const all = (await this.requests());
     // A pending reveal answers a use too: allowing it covers both.
     const existing = all.find((r) => r.status === 'pending' && r.taskId === args.taskId && modeCovers(r.mode, args.mode)
-      && (r.kind ?? 'access') === (args.kind ?? 'access')
+      && (r.kind ?? 'access') === (args.kind ?? 'access') && r.addSite === args.addSite
       && (args.site ? r.site?.site === args.site.site : args.itemId ? r.itemId === args.itemId : !r.itemId && !r.site && r.domain === args.domain && r.name === args.name));
     if (existing) {
       let changed = false;
@@ -1970,7 +2053,8 @@ export class VaultItems {
       ...(args.field ? { field: args.field } : {}),
       ...(args.wants ? { wants: args.wants } : {}),
       mode: args.mode,
-      ...(args.kind === 'reset' ? { kind: 'reset' as const } : {}),
+      ...(args.kind === 'reset' || args.kind === 'site' ? { kind: args.kind } : {}),
+      ...(args.addSite ? { addSite: args.addSite } : {}),
       ...(args.why ? { why: args.why } : {}),
       ...(args.via ? { via: args.via } : {}),
       ...(args.asksAgain ? { asksAgain: args.asksAgain } : {}),
@@ -2026,7 +2110,7 @@ export class VaultItems {
         ...(req.ownerUserId ? { ownerUserId: req.ownerUserId } : {}),
         requestId: req.id, status: 'approval-needed', mode: req.mode, kind: req.kind ?? 'access',
         ...(req.itemId ? { itemId: req.itemId } : {}), ...(item?.type ? { itemType: item.type } : {}), ...(req.domain ? { domain: req.domain } : {}),
-        ...(req.name ? { name: req.name } : {}), ...(req.site ? { site: req.site.site } : {}),
+        ...(req.name ? { name: req.name } : {}), ...(req.site ? { site: req.site.site } : {}), ...(req.addSite ? { addSite: req.addSite } : {}),
         ...(req.why ? { why: req.why } : {}), ...(req.asksAgain ? { asksAgain: req.asksAgain } : {}), ...(urgency ? { urgency } : {}),
         ...(req.audience ? { audience: req.audience } : {}), ...(req.via ? { via: req.via } : {}),
       } }));
@@ -2075,6 +2159,14 @@ export class VaultItems {
       const person = req.site.site === '*' ? await this.taskPerson(req.taskId) : undefined;
       if (person) await lendBrowser(this.store as unknown as Store, req.ownerUserId!, person);
       else await lendSite(this.store as unknown as Store, req.ownerUserId!, req.site.site, args.by, 'approval', req.site.reason === 'app' ? req.site.from : undefined);
+    } else if (req.kind === 'site' && args.action !== 'deny') {
+      // A site added to the item for good, whatever the answer's scope: every later task fills it there. A person's
+      // item, only as they (or the Authorizer they chose) decide (the routes check it too).
+      const item = req.itemId ? await this.decisionItem(req.itemId) : undefined;
+      if (!item || !req.addSite) throw new NotFoundError(`the item of request ${requestId} is gone`);
+      if (item.ownerUserId && !(await this.ownerDecided(args.by, item.ownerUserId)))
+        throw new CapabilityError(`only the owner of “${item.label}”, or the Authorizer they chose, can add a site to it`);
+      await this.addSite(item.id, req.addSite, args.by);
     } else if (args.action !== 'deny') {
       const itemId = req.itemId ?? args.itemId;
       const item = itemId ? (await this.decisionItem(itemId)) : undefined;

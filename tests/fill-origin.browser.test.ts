@@ -13,7 +13,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { Browser, Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { fillViaCdp } from '../src/autonomy/fill.js';
+import { fillViaCdp, locateFillPage } from '../src/autonomy/fill.js';
 import { findFreePortFrom } from '../src/util/ports.js';
 import { launchChromium } from './helpers/browser.js';
 
@@ -175,5 +175,39 @@ describe.each(Object.keys(paths) as Array<keyof typeof paths>)('the %s fill path
     await page.waitForURL(/evil\.test/);
     await page.waitForTimeout(500);
     expect(captured.filter((value) => value.includes(SECRET.slice(0, 7)))).toEqual([]);
+  });
+});
+
+// wiki features/login-sites § Adding a site: a fill refused for its page's site finds which page holds the field,
+// typing nothing, so tavya can ask to add that site. Both paths, the same in-page step.
+describe('where a refused fill’s field is', () => {
+  const locate: Record<'gateway' | 'world', (selector: string) => Promise<string | undefined>> = {
+    gateway: (selector) => locateFillPage(devtools, selector),
+    world: async (selector) => {
+      const child = spawn(process.execPath, [helper, '--locate', selector, devtools]);
+      let out = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.stdin.end();
+      await new Promise((resolve) => child.on('close', resolve));
+      return (JSON.parse(out) as { origin?: string }).origin;
+    },
+  };
+
+  it('runs the same in-page step on both paths', () => {
+    const literal = (file: string) => fs.readFileSync(file, 'utf8').match(/const LOCATE_IN_PAGE = `[\s\S]*?`;/)?.[0];
+    expect(literal('src/autonomy/cdp-fill.mjs')).toBeDefined();
+    expect(literal('src/autonomy/cdp-fill.mjs')).toBe(literal('src/autonomy/fill.ts'));
+  });
+
+  it.each(Object.keys(locate) as Array<keyof typeof locate>)('the %s path names the page holding the field, never a frame, and types nothing', async (name) => {
+    const page = await open(`https://evil.test:${securePort}/capture`);
+    expect(await locate[name]('#steal')).toBe(`https://evil.test:${securePort}`);
+    expect(await page.inputValue('#steal')).toBe('');
+    // A selector naming no field of the page's own document (a frame, nothing at all): no page.
+    await open(`https://login.example.test:${securePort}/framed`);
+    expect(await locate[name]('iframe')).toBeUndefined();
+    expect(await locate[name]('#nothing')).toBeUndefined();
+    expect(await locate[name]('#pw')).toBe(`https://login.example.test:${securePort}`);
+    expect(captured).toEqual([]);
   });
 });

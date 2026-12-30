@@ -755,7 +755,9 @@ html.console-outdated .rail-head .brand .wordmark { display: none; }
 @container task-list (max-width: 600px) {
   .task-list > .task-row:has(> .task-lead) { grid-template-columns: 16px minmax(0, 1fr) auto; row-gap: 0; padding: 8px 12px 8px 14px; }
   .task-list > .task-row:has(> .task-lead) > .task-main { grid-column: 2 / -1; display: block; }
-  .task-list > .task-row:has(> .task-lead) > .task-state { grid-column: 2; }
+  /* Two states (Working, Needs you: approval) wrap onto lines of their own rather than one shrinking under the other. */
+  .task-list > .task-row:has(> .task-lead) > .task-state { grid-column: 2; flex-wrap: wrap; max-width: none; }
+  .task-list > .task-row:has(> .task-lead) > .task-state > .status { flex: none; max-width: 100%; }
   .task-list > .task-row:has(> .task-lead) > .task-right { grid-column: 3; }
   .task-list > .task-row:has(> .task-lead) > .task-main > .task-sub { padding-bottom: 4px; }
 }
@@ -7654,6 +7656,7 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 /* An ask's one short line under its title (askLineHtml): For you, the Status card and tab. */
 .ask-line { display: block; color: var(--ink-3); font-size: var(--fs-12h); font-weight: 400; margin-top: 1px; text-decoration: none; }
 .todo-text:hover .ask-line { color: var(--ink-3); }
+.ask-line.ask-line-warn, .todo-text:hover .ask-line.ask-line-warn { color: var(--danger); }
 .ask-note { color: var(--ink-3); font-size: var(--fs-12h); margin-top: 2px; }
 .row-ask-q .ask-why, .row-ask-q .ask-note { display: block; }
 
