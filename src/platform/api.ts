@@ -547,7 +547,7 @@ const FAILED_RECOVERY_ACTIONS = (pointOfNoReturnPassed?: boolean): TaskView['act
   ...(pointOfNoReturnPassed ? [] : [{ name: 'cancel', kind: 'signal' as const, label: 'Cancel', enabled: true, danger: true }]),
 ];
 
-/** A message to a confirmed task's agent, which continues in a new task. */
+/** A message to a finished task's agent, which continues in a new task. */
 const CONTINUE_ACTION = (): TaskView['actions'][number] => ({
   name: 'followUp',
   kind: 'signal',
@@ -13879,7 +13879,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
     (await this.require(token, 'fork_agent', { projectId: source?.projectId, taskId }));
     if (!source) throw new NotFoundError(`no task ${taskId}`);
     if (!(triggered ? source.lastView?.status === 'done' : continuesInNewTask(source, source.lastView)))
-      throw new ValidationError('only a finished task continues in a new task; message its agent instead');
+      throw new ValidationError('only a task whose Review was finished continues in a new task; message its agent instead');
     if (!input.text.trim() && !input.images?.length && !input.files?.length) throw new ValidationError('a message needs text or an attachment');
     const agentKey = input.agent ?? MAIN_AGENT;
     const helper = agentKey === MAIN_AGENT ? undefined : (await this.continuedAgentSpec(source, agentKey));

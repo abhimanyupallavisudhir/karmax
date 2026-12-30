@@ -192,7 +192,7 @@ describe('project resources', () => {
     await world.writeFileBuffer!('resources/model/model.bin', Buffer.from('conflicting task edit'));
     await resources.beginReview(task.id, 'second-review');
     await expect(resources.settleReview(task.id)).rejects.toThrow(/changed both by this task and in a newer published version \(model\.bin\)\.$/);
-    await expect(resources.setReviewExcluded(task.id, volume.id, true)).rejects.toThrow(/confirmed/);
+    await expect(resources.setReviewExcluded(task.id, volume.id, true)).rejects.toThrow(/Review is finished/);
     // A revised proposal can exclude the conflict without changing the other task's baseline.
     const headBeforeExclude = (await store.getResourceAttachment(volume.id))!.currentRevisionId;
     await resources.beginReview(task.id, 'third-review');

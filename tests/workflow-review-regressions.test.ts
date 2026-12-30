@@ -1275,7 +1275,7 @@ describe('resource publication by sub-tasks', () => {
     expect(merge.args.role).toBe('do');
     expect(merge.view).toMatchObject({ stage: 'review', state: { mergingResources: true } });
     expect(merge.view.messages.at(-1).text)
-      .toBe(`This task is confirmed, but publishing its resources needs you first.\n${guide}\nDo only that, then end your turn: publishing resumes after it.`);
+      .toBe(`This task's Review is finished, but publishing its resources needs you first.\n${guide}\nDo only that, then end your turn: publishing resumes after it.`);
     expect(merge.view.actions).toEqual([]);
     expect(views.some((view) => view.stage === 'escalated')).toBe(false);
     expect(wf.childSignal).not.toHaveBeenCalledWith('raiseFromChild', expect.objectContaining({ type: 'blocked' }));
@@ -2376,7 +2376,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
       const note = notes(views)[0];
       expect(notes(views)).toHaveLength(1);
       expect(note).toContain('"Rebuild each source as a test", "Finish the coin work"');
-      expect(note).toMatch(/Confirm lands it and ends the task/);
+      expect(note).toMatch(/Finish lands it and ends the task/);
       expect(note).toMatch(/pause with needs_input/);
       expect(note).not.toMatch(/open_pr with that branch/);
       // Its second report waits for the person, with Open PR still theirs to press.
