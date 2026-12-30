@@ -243,7 +243,7 @@ export { CapabilityError, NotFoundError, ValidationError } from './errors.js';
 
 /** Signals a person or agent may send to a task; a workflow may offer more as
  *  declared actions (`TaskView.actions`, kind 'signal'). */
-const PUBLIC_TASK_SIGNALS = new Set<string>([SIG.followUp, SIG.confirm, SIG.openPr, SIG.cancel, SIG.retry]);
+const PUBLIC_TASK_SIGNALS = new Set<string>([SIG.followUp, SIG.confirm, SIG.openPr, SIG.cancel, SIG.retry, SIG.recheckLanding]);
 /** Workflows whose tasks have an agent to keep messages for (wiki features/queued-messages). */
 const QUEUEING_WORKFLOWS = new Set<string>(['software-dev', 'goal', 'just-do']);
 

@@ -255,6 +255,8 @@ export const retrySignal = defineSignal('retry');
 export const keepOwnResourcesSignal = defineSignal(SIG.keepOwnResources);
 /** A CI hold's "Send to the agent": the failure goes to Do for a repair. */
 export const repairCiSignal = defineSignal(SIG.repairCi);
+/** A landing hold reads GitHub again now (`SIG.recheckLanding`). */
+export const recheckLandingSignal = defineSignal(SIG.recheckLanding);
 export const mergeGrantedSignal = defineSignal(SIG_MERGE_GRANTED);
 type CredentialKind = 'login' | 'ambient' | 'key';
 /** A sub-task to start: one an agent asked for this turn, or a queued draft
@@ -472,6 +474,9 @@ const REVIEW_HANDOFF = 'software-dev-review-handoff-v1';
  * never at the same time.
  */
 const LANDING_HOLD_TO_AGENT = 'software-dev-landing-hold-to-agent-v1';
+/** A landing hold keeps reading GitHub while it waits (#1861): a new run
+ * attempt, head or check result ends it, and landing decides again. */
+const LANDING_HOLD_RECHECKS = 'software-dev-landing-hold-rechecks-v1';
 /**
  * GitHub errors while landing (a 5xx, a timeout, an inspection GitHub could
  * not answer) back off from the poll interval up to GITHUB_ERROR_BACKOFF_MAX_MS
@@ -1376,6 +1381,14 @@ async function softwareDevImpl(
   let resourceResolutionEpoch = 0;
   let providerChangeEpoch = 0;
   let landingWatcher: ChildWorkflowHandle<typeof githubLandingWatch> | undefined;
+  /** What ended a landing hold from GitHub's side: a look that found its
+   * evidence moved on (LANDING_HOLD_RECHECKS), or `true` for a recheck asked
+   * for (`recheckLandingSignal`). Only ever set by those two, so a history
+   * from before them replays its holds unchanged. */
+  let holdRecheck: true | GitHubMergeAuthorization | undefined;
+  /** Whether the landing hold now waiting ends on `holdRecheck` (a GitHub
+   * landing hold, not a local merge's). */
+  let holdRechecks = false;
   let landingWatchSequence = carriedCount?.landingWatchSequence ?? 0;
   let awaitingResourceDecision = false;
   let resourceReviewSequence = carriedCount?.resourceReviewSequence ?? 0;
@@ -3104,6 +3117,8 @@ async function softwareDevImpl(
   setHandler(repairCiSignal, () => {
     if (waitingFor?.kind === 'human' && waitingFor.reason === 'ci') ciRepairRequested = true;
   });
+  // Read only by a landing hold's waits; a hold clears it as it starts.
+  setHandler(recheckLandingSignal, () => { holdRecheck ??= true; });
   setHandler(retrySignal, () => {
     retryRequested = true;
     avoidedAccounts.clear();
@@ -4717,7 +4732,7 @@ async function softwareDevImpl(
         + 'or "cancel" to abandon it. If only a person can resolve it, escalate it to them.');
       if (!raised) { waitingFor = undefined; return { to: 'people' }; }
       await publish();
-      await condition(() => decided() || rerouted());
+      await condition(() => decided() || rerouted() || (holdRechecks && holdRecheck !== undefined));
       return settle();
     }
     const agentLayers = softwareDevConfirmLayers.filter((layer) => layer.kind === 'agent');
@@ -4749,7 +4764,7 @@ async function softwareDevImpl(
         status = 'waiting';
         waitingFor = { kind: 'parent', reviewerTask: agentTask, ...shown };
         await publish();
-        const answered = () => !!liveReview?.decision || decided() || rerouted();
+        const answered = () => !!liveReview?.decision || decided() || rerouted() || (holdRechecks && holdRecheck !== undefined);
         const checkMs = input.liveReviewCheckMs ?? LIVE_REVIEW_CHECK_MS;
         let blockedSince = 'blocked' in names && names.blocked ? Date.now() : undefined;
         while (!(await waitServing(answered, checkMs))) {
@@ -4833,8 +4848,48 @@ async function softwareDevImpl(
       status = 'waiting';
     }
     await publish();
-    await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested);
+    await condition(() => confirmed || cancelled || msgs.length > waitSeen || ciRepairRequested || (holdRechecks && holdRecheck !== undefined));
     return waitSeen;
+  }
+
+  /**
+   * While a landing hold waits, GitHub keeps being read: the same read-only
+   * preflight the landing loop runs, by a watcher a webhook wakes at once
+   * (LANDING_HOLD_RECHECKS). When what the hold was about has moved on — a
+   * new run attempt, head, check result, or the pull request merged — the
+   * hold ends (`holdRecheck`) and landing decides again: a flake is rerun, the
+   * proposal's own failure goes back to Do. #1861: a hold on a rerun GitHub
+   * refused stayed with its owner for 18 h after the rerun had failed on the
+   * pull request's own test. Returns what stops the watcher.
+   */
+  function watchLandingHold(previous: GitHubMergeAuthorization): () => void {
+    const identity = (decision: GitHubMergeAuthorization) => JSON.stringify([decision.status, decision.detail ?? '',
+      decision.waitReason ?? '', decision.observationKey ?? '', decision.repair?.fingerprint ?? '',
+      decision.prs.map((candidate) => [candidate.slug, candidate.number, candidate.headSha ?? '', !!candidate.merged])]);
+    const held = identity(previous);
+    const pollMs = input.githubPollMs ?? 30_000;
+    const scope = new CancellationScope({ cancellable: true });
+    void scope.run(async () => {
+      let last = previous;
+      for (;;) {
+        const watcher = await startChild(githubLandingWatch, {
+          workflowId: `${workflowInfo().workflowId}/landing-watch/${landingWatchSequence++}`,
+          workflowTaskTimeout: TASK_WORKFLOW_TASK_TIMEOUT,
+          args: [{ world: world!, previous: last, authority: configuredLandingAuthority, pollMs }],
+          parentClosePolicy: ParentClosePolicy.TERMINATE,
+        });
+        landingWatcher = watcher;
+        let seen: GitHubMergeAuthorization;
+        try { seen = await watcher.result(); }
+        finally { if (landingWatcher === watcher) landingWatcher = undefined; }
+        // GitHub not answering is no news: look again later.
+        if (seen.status === 'retryable-error') { await condition(() => cancelled, Math.max(pollMs, 60_000)); continue; }
+        if (identity(seen) !== held) { holdRecheck ??= seen; return; }
+        // Only the snapshot changed: the hold still stands.
+        last = seen;
+      }
+    }).catch(() => undefined);
+    return () => scope.cancel();
   }
 
   async function confirmTurn(layer: ConfirmLayer, reviewer?: string): Promise<import('./contract.js').ConfirmDecision | undefined> {
@@ -9185,9 +9240,25 @@ Inspect the complete current diff and specifically compare its delta from the re
             };
             landing = { ...landing, detail: waitingFor.detail };
             ciRepairRequested = false;
+            // Ends on a recheck asked for (recheckLandingSignal), not on a
+            // watcher: a look at an exhausted failure would rerun it as a
+            // resubmitted head, which is the person's call here.
+            holdRecheck = undefined;
+            holdRechecks = true;
             waitSeen = await landingHold(waitingFor, patched(LANDING_HOLD_TO_AGENT), ciExhausted, waitSeen);
+            const rechecked = holdRecheck;
+            holdRecheck = undefined;
+            holdRechecks = false;
             waitingFor = undefined;
             if (cancelled) return await abort();
+            if (rechecked && !confirmed && !ciRepairRequested && msgs.length === waitSeen) {
+              // Landing looks again at the same head: GitHub may have moved on
+              // (a rerun passed, the pull request merged).
+              repairValidationPending = false;
+              landing = { ...landing, validation: 'pending', provider: 'admitting', detail: 'Checking GitHub again.' };
+              githubErrorPolls = 0;
+              continue;
+            }
             if (ciExhausted && confirmed && !ciRepairRequested && msgs.length === waitSeen) {
               // Retry CI: back to landing with the same head.
               confirmed = false;
@@ -9351,7 +9422,18 @@ Inspect the complete current diff and specifically compare its delta from the re
         ciRepairRequested = false;
         // Merge access and a fresh human approval are only a person's to give.
         const toAgent = decision.status !== 'needs-authorizer' && !strictReapproval && patched(LANDING_HOLD_TO_AGENT);
+        // Anything else GitHub can settle by itself: a hold is no answer to
+        // evidence that has since moved on.
+        holdRecheck = undefined;
+        holdRechecks = true;
+        const stopWatch = decision.status !== 'needs-authorizer' && !strictReapproval && participantLanding
+          && githubAuthoritativeMerge && priorPreflight && patched(LANDING_HOLD_RECHECKS)
+          ? watchLandingHold(priorPreflight) : undefined;
         waitSeen = await landingHold(waitingFor, toAgent, !!decision.ci, waitSeen);
+        stopWatch?.();
+        const rechecked = holdRecheck;
+        holdRecheck = undefined;
+        holdRechecks = false;
         waitingFor = undefined;
         if (cancelled) return await abort();
         if (ciRepairRequested && decision.ci) msgs.push({
@@ -9365,9 +9447,16 @@ Inspect the complete current diff and specifically compare its delta from the re
           returnLandingToDo();
           continue proposalCycle;
         }
+        const confirmedHold = confirmed;
         confirmed = false;
-        if (intentAuthorizedLanding && landing.authorization === 'reapproval-required')
+        // A recheck is GitHub's news, never a person's approval.
+        if (intentAuthorizedLanding && landing.authorization === 'reapproval-required' && (confirmedHold || !rechecked))
           landing = { ...landing, authorization: 'authorized', provider: 'admitting', detail: 'A human approved the current repaired head for another landing attempt.' };
+        // The look that ended the hold is the next landing pass's preflight:
+        // looking again would record its outcome twice (a repair requested,
+        // then taken for a resubmitted head). A Confirm given meanwhile is
+        // newer than that look, so it gets a look of its own.
+        if (rechecked && rechecked !== true && !confirmedHold) observedPreflight = rechecked;
         githubErrorPolls = 0;
         continue;
       }

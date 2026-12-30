@@ -620,6 +620,29 @@ describe('a landing failure unchanged after its repair', () => {
     expect(holds[0]?.waitingFor).toMatchObject({ kind: 'human', reason: 'ci', summary: 'The repair left the pull request unchanged' });
     expect(holds[0].waitingFor.detail).toMatch(/Retry CI runs the failed jobs again/);
   });
+
+  // #1861's sweep: a held sub-task's pull request merged on GitHub (a rerun
+  // passed), and the hold sat with its person for 16 days. Asked to recheck,
+  // landing looks at GitHub again instead of asking anyone.
+  it('a recheck looks at GitHub again instead of waiting for a person', async () => {
+    const { input: landingInput } = repeatedLandingFailure();
+    const holds: any[] = [];
+    wf.wait = () => {
+      const view = wf.handlers.get('view')!();
+      if (view.stage === 'merge' && view.waitingFor?.kind === 'human' && !holds.length) {
+        holds.push(structuredClone(view));
+        wf.activities.mergeGithubPrs = vi.fn(async () => ({ status: 'needs-human', prs: view.prs, detail: 'Merged meanwhile, say.' }));
+        wf.handlers.get('recheckLanding')!();
+        return;
+      }
+      wf.handlers.get('cancel')!();
+    };
+    expect(await softwareDevV1_30(landingInput)).toEqual({ stage: 'cancelled' });
+    expect(holds).toHaveLength(1);
+    // GitHub was read again, and no message went to the agent.
+    expect(wf.activities.mergeGithubPrs).toHaveBeenCalled();
+    expect(wf.activities.runAgentTurn).not.toHaveBeenCalled();
+  });
 });
 
 it('LT-12: an unchanged landing failure waits in the watcher, not a parent poll (recorded before the hold)', async () => {

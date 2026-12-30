@@ -61,6 +61,8 @@ let targetRunConclusion: string | undefined;
 let actionsHaveSteps = true;
 let actionsRunAttempt = 1;
 let actionsReruns = 0;
+/** GitHub's answer to a rerun request instead of accepting it. */
+let rerunRefusal: { status: number; message: string } | undefined;
 let actionsRunConclusion = 'failure';
 let actionsJobConclusion = 'timed_out';
 let actionsJobLog = 'Error: The hosted runner lost communication with the server\n';
@@ -203,6 +205,7 @@ const fetcher = (async (url: string, init: RequestInit = {}) => {
   if (u.pathname === `/repos/${SLUG}/actions/jobs/99/logs` && method === 'GET')
     return new Response(actionsJobLog);
   if (u.pathname === `/repos/${SLUG}/actions/runs/42/rerun-failed-jobs` && method === 'POST') {
+    if (rerunRefusal) return json(rerunRefusal.status, { message: rerunRefusal.message });
     actionsReruns++;
     return new Response(null, { status: 201 });
   }
@@ -511,6 +514,7 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     actionsHaveSteps = true;
     actionsRunAttempt = 1;
     actionsReruns = 0;
+    rerunRefusal = undefined;
     actionsRunConclusion = 'failure';
     actionsJobConclusion = 'timed_out';
     actionsJobLog = 'Error: The hosted runner lost communication with the server\n';
@@ -2428,6 +2432,101 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     await replays(old.handle);
     await old.handle.signal('cancel');
     await expect(old.handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
+  }, 180_000);
+
+  // #1861 (2026-12-29): landing's automatic rerun got GitHub's "403 This
+  // workflow is already running" (that run was already rerunning), and parked
+  // the task on its owner. The rerun then failed on the change's own test, but
+  // the hold never looked again: 18 h with a person, not the agent.
+  const LANDING_HOLD_RECHECKS = 'software-dev-landing-hold-rechecks-v1';
+  const ownFailure = () => {
+    actionsJobConclusion = 'failure';
+    actionsJobLog = 'FAIL tests/default-organization-ui.test.ts > the organization home\nReferenceError: takePushOpen is not defined\n';
+    githubReadiness = {
+      mergeStateStatus: 'UNSTABLE',
+      statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+        __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'FAILURE',
+        detailsUrl: `https://github.com/${SLUG}/actions/runs/42/job/99`,
+      }] } },
+    };
+  };
+  /** The task went back to Do with the failure, and nobody was asked after Review. */
+  async function repairedByDo(taskId: string, handle: any) {
+    await expect.poll(async () => (await h.store.eventsSince(taskId, 0))
+      .filter((event) => event.type === 'github.ci.repair-requested').length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(async () => (await view(handle)).messages.map((message: any) => message.text).join('\n'), { timeout: 30_000 })
+      .toMatch(/takePushOpen is not defined/);
+    // Published views reach the store a moment after the live view.
+    await expect.poll(async () => {
+      const views = (await h.store.eventsSince(taskId, 0)).filter((event) => event.type === 'view.updated');
+      const confirmedAt = views.findIndex((event) => event.payload?.stage === 'merge');
+      return confirmedAt >= 0 && views.slice(confirmedAt).some((event) => event.payload?.stage === 'do');
+    }, { timeout: 30_000 }).toBe(true);
+  }
+
+  it('follows a run GitHub is already rerunning instead of asking a person, then sends its own failure to Do', async () => {
+    const { task, handle } = await fairLandingTask('rerun-underway', '@write underway.md :: proposal\n@review Ready');
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    ownFailure();
+    rerunRefusal = { status: 403, message: 'This workflow is already running' };
+    await handle.signal('confirm');
+    // A test the change does not touch failed: rerun once. GitHub is already
+    // rerunning it, so landing waits for that attempt.
+    await expect.poll(async () => (await h.store.eventsSince(task.id, 0))
+      .filter((event) => event.type === 'github.ci.rerun-requested').map((event) => event.payload?.underway), { timeout: 30_000 })
+      .toEqual([true]);
+    expect((await view(handle)).waitingFor?.kind).not.toBe('human');
+
+    // That attempt fails the same way: the change's own failure, for Do.
+    actionsRunAttempt = 2;
+    await repairedByDo(task.id, handle);
+    expect((await h.store.eventsSince(task.id, 0)).filter((event) => event.type === 'view.updated'
+      && event.payload?.waitingFor === 'human' && event.payload?.stage !== 'review')).toHaveLength(0);
+    await replays(handle);
+    await handle.signal('cancel');
+    await expect(handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
+  }, 180_000);
+
+  it('tells a person what to do on GitHub when a rerun is refused, and leaves them when the run moves on', async () => {
+    const { task, handle } = await fairLandingTask('rerun-refused', '@write refused.md :: proposal\n@review Ready');
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    ownFailure();
+    rerunRefusal = { status: 403, message: 'Resource not accessible by integration' };
+    await handle.signal('confirm');
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('human');
+    const held = (await view(handle)).waitingFor!;
+    expect(held).toMatchObject({ reason: 'ci', summary: 'GitHub refused the CI rerun' });
+    expect(held.detail).toMatch(/“Actions: Read and write” permission on acme\/pipeline.*rerun the failed jobs yourself at https:\/\/github\.com\/acme\/pipeline\/actions\/runs\/42/s);
+
+    // The person reruns it on GitHub; it fails the same way. GitHub's
+    // webhook wakes the hold, which hands the failure to Do by itself.
+    actionsRunAttempt = 2;
+    await handle.signal('providerChanged');
+    await repairedByDo(task.id, handle);
+    await replays(handle);
+    await handle.signal('cancel');
+    await expect(handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
+  }, 180_000);
+
+  it('rechecks a hold begun before holds watched GitHub when asked to', async () => {
+    const { task, handle } = await fairLandingTask('rerun-refused-before', '@write before.md :: proposal\n@review Ready',
+      [LANDING_HOLD_RECHECKS]);
+    await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('review');
+    ownFailure();
+    rerunRefusal = { status: 403, message: 'Resource not accessible by integration' };
+    await handle.signal('confirm');
+    await expect.poll(async () => (await view(handle)).waitingFor?.kind, { timeout: 30_000 }).toBe('human');
+    actionsRunAttempt = 2;
+    await handle.signal('providerChanged');
+    // Such a hold does not watch GitHub by itself…
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect((await view(handle)).waitingFor?.kind).toBe('human');
+    // …until it is asked to look again (the sweep after the deploy).
+    await handle.signal('recheckLanding');
+    await repairedByDo(task.id, handle);
+    await replays(handle);
+    await handle.signal('cancel');
+    await expect(handle.result()).resolves.toMatchObject({ stage: 'cancelled' });
   }, 180_000);
 
   // #597, #553 and others (2026-10-10..11): the upgrade rehearsal failed on

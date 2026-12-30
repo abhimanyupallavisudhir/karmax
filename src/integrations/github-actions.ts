@@ -161,6 +161,35 @@ export class GithubActionsApiError extends Error {
   }
 }
 
+/** What GitHub's answer to a rerun request means for landing:
+ * - `underway`: the run is already running or queued again (a rerun someone,
+ *   or an earlier attempt of this same request, started). Not a refusal: wait
+ *   for that attempt's result as after an accepted rerun (#1861: GitHub's
+ *   403 "This workflow is already running" parked a task on its owner).
+ * - `refused`: GitHub will not rerun it (permission, a run gone or too old);
+ *   `advice` says what a person must do on GitHub.
+ * - `transient`: anything else (5xx, network); try again later. */
+export type RerunRefusal =
+  | { kind: 'underway' }
+  | { kind: 'refused'; advice: string }
+  | { kind: 'transient' };
+
+const RERUN_UNDERWAY = /already (?:running|queued|in progress|being re-?run|re-?running)|(?:is|are) (?:still |currently )?(?:running|in progress|queued|pending)|not (?:yet )?(?:completed|finished)|has not (?:yet )?(?:completed|finished)/i;
+const APP_PERMISSION = /not accessible by integration|permission|must have (?:admin|write)|forbidden/i;
+
+export function classifyRerunRefusal(error: unknown, context: { slug: string; runId: number; runUrl?: string; app: string }): RerunRefusal {
+  if (!(error instanceof GithubActionsApiError)) return { kind: 'transient' };
+  const said = error.message.replace(/^GitHub Actions API request failed \(\d+\):?\s*/, '').trim();
+  if ([403, 409, 422].includes(error.status) && RERUN_UNDERWAY.test(said)) return { kind: 'underway' };
+  if (![401, 403, 404, 422].includes(error.status)) return { kind: 'transient' };
+  const run = context.runUrl ?? `https://github.com/${context.slug}/actions/runs/${context.runId}`;
+  const answer = `GitHub refused to rerun the failed jobs${said ? `: “${said}”` : ` (${error.status})`}.`;
+  if (error.status === 404) return { kind: 'refused', advice: `${answer} GitHub no longer finds run ${context.runId} (deleted, or out of ${context.app}'s GitHub App's reach). On GitHub, start a new run from the pull request (or push a commit), then Retry CI.` };
+  if (error.status === 422) return { kind: 'refused', advice: `${answer} On GitHub, use Re-run all jobs at ${run} (a run too old to rerun needs a new commit), then Retry CI.` };
+  if (APP_PERMISSION.test(said)) return { kind: 'refused', advice: `${answer} ${context.app}'s GitHub App needs the “Actions: Read and write” permission on ${context.slug}: accept it in the repository owner's GitHub Settings → GitHub Apps → ${context.app} → Configure. Or rerun the failed jobs yourself at ${run}. Then Retry CI.` };
+  return { kind: 'refused', advice: `${answer} Fix what GitHub says, or rerun the failed jobs yourself at ${run}, then Retry CI.` };
+}
+
 const FAILURE_CONCLUSIONS = new Set([
   'action_required', 'cancelled', 'failure', 'stale', 'startup_failure', 'timed_out',
 ]);

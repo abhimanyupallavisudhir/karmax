@@ -155,6 +155,7 @@ import {
 } from '../integrations/github-pr.js';
 import {
   GithubActionsApiError,
+  classifyRerunRefusal,
   classifyGithubCheckStates,
   classifyGithubActionsFailure,
   githubActionsRunIdFromUrl,
@@ -7883,7 +7884,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const landingTypes = [
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
         'github.ci.external-wait', 'github.ci.cancelled-reconciled', 'github.ci.repair-requested',
-        'github.ci.rerun-requested', 'github.ci.superseded', 'github.ci.target-red', 'github.ci.terminal-observed',
+        'github.ci.rerun-requested', 'github.ci.rerun-refused', 'github.ci.superseded', 'github.ci.target-red', 'github.ci.terminal-observed',
         'github.ci.triaged', 'github.ci.held', 'github.ci.elsewhere-red', 'github.ci.target-related-change',
         'github.ci.validation-current', 'github.pr.branch-update-requested', 'github.pr.queued',
         'github.pr.review-approved', 'github.pr.review-skipped',
@@ -8422,23 +8423,53 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // Full diagnostics are for the agent; a person gets the brief form.
         const brief = decisions.map(({ decision }) => summarizeGithubActionsFailure(decision)).join('\n\n');
         // Reruns the failed jobs of one exact run; returns a decision only when
-        // GitHub refuses.
+        // GitHub refuses. A run already running or queued again is no refusal
+        // (#1861: GitHub's 403 "This workflow is already running" parked a task
+        // on its owner for 18 h): it is recorded as this rerun, and landing
+        // follows that attempt as after an accepted one. Only a real refusal
+        // reaches a person, as a CI hold saying what to do on GitHub.
+        const rerunRuns = new Set<string>();
         const rerun = async (
-          { decision, key }: (typeof decisions)[number], rerunNumber: number, reason?: string,
+          candidate: (typeof decisions)[number], rerunNumber: number, reason?: string,
         ): Promise<GitHubMergeAuthorization | undefined> => {
-          const { id, attempt } = decision.inspection.run;
-          try {
+          const { decision, key } = candidate;
+          const { id, attempt, url } = decision.inspection.run;
+          // A refusal stands until the next Confirm (Retry CI): later looks
+          // hold again without asking GitHub again.
+          const lastConfirm = events.filter((event) => event.type === 'task.confirmation-voted'
+            && event.payload?.satisfied !== false).at(-1)?.seq ?? -1;
+          const refused = events.filter((event) => event.type === 'github.ci.rerun-refused' && event.payload?.key === key
+            && Number(event.payload?.runId) === id && Number(event.payload?.observedAttempt) === attempt
+            && (event.seq ?? 0) > lastConfirm).at(-1);
+          if (refused) return ciHold(`${brief}\n\n${String(refused.payload?.advice ?? '')}`, 'GitHub refused the CI rerun');
+          // One rerun per run attempt: several failing checks can name the same
+          // run (a check of an older duplicate run is classified by the newest),
+          // and GitHub refuses the second request (#1861).
+          const runAttempt = `${id}:${attempt}`;
+          let underway = rerunRuns.has(runAttempt) || events.some((event) => event.type === 'github.ci.rerun-requested'
+            && Number(event.payload?.runId) === id && Number(event.payload?.observedAttempt) === attempt
+            && (reason !== 'confirmed-after-hold' || event.payload?.reason === 'confirmed-after-hold'));
+          if (!underway) try {
             await inspection.actions!.rerun(ref.slug, id, true);
           } catch (error) {
-            const blocked = error instanceof GithubActionsApiError && [401, 403, 404, 422].includes(error.status);
-            return {
-              status: blocked ? 'needs-human' : 'retryable-error', prs: current, actorUserId,
-              detail: `${brief}\n\nGitHub rejected the automatic rerun: ${error instanceof Error ? error.message : String(error)}`,
-              ...(blocked ? { eligibleUserIds: [actorUserId] } : {}),
+            const refusal = classifyRerunRefusal(error, { slug: ref.slug, runId: id, runUrl: url, app: BRAND });
+            if (refusal.kind === 'transient') return {
+              status: 'retryable-error', prs: current, actorUserId,
+              detail: `${brief}\n\nGitHub did not answer the automatic rerun: ${error instanceof Error ? error.message : String(error)}`,
             };
+            if (refusal.kind === 'refused') {
+              (await record(taskId, 'github.ci.rerun-refused', {
+                ...ref, key, runId: id, observedAttempt: attempt, rerunNumber, ...(reason ? { reason } : {}),
+                detail: error instanceof Error ? error.message : String(error), advice: refusal.advice,
+              }));
+              return ciHold(`${brief}\n\n${refusal.advice}`, 'GitHub refused the CI rerun');
+            }
+            underway = true;
           }
+          rerunRuns.add(runAttempt);
           (await record(taskId, 'github.ci.rerun-requested', {
             ...ref, key, runId: id, observedAttempt: attempt, rerunNumber, ...(reason ? { reason } : {}),
+            ...(underway ? { underway: true } : {}),
           }));
           return undefined;
         };
@@ -8602,8 +8633,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const targetRun = await targetEvidence(candidate.decision.inspection.run).catch(() => undefined);
           const elsewhere = new Map<string, ElsewhereFailure[]>();
           for (const { signature, ...failure } of facts.elsewhere) elsewhere.set(signature, [...(elsewhere.get(signature) ?? []), failure]);
+          // A later attempt nobody here asked for is a rerun too: a person
+          // reran the failed jobs on GitHub (as a refused rerun's hold asks).
+          const { run } = candidate.decision.inspection;
+          const rerunOnGithub = run.attempt > 1 && !events.some((event) => event.type === 'github.ci.rerun-requested'
+            && Number(event.payload?.runId) === run.id && Number(event.payload?.observedAttempt) === run.attempt - 1);
           const flakeReruns = events.filter((event) => event.type === 'github.ci.rerun-requested' && event.payload?.key === candidate.key
-            && ['flake-check', 'elsewhere-check', 'unchanged-after-repair'].includes(String(event.payload?.reason))).length;
+            && ['flake-check', 'elsewhere-check', 'unchanged-after-repair'].includes(String(event.payload?.reason))).length
+            + (rerunOnGithub ? 1 : 0);
           const verdict = decideCiFault(facts.jobs, { target: targetRun?.evidence, elsewhere, changedFiles: facts.changedFiles, flakeReruns });
           // The task repairing this workflow never waits for the target: what
           // the target still fails is its own to fix, and nobody else's.
