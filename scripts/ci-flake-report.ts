@@ -18,13 +18,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The rules live with landing, which acts on them (src/integrations/ci-triage.ts).
-import { classifyFailure, failedTestFiles, INFRASTRUCTURE, type Cause } from '../src/integrations/ci-triage.js';
+import { classifyFailure, failedTestFiles, INFRASTRUCTURE, isRunnerSetupStep, type Cause } from '../src/integrations/ci-triage.js';
 
 export { classifyFailure, failedTestFiles, INFRASTRUCTURE, type Cause };
 
-interface Step { name: string; conclusion: string | null }
+interface Step { number: number; name: string; conclusion: string | null }
 interface Job { id: number; name: string; conclusion: string | null; steps?: Step[] }
 interface Run { id: number; runNumber: number; attempt: number; status: string; conclusion: string | null; headSha: string; event: string; createdAt: string }
+
+/** A failed job's first failed step and cause. As landing has it
+ * (triageFailedJobs): a job where only GitHub's own first steps failed is
+ * `runner-setup`, whatever its log (often none) says. */
+export function jobCause(steps: Step[], log: string): { step: string; cause: Cause } {
+  const failed = steps.filter((s) => s.conclusion === 'failure' || s.conclusion === 'timed_out');
+  const step = failed[0]?.name ?? '';
+  return { step, cause: failed.length && failed.every(isRunnerSetupStep) ? 'runner-setup' : classifyFailure(step, log) };
+}
 
 function option(name: string, fallback?: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
@@ -47,13 +56,16 @@ async function main(): Promise<void> {
     const file = key && path.join(cache, `${key}.json`);
     if (file && fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8')) as T;
     for (let attempt = 1; ; attempt++) {
-      const response = await fetch(`${gateway}/api/agent/github/actions/runs${query}`, { headers: { Authorization: `Bearer ${token}` } });
+      // A dropped connection ("fetch failed") is retried like a 5xx.
+      const response = await fetch(`${gateway}/api/agent/github/actions/runs${query}`, { headers: { Authorization: `Bearer ${token}` } })
+        .catch((error: unknown) => { if (attempt >= 5) throw error; return undefined; });
+      if (!response) { await new Promise((resolve) => setTimeout(resolve, 2000 * attempt)); continue; }
       if (response.ok) {
         const body = await response.json() as T;
         if (file) fs.writeFileSync(file, JSON.stringify(body));
         return body;
       }
-      if (attempt >= 5 || response.status === 401 || response.status === 403)
+      if (attempt >= 5 || response.status === 401 || response.status === 403 || response.status === 404)
         throw new Error(`${query}: HTTP ${response.status} ${(await response.text()).slice(0, 200)}`);
       await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
@@ -84,11 +96,20 @@ async function main(): Promise<void> {
     if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8');
     // The gateway returns a bounded tail; page back 250 lines at a time (under its character cap).
     const pages: string[] = [];
-    for (let offset = 0; pages.length < 40; offset += 250) {
-      const { log } = await api<{ log: { excerpt: string; retainedLines: number } }>(
-        `/${run.id}?${repo}&view=log&jobId=${job.id}&attempt=${attempt}&tailLines=250&maxChars=32000&offsetLines=${offset}`);
-      pages.unshift(log.excerpt);
-      if (offset + 250 >= log.retainedLines) break;
+    try {
+      for (let offset = 0; pages.length < 40; offset += 250) {
+        const { log } = await api<{ log: { excerpt: string; retainedLines: number } }>(
+          `/${run.id}?${repo}&view=log&jobId=${job.id}&attempt=${attempt}&tailLines=250&maxChars=32000&offsetLines=${offset}`);
+        pages.unshift(log.excerpt);
+        if (offset + 250 >= log.retainedLines) break;
+      }
+    } catch (error) {
+      // A job GitHub never really started (it failed in `Set up job`) has no
+      // log: its check run's annotations say what went wrong instead.
+      if (!/HTTP 404/.test(String(error))) throw error;
+      const { annotations } = await api<{ annotations: Array<{ message: string }> }>(
+        `/${run.id}?${repo}&view=annotations&jobId=${job.id}&attempt=${attempt}`);
+      pages.splice(0, pages.length, '[no log (HTTP 404); annotations:]', ...annotations.map((a) => a.message));
     }
     fs.writeFileSync(file, pages.join('\n'));
     return pages.join('\n');
@@ -106,9 +127,8 @@ async function main(): Promise<void> {
   await Promise.all(Array.from({ length: 5 }, async () => {
     for (let next = failed.shift(); next; next = failed.shift()) {
       const { run, attempt, job } = next;
-      const step = job.steps?.find((s) => s.conclusion === 'failure' || s.conclusion === 'timed_out')?.name ?? '';
       const log = await readLog(run, attempt, job);
-      const cause = classifyFailure(step, log);
+      const { step, cause } = jobCause(job.steps ?? [], log);
       const flake = (cause === 'test-failure' || cause === 'unhandled-error') && passed.has(`${run.headSha}|${job.name}`);
       failures.push({ run, attempt, job: job.name, step, cause, files: failedTestFiles(log), flake });
     }
