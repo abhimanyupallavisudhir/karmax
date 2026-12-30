@@ -85,8 +85,8 @@ chromium`, as in CI.) Do not assert on the text of `web/` or `src/` files:
 
 On a phone: `tests/mobile-layout.browser.test.ts` fails on page-level sideways
 scroll and on cut-off model names at 360 px, on menus that slip under other
-controls when the keyboard opens, on a task toolbar other than its views, Find
-and ⋯ (each 44 px), on a model list that is not a bottom sheet above the form's
+controls when the keyboard opens, on a task toolbar that is not one row of
+40 px icons with Details shown and only what does not fit in ⋯ (390 and 320 px), on a model list that is not a bottom sheet above the form's
 buttons and the keyboard, and on a tab, small button, drop-down or chip under
 40 px on a touch screen. Two opt-in modes help with layout work:
 
