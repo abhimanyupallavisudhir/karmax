@@ -571,9 +571,10 @@ it('types a vault login blind into the person’s browser: only on the item’s 
   expect(unmasked.snapshot).toMatch(/textbox "Password" value="••••"/);
   everything.push(JSON.stringify([clicked, unmasked]));
 
-  // 4. The field inside the other origin's frame: refused, its field left empty.
+  // 4. The field inside the other origin's frame: not typed, its field left empty. The frame is of the page's own site
+  //    (acme.example), so tavya asks whether to add it to the login's sites (#1874; a frame of another site asks nothing).
   const [refused] = await turn(call('fill_credential', { item_id: item.id, field: 'password', uid: uidOf(unmasked.snapshot, /"Offer password"/) }));
-  expect(refused).toMatchObject({ status: 'refused', code: 'origin_mismatch', origin: `https://ads.acme.example:${securePort}` });
+  expect(refused).toMatchObject({ status: 'needs_approval', code: 'site_not_listed', site: 'ads.acme.example', origin: `https://ads.acme.example:${securePort}` });
   expect(await page.frameLocator('iframe').locator('#pw').inputValue()).toBe('');
   everything.push(JSON.stringify(refused));
 
@@ -590,8 +591,9 @@ it('types a vault login blind into the person’s browser: only on the item’s 
   const [moved, stale] = await turn([call('person_browser', { action: 'navigate_page', url: `https://other.example:${securePort}/` }),
     call('fill_credential', { item_id: item.id, field: 'password', uid: staleUid })].join('\n'));
   expect(moved).toMatchObject({ status: 'done' });
-  expect(stale).toMatchObject({ status: 'refused' });
-  expect(['stale_uid', 'origin_mismatch']).toContain(stale.code);
+  // (A uid the page still resolves meets the site check instead: tavya then asks to add other.example, #1874.)
+  expect(['refused', 'needs_approval']).toContain(stale.status);
+  expect(['stale_uid', 'origin_mismatch', 'site_not_listed']).toContain(stale.code);
   expect(await tab('other.example').locator('#pw').inputValue()).toBe('');
   everything.push(JSON.stringify([moved, stale]));
 

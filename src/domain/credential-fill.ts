@@ -95,7 +95,7 @@ export function credentialWants(raw: unknown): CredentialWants | undefined {
 
 /** The request fields `credentialFill` reads (CredentialAccessRequest's). */
 export interface FillableRequest {
-  status: string; itemId?: string; ownerUserId?: string; kind?: 'access' | 'reset';
+  status: string; itemId?: string; ownerUserId?: string; kind?: 'access' | 'reset' | 'site';
   domain?: string; name?: string; wants?: CredentialWants;
 }
 

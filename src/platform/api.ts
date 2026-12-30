@@ -225,16 +225,16 @@ import { TaskBookmarks, type BookmarkCaller } from './task-bookmarks.js';
 import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, todoClosed, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
-import { vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
+import { siteRequestLine, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { approverName, money as askMoney, offeredOwners, personalRequestTitle, spendAskTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
 import type { TodoAction, TodoRoute } from '../domain/todos.js';
-import { itemAnswers, type AskAnswer } from '../domain/ask-answers.js';
+import { ASK_TITLE_MAX, itemAnswers, type AskAnswer } from '../domain/ask-answers.js';
 import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
-import { headlineOf } from '../domain/alert-text.js';
+import { headlineOf, verbatimLine } from '../domain/alert-text.js';
 import { louder, passedLoudness } from '../domain/ask-loudness.js';
 import { MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey } from '../domain/model-login-sign-in.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
@@ -6004,7 +6004,9 @@ export class KarmaxApi {
       const list = await this.listTodos(token, task.id, { answers: true });
       const payload = (await this.deps.store.eventBySeq(inbox.taskId, inbox.eventSeq).catch(() => undefined))?.payload as { requestId?: unknown } | undefined;
       const item = this.inboxAskItem(inbox, typeof payload?.requestId === 'string' ? payload.requestId : undefined, list);
-      return item?.inlineAnswers?.length ? { item: item.id, title: item.title, answers: item.inlineAnswers } : undefined;
+      // Its own words for a notification, when its title will not do there (a login labelled with digits; a site on another domain).
+      const title = item?.alertTitle && verbatimLine(item.alertTitle, ASK_TITLE_MAX) ? item.alertTitle : item?.title;
+      return item?.inlineAnswers?.length ? { item: item.id, title: title!, answers: item.inlineAnswers } : undefined;
     } finally {
       await this.deps.tokens.revoke(token).catch(() => undefined);
     }
@@ -6340,8 +6342,11 @@ export class KarmaxApi {
         const fills = view.mayApprove && !!credentialFill(raw.request);
         // In the vault: its usual answer (for this task) and Deny, as on its conversation card.
         const actions: TodoAction[] = [
+          // A site request adds the site to the login for good (wiki features/login-sites § Adding a site).
+          ...(view.mayApprove && raw.request.kind === 'site'
+            ? [{ label: 'Allow', primary: true, tip: 'Adds this site to the login, for every task', route: route({ action: 'always' }) }]
           // A person's identity (their item, a site of their Chrome) is lent to every task of the asker's; anything else, to this task.
-          ...(view.mayApprove && (raw.request.itemId || raw.request.site) && raw.request.kind !== 'reset'
+          : view.mayApprove && (raw.request.itemId || raw.request.site) && raw.request.kind !== 'reset'
             ? [raw.request.ownerUserId ? { label: 'Allow', primary: true, tip: 'For all their tasks, until you revoke it', route: route({ action: 'always' }) }
               : { label: 'Allow', primary: true, tip: 'For this task, until it ends. Other tasks still ask.', route: route({ action: 'task' }) }] : []),
           ...(view.mayDeny ? [{ label: 'Deny', tip: 'Refuse; the agent is told.', route: route({ action: 'deny' }) }] : []),
@@ -9871,6 +9876,8 @@ Read the task (get_task, get_conversation; GET ${route.replace(/\/[^/]+$/, '')} 
     if (item.ownerUserId) return this.routePersonalRequest(task, request, item, organizationId, named);
     const avatar = await this.decidingJudge(task, (held) => ownerAuthority(held, 'reveal', item.ownerProjectId, task.projectId), named);
     if (!avatar) return refuse(`${named?.map((id) => `authorizer:${id}`).join(', ')} can't let it use "${item.label}": that needs authority over the item it does not hold.`);
+    if (request.kind === 'site' && request.addSite) return this.callSiteAuthorizer(avatar, task, request, item,
+      `POST /api/vault/requests/${request.id}/resolve?${item.ownerProjectId ? `projectId=${item.ownerProjectId}` : `organizationId=${organizationId}`}`);
     // Named as everywhere a person reads it (src/domain/vault-ask.ts); its full label too when that is a folder path.
     const what = `${vaultItemPhrase(item)}${vaultItemName(item.label) !== item.label ? `, saved as ${JSON.stringify(item.label)}` : ''}`;
     await this.callAvatar(avatar, 'decide', avatarTitle(`${taskRef(task)} may ${request.mode === 'reveal' ? 'see' : 'use'} ${vaultItemPhrase(item)}?`),
@@ -9879,6 +9886,23 @@ ${request.why ? `${untrustedBlock('reason from the requesting agent', request.wh
 Read the task (get_task, get_conversation) before you decide. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?${item.ownerProjectId ? `projectId=${item.ownerProjectId}` : `organizationId=${organizationId}`} and body {"action":"once"} (this use only; for a credential given in the agent's environment — an .env bag, an API key under its envVar, an SSH key file — the agent's next turn), {"action":"task"} (for the rest of this task) or {"action":"deny"}. Prefer the narrowest that does the job. Then briefly report the decision.`,
       { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
       { subject: { kind: 'credential', id: request.id } });
+  }
+
+  /**
+   * An Authorizer deciding a site request (wiki features/login-sites § Adding a site): whether a login may be typed
+   * on one more site, for good. Its question and line are the ones people read (src/domain/vault-ask.ts).
+   */
+  private async callSiteAuthorizer(avatar: Avatar, task: TaskRecord, request: CredentialAccessRequest, item: VaultItem,
+    resolve: string, personal?: { person: string; ownerName: string }): Promise<void> {
+    const site = request.addSite!;
+    const ask = vaultAskText(request, item);
+    await this.callAvatar(avatar, 'decide', avatarTitle(ask),
+      `${ask} (${siteRequestLine(site, item.domains)})
+${personal ? `You decide for ${personal.ownerName}: "${item.label}" is their personal ${item.type}. ` : ''}Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) tried to fill "${item.label}"${item.domains?.length ? `, saved for ${item.domains.join(', ')},` : ', which has no sites,'} into a page on ${site}, and ${BRAND} refused. Allowing adds ${site} to its sites for good: every task may then type it there, so a page on that site could read it back. Allow only if ${site} is truly where this login signs in (the same organization's own site), never a site the task merely reached.
+${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}\n` : ''}${request.via?.note ? `${untrustedBlock(`note from task ${request.via.taskId}, which it came through`, request.via.note)}\n` : ''}
+Read the task (get_task, get_conversation) before you decide. Resolve the request exactly once by calling platform_request with ${resolve} and body {"action":"always"} (adds the site) or {"action":"deny"}${personal ? `; if only ${personal.ownerName} should decide, ask them to (below)` : ''}. Then briefly report the decision.`,
+      { taskId: task.id, type: 'avatar.credential-dispatch-failed', payload: { requestId: request.id, avatarId: avatar.id } },
+      { ...(personal ? { person: personal.person } : {}), subject: { kind: 'credential', id: request.id } });
   }
 
   /**
@@ -9958,6 +9982,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     const avatar = await personalAvatar(this.deps.store, owner, organizationId);
     if (!avatar || (named && !named.includes(avatar.id)))
       return refuse(`"${item.label}" is ${possessive(ownerName)}: only ${ownerName}${avatar ? ` or their Authorizer ${JSON.stringify(avatar.name)}` : ''} decides it.`);
+    if (request.kind === 'site' && request.addSite) return this.callSiteAuthorizer(avatar, task, request, item,
+      `POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId}`, { person: owner, ownerName });
     const requester = await this.deps.store.taskPersonUserId(task.id);
     const ask = personalAskText({ requester: requester ? (await this.deps.store.userDisplayName(requester)) ?? undefined : undefined,
       taskNum: task.num ?? task.id, owner: ownerName, label: vaultItemName(item.label), what: item.type === 'login' ? 'login' : undefined,
@@ -10936,6 +10962,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const text = 'credential' in ask
       ? throughYouText(child, { why: ask.credential.why,
         what: ask.credential.kind === 'reset' ? `to fix the credential "${ask.label}", which it reports wrong`
+          : ask.credential.kind === 'site' ? `to add ${ask.credential.addSite} to the sites of the login "${ask.label}"`
           : `for the credential "${ask.label}"${ask.credential.mode === 'reveal' ? ' (to see it)' : ''}`,
         decline: `platform_request(POST, "/api/vault/requests/${ask.credential.id}/resolve", {"action": "deny"})` })
       : 'connection' in ask

@@ -603,7 +603,7 @@ export class PersonBrowser {
           try { host = new URL(String(result.data.origin)).hostname; } catch { /* refused below */ }
           if (!host || !credential.domains.some((domain) => siteMatches(host, domain))) {
             return refused('origin_mismatch', `Refused: the field is on ${String(result.data.origin || 'another page')}, which is not one of the credential's sites (${credential.domains.join(', ')}).`,
-              { origin: String(result.data.origin ?? '') });
+              { origin: String(result.data.origin ?? ''), ...(typeof result.data.url === 'string' ? { page: result.data.url } : {}) });
           }
           // A secret's choice in a dropdown shows unless the browser guards it alone (`characters`): updated first, nothing chosen.
           if (credential.secret && Array.isArray(result.data.options) && !connection.characters && !credential.dropdowns)
@@ -671,8 +671,12 @@ export class PersonBrowser {
         // An older browser gives a file to the file input itself only: a button or a drop zone needs a newer one.
         if (command.name === 'upload_file' && !connection.files && /not a file input/i.test(String(result.error ?? '')))
           throw await this.olderBrowser(context, connection, 'give a file through a button or a drop zone', 'files');
+        // A field on a page not of the login's sites: the tab's address too (an extension before 1.8.1 does not send it:
+        // read from its pages), so the gateway can ask to add the field's site (wiki features/login-sites § Adding a site).
+        const page = code === 'origin_mismatch' && command.name === 'fill_credential'
+          ? typeof result.page === 'string' ? result.page : await this.pageAddress(connection, task, args.page_id).catch(() => undefined) : undefined;
         throw new Refused(code, code === 'blocked' && typeof result.url === 'string' && this.tavyaItself(result.url) ? TAVYA_ITSELF
-          : refusalText(code, result, ownerName), pick(result, ['site', 'category', 'notes', 'origin']));
+          : refusalText(code, result, ownerName), { ...pick(result, ['site', 'category', 'notes', 'origin']), ...(page ? { page } : {}) });
       }
       // tavya lent it every time and the browser kept refusing: they disagree, and a retry meets the same refusal.
       const browser = `${context.kind === 'computer' ? 'tavya browser' : 'tavya extension'} ${connection.device.version || '(version unknown)'}`;
@@ -686,6 +690,16 @@ export class PersonBrowser {
       if (error instanceof Refused) return refused(error.code, error.message, error.extra);
       throw error;
     }
+  }
+
+  /** The address of a task's page in a person's browser (`pageId`, else the one selected), from its list of pages. */
+  private async pageAddress(connection: BrowserConnection, task: { id: string; num?: number; title: string }, pageId: unknown): Promise<string | undefined> {
+    const result = await this.deps.hub.commandOn(connection, { taskId: task.id, name: 'list_pages', args: {}, task: { id: task.id, num: task.num, title: task.title } },
+      COMMAND_MS, randomUUID());
+    if (!result.ok || !Array.isArray(result.data.pages)) return undefined;
+    const pages = result.data.pages as Array<{ page_id?: unknown; url?: unknown; selected?: unknown }>;
+    const page = pages.find((candidate) => typeof pageId === 'number' ? candidate.page_id === pageId : candidate.selected === true) ?? (pages.length === 1 ? pages[0] : undefined);
+    return typeof page?.url === 'string' ? page.url : undefined;
   }
 
   private tavyaItself(url: string): boolean {

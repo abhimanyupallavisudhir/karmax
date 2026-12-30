@@ -200,8 +200,8 @@ const VIEWS: Record<string, (page: Page) => Promise<void>> = {
   },
   'share-dialog': async (page) => {
     await go(page, taskPath('Website', ANALYTICS), '#share-task-conversation');
-    // A phone's Share is in the toolbar's ⋯.
-    if (await page.locator('#task-tools-more').isVisible()) {
+    // On a narrow phone Share may be in the toolbar's ⋯.
+    if (!await page.locator('#share-task-conversation').isVisible()) {
       await page.locator('#task-tools-more').click();
       await page.locator('.tp-more-menu [role="menuitem"]', { hasText: 'Share' }).click();
     } else await page.locator('#share-task-conversation').click();
@@ -459,46 +459,78 @@ describe('the console on a phone', () => {
   }, 60_000);
 
   // The approved phone layouts (task #1747): the task toolbar's ⋯, the model list as a bottom sheet.
-  it('keeps a phone task toolbar to its views, Find and ⋯, each 44 px, ⋯ holding the rest', async () => {
+  // The phone task toolbar is priority+ (task #1879): every tool an icon, as many as
+  // fit on its one row, Details first (the only way to the side panel and its
+  // attempts); only what does not fit goes into ⋯, which is gone when nothing is left over.
+  const toolbar = (page: Page) => page.evaluate(() => {
+    const bar = document.querySelector('.tp-bar');
+    const shown = [...bar.querySelectorAll(':is(a, button, select)')]
+      .filter((el: Element) => el.getClientRects().length > 0)
+      .map((el: Element) => { const r = el.getBoundingClientRect(); return { name: (el.getAttribute('aria-label') || el.textContent.trim()).replace(/,.*/, ''), width: r.width, height: r.height, top: r.top, bottom: r.bottom, right: r.right }; });
+    return { shown, names: shown.map((tool: any) => tool.name), scrolls: bar.scrollWidth > bar.clientWidth + 1, right: bar.getBoundingClientRect().right };
+  });
+  const oneRowOfThumbs = (bar: Awaited<ReturnType<typeof toolbar>>) => {
+    expect(bar.shown.filter((tool) => tool.width < 40 || tool.height < 40), 'toolbar buttons under 40 px').toEqual([]);
+    expect(bar.shown.filter((tool) => tool.top >= bar.shown[0]!.bottom), 'tools on a second row').toEqual([]);
+    expect(bar.shown.filter((tool) => tool.right > bar.right + 1), 'tools past the edge').toEqual([]);
+    expect(bar.scrolls).toBe(false);
+  };
+  const items = (page: Page) => page.locator('.tp-more-menu [role="menuitem"]');
+
+  it('shows a 390 px phone every task tool that fits, Details among them, and no ⋯ when all fit', async () => {
     const { context, page, errors } = await phone(390);
     try {
       await go(page, taskPath('Website', ANALYTICS), '.tp-bar #find-in-conversation');
       await paintedAndStill(page);
-      const shown = await page.evaluate(() => [...document.querySelectorAll('.tp-bar :is(a, button, select)')]
-        .filter((el: Element) => el.getBoundingClientRect().width > 0 && getComputedStyle(el).display !== 'none')
-        .map((el: Element) => { const r = el.getBoundingClientRect(); return { name: el.getAttribute('aria-label') || el.textContent.trim(), width: r.width, height: r.height }; }));
-      expect(shown.map((tool) => tool.name.replace(/,.*/, ''))).toEqual(['Chat', 'Status', 'Parameters', 'Find', 'More']);
-      expect(shown.filter((tool) => tool.width < 44 || tool.height < 44), 'toolbar buttons under 44 px').toEqual([]);
-      await page.locator('#task-tools-more').click();
-      const items = page.locator('.tp-more-menu [role="menuitem"]');
-      expect(await items.allTextContents()).toEqual(['Share', 'Fork', 'Save as template', 'Details']);
-      // Details opens the side panel (attempts, branches, sub-tasks…), which has no other way in on a phone.
-      await items.filter({ hasText: 'Details' }).click();
+      const bar = await toolbar(page);
+      expect(bar.names).toEqual(['Chat', 'Status', 'Parameters', 'Find', 'Share', 'Fork', 'Save as template', 'Details']);
+      oneRowOfThumbs(bar);
+      expect(await page.locator('#task-tools-more').isVisible(), 'nothing left over, no ⋯').toBe(false);
+      // Details opens the side panel (attempts, branches, sub-tasks…) in one tap.
+      await page.locator('#tp-rail-toggle').click();
       await page.locator('#tp-rail').waitFor({ state: 'visible' });
       await page.locator('.tp-col').dispatchEvent('pointerdown');
       await page.locator('#tp-rail').waitFor({ state: 'hidden' });
-      // The other tabs keep ⋯ for Details.
+      // The other tabs keep Details in the bar too.
       await page.locator('.tp-views .tab[data-tasktab="status"]').click();
       await page.locator('#status-tab').waitFor();
-      await page.locator('#task-tools-more').click();
-      expect(await items.allTextContents()).toEqual(['Details']);
-      await page.keyboard.press('Escape');
-      await page.locator('.tp-views .tab[data-tasktab="checkin"]').click();
-      await page.locator('#find-in-conversation').waitFor();
-      await page.locator('#task-tools-more').click();
-      await items.filter({ hasText: 'Share' }).click();
-      await page.locator('dialog[open], .modal-overlay').first().waitFor();
+      expect((await toolbar(page)).names).toEqual(['Chat', 'Status', 'Parameters', 'Details']);
+      expect(await page.locator('#task-tools-more').isVisible()).toBe(false);
       expect(errors).toEqual([]);
     } finally { await context.close(); }
-    // A computer keeps every tool in the bar, and no ⋯.
+    // A computer keeps every tool in the bar, with its label, and no ⋯.
     const desk = await phone(1280, 'light', true);
     try {
       await go(desk.page, taskPath('Website', ANALYTICS), '.tp-bar #local-checkout');
       await paintedAndStill(desk.page);
-      expect(await desk.page.evaluate(() => [...document.querySelectorAll('.tp-bar :is(.ck-tools > :is(a, button), .tp-rail-toggle)')]
-        .filter((el: Element) => getComputedStyle(el).display !== 'none').map((el: Element) => el.getAttribute('aria-label'))))
-        .toEqual(['Find', 'Share', 'Fork', 'Work locally', 'Save as template', 'Full screen', 'Details']);
+      expect((await toolbar(desk.page)).names).toEqual(['Chat', 'Status', 'Parameters', 'Find', 'Share', 'Fork', 'Work locally', 'Save as template', 'Full screen', 'Details']);
+      expect(await desk.page.locator('.tp-bar.tools-compact').count()).toBe(0);
     } finally { await desk.context.close(); }
+  }, 60_000);
+
+  it('puts what does not fit a 320 px phone\'s toolbar into ⋯, least needed first, keeping Details', async () => {
+    const { context, page, errors } = await phone(320);
+    try {
+      await go(page, taskPath('Website', ANALYTICS), '.tp-bar #find-in-conversation');
+      await paintedAndStill(page);
+      const bar = await toolbar(page);
+      oneRowOfThumbs(bar);
+      expect(bar.names.slice(0, 4)).toEqual(['Chat', 'Status', 'Parameters', 'Find']);
+      expect(bar.names.slice(-2)).toEqual(['Details', 'More']);
+      await page.locator('#task-tools-more').click();
+      const menu = await items(page).allTextContents();
+      expect(menu.length, 'something overflowed').toBeGreaterThan(0);
+      // Nothing lost, nothing twice: the bar and ⋯ together hold every tool, in the bar's order.
+      expect([...bar.names.slice(3, -2), ...menu]).toEqual(['Find', 'Share', 'Fork', 'Save as template']);
+      await items(page).filter({ hasText: 'Share' }).click();
+      await page.locator('dialog[open], .modal-overlay').first().waitFor();
+      await page.keyboard.press('Escape');
+      // Wider again (a phone turned on its side), the tools come back out of ⋯.
+      await page.setViewportSize({ width: 430, height: HEIGHT });
+      await page.waitForFunction(() => !document.querySelector('.tp-bar.tools-overflow'));
+      expect((await toolbar(page)).names).toEqual(['Chat', 'Status', 'Parameters', 'Find', 'Share', 'Fork', 'Save as template', 'Details']);
+      expect(errors).toEqual([]);
+    } finally { await context.close(); }
   }, 60_000);
 
   it('opens the model list as a bottom sheet above the form\'s buttons and the keyboard', async () => {

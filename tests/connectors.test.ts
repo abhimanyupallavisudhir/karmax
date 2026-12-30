@@ -702,6 +702,39 @@ describe('Connectors sync into the vault (§9)', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  // wiki features/login-sites § Synced items: every `url:` line is a site, and a site added in tavya survives each sync.
+  it('reads every url: line as a site, and keeps a site added in tavya beside the store’s at every sync', async () => {
+    const { write, connector, dir } = passStore();
+    write('sites/NATWEST 9352', 'pw\nurl: https://digidocs.natwest.com/\nurl: https://www.onlinebanking.natwest.com/login\n', 1000);
+    const { items, store, broker } = makeVault();
+    const connectors = new Connectors(store, items, broker);
+    connectors.register(connector);
+    const [id] = (await connectors.sync('pass', ['sites/NATWEST 9352'])).itemIds;
+    expect((await items.get(id!))!.domains).toEqual(['digidocs.natwest.com', 'www.onlinebanking.natwest.com']);
+    // Added in tavya (an approved site request): kept apart as tavya's own, so the store's next copy keeps it.
+    await items.addSite(id!, 'secure.natwest.com', 'user:owner');
+    expect(await items.get(id!)).toMatchObject({ domains: ['digidocs.natwest.com', 'www.onlinebanking.natwest.com', 'secure.natwest.com'],
+      addedDomains: ['secure.natwest.com'] });
+    // The entry changes in the store (one site fewer): its sites follow it, tavya's stays.
+    write('sites/NATWEST 9352', 'pw2\nurl: https://digidocs.natwest.com/\n', 5000);
+    expect((await connectors.sync('pass', ['sites/NATWEST 9352'])).count).toBe(1);
+    expect(await items.get(id!)).toMatchObject({ domains: ['digidocs.natwest.com', 'secure.natwest.com'], addedDomains: ['secure.natwest.com'] });
+    // Once the store lists it too, it is the store's: removed there later, it goes.
+    write('sites/NATWEST 9352', 'pw3\nurl: https://digidocs.natwest.com/\nurl: https://secure.natwest.com\n', 9000);
+    await connectors.sync('pass', ['sites/NATWEST 9352']);
+    expect((await items.get(id!))!.addedDomains).toBeUndefined();
+    write('sites/NATWEST 9352', 'pw4\nurl: https://digidocs.natwest.com/\n', 13000);
+    await connectors.sync('pass', ['sites/NATWEST 9352']);
+    expect((await items.get(id!))!.domains).toEqual(['digidocs.natwest.com']);
+    // A person's edit names all its sites: those the store lacks are tavya's, kept at the next sync.
+    await items.save({ id: id!, domains: ['digidocs.natwest.com', 'onlinebanking.natwest.com'] });
+    expect((await items.get(id!))!.addedDomains).toEqual(['onlinebanking.natwest.com']);
+    write('sites/NATWEST 9352', 'pw5\nurl: https://digidocs.natwest.com/\n', 17000);
+    await connectors.sync('pass', ['sites/NATWEST 9352']);
+    expect((await items.get(id!))!.domains).toEqual(['digidocs.natwest.com', 'onlinebanking.natwest.com']);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it('a policy edit on a mirrored item does not make it look up to date', async () => {
     const { shown, write, connector } = passStore();
     write('sites/a.com', 'pw-a');

@@ -1,4 +1,4 @@
-import { openPage } from './cdp.js';
+import { connect, listPages, openPage } from './cdp.js';
 import { registerBrowserSecrets } from './browser-secrets.mjs';
 import { KEEP_MASKED } from '../../browser-extension/lib/keep-masked.js';
 import type { DropdownOption } from './card-option.mjs';
@@ -224,4 +224,35 @@ async function focusMovedOn(element: (selector: string) => Promise<{ id?: number
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
+}
+
+/** Whether the page's own document holds the field a selector names (cdp-fill.mjs has the same; tests pin both). */
+export const LOCATE_IN_PAGE = `(selector) => {
+  let target = selector === '@focused' || selector === '@tab' ? document.activeElement : document.querySelector(selector);
+  while ((selector === '@focused' || selector === '@tab') && target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement;
+  const field = !!target && target !== document.body && target.tagName !== 'IFRAME' && target.tagName !== 'FRAME'
+    && (target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement || target.isContentEditable
+      || (target instanceof HTMLInputElement && ['text', 'password', 'email', 'tel', 'url', 'search', 'number'].includes(target.type)));
+  return { origin: location.origin, found: field };
+}`;
+
+/**
+ * Where a refused fill's field is (wiki features/login-sites § Adding a site): the origin of the first page, in the
+ * browser's order, whose own document holds the field `selector` names, read in an isolated world; undefined when none
+ * does. Types nothing and reads no secret.
+ */
+export async function locateFillPage(cdpUrl: string, selector: string, timeoutMs = 15_000): Promise<string | undefined> {
+  for (const page of (await listPages(cdpUrl, timeoutMs)).filter((target) => /^https?:/i.test(target.url))) {
+    let session: Awaited<ReturnType<typeof connect>> | undefined;
+    try {
+      session = await connect(page.webSocketDebuggerUrl!, timeoutMs);
+      const frameId = (await session.call('Page.getFrameTree'))?.frameTree?.frame?.id;
+      const contextId = (await session.call('Page.createIsolatedWorld', { frameId, worldName: 'karmax-locate' }))?.executionContextId;
+      if (!contextId) continue;
+      const value = (await session.call('Runtime.evaluate', { returnByValue: true, contextId,
+        expression: `(${LOCATE_IN_PAGE})(${JSON.stringify(selector)})` }))?.result?.value as { origin?: string; found?: boolean } | undefined;
+      if (value?.found && value.origin) return value.origin;
+    } catch { /* the next page */ } finally { await session?.close(); }
+  }
+  return undefined;
 }

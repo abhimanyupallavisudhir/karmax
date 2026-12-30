@@ -755,7 +755,9 @@ html.console-outdated .rail-head .brand .wordmark { display: none; }
 @container task-list (max-width: 600px) {
   .task-list > .task-row:has(> .task-lead) { grid-template-columns: 16px minmax(0, 1fr) auto; row-gap: 0; padding: 8px 12px 8px 14px; }
   .task-list > .task-row:has(> .task-lead) > .task-main { grid-column: 2 / -1; display: block; }
-  .task-list > .task-row:has(> .task-lead) > .task-state { grid-column: 2; }
+  /* Two states (Working, Needs you: approval) wrap onto lines of their own rather than one shrinking under the other. */
+  .task-list > .task-row:has(> .task-lead) > .task-state { grid-column: 2; flex-wrap: wrap; max-width: none; }
+  .task-list > .task-row:has(> .task-lead) > .task-state > .status { flex: none; max-width: 100%; }
   .task-list > .task-row:has(> .task-lead) > .task-right { grid-column: 3; }
   .task-list > .task-row:has(> .task-lead) > .task-main > .task-sub { padding-bottom: 4px; }
 }
@@ -1952,9 +1954,10 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-tools .tool-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--line); }
 /* A toolbar that would wrap shows its tools as icons (fitTaskBar), as a phone does. */
 .tp-bar.tools-compact .ck-tools .tool-label { display: none; }
-.tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; }
-/* ⋯ holds a phone's less used tools (openTaskToolsMenu); a computer shows them all. */
-.tp-more { display: none; }
+@media (min-width: 701px) { .tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; } }
+/* What still does not fit goes into ⋯ (fitTaskBar, openTaskToolsMenu), which shows only then. */
+.tp-bar .in-more, .tp-bar .tool-sep:has(+ .in-more), .tp-more { display: none; }
+.tp-bar.tools-overflow .tp-more { display: inline-flex; }
 /* A phone: the tools as icons (each names itself in its tooltip), one line. */
 @media (max-width: 700px) {
   .ck-tools .tool-label, .tp-views .tool-label { display: none; }
@@ -1966,16 +1969,10 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
   /* The stage on the top line already says it; the dot keeps the toolbar one line. */
   .tp-bar .conversation-presence { padding: 2px 4px; }
   .tp-bar .conversation-presence .presence-label { display: none; }
-  /* Work locally hands a computer a command: not for a phone. The rest scroll sideways rather than wrap. */
-  .ck-tools #local-checkout { display: none; }
-  .tp-bar { flex-wrap: nowrap; }
-  .tp-bar .ck-tools { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .tp-bar .ck-tools::-webkit-scrollbar { display: none; }
-  .tp-bar .ck-tools > * { flex: none; }
-  /* The views, Find and ⋯, each a thumb wide; Full screen is a computer's, the side panel is in ⋯ (Details). */
-  .tp-bar .in-more, .ck-tools .tool-sep, .ck-tools #conversation-fullscreen:not([aria-pressed="true"]), .tp-rail-sep { display: none; }
-  .tp-bar .tp-more { display: inline-flex; }
-  .tp-bar :is(.ck-tools .btn.tool, .tp-more), .tp-views .tab { width: 44px; }
+  /* Work locally hands a computer a command, Full screen is a computer's: not for a phone. */
+  .ck-tools :is(#local-checkout, .tool-sep, #conversation-fullscreen:not([aria-pressed="true"])), .tp-rail-sep { display: none; }
+  /* Every view and tool an icon --tap (40 px) wide, Details first, as many as fit; ⋯ holds the rest (fitTaskBar). */
+  .tp-bar :is(.ck-tools .btn.tool, .tp-rail-toggle, .tp-more), .tp-bar .tp-views .tab { width: 40px; min-width: 40px; padding: 0; }
 }
 @media (max-width: 700px) and (pointer: coarse) { .tp-bar .tp-views .tab { min-height: 44px; } }
 /* min-height:0 lets the thread SHRINK below its content (a flex item's default
@@ -1984,6 +1981,18 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-thread { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 24px 36px; background: var(--surface); }
 .ck-thread:focus, .ck-thread:focus-visible { outline: none; }
 .ck-thread > .thread { max-width: var(--read-width); margin: 0 auto; }
+/* Only the messages on screen are styled and laid out: turning a phone (or any
+   width change) re-flows those, not the whole conversation — that re-flow froze
+   a phone for seconds (messages and folds of steps: the rest are a line each).
+   A row is drawn in full until the browser has measured it
+   (.measured, watchMeasuredRows: the page scrolls by real heights at once after
+   every render); after that, off screen, it keeps the height it last had. The
+   containment this brings makes a row the frame of fixed descendants and clips
+   its ink, so a row whose fixed menu is open (Show tab ▾, Approve always ▾),
+   and an ask with its sticky answer bar, are always drawn; the clip leaves room
+   for focus rings and shadows. */
+.ck-thread > .thread > :is(.msg, .conv-fold) { contain-intrinsic-block-size: auto 200px; }
+.ck-thread > .thread > :is(.msg, .conv-fold).measured:not(.ask-msg, :has(details.ask-always[open])) { content-visibility: auto; overflow-clip-margin: 24px; }
 /* The message box and the task's actions end the thread (conversationPane):
    they scroll with it, like the answer form under a forum thread. The box is as
    tall as its draft or its grip makes it, without limit and without a scrollbar
@@ -7656,6 +7665,7 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 /* An ask's one short line under its title (askLineHtml): For you, the Status card and tab. */
 .ask-line { display: block; color: var(--ink-3); font-size: var(--fs-12h); font-weight: 400; margin-top: 1px; text-decoration: none; }
 .todo-text:hover .ask-line { color: var(--ink-3); }
+.ask-line.ask-line-warn, .todo-text:hover .ask-line.ask-line-warn { color: var(--danger); }
 .ask-note { color: var(--ink-3); font-size: var(--fs-12h); margin-top: 2px; }
 .row-ask-q .ask-why, .row-ask-q .ask-note { display: block; }
 

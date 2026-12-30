@@ -11142,7 +11142,8 @@ function rowOrganizationId(t) {
 // One answer on a Status ask: a call through its request's route, or a page it
 // opens elsewhere (`href`: Stripe's, to fund a card). `attrs` name the call for its handler.
 // An ask's one short line under its title (a reported payment: the agent's words, where to look), wherever it shows.
-function askLineHtml(item) { return item?.line ? `<span class="ask-line">${esc(item.line)}</span>` : ''; }
+// A line starting with ⚠ says the riskier case (a site of another domain for a login: wiki features/login-sites § Adding a site).
+function askLineHtml(item) { return item?.line ? `<span class="ask-line${item.line.startsWith('⚠') ? ' ask-line-warn' : ''}">${esc(item.line)}</span>` : ''; }
 function askActionHtml(action, attrs) {
   if (action.href) return `<a class="btn sm${action.primary ? ' primary' : ''}" href="${esc(safeHref(action.href))}" target="_blank" rel="noopener"${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)} ↗</a>`;
   return `<button type="button" class="btn sm${action.primary ? ' primary' : ''}" ${attrs}${action.disabled ? ' disabled' : ''}${action.tip ? ` title="${esc(action.tip)}"` : ''}>${esc(action.label)}</button>`;
@@ -16524,20 +16525,30 @@ function wireConversationEnd(thread, arrived) {
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
     // to the visual viewport): the caret of the box being written in stays
     // above it — a pinned box is above it already, the thread fit to what shows.
+    // A new width (a phone turned, a window resized) keeps the reader's place
+    // first; any other change of size, the thread's or its content's, notes it anew.
     if (typeof ResizeObserver === 'function') {
-      new ResizeObserver(() => {
+      thread.sizeObserver = new ResizeObserver(() => {
         if (!thread.isConnected) return;
+        if (scroller === thread) keepReadingPlace(thread);
         const active = document.activeElement;
         if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
         if (composerPinned(thread)) measurePinnedComposer(thread);
         else if (scroller !== thread) measureEndGutter(thread);
-      }).observe(scroller);
+      });
+      thread.sizeObserver.observe(scroller);
       // The pinned box grows as it is written in: ↓ Latest stays above it.
       thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
     }
     let frame = 0;
     scroller.addEventListener('scroll', () => {
-      if (thread.isConnected && composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+      if (thread.isConnected && (scroller === thread || composerPinned(thread)) && !frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (!thread.isConnected) return;
+        if (composerPinned(thread)) mergePinnedComposer(thread);
+        // Where the reader is, at the width they read it at: a scroll the browser made by re-flowing the thread is not one.
+        if (scroller === thread && thread.readingPlace?.width === thread.clientWidth) noteReadingPlace(thread);
+      });
     }, { passive: true });
     thread.addEventListener('click', (event) => {
       if (event.target.closest('.ck-reply')) toggleComposerPin(thread);
@@ -16551,6 +16562,17 @@ function wireConversationEnd(thread, arrived) {
     thread.endTarget = end;
     if (end) thread.endObserver.observe(end);
   }
+  // The conversation as this render left it: its place, and its content watched for growing or shrinking.
+  if (scroller === thread) {
+    const content = thread.querySelector(':scope > .thread');
+    if (thread.sizeObserver && content !== thread.contentTarget) {
+      if (thread.contentTarget) thread.sizeObserver.unobserve(thread.contentTarget);
+      thread.contentTarget = content;
+      if (content) thread.sizeObserver.observe(content);
+    }
+    noteReadingPlace(thread);
+    watchMeasuredRows(thread);
+  }
   const compose = end?.querySelector(':scope > .ck-compose');
   if (thread.composeObserver && compose !== thread.composeTarget) {
     if (thread.composeTarget) thread.composeObserver.unobserve(thread.composeTarget);
@@ -16562,6 +16584,39 @@ function wireConversationEnd(thread, arrived) {
     else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
   } else if (scroller !== thread) measureEndGutter(thread);
   paintConversationEnd(thread, arrived);
+}
+// Turning a phone re-flows the conversation at another width: the browser keeps
+// the scroll offset in pixels, which then shows another part of it — clamped far
+// above the end in landscape, and left there back in portrait. The reader's
+// place is kept instead: their row and its offset (or the end, or the bottom;
+// captureConversationScroll), noted at the width they read it at on each scroll
+// and render, and put back once the thread has another width. A new height
+// alone (a keyboard, the header tucking away, even as it animates under a
+// scrolling reader) re-flows nothing, and the browser keeps the rows in place.
+// A thread not drawn (width 0) has no place to note or keep.
+function noteReadingPlace(thread) { if (thread.clientWidth) thread.readingPlace = { ...captureConversationScroll(thread), width: thread.clientWidth }; }
+function keepReadingPlace(thread) {
+  const place = thread.readingPlace;
+  if (!thread.clientWidth) return;
+  if (place && place.width !== thread.clientWidth) {
+    restoreConversationScroll(thread, place);
+    // A reader the page had put on an answer is still there (settleConversation's landing follows them).
+    const landing = S.conversationLandings?.[`${thread.dataset.taskId}/${thread.dataset.role}`];
+    if (landing && Math.abs(landing.top - place.top) < 2) landing.top = thread.scrollTop;
+  }
+  noteReadingPlace(thread);
+}
+// A row drawn by a render is laid out in full: the page measures and scrolls by
+// real heights at once (settleConversation, restoreConversationScroll). Once
+// the browser has its height (it records it before a ResizeObserver hears of
+// the row), it is .measured, and off screen it is no longer styled or laid out
+// (styles.css, content-visibility), keeping that height.
+function watchMeasuredRows(thread) {
+  if (typeof ResizeObserver !== 'function') return;
+  thread.rowsMeasured ||= new ResizeObserver((entries) => {
+    for (const { target } of entries) { target.classList.add('measured'); thread.rowsMeasured.unobserve(target); }
+  });
+  for (const row of thread.querySelectorAll(':scope > .thread > :is(.msg, .conv-fold)[data-conversation-key]:not(.measured)')) thread.rowsMeasured.observe(row);
 }
 // What scrolls a page's end: the conversation's thread itself; the page body
 // around the Status tab.
@@ -19595,7 +19650,7 @@ function conversationError(v) {
 function conversationFullscreenButton() {
   const active = !!S.conversationFullscreen;
   const label = active ? 'Exit full screen' : 'Full screen';
-  return `<button type="button" class="btn tool icon" id="conversation-fullscreen" data-tool="Full screen" aria-label="${label}" title="${active ? 'Exit full screen (Esc)' : label}" aria-pressed="${active}">${active ? ICON.collapse : ICON.expand}</button>`;
+  return `<button type="button" class="btn tool icon" id="conversation-fullscreen"${active ? '' : ' data-more="9"'} data-tool="Full screen" aria-label="${label}" title="${active ? 'Exit full screen (Esc)' : label}" aria-pressed="${active}">${active ? ICON.collapse : ICON.expand}</button>`;
 }
 
 function setConversationFullscreen(active) {
@@ -20538,22 +20593,38 @@ function taskBar(v, tab) {
       ${visibleTaskTabs().map((x) => `<a class="tab${x.key === tab ? ' active' : ''}" data-tasktab="${x.key}" href="${esc(taskUrl(v.taskId, null, x.key))}" aria-label="${x.label}${x.key === 'status' && unseen ? `, ${unseen} new` : ''}" title="${x.concept ? esc(conceptText(x.concept)) : x.label}"${x.key === tab ? ' aria-current="page"' : ''}>${ICON[x.icon]}<span class="tool-label">${x.label}</span>${x.key === 'status' && unseen ? `<span class="status-new tab-count" aria-hidden="true">${unseen}</span>` : ''}</a>`).join('')}
     </nav>
     ${t ? `${conversationBar(v, t)}<span class="tool-sep tp-rail-sep" aria-hidden="true"></span>` : '<span class="tp-bar-fill"></span>'}
-    <button type="button" class="btn tool icon tp-rail-toggle in-more" id="tp-rail-toggle" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
+    <button type="button" class="btn tool icon tp-rail-toggle" id="tp-rail-toggle" data-more="1" data-shortcut="task.rail" aria-controls="tp-rail" aria-expanded="${taskRailOpen()}" aria-label="Details" title="Details (i)">${ICON.sidebar}</button>
     <button type="button" class="btn tool icon tp-more" id="task-tools-more" title="More" aria-label="More" aria-haspopup="menu" aria-expanded="false">${ICON.more}</button>
   </div>`;
 }
 
-// The toolbar keeps one row: when its tools would wrap (a narrow column, a
-// waiting task's state, bookmarks), they show as icons, each naming itself in
-// its tooltip, as on a phone. Fitted again only when its width changes.
+// The toolbar keeps one row (priority+): when its tools would wrap (a phone, a
+// narrow column, a waiting task's state, bookmarks), they show as icons, each
+// naming itself in its tooltip; when even those do not fit, the least needed
+// (highest data-more; Details is 1) go into ⋯ (openTaskToolsMenu), which shows
+// only then. Fitted again only when its width changes.
 function fitTaskBar(bar) {
   if (!bar) return;
+  const shown = (el) => el.getClientRects().length > 0;
+  const fits = () => {
+    const first = bar.firstElementChild;
+    if (bar.scrollWidth > bar.clientWidth + 1) return false;
+    return !first || ![...bar.children].some((el) => shown(el) && el.offsetTop >= first.offsetTop + first.offsetHeight);
+  };
   const fit = () => {
-    bar.classList.remove('tools-compact');
-    const first = bar.firstElementChild, last = bar.lastElementChild;
-    if (first && last && last.offsetTop > first.offsetTop + 4) bar.classList.add('tools-compact');
+    bar.classList.remove('tools-compact', 'tools-overflow');
+    const tools = [...bar.querySelectorAll('[data-more]')];
+    tools.forEach((tool) => tool.classList.remove('in-more'));
+    if (fits()) return;
+    bar.classList.add('tools-compact');
+    if (fits()) return;
+    bar.classList.add('tools-overflow');
+    const spare = tools.filter(shown).sort((a, b) => Number(b.dataset.more) - Number(a.dataset.more));
+    for (const tool of spare) { tool.classList.add('in-more'); if (fits()) break; }
   };
   fit();
+  // Labels drawn in a web font are wider once it loads.
+  if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(() => { if (bar.isConnected) fit(); });
   if (bar.fitObserved || typeof ResizeObserver !== 'function') return;
   bar.fitObserved = true;
   let width = bar.clientWidth;
@@ -20568,8 +20639,8 @@ function taskPlacesLinks(v) {
   const pid = record?.projectId || S.projectId;
   if (!pid) return '';
   const view = `task:${record?.num ?? v.taskId}`;
-  return `<a class="btn tool in-more" id="task-files" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
-      <a class="btn tool in-more" id="task-wiki" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Memory" title="This task’s Memory" aria-label="Memory">${ICON.wiki}<span class="tool-label">Memory</span></a>`;
+  return `<a class="btn tool" id="task-files" data-more="2" data-spa href="${esc(filesRoute(pid, '', view))}" data-tool="Files" title="This task’s files" aria-label="Files">${ICON.files}<span class="tool-label">Files</span></a>
+      <a class="btn tool" id="task-wiki" data-more="5" data-spa href="${esc(wikiRoute(pid, view))}" data-tool="Memory" title="This task’s Memory" aria-label="Memory">${ICON.wiki}<span class="tool-label">Memory</span></a>`;
 }
 
 // ── bookmarks (wiki features/bookmarks) ──
@@ -20793,9 +20864,9 @@ function conversationBar(v, t) {
   const forkCmd = sess?.id && sess?.home && localWorldPath(v) ? forkCommandFor(sess, v.worldPath) : '';
   const remoteFork = sess?.id && sess?.home && v.worldAvailable && !v.worldPath && !v.agentTurn && hostLocal();
   const copy = forkCmd
-    ? `<button class="btn tool copy-cmd in-more" data-tool="Fork in CLI" data-cmd="${esc(forkCmd)}" title="Copy a CLI command to fork this agent into your terminal — a branched copy, safe to open even while it's running" aria-label="Fork in CLI">${ICON.terminal}<span class="tool-label">Fork in CLI</span></button>`
+    ? `<button class="btn tool copy-cmd" data-more="8" data-tool="Fork in CLI" data-cmd="${esc(forkCmd)}" title="Copy a CLI command to fork this agent into your terminal — a branched copy, safe to open even while it's running" aria-label="Fork in CLI">${ICON.terminal}<span class="tool-label">Fork in CLI</span></button>`
     : remoteFork
-      ? `<button class="btn tool fork-local in-more" data-tool="Fork locally" data-provider="${esc(sess.provider)}" data-session="${esc(sess.id)}" data-home="${esc(sess.home)}" title="Materialize the cloud branch locally, then copy a native session-fork command" aria-label="Fork locally">${ICON.laptop}<span class="tool-label">Fork locally</span></button>`
+      ? `<button class="btn tool fork-local" data-more="8" data-tool="Fork locally" data-provider="${esc(sess.provider)}" data-session="${esc(sess.id)}" data-home="${esc(sess.home)}" title="Materialize the cloud branch locally, then copy a native session-fork command" aria-label="Fork locally">${ICON.laptop}<span class="tool-label">Fork locally</span></button>`
       : '';
   // The page header already states a lone agent's state; with several, say whose.
   const presence = conversationPresence(v, t);
@@ -20807,20 +20878,19 @@ function conversationBar(v, t) {
     <div class="ck-tools">
       ${bookmarkNavHtml(v, t)}
       <button class="btn tool" id="find-in-conversation" data-tool="Find" data-shortcut="task.find" title="Find in conversation (${esc(fmtKeys('meta+f'))})" aria-label="Find" aria-pressed="${conversationSearchOpen(v, t)}">${ICON.find}<span class="tool-label">Find</span></button>
-      ${S.publicView ? '' : `<button class="btn tool in-more" id="share-task-conversation" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
-      <button class="btn tool in-more" id="fork-task-agent" data-tool="Fork" data-role="${esc(t.role)}" title="${esc(conceptText('fork'))}" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
+      ${S.publicView ? '' : `<button class="btn tool" id="share-task-conversation" data-more="3" data-tool="Share" data-role="${esc(t.role)}" title="Share this conversation" aria-label="Share">${ICON.share}<span class="tool-label">Share</span></button>
+      <button class="btn tool" id="fork-task-agent" data-more="4" data-tool="Fork" data-role="${esc(t.role)}" title="${esc(conceptText('fork'))}" aria-label="Fork">${ICON.fork}<span class="tool-label">Fork</span></button>
       ${taskPlacesLinks(v)}`}
-      ${S.meta?.hosted && !S.publicView ? `<button type="button" class="btn tool" id="local-checkout" data-tool="Work locally" title="Check out this task on your computer" aria-label="Work locally">${ICON.laptop}<span class="tool-label">Work locally</span></button>` : ''}
+      ${S.meta?.hosted && !S.publicView ? `<button type="button" class="btn tool" id="local-checkout" data-more="7" data-tool="Work locally" title="Check out this task on your computer" aria-label="Work locally">${ICON.laptop}<span class="tool-label">Work locally</span></button>` : ''}
       ${S.publicView ? '' : `${copy}
-      <button class="btn tool in-more" id="save-task-template" data-tool="Save as template" title="Save this task’s form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tool-label">Save as template</span></button>`}
+      <button class="btn tool" id="save-task-template" data-more="6" data-tool="Save as template" title="Save this task’s form as a template, to start new tasks from" aria-label="Save as template">${ICON.template}<span class="tool-label">Save as template</span></button>`}
       <span class="tool-sep" aria-hidden="true"></span>
       ${conversationFullscreenButton()}
     </div>`;
 }
 
-// A phone's toolbar keeps the views, Find and ⋯: the tools marked .in-more
-// (Share, Fork, Save as template… and Details, the side panel) are hidden there
-// (styles.css) and ⋯ lists them, each item pressing its tool.
+// ⋯ lists the tools that did not fit on the toolbar's row (.in-more, set by
+// fitTaskBar), each item pressing its tool.
 function openTaskToolsMenu(button) {
   if (Date.now() - (button.menuClosedAt || 0) < 500) return;
   const tools = [...(button.closest('.tp-bar')?.querySelectorAll('.in-more') || [])];
@@ -40260,6 +40330,11 @@ function credentialChoices(request, item) {
   })[item?.type] || (request.mode !== 'reveal' && turnDelivered(item)
     // Written into the agent's environment only as a turn starts (#1316).
     ? 'for one turn of the agent: the next one it starts.' : 'for this one use only.');
+  // A site to add to a login (wiki features/login-sites § Adding a site): for good, every task, so only yes or no.
+  if (request.kind === 'site') return [
+    ['always', 'Allow', `Adds ${request.addSite || 'this site'} to ${what}’s sites, for every task.`, 'primary'],
+    ['deny', 'Deny', 'Refuse; the agent is told.'],
+  ];
   // A person's identity (their own item, a site of their Chrome): one yes lends it to the asking person's tasks until revoked.
   const person = request.requester?.name || 'this person';
   if (request.owner || request.site) return [
@@ -40300,13 +40375,15 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.itemId || request.site ? '' : '<span class="chip approval-needed">Not in vault</span>'}
             ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
+          ${request.kind === 'site' && request.line ? `<div class="approval-request-${request.line.startsWith('⚠') ? 'warn' : 'help'}">${esc(request.line)}</div>` : ''}
           ${requestReasonLine(request, request.why, inTask)}
           ${request.site?.note ? `<div class="approval-request-warn caution">${esc(request.site.note)}</div>` : ''}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
           ${subTaskAskLine(request)}
           ${request.authorizerRoute?.fallback && !request.decider ? `<div class="approval-request-help">${authorizerRouteHtml(request)}</div>` : ''}
           ${request.kind === 'reset' ? `<div class="approval-request-help">Update it in the vault or send the task a reset code, then allow it; ${siteNameMarkup()} resumes the agent.</div>`
-            : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
+            : request.kind === 'site' ? ''
+          : request.mode === 'reveal' ? `<div class="approval-request-warn">The agent will see it in plain text: it goes to the model provider and may end up in training data.</div>`
             : blindUseNote(request, item) ? `<div class="approval-request-warn caution">${esc(blindUseNote(request, item))}</div>` : ''}
           ${deciderLineHtml(request)}
           ${fill && !bound ? credentialFillHtml(fill, request.id, credentialFillPath(request)) : ''}
@@ -40328,7 +40405,8 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
     ? `<div class="approval-history"><div class="section-h">Recent decisions</div>${recent.map((request) =>
       `<div class="approval-history-row"><span class="chip ${request.status === 'denied' ? 'failed' : 'done'}">${esc(request.status)}</span>
         <span>${esc(request.itemId ? itemPhrase(request) : request.label || request.site?.site || request.domain || (String(request.name || '').startsWith('vi_') ? '' : request.name) || unnamedVaultItem())}</span>
-        <span class="task-sub">${esc(request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
+        <span class="task-sub">${esc(request.kind === 'site' ? (request.status === 'denied' ? 'Denied' : `Added ${request.addSite || 'a site'}`)
+          : request.owner || request.site ? (request.status === 'denied' ? 'Denied' : request.resolution?.action === 'dismiss' ? 'Ignored' : 'Lent')
           : ({ once: 'Allowed once', task: 'Allowed for this task', always: 'Always allowed', deny: 'Denied', dismiss: 'Ignored' })[request.resolution?.action] || request.resolution?.action || '')}</span>
         ${decisionHtml(request)}${authorizerRouteHtml(request)}</div>`).join('')}</div>`
     : '';

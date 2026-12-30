@@ -146,9 +146,8 @@ const root = __dirname;
     await open(undefined);
     await page.waitForSelector('.review-info');
     assert.equal(await page.locator('#tp-rail').isVisible(), false, 'a phone opens on the conversation alone');
-    assert.equal(await page.locator('#tp-rail-toggle').isVisible(), false, 'a phone keeps Details in ⋯');
-    await page.locator('#task-tools-more').click();
-    await page.locator('.tp-more-menu [role="menuitem"]', { hasText: 'Details' }).click();
+    // Details stays in a phone's toolbar, first of the tools to keep their place (fitTaskBar).
+    await page.locator('#tp-rail-toggle').click();
     assert.equal(await page.locator('#tp-rail').isVisible(), true);
     await shot('task-page-mobile-details.png');
     await page.evaluate(() => window.layoutTest.renderTaskPage());

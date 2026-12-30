@@ -1,3 +1,5 @@
+import { registrableDomain, sharedRegistrableDomain } from './site-domains.js';
+
 /**
  * How a vault request names its item to a person, everywhere it is shown (the
  * Status card's Needs-you rows, For you, the Vault page, an Authorizer's
@@ -53,7 +55,9 @@ export function vaultItemPhrase(item: NamedItem | undefined): string {
 /** Whether `text` is an item id (`vi_…`), which no person is shown. */
 export const isVaultItemId = (text: unknown): boolean => typeof text === 'string' && /^vi_[a-z0-9]+$/i.test(text.trim());
 
-export interface VaultAskRequest { mode?: string; kind?: string; itemId?: string; name?: string; domain?: string; wants?: { label?: string } }
+export interface VaultAskRequest { mode?: string; kind?: string; itemId?: string; name?: string; domain?: string; wants?: { label?: string };
+  /** A site request (`kind: 'site'`): the site it asks to add to the item. */
+  addSite?: string }
 
 /**
  * A vault request in the Vault page's words: "Show “Wise” to the agent?",
@@ -68,5 +72,48 @@ export function vaultAskText(request: VaultAskRequest, item: NamedItem | undefin
   const site = request.itemId ? '' : named(request.name) || named(request.domain);
   const what = item || request.itemId ? vaultItemPhrase(item) : wanted ? `“${wanted}”` : site ? `a sign-in for ${site}` : unnamedVaultItem();
   if (request.kind === 'reset') return `${what.charAt(0).toUpperCase()}${what.slice(1)} didn’t work`;
+  if (request.kind === 'site') return siteAskText(item, request.addSite);
   return request.mode === 'reveal' ? `Show ${what} to the agent?` : `Use ${what} without seeing it?`;
+}
+
+// ── A site request: "Let agents use “NATWEST 9352” on onlinebanking.natwest.com?" (wiki features/login-sites § Adding a site)
+
+/** The item by its name alone: its sites are said on the line under the question (`siteRequestLine`). */
+function bareName(item: NamedItem | undefined): string {
+  const name = vaultItemName(item?.label);
+  return !name || isVaultItemId(name) ? unnamedVaultItem(item?.type) : `“${name}”`;
+}
+
+/** A site request as a question: "Let agents use “NATWEST 9352” on onlinebanking.natwest.com?" */
+export function siteAskText(item: NamedItem | undefined, site: string | undefined): string {
+  return `Let agents use ${bareName(item)} on ${site || 'another site'}?`;
+}
+
+/** At most this many of the item's sites on the line; the rest are counted. */
+const SITES_SHOWN = 3;
+
+/**
+ * The line under a site request: the login's sites now, and whether the new one is on the same registrable domain as
+ * one of them (`same`, e.g. natwest.com) or on another, which is the riskier case and says so first (⚠).
+ */
+export function siteRequestLine(site: string, domains: readonly string[] | undefined): string {
+  const sites = (domains ?? []).filter(Boolean);
+  const same = sharedRegistrableDomain(site, sites);
+  if (!sites.length) return '⚠ It has no sites yet';
+  const listed = sites.slice(0, SITES_SHOWN).join(', ') + (sites.length > SITES_SHOWN ? ` +${sites.length - SITES_SHOWN}` : '');
+  return same ? `Same domain (${same}) as its sites: ${listed}` : `⚠ Another domain than its sites: ${listed}`;
+}
+
+/**
+ * What a notification says for a site request (`TodoItemView.alertTitle`), short and site first, since a notification
+ * shows one line of it: "Add onlinebanking.natwest.com to the natwest.com login?"; on another domain than the login's,
+ * the riskier case, it starts with ⚠ as the Status card's line does. The login by its name when a notification may
+ * show it (`shown`), else by its domain (a label with digits, `NATWEST 9352`); undefined when it has neither.
+ */
+export function siteAskAlertText(item: NamedItem | undefined, site: string | undefined, shown: boolean): string | undefined {
+  if (!site) return undefined;
+  const sites = (item?.domains ?? []).filter((domain) => domain && !/^app:/i.test(domain));
+  const another = sites.length > 0 && !sharedRegistrableDomain(site, sites);
+  const who = shown ? bareName(item) : sites.length ? `the ${registrableDomain(sites[0]!)} login` : undefined;
+  return who ? `${another ? '⚠ ' : ''}Add ${site} to ${who}?` : undefined;
 }

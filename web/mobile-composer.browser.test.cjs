@@ -92,7 +92,12 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       await shot(page, `${viewport.width}x${viewport.height}-long.png`);
       // Full screen is a wider screen's: a phone's toolbar leaves it out.
       if (viewport.width > 700) {
-        await page.locator('#conversation-fullscreen').click();
+        // The toolbar keeps one row: what does not fit is in ⋯ (fitTaskBar).
+        if (await page.locator('#conversation-fullscreen').isVisible()) await page.locator('#conversation-fullscreen').click();
+        else {
+          await page.locator('#task-tools-more').click();
+          await page.locator('.tp-more-menu [role="menuitem"]', { hasText: 'Full screen' }).click();
+        }
         await page.locator('.ck-pane.ck-fullscreen').waitFor();
         await sendInView(page, viewport.height, `${label}, full screen`);
       } else assert.equal(await page.locator('#conversation-fullscreen').isVisible(), false, `${label}: no Full screen on a phone`);
