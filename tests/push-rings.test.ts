@@ -339,13 +339,21 @@ describe.each(storeBackends)('what rings ($name)', ({ open }) => {
     try {
       await f.approval('critical');
       await f.dispatcher.drain();
-      const id = f.rings()[0]!.id as string;
+      const ring = f.rings()[0]!;
+      const id = ring.id as string;
       expect(id).toMatch(/^pushsend/);
+      // The page it opens names it too, so the page a tap lands on can record it (tavya-error b362bb0c3ec80770).
+      expect(new URL(ring.url as string, 'https://tavya.test').searchParams.get('push')).toBe(id);
       expect(await f.store.recordPushInteraction('someone-else', id, 'opened')).toBe(false);
-      expect(await f.store.recordPushInteraction('owner', id, 'opened', 1_000)).toBe(true);
-      expect(await f.store.recordPushInteraction('owner', id, 'opened', 2_000)).toBe(false); // the first tap counts
-      expect(await f.store.recordPushInteraction('owner', id, 'dismissed', 3_000)).toBe(true);
-      expect((await f.store.listPushSends('owner')).find((send) => send.id === id)).toMatchObject({ openedAt: 1_000, dismissedAt: 3_000, kind: 'ring' });
+      const now = f.now();
+      expect(await f.store.recordPushInteraction('owner', id, 'opened', now, 'page')).toBe(true);
+      expect(await f.store.recordPushInteraction('owner', id, 'opened', now + 1_000, 'worker')).toBe(false); // the first tap counts
+      expect(await f.store.recordPushInteraction('owner', id, 'dismissed', now + 2_000)).toBe(true);
+      const send = (await f.store.listPushSends('owner')).find((entry) => entry.id === id)!;
+      expect(send).toMatchObject({ openedAt: now, openedVia: 'page', dismissedAt: now + 2_000, kind: 'ring' });
+      // The tap is its ask's `opened` receipt, written once whoever reported it.
+      const receipts = await f.store.alertReceiptsFor('owner', send.inboxId!);
+      expect(receipts.filter((receipt) => receipt.outcome === 'opened')).toEqual([expect.objectContaining({ surface: 'push', at: now })]);
     } finally { await f.store.close(); }
   });
 

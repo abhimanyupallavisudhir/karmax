@@ -185,7 +185,8 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
       const message = JSON.parse(decrypt(request.body, phone.ecdh.getPrivateKey(), phone.ecdh.getPublicKey(), phone.auth));
       expect(message).toMatchObject({ title: expect.stringMatching(/^Approve .+ for #\d+$/), body: 'Loud one', urgency: 'critical' });
       // Same-origin: the service worker opens the ask in the console that subscribed.
-      expect(message.url).toMatch(/^\/push\/app\/tasks\/\d+\/status$/);
+      // Naming its push, so the page a tap opens records the tap (web/app.js takePushOpen).
+      expect(message.url).toMatch(new RegExp(`^/push/app/tasks/\\d+/status\\?push=${message.id}$`));
       // 410 Gone: the browser unsubscribed; the next ask goes to the phone only.
       expect((await f.store.listPushSubscriptions('owner')).map((entry) => entry.label)).toEqual(['Phone']);
       expect(await f.store.listPushSubscriptions('other')).toHaveLength(1);
@@ -267,7 +268,7 @@ describe.each(storeBackends)('push delivery ($name)', ({ open }) => {
       expect(f.sent[0]!.headers).toMatchObject({ urgency: 'high' });
       const message = JSON.parse(decrypt(f.sent[0]!.body, phone.ecdh.getPrivateKey(), phone.ecdh.getPublicKey(), phone.auth));
       expect(message).toMatchObject({ title: 'Test critical notification', body: 'tavya: alerts reach this device.', urgency: 'critical',
-        url: '/profile#notifications', tag: 'test-critical' });
+        url: `/profile?push=${message.id}#notifications`, tag: 'test-critical' });
       // A level's own test: pushed at that level.
       await push.test('owner', 'normal');
       expect(f.sent[1]!.headers).toMatchObject({ urgency: 'normal' });

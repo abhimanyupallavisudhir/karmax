@@ -427,8 +427,12 @@ export interface PushSendRecord extends Omit<PushSend, 'kind' | 'label'> {
   kind?: PushSendKind;
   /** When the person tapped it, or swiped it away, on that device. */
   openedAt?: number;
+  /** Who reported the tap first: the service worker, or the page it opened (`?push=`; the phone and desktop apps too). */
+  openedVia?: PushOpenedVia;
   dismissedAt?: number;
 }
+export const PUSH_OPENED_VIA = ['worker', 'page'] as const;
+export type PushOpenedVia = typeof PUSH_OPENED_VIA[number];
 
 /** A browser receiving Web Push (RFC 8030): its subscription. `keys` (p256dh,
  * auth) stay on the server. */

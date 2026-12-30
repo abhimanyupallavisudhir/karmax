@@ -54,6 +54,22 @@ export interface PushMessage { title: string; body: string; url: string; tag: st
   item?: string }
 export interface PushClose { close: string; id?: string }
 
+/**
+ * The page a notification opens names the push it came from (`?push=<push log id>`), so the page it
+ * lands on records the tap, whichever shell opened it: the service worker, the phone app, the desktop
+ * app (web/app.js takePushOpen). A report from the service worker alone was the only record of a tap,
+ * and a tap whose report never arrived left no trace (tavya-error b362bb0c3ec80770).
+ */
+export const PUSH_OPEN_PARAM = 'push';
+export function withPushOpen(url: string, sendId: string): string {
+  const hashAt = url.indexOf('#');
+  const [before, hash] = hashAt < 0 ? [url, ''] : [url.slice(0, hashAt), url.slice(hashAt)];
+  const [path, query = ''] = before.split('?', 2);
+  const params = new URLSearchParams(query);
+  params.set(PUSH_OPEN_PARAM, sendId);
+  return `${path}?${params}${hash}`;
+}
+
 /** Where a ring opens: the task's Status tab, on the ask (`?item=` a request id) when it is one. */
 export function pushUrl(envelope: DeliveryEnvelope, base: string): string {
   // An ask opens on the task's Status tab, at its item; news (a finished task) opens the task.
@@ -336,9 +352,10 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     // A Topic lets a push service replace a message it still holds for an offline device (a close replaces its ring).
     const topic = crypto.createHash('sha256').update('close' in push ? push.close : push.tag).digest('base64url').slice(0, 32);
     const sends = await Promise.all(devices.map(async (device): Promise<PushSend> => {
-      // Each device's copy carries its own push log id: its tap or swipe is recorded against it.
+      // Each device's copy carries its own push log id: its tap or swipe is recorded against it,
+      // and the page it opens names it too (withPushOpen).
       const id = newId('pushsend');
-      const message = { ...push, id };
+      const message = 'close' in push ? { ...push, id } : { ...push, id, url: withPushOpen(push.url, id) };
       const payload = JSON.stringify(message);
       const sent = (service: string, outcome: PushSend['outcome'], status?: number, detail?: string): PushSend =>
         ({ id, deviceId: device.id, kind: device.kind, ...(device.label ? { label: device.label } : {}), service, outcome,

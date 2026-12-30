@@ -53,7 +53,10 @@ const ASK = "Your bank just texted a 6-digit code to your phone ending 0000. Ple
       };
       // The server's console: `revision` (what /api/meta and hello name) and the build it serves.
       const state = { revision: 'one', build: '0123456789abcdef' };
-      const fake = await fakeConsole(context, { project, tasks: [task, other], schema, hello: () => ({ consoleRevision: state.revision }), async api(p) {
+      // Taps the page recorded on the push log (POST /api/push/events).
+      const taps = [];
+      const fake = await fakeConsole(context, { project, tasks: [task, other], schema, hello: () => ({ consoleRevision: state.revision }), async api(p, request) {
+        if (p === '/api/push/events' && request.method() === 'POST') { taps.push(request.postDataJSON()); return { recorded: true }; }
         if (p === '/api/meta') return { siteName: 'tavya', hostLocal: true, consoleRevision: state.revision, agent: { provider: 'mock' }, worldProviders: [], messageForms: [] };
         if (views[p]) return views[p];
       } });
@@ -69,7 +72,7 @@ const ASK = "Your bank just texted a 6-digit code to your phone ending 0000. Ple
       await page.goto(`http://console.test/org/workspace${route}`);
       await page.locator('#ck-thread [data-conversation-key]').first().waitFor();
       const form = page.locator('form.ask-form.live.time-limited');
-      return { context, page, state, fake, errors, name, form, loads: () => loads,
+      return { context, page, state, fake, errors, name, form, taps, loads: () => loads,
         // A release, heard as a deploy is: the socket drops and the next hello names the new console.
         async deploy({ build = 'fedcba9876543210' } = {}) {
           state.revision = 'two';
@@ -120,11 +123,14 @@ const ASK = "Your bank just texted a 6-digit code to your phone ending 0000. Ple
       const t = await open('tap', { route: '/tasks/8' });
       await t.page.locator('.followup-box[data-role="do"] .followup-input').fill('Draft kept in this browser');
       t.released();
-      await Promise.all([t.page.waitForEvent('load'), t.tap('/org/workspace/tasks/7/status?item=form%3Aask-aff%3A0')]);
+      await Promise.all([t.page.waitForEvent('load'), t.tap('/org/workspace/tasks/7/status?item=form%3Aask-aff%3A0&push=pushsend_tap')]);
       await t.page.clock.runFor(2000);
       await t.page.locator('form.ask-form.live').first().waitFor();
       assert.equal(t.loads(), 2, 'loaded with the new console');
       assert.equal(new URL(t.page.url()).pathname, '/org/workspace/tasks/7/status', 'at the ask');
+      // The tap is on the push log once, and the address keeps the ask, not the push (tavya-error b362bb0c3ec80770).
+      assert.equal(new URL(t.page.url()).searchParams.has('push'), false);
+      assert.deepEqual(t.taps, [{ id: 'pushsend_tap', event: 'opened', via: 'page' }]);
       assert.equal(await t.page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--tavya-build').trim().replace(/"/g, '')), 'fedcba9876543210', 'the new build');
       assert.equal(await t.page.locator('form.ask-form.live [data-ask-resend]').innerText(), 'Resend code');
       assert.deepEqual(t.errors, []);
@@ -135,9 +141,13 @@ const ASK = "Your bank just texted a 6-digit code to your phone ending 0000. Ple
     {
       const t = await open('tap-same');
       t.released();
-      await Promise.all([t.page.waitForEvent('load'), t.tap('/org/workspace/tasks/7')]);
+      await Promise.all([t.page.waitForEvent('load'), t.tap('/org/workspace/tasks/7?push=pushsend_same')]);
       await t.form.waitFor();
       assert.equal(t.loads(), 2);
+      // Reloaded at its own address: that page records the tap, then drops the push from it.
+      await t.page.clock.runFor(500);
+      assert.equal(new URL(t.page.url()).search, '');
+      assert.deepEqual(t.taps, [{ id: 'pushsend_same', event: 'opened', via: 'page' }]);
       assert.equal(await t.page.locator('.outdated-chip').count(), 0);
       await t.context.close();
     }

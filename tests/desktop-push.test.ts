@@ -76,7 +76,7 @@ describe('desktop push devices', () => {
     await adapter().deliver({ inbox: inbox('inbox_reach'), task: { id: 'task_x', num: 7, title: 'Fix the login' }, queuedAt: Date.now() - 10 * 60_000 });
     await waitFor(() => app.received.some((m) => m.type === 'push'));
     expect(app.received.find((m) => m.type === 'push')).toEqual({ type: 'push', deviceId: device.id, title: 'Review #7',
-      body: 'Fix the login', url: '/inbox', tag: 'tavya:task_x', urgency: 'high', id: expect.any(String), ask: 'inbox_reach' });
+      body: 'Fix the login', url: expect.stringMatching(/^\/inbox\?push=pushsend_\w+$/), tag: 'tavya:task_x', urgency: 'high', id: expect.any(String), ask: 'inbox_reach' });
     expect(tab.received.some((m) => m.type === 'push')).toBe(false);
     const listed = (await f.call('GET', '/api/user/push-subscriptions', { cookie: f.cookie })).body as any[];
     expect(listed.find((entry) => entry.id === device.id).lastPushedAt).toBeGreaterThan(0);
@@ -194,7 +194,7 @@ describe('desktop push devices', () => {
       await app.announce(device.id);
       await waitFor(() => app.received.some((m) => m.type === 'push'));
       await waitFor(() => false, 300);
-      expect(app.received.filter((m) => m.type === 'push')).toEqual([expect.objectContaining({ title: '5 things need you', url: '/inbox', tag: 'tavya-catch-up', urgency: 'critical', renotify: true })]);
+      expect(app.received.filter((m) => m.type === 'push')).toEqual([expect.objectContaining({ title: '5 things need you', url: expect.stringMatching(/^\/inbox\?push=pushsend_\w+$/), tag: 'tavya-catch-up', urgency: 'critical', renotify: true })]);
       // Each tag it covers is in the device's log, and counts as no ring of the day's cap (the summary is one).
       const log = await f.g.store.listPushSends(f.user.id, { deviceId: device.id });
       expect(log.filter((send) => send.detail === 'in a summary').map((send) => send.tag).sort()).toEqual(tasks.map((task) => `tavya:${task}`));

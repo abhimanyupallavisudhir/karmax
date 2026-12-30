@@ -7308,6 +7308,7 @@ async function boot() {
   releaseHeldEvents();
   if (S.justVerified) { toast('✓ Email confirmed', false); S.justVerified = false; }
   installShellListeners();
+  takePushOpen(); // a tapped notification's page: the tap, then the address without it
   await applyRoute(); // honor the initial URL (deep link / bookmark)
   runSearch.bootKey = null; S.initialListReads = null; // read for this first route only
   markConsoleReady();
@@ -44263,14 +44264,19 @@ function wireNoAccountView() {
 // the page already on screen.
 const PUSH_REVISION_WAIT_MS = 1500;
 async function openPushedUrl(path) {
-  let target;
+  let target, pushId;
   try {
     const url = new URL(path, location.origin);
     if (url.origin !== location.origin) return;
+    pushId = url.searchParams.get('push');
+    url.searchParams.delete('push');
     target = `${url.pathname}${url.search}${url.hash}`;
   } catch { return; }
   if (!S.consoleOutdated) await Promise.race([checkConsoleRevision(), new Promise((resolve) => setTimeout(resolve, PUSH_REVISION_WAIT_MS))]);
-  if (target === currentPath() && loadNewConsoleAt(target, true)) return;
+  // Reloaded into the new console: its address keeps the push, and that page records the tap (takePushOpen).
+  if (target === currentPath() && loadNewConsoleAt(pushId ? withPushParam(target, pushId) : target, true)) return;
+  // In place: the tap is recorded here, and the address goes into history without it.
+  if (pushId && S.user?.id) reportPushEvent(pushId, 'opened');
   go(target);
 }
 if (typeof navigator !== 'undefined' && navigator.serviceWorker?.addEventListener)
@@ -44404,7 +44410,7 @@ function showDesktopPush(push) {
     if (push.tag) desktopNotifications.set(push.tag, notification);
     notification.onclick = () => {
       notification.closedHere = true;
-      reportPushEvent(push.id, 'opened');
+      // The page it opens records the tap (its `?push=`: takePushOpen).
       desktopShell()?.show?.().catch?.(() => {});
       window.focus();
       notification.close();
@@ -44437,8 +44443,28 @@ async function answerDesktopAsk({ tag, answer } = {}) {
   } catch {}
 }
 // Taps and swipes go on the push log (Profile → Notifications' devices; Chrome weighs engagement too).
+// Kept alive past this page (a tap may reload it into a new console), and not one of the person's writes,
+// which hold such a reload back (api.writes, unsentWork).
 function reportPushEvent(id, event) {
-  if (typeof id === 'string' && id) api('/api/push/events', { method: 'POST', body: JSON.stringify({ id, event }) }).catch(() => {});
+  if (typeof id === 'string' && id) fetchApi('/api/push/events', { method: 'POST', keepalive: true, body: JSON.stringify({ id, event, via: 'page' }) }).catch(() => {});
+}
+// A tapped notification's page names its push (`?push=<push log id>`, src/collaboration/push-delivery.ts
+// withPushOpen): the page it lands on records the tap, whichever shell opened it (the service worker,
+// the phone app, the desktop app), then drops it from the address. Read when the console starts (boot),
+// signed in; an address handed to a running console goes through openPushedUrl.
+function takePushOpen() {
+  const params = new URLSearchParams(location.search);
+  const id = params.get('push');
+  if (!id || !S.user?.id || S.publicView) return;
+  params.delete('push');
+  history.replaceState(history.state || { kx: 1 }, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`);
+  reportPushEvent(id, 'opened');
+}
+// An address with its push named again (a reload into the new console carries it to that page's boot).
+function withPushParam(path, id) {
+  const url = new URL(path, location.origin);
+  url.searchParams.set('push', id);
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 // Presence (src/collaboration/presence.ts): whether this page is shown and

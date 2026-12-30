@@ -169,11 +169,13 @@ async function pageState() {
   const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }).catch(() => []);
   return { visible: windows.some((client) => client.visibilityState === 'visible'), focused: windows.some((client) => client.focused) };
 }
-function ended(notification, outcome) {
+// A swipe's receipt, with how long it stood. A tap's (`opened`) is written by the server
+// with the push log's own record of it (POST /api/push/events), whoever reports it first.
+function closed(notification) {
   const data = notification.data || {};
   if (typeof data.ask !== 'string') return Promise.resolve();
-  return receipt({ inboxId: data.ask, surface: data.surface === 'popup' ? 'popup' : 'push', outcome,
-    ...(outcome === 'closed' && Number.isFinite(data.shownAt) ? { closeMs: Math.max(0, Date.now() - data.shownAt) } : {}) });
+  return receipt({ inboxId: data.ask, surface: data.surface === 'popup' ? 'popup' : 'push', outcome: 'closed',
+    ...(Number.isFinite(data.shownAt) ? { closeMs: Math.max(0, Date.now() - data.shownAt) } : {}) });
 }
 
 async function closeTag(tag) {
@@ -202,10 +204,10 @@ function report(notification, kind) {
   const id = notification.data?.id;
   if (!id) return Promise.resolve();
   return fetch('/api/push/events', { method: 'POST', credentials: 'same-origin', keepalive: true,
-    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, event: kind }) }).catch(() => {});
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, event: kind, via: 'worker' }) }).catch(() => {});
 }
 
-self.addEventListener('notificationclose', (event) => event.waitUntil(Promise.all([report(event.notification, 'dismissed'), ended(event.notification, 'closed')])));
+self.addEventListener('notificationclose', (event) => event.waitUntil(Promise.all([report(event.notification, 'dismissed'), closed(event.notification)])));
 
 // Opens only this console's own pages, whatever a payload says.
 function sameOrigin(url) {
@@ -216,6 +218,9 @@ function sameOrigin(url) {
 }
 
 // A tap focuses an open console and routes it there in place; with none open, opens one.
+// The page it opens records the tap too (its address names the push: `?push=`), so the
+// report here never holds the window back: a slow network once delayed it past the
+// moment the browser still lets a tap open one.
 self.addEventListener('notificationclick', (event) => {
   if (event.action && event.notification.data?.ask) {
     event.waitUntil(answer(event.notification, event.action));
@@ -223,8 +228,7 @@ self.addEventListener('notificationclick', (event) => {
   }
   event.notification.close();
   const url = sameOrigin(event.notification.data?.url);
-  event.waitUntil((async () => {
-    await Promise.all([report(event.notification, 'opened'), ended(event.notification, 'opened')]);
+  event.waitUntil(Promise.all([report(event.notification, 'opened'), (async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const open = windows.find((client) => new URL(client.url).origin === self.location.origin);
     if (open) {
@@ -233,5 +237,5 @@ self.addEventListener('notificationclick', (event) => {
       return;
     }
     await self.clients.openWindow(url);
-  })());
+  })()]));
 });
