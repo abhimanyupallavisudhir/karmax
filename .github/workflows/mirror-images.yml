@@ -1,0 +1,73 @@
+name: Mirror CI images
+
+# Copies every image of .github/ci-images, by digest, to
+# ghcr.io/<owner>/mirror/<name>: the first registry CI pulls it from
+# (.github/actions/pull-image), with the job's own token, so GitHub's shared
+# runner IPs meet no anonymous pull limit there. The copy is the same digest,
+# so it is the same bytes as Docker Hub's, ECR Public's and mirror.gcr.io's,
+# which CI falls back to in that order.
+#
+# It runs when the list changes on master (a new digest: until it has run, CI
+# pulls that one from the next registry), weekly (to put back a copy someone
+# deleted) and on demand. A digest already in GHCR costs one manifest read.
+# The package is private unless made public (package settings → visibility);
+# the karmax repository's workflows read it either way, fork pull requests too.
+on:
+  push:
+    branches: [master]
+    paths: [.github/ci-images, .github/workflows/mirror-images.yml]
+  schedule:
+    - cron: '41 5 * * 1'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: mirror-images
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: copy pinned images to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Copy each pinned image to GHCR by digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin >/dev/null
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          grep -v '^[[:space:]]*#' .github/ci-images | tr -d '[:blank:]' | sed '/^$/d' | while read -r pinned; do
+            name=${pinned%@*} digest=${pinned#*@}
+            repository=${name%%:*} tag=${name#*:}
+            target="ghcr.io/$owner/mirror/$repository"
+            if docker buildx imagetools inspect "$target@$digest" >/dev/null 2>&1; then
+              echo "$target@$digest is already there"
+              continue
+            fi
+            # From the first source that serves it: one registry's refusal
+            # must not stop the copy either.
+            for source in public.ecr.aws/docker/library docker.io/library mirror.gcr.io/library; do
+              for delay in 10 30 last; do
+                docker buildx imagetools create -t "$target:$tag" "$source/$repository@$digest" && break 2
+                [ "$delay" = last ] || sleep "$delay"
+              done
+            done
+            # A single index is copied as it is, so its digest stays; anything
+            # else would be a different image under the pinned name.
+            copied=$(docker buildx imagetools inspect "$target:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+            [ "$copied" = "$digest" ] || { echo "::error::$target:$tag is $copied, not $digest" >&2; exit 1; }
+            echo "Copied \`$name@$digest\` to \`$target\`" >> "$GITHUB_STEP_SUMMARY"
+          done

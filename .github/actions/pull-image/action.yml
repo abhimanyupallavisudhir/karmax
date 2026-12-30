@@ -1,0 +1,32 @@
+name: Pull a pinned image
+description: >-
+  Pull an image of .github/ci-images by its digest from the first of several
+  registries that serves it, so no single registry's outage or pull limit
+  fails the job (pull.sh says why). Outputs the reference pulled.
+
+inputs:
+  image:
+    description: The image as .github/ci-images names it, e.g. postgres:16
+    required: true
+  registries:
+    description: Repository prefixes to try in order, one per line (e.g. public.ecr.aws/docker/library)
+    required: true
+  token:
+    description: A token that may read ghcr.io packages, for the ghcr.io entries
+    required: false
+    default: ''
+outputs:
+  ref:
+    description: The reference pulled, <registry>/<name>@<digest>
+    value: ${{ steps.pull.outputs.ref }}
+
+runs:
+  using: composite
+  steps:
+    - id: pull
+      shell: bash
+      env:
+        REGISTRIES: ${{ inputs.registries }}
+        GHCR_TOKEN: ${{ inputs.token }}
+        IMAGE: ${{ inputs.image }}
+      run: '"$GITHUB_ACTION_PATH/pull.sh" "$IMAGE"'

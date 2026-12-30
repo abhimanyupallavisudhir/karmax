@@ -1,0 +1,12 @@
+# Images CI pulls by digest, each from the first registry that serves it
+# (.github/actions/pull-image): one Docker Hub official image per line, as
+# name:tag@digest. A digest is the same image in every registry that mirrors
+# Docker Hub, and docker verifies the bytes against it, so any of them will do.
+#
+# mirror-images.yml copies each one to ghcr.io/<owner>/mirror/<name> (the first
+# registry CI tries) when this file changes on master, and weekly.
+#
+# To move to a newer image: put its index digest here, e.g.
+#   docker buildx imagetools inspect postgres:16 --format '{{json .Manifest}}' | jq -r .digest
+# Until the copy lands on master, CI pulls it from the next registry.
+postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084

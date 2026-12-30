@@ -79,25 +79,11 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
-    services:
-      postgres:
-        # Docker Hub's official image through AWS's ECR Public mirror (same
-        # digest). A service is pulled before any step, so neither the Docker
-        # Hub login nor a retry can help it: on 2026-12-16 20:28-21:18Z Docker
-        # Hub answered anonymous pulls with 429 and "authentication required"
-        # and every shard of 13 runs failed in Initialize containers (task #1482).
-        image: public.ecr.aws/docker/library/postgres:16
-        env:
-          POSTGRES_USER: karmax_test
-          POSTGRES_PASSWORD: karmax_test
-          POSTGRES_DB: karmax_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U karmax_test -d karmax_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
+    # ghcr.io/<owner>/mirror/postgres, the first registry the PostgreSQL pull
+    # below tries (.github/ci-images). Read-only; fork pull requests get it too.
+    permissions:
+      contents: read
+      packages: read
     # The tests have their own limit (the npm test step); this one only stops
     # a stuck setup. Installing Chromium's libraries took 10-11 min from a slow
     # Ubuntu mirror (30 kB/s, CI #2283, #2287) and cancelled shards whose tests
@@ -114,6 +100,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Every other Docker Hub pull (the Docker suites' node:22, node:22-slim
+      # and the images they build) gets mirror.gcr.io as a second source.
+      # First: it restarts the Docker daemon.
+      - uses: ./.github/actions/docker-hub-mirror
+
+      # Authenticated pulls (node:22, node:22-slim in the Docker suites) avoid
+      # Docker Hub's anonymous rate limit. Fork pull requests get no secrets,
+      # so they skip this, and a failed login (Docker Hub's authenticated path
+      # was down in CI #1713) falls back to pulling anonymously. First, so
+      # PostgreSQL's Docker Hub entry below pulls with it too.
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        continue-on-error: true
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # PostgreSQL for the suite (KARMAX_TEST_POSTGRES_URL), started in steps,
+      # not as a `services:` container: GitHub pulls a service from one
+      # registry before any step runs, so a refusal there failed the shard
+      # with nothing able to help (Docker Hub's 429s on 2026-12-16 failed every
+      # shard of 13 runs, task #1482; ECR Public's "Data limit exceeded" from
+      # 2026-12-30, task #1880). Here the same digest comes from the first of
+      # four registries that serves it, and PostgreSQL boots while the steps
+      # below install; "Wait for PostgreSQL" joins it before the tests.
+      - id: postgres-image
+        uses: ./.github/actions/pull-image
+        with:
+          image: postgres:16
+          registries: |
+            ghcr.io/${{ github.repository_owner }}/mirror
+            public.ecr.aws/docker/library
+            docker.io/library
+            mirror.gcr.io/library
+          token: ${{ github.token }}
+      - name: Start PostgreSQL
+        env:
+          IMAGE: ${{ steps.postgres-image.outputs.ref }}
+        # Ready means accepting TCP connections: the image's first-boot server
+        # listens only on its socket, so pg_isready over the socket says ready
+        # before the real server has started.
+        run: |
+          docker run -d --name postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=karmax_test -e POSTGRES_PASSWORD=karmax_test -e POSTGRES_DB=karmax_test \
+            --health-cmd 'pg_isready -h 127.0.0.1 -U karmax_test -d karmax_test' \
+            --health-interval 2s --health-timeout 5s --health-retries 60 \
+            "$IMAGE"
 
       - uses: ./.github/actions/install
 
@@ -245,18 +280,19 @@ jobs:
           (cd desktop/sync && cargo build --locked --release -p tavya-sync-cli)
           TAVYA_SYNC_CLI="$GITHUB_WORKSPACE/desktop/sync/target/release/tavya-sync" npx vitest run tests/files-sync-engine.test.ts
 
-      # Authenticated pulls (node:22, node:22-slim in the Docker suites) avoid
-      # Docker Hub's anonymous rate limit. Fork pull requests get no secrets,
-      # so they skip this, and a failed login (Docker Hub's authenticated path
-      # was down in CI #1713) falls back to pulling anonymously. The postgres
-      # service stays anonymous: a service whose login fails fails the job.
-      - name: Log in to Docker Hub
-        if: env.DOCKERHUB_USERNAME != ''
-        continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          username: ${{ env.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Wait for PostgreSQL
+        run: |
+          for _ in $(seq 1 120); do
+            case "$(docker inspect -f '{{.State.Health.Status}}' postgres)" in
+              healthy) exit 0 ;;
+              unhealthy) break ;;
+            esac
+            sleep 1
+          done
+          docker ps -a --filter name=postgres
+          docker logs postgres
+          echo '::error::PostgreSQL did not become ready' >&2
+          exit 1
 
       # Includes the standalone UI and browser regressions: tests/web-regressions.test.ts
       # runs every web/*.test.cjs.
@@ -359,8 +395,14 @@ jobs:
           echo "deployment artifacts affected: $artifacts"
 
       # The builds and the stack pull node, caddy, postgres and temporalio
-      # images from Docker Hub; forks skip this, and a failed login falls back
-      # to pulling anonymously.
+      # images from Docker Hub: through mirror.gcr.io first, so a Docker Hub
+      # outage cannot stop the release image a deploy needs (CI #5530: a 502
+      # for a temporalio/admin-tools blob).
+      - if: steps.scope.outputs.artifacts == 'true'
+        uses: ./.github/actions/docker-hub-mirror
+
+      # Logged in, Docker Hub's own limits are the account's. Forks skip this,
+      # and a failed login falls back to pulling anonymously.
       - name: Log in to Docker Hub
         if: steps.scope.outputs.artifacts == 'true' && env.DOCKERHUB_USERNAME != ''
         continue-on-error: true

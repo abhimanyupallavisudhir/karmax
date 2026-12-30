@@ -461,7 +461,8 @@ describe('build once, staging, promotion', () => {
     const artifacts = ci.jobs['deploy-artifacts'];
     expect(artifacts.permissions).toEqual({ contents: 'read', packages: 'write' });
     for (const [name, job] of Object.entries(ci.jobs) as Array<[string, any]>)
-      if (name !== 'deploy-artifacts') expect(job.permissions?.packages).toBeUndefined();
+      // Others may at most read packages (the test shards pull PostgreSQL's GHCR mirror).
+      if (name !== 'deploy-artifacts') expect([undefined, 'read']).toContain(job.permissions?.packages);
     const publish = artifacts.steps.find((candidate: any) => candidate.name === 'Publish the release image');
     expect(publish.if).toContain("github.event_name == 'push' || github.event_name == 'workflow_dispatch'");
     // The tag is the commit, and the image must say it was built from it.
