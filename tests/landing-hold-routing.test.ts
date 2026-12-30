@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Worker } from '@temporalio/worker';
+import { Context } from '@temporalio/activity';
 import { startStubTaskWorker, historyChain } from './helpers/stub-task-worker.js';
 import { LANDING_HOLD_UNDECIDED } from '../src/workflows/software-dev.js';
 import { GitHubUnreachableError } from '../src/integrations/github-merge-rights.js';
@@ -50,8 +51,11 @@ describe('landing holds go to the agent the task answers to (real Temporal, stub
       now: async () => Date.now(), echo: async (value: string) => value,
       liveReviewer: async () => ({ live: reviewerLive, reviewer: 'Task #2', task: 'Task #1202' }),
       mergeGithubPrs: async () => {
-        const next = script[Math.min(landings, script.length - 1)]!;
-        landings++;
+        // A held landing's GitHub watcher sees GitHub as it was: here only a
+        // decision changes what landing finds next.
+        const watching = Context.current().info.workflowType === 'githubLandingWatch';
+        const next = script[Math.max(0, Math.min(watching ? landings - 1 : landings, script.length - 1))]!;
+        if (!watching) landings++;
         return { ...next, prs: next.status === 'merged' ? prs.map((pr) => ({ ...pr, merged: true, state: 'closed' })) : prs };
       },
       runAgentTurn: async (args: any) => {
@@ -90,7 +94,7 @@ describe('landing holds go to the agent the task answers to (real Temporal, stub
     .map((event: any) => JSON.parse(Buffer.from(event.workflowExecutionSignaledEventAttributes.input.payloads[0].data).toString()));
   const replays = async (workflowId: string) => {
     for (const run of await historyChain(env.client, workflowId))
-      await Worker.runReplayHistory({ workflowBundle: env.workflowBundle }, run.history, run.runId);
+      await Worker.runReplayHistory({ workflowBundle: env.workflowBundle }, run.history, workflowId);
   };
 
   it('asks the working creator, not a person, and lands again on its confirm', async () => {
