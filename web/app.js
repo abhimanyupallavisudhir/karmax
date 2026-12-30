@@ -970,6 +970,7 @@ function currentPath() { return location.pathname + location.search; }
 // (or a redirect of this one) keeps the origin this page has.
 function go(path, opts = {}) {
   if (S.publicView && !publicRouteAllowed(path)) { location.assign(path); return Promise.resolve(); }
+  if (path !== currentPath() && loadNewConsoleAt(path, !!opts.replace)) return Promise.resolve();
   closeTaskFormPage();
   if (path !== currentPath()) {
     const from = 'from' in opts ? opts.from : taskLikeRoute(currentPath()) ? taskOrigin() : null;
@@ -6712,17 +6713,27 @@ function consoleRevisionChanged(current, next) {
 // sidebar's head; a phone's bar; beside ☰ with the sidebar folded) until the
 // page is reloaded — unless nobody would notice a reload (reloadWhenSafe).
 // `compact`: ↻ alone, under the folded sidebar's button, where only it fits.
-function outdatedChipHtml(compact = false) {
+function outdatedChipHtml(compact = false, tip = '') {
   if (!S.consoleOutdated) return '';
-  const tip = `${siteName()} was updated since this page opened. Reload to see the current version; your unsent messages are kept.`;
+  tip ||= `${siteName()} was updated since this page opened. Reload to see the current version; your unsent messages are kept.`;
   return `<button type="button" class="outdated-chip${compact ? ' compact' : ''}" data-reload-console title="${esc(`Outdated. ${tip}`)}" aria-label="${esc(`Outdated. ${tip}`)}">${compact ? '↻' : 'Outdated · Reload'}</button>`;
 }
 function outdatedSlotHtml(cls = '', compact = false) {
   return `<span class="outdated-slot${cls ? ` ${cls}` : ''}" data-outdated-slot${compact ? '="compact"' : ''}>${outdatedChipHtml(compact)}</span>`;
 }
+// A live ask on an outdated page: its buttons are the old console's, and the new one may answer it
+// differently (admin-docs#16: a code ask drawn without the Resend code a deploy had added). The same
+// chip, in the form's own row, where the person is about to answer.
+const OUTDATED_ASK_TIP = () => `${siteName()} was updated since this page opened. Reload for this question's current buttons.`;
+function outdatedAskSlotHtml() {
+  return `<span class="outdated-slot ask-outdated" data-outdated-slot="ask">${outdatedChipHtml(false, OUTDATED_ASK_TIP())}</span>`;
+}
 function showConsoleOutdated() {
   document.documentElement.classList.toggle('console-outdated', !!S.consoleOutdated);
-  if (S.consoleOutdated) document.querySelectorAll('[data-outdated-slot]:empty').forEach((slot) => { slot.innerHTML = outdatedChipHtml(slot.dataset.outdatedSlot === 'compact'); });
+  if (S.consoleOutdated) document.querySelectorAll('[data-outdated-slot]:empty').forEach((slot) => {
+    const kind = slot.dataset.outdatedSlot;
+    slot.innerHTML = kind === 'ask' ? outdatedChipHtml(false, OUTDATED_ASK_TIP()) : outdatedChipHtml(kind === 'compact');
+  });
 }
 // Every Reload of an outdated page (the chip, a form that needs the new console).
 document.addEventListener('click', (event) => { if (event.target?.closest?.('[data-reload-console]')) location.reload(); });
@@ -6783,16 +6794,22 @@ function controlEdited(el) {
   if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
   return el.value !== el.defaultValue;
 }
-/** What reloading now would lose that the person typed or started ('' when nothing). */
-function unsentWork() {
+/** Message boxes whose text is saved in this browser as it is typed (setMessageDraft): a reload brings it back. */
+const DRAFT_KEPT_BOXES = 'textarea.followup-input, textarea.status-reply-input, .ask-dialog textarea';
+/**
+ * What reloading now would lose that the person typed or started ('' when nothing).
+ * `leaving`: they are going to another page anyway (loadNewConsoleAt), so a message box's
+ * draft, kept in this browser, is not lost: only what this page alone holds counts.
+ */
+function unsentWork({ leaving = false } = {}) {
   // A write on its way (api.writes): a reload would drop it, or its answer.
   if (uploadsInFlight.size || filesTrays.size || api.writes || S.dictation) return 'busy';
-  // A message box's draft is kept in this browser, but where it was, half a thought, is not: it counts.
-  if (Object.values(S.messageDrafts || {}).some((draft) => draft.text?.trim() || draft.images?.length || draft.files?.length || draft.projectFiles?.length)
+  // A message box's draft is kept in this browser, but where it was, half a thought, is not: it counts (unless leaving it).
+  if ((!leaving && Object.values(S.messageDrafts || {}).some((draft) => draft.text?.trim() || draft.images?.length || draft.files?.length || draft.projectFiles?.length))
     || Object.keys(S.paramEditDrafts || {}).length || Object.keys(S.formDrafts || {}).length) return 'draft';
   // An editor open (a file's, a Status item's, a page's name, a terminal) is work under way, typed or not yet.
   if (document.querySelector('[contenteditable=""], [contenteditable="true"], #files-editor, .todo-editor, .term-screen:not(.hidden)')) return 'editor';
-  if ([...document.querySelectorAll('input, textarea, select')].some(controlEdited)) return 'edited';
+  if ([...document.querySelectorAll('input, textarea, select')].some((el) => controlEdited(el) && !(leaving && el.matches(DRAFT_KEPT_BOXES)))) return 'edited';
   return '';
 }
 /** Where the conversation on screen is scrolled, to put it back after the reload. */
@@ -6810,6 +6827,23 @@ function reloadWhenSafe() {
   // No reload without the guard against reloading again.
   try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify(marker)); } catch { return; }
   location.reload();
+}
+// ── Going to another page on an outdated console ──
+// Opening another page (a notification's tap, a row, a link) changes the screen
+// anyway, so a page a deploy left behind opens it with the new console: loaded
+// at that address instead of drawn by the old code. A tab in sight all day, or
+// holding a draft, never reloads by itself (reloadWhenSafe), and the owner
+// answered a code ask on such a page, whose form had no Resend code
+// (admin-docs#16). Not when this page alone holds something typed or under way
+// (unsentWork, leaving), offline or mid-deploy, nor twice for one console (the
+// guard of reloadWhenSafe: a cache that brings the old one back keeps the chip).
+function loadNewConsoleAt(path, replace = false) {
+  if (!S.consoleOutdated || !outdatedRevision || outdatedReload()?.revision === outdatedRevision) return false;
+  // The task form saves its draft as it closes (closeTaskFormPage): it is left the usual way.
+  if (document.getElementById('tf-page') || unsentWork({ leaving: true }) || !navigator.onLine || !S.wsOnline) return false;
+  try { sessionStorage.setItem(OUTDATED_RELOAD_KEY, JSON.stringify({ revision: outdatedRevision, build: CONSOLE_BUILD, at: path, scroll: null })); } catch { return false; }
+  if (replace) location.replace(path); else location.assign(path);
+  return true;
 }
 /** At boot: a page this reload brought. The same build again (a cache kept it) is still outdated: the chip. */
 function arriveFromOutdatedReload() {
@@ -7763,8 +7797,6 @@ const LIST_MAX = 2000;
 // S.searchPending is "the rows on screen do not answer this query yet": a
 // refresh of the result already shown never puts "Searching…" up.
 function runSearch() {
-  // Which listed tasks have pages open in the reader's browser (Show tab), alongside: once a minute at most.
-  void loadBrowserPages();
   const scope = listScope();
   const store = scope && taskStoreForQuery();
   const query = effectiveQuery(S.search); // adds the default -is:folded unless overridden
@@ -10894,7 +10926,7 @@ function taskRow(t, { showTags = true, project = false } = {}) {
         <div class="task-sub">${where}${customBranch(v, t.id) ? `<span class="branch">${esc(v.branch)}</span>` : ''}${priorityFlag(t)}${showTags ? tagChips(t) : ''}</div>
       </div>
       <div class="task-state">${why}${viewStatusHtml(v, needs)}</div>
-      <div class="task-right">${label.human && !S.publicView ? showTabHtml(t.id) : ''}${pipeline(v, needs)}${rowWhen(t)}${archiveBtn}</div>
+      <div class="task-right">${pipeline(v, needs)}${rowWhen(t)}${archiveBtn}</div>
       ${rowAskHtml(t)}
     </div>`;
 }
@@ -10991,6 +11023,8 @@ function rowLoadsAsks(kinds) { return kinds.some((kind) => ['approval-requested'
 // A row that says "Needs you: approval" (its task's open requests, needsLabel) shows their cards, whatever
 // brought the task to the reader (#1573: listed by a mention, its Approve card was only on the task page).
 function rowNeedsRequests(t) { return (t.lastView?.needs || S.searchResult?.needs?.[t.id])?.open > 0; }
+// What a row shows of an ask's evidence: all but a tab of the task's (Show tab is on the task's own page).
+function rowAttachments(item) { return (item.attachments || []).filter((a) => !isTabAttachment(a)); }
 // The task's Status asks as a row's pseudo-view: what its evidence opens through.
 // A row's Review: the task's artifacts are what it is reviewed on.
 function rowReviewArtifacts(loaded, item) { return todoIsReview(item) ? (loaded.asks || []).filter(isArtifact) : []; }
@@ -11015,7 +11049,7 @@ function rowShowsAsk(loaded, item) {
   if (item.inlineAnswers?.length) return true;
   if (item.mayDecide !== true || CONNECTION_KINDS.has(item.kind)) return false; // a connection's own row: signing in
   if (item.fill && item.fillRoute) return true;
-  if (item.kind === 'question' || todoIsReview(item)) return !!item.attachments?.length || rowReviewArtifacts(loaded, item).length > 0;
+  if (item.kind === 'question' || todoIsReview(item)) return rowAttachments(item).length > 0 || rowReviewArtifacts(loaded, item).length > 0;
   return todoIsDerived(item);
 }
 function rowRequestsHtml(t) {
@@ -11036,7 +11070,7 @@ function rowRequestsHtml(t) {
     // Every other ask, with the server's answers for this reader; a credential not in the vault is filled in here.
     ...asks.map((item) => {
       const artifacts = rowReviewArtifacts(loaded, item);
-      const evidence = item.attachments?.length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence')
+      const evidence = rowAttachments(item).length ? statusAttachmentsHtml(rowAskView(t), item, 'ask-evidence row-evidence', { tabs: false })
         : artifacts.length ? artifactStripHtml(rowAskView(t), artifacts, 'all', 'ask-evidence row-evidence') : '';
       const fill = item.fill && item.fillRoute ? credentialFillHtml(item.fill, item.requestId, item.fillRoute.path) : '';
       const why = String(item.body || '').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
@@ -11092,16 +11126,6 @@ function wireRowAsks(root = $('#main')) {
     const t = taskOf(id);
     if (!live || !t) return;
     if (mainPointerDown) { bgRenderQueued = true; return; }
-    // An open menu (Show tab ▾) is the person's: the row is drawn again once it closes.
-    const open = live.querySelector('details.ask-always[open]');
-    if (open) {
-      if (!open.redrawQueued) {
-        open.redrawQueued = true;
-        const closed = () => { if (open.open) return; open.removeEventListener('toggle', closed); open.redrawQueued = false; redraw(id); };
-        open.addEventListener('toggle', closed);
-      }
-      return;
-    }
     const html = rowAskHtml(t) || '';
     const next = document.createElement('template');
     next.innerHTML = html;
@@ -21434,12 +21458,20 @@ function withMessageForms(html, ctx, v = S.view) {
     // A live form is drawn without its draft (wireMessageForms puts it back), so
     // typing never changes its message's markup: a repaint keeps the row, and the
     // fields in it as they are (text, caret, a phone's word being composed, height).
-    const html = KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '', keys: live,
+    const drawn = KarmaxMarkdown.renderForm(form, { key, live, values: live ? {} : S.formDrafts?.[key] || {}, note, error: S.formErrors?.[key] || '', keys: live,
       headless: live && !!ctx?.headless && at === 0, resend: !!askId && !S.publicView });
+    const html = live && !S.publicView ? withOutdatedAskSlot(drawn) : drawn;
     // Where its media are read from: the asking message's saved copies (wiki features/form-media § Media).
     const mediaSrc = ctx?.messageId ? `question:${ctx.messageId}` : askId;
     return mediaSrc && KarmaxMarkdown.formMediaRefs(form).length ? html.replace('<form ', `<form data-media-src="${esc(mediaSrc)}" `) : html;
   });
+}
+
+/** A live form with the outdated chip's slot first in its row of buttons (outdatedAskSlotHtml): filled once the page is outdated. */
+function withOutdatedAskSlot(html) {
+  const row = '<div class="ask-actions">';
+  return html.includes(row) ? html.replace(row, `${row}${outdatedAskSlotHtml()}`)
+    : html.replace(/<\/form>$/, `<div class="ask-actions ask-outdated-row">${outdatedAskSlotHtml()}</div></form>`);
 }
 
 // ── A question as a decision (wiki features/form-media § Decisions) ─────────
@@ -24320,15 +24352,16 @@ function messageEvidenceHtml(v, m) {
 // on a row (the card's, a folded one in the tab) a paperclip with their count
 // opens its files in the viewer. Files open and commands run exactly as the
 // Review's do (wireReviewActions over statusAttachmentSource).
-function statusAttachmentsHtml(v, item, cls = '') {
+function statusAttachmentsHtml(v, item, cls = '', { tabs = true } = {}) {
   const list = statusItemAttachments(v, item);
   if (!list.length) return '';
   const chip = (attrs, icon, label, tip) => `<${attrs} title="${esc(tip)}"><span class="status-att-icon" aria-hidden="true">${icon}</span><span class="status-att-label">${esc(label)}</span>`;
   const chips = list.map((a, i) => {
     const label = a.label || 'Open';
-    // A tab of the task's (its Show tab link): the Show tab chip, which the one handler for such links shows.
-    if (a.kind === 'open' && /^https?:\/\/[^#]*#tab-\d+$/i.test(a.target || ''))
-      return `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, 'Show tab', a.label || 'Show this tab on your computer')}</a>`;
+    // A tab of the task's (its Show tab link): the Show tab chip, which the one handler for such links shows;
+    // none where `tabs` is off (a list row), its place kept so every other chip still opens its own attachment.
+    if (isTabAttachment(a))
+      return tabs ? `${chip(`a class="status-att-chip show-tab-link" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}"`, ICON.tab, 'Show tab', a.label || 'Show this tab on your computer')}</a>` : '';
     if (a.kind === 'open' && /^https?:\/\//i.test(a.target || ''))
       return `${chip(`a class="status-att-chip" href="${esc(safeHref(taskLinkHref(a.target, taskLinkWriter(v))))}" target="_blank" rel="noopener"`, '↗', label, a.target)}</a>`;
     if (a.kind === 'run')
@@ -24338,8 +24371,11 @@ function statusAttachmentsHtml(v, item, cls = '') {
       return `<button type="button" class="status-att-thumb review-action" data-idx="${i}" data-kind="open" title="${esc(label)}" aria-label="${esc(label)}"><span class="status-att-media" data-thumb="${kind}">${kind === 'video' ? '<span class="review-tile-play" aria-hidden="true">▶</span>' : ''}</span></button>`;
     return `${chip(`button type="button" class="status-att-chip review-action" data-idx="${i}" data-kind="open"`, `<span class="status-att-ext">${esc(kind.slice(0, 4).toUpperCase())}</span>`, label, a.target || label)}</button>`;
   }).join('');
+  if (!chips) return '';
   return `<div class="status-att${cls ? ` ${cls}` : ''}" data-status-att="${esc(item.id)}" role="group" aria-label="Attachments">${chips}</div><pre class="raw hidden status-att-out"></pre>`;
 }
+/** A tab of its task's (`<task address>#tab-<page>`, an ask's `tab`): drawn as Show tab. */
+function isTabAttachment(a) { return a?.kind === 'open' && /^https?:\/\/[^#]*#tab-\d+$/i.test(a.target || ''); }
 // The paperclip on an item's row: how many it has; a click opens its files.
 function statusAttachClip(item, v = null) {
   const list = statusItemAttachments(v, item);
@@ -40626,20 +40662,21 @@ function elicitationRows(cards, { history = false } = {}) {
 // ── Show tab (wiki features/browser-extension § Show tab) ──────────────────
 // A task that waits on you while it has pages open in your own browser (the
 // tavya extension, or tavya's browser on your computer) offers Show tab on its
-// ask: in the conversation, on its Status card and on its For you row. One
-// click brings that very tab to the front on your computer (its window
-// focused, its group expanded); several pages make it a small menu. A link an
+// ask: in the conversation and on its Status card; never in a task list (the
+// task's own page is where it is answered, #1868). One click brings that very
+// tab to the front on your computer (its window focused, its group expanded);
+// several pages make it a small menu. A link an
 // agent writes to one of its pages (`<task address>#tab-<page>`, person_browser
 // gives it) is the same button. When the tab cannot be shown, the click says
 // why in one line: the computer is offline, the tab was closed, you are on a
 // phone (and which computer it is on), or the extension needs updating.
 // Pages matter only once a task waits on you, so they are read when one newly
-// does (wantBrowserPages, from where Show tab is drawn), when a task opens or a
-// list is read (once a minute at most), never on every event of a busy stream;
+// does (wantBrowserPages, from where Show tab is drawn), when a task opens, or
+// when a tab link is clicked, never on every event of a busy stream;
 // the click itself asks the computer, so a page read a while ago still answers
 // truthfully ("That tab was closed.").
 /** Read again which tasks have pages open in your browsers. */
-function loadBrowserPages({ maxAge = 60_000 } = {}) {
+function loadBrowserPages({ maxAge = 0 } = {}) {
   if (S.publicView || !S.user) return Promise.resolve();
   const state = browserPagesState();
   if (state.flight) return state.flight;
@@ -40661,12 +40698,11 @@ function wantBrowserPages(taskId) {
   if (!taskId || S.publicView || state.waiting.has(taskId)) return;
   state.waiting.add(taskId);
   if (state.flight || state.timer) return;
-  state.timer = setTimeout(() => { state.timer = 0; void loadBrowserPages({ maxAge: 0 }); }, Math.max(0, state.at + 3000 - Date.now()));
+  state.timer = setTimeout(() => { state.timer = 0; void loadBrowserPages(); }, Math.max(0, state.at + 3000 - Date.now()));
 }
-/** What shows Show tab is drawn again: the open task's page, else the list. */
+/** What shows Show tab is drawn again: the open task's page. */
 function repaintShowTabs() {
   if (S.selected && S.view) renderTaskPage();
-  else if (typeof renderMain === 'function') renderMain();
 }
 /** The reader is on a phone (or the phone app): a tab on their computer cannot come to the front here. */
 function onPhone() {
@@ -40707,7 +40743,7 @@ function statusShowTabHtml(v, item) {
 }
 /**
  * A link an agent wrote to one of a task's pages (`<task address>#tab-<page>`, wherever it is drawn: the task, its
- * Status, a For you row): that task and page, else null (the link opens as a link).
+ * Status, anywhere else): that task and page, else null (the link opens as a link).
  */
 function showTabLinkTarget(link) {
   let url;
@@ -41122,7 +41158,7 @@ globalThis.document?.addEventListener('click', (event) => {
   if (url.origin !== location.origin || !/^#tab-\d+$/.test(url.hash) || S.publicView) return;
   event.preventDefault();
   event.stopPropagation();
-  void loadBrowserPages({ maxAge: 0 }).then(() => {
+  void loadBrowserPages().then(() => {
     const known = showTabLinkTarget(link);
     if (open(known)) void showTab(known.taskId, known.page);
     else toast('That tab isn’t open in your browser any more.', true);
@@ -44222,11 +44258,20 @@ function wireNoAccountView() {
   $('#no-account-add')?.addEventListener('click', () => appAccounts()?.add().catch((error) => toast(plainError(error), true)));
 }
 // A tapped push opens its page in this console, in place (web/service-worker.js; the app's own listener below).
-function openPushedUrl(path) {
+// A page woken by the tap (a phone's app, a tab asleep since before a deploy) asks first which console is
+// current, briefly: an outdated one opens the ask with the new console (loadNewConsoleAt), also when it is
+// the page already on screen.
+const PUSH_REVISION_WAIT_MS = 1500;
+async function openPushedUrl(path) {
+  let target;
   try {
     const url = new URL(path, location.origin);
-    if (url.origin === location.origin) go(`${url.pathname}${url.search}${url.hash}`);
-  } catch {}
+    if (url.origin !== location.origin) return;
+    target = `${url.pathname}${url.search}${url.hash}`;
+  } catch { return; }
+  if (!S.consoleOutdated) await Promise.race([checkConsoleRevision(), new Promise((resolve) => setTimeout(resolve, PUSH_REVISION_WAIT_MS))]);
+  if (target === currentPath() && loadNewConsoleAt(target, true)) return;
+  go(target);
 }
 if (typeof navigator !== 'undefined' && navigator.serviceWorker?.addEventListener)
   navigator.serviceWorker.addEventListener('message', (event) => {

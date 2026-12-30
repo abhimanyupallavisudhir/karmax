@@ -167,6 +167,29 @@ const ask = { id: 'el_1', taskId: 't', organizationId: 'o', status: 'open', mayD
     const fields = tail.split('\n').flatMap((line) => line.split(' · ')).map((field) => field.trim());
     const labels = await page.evaluate(() => [...document.querySelectorAll('#ck-thread .thread :is(button, .btn, summary:not(.fold-head))')].map((el) => el.textContent.trim()).filter(Boolean));
     for (const label of new Set([...labels, 'Allow once', 'Deny', 'Unsend', 'Retry', 'Details', 'ⓘ'])) assert.ok(!fields.includes(label), `no control in the copy (${label})`);
+    // Its Screenshot: the card holds every item whole (web/selection-card-width.browser.test.cjs: blocks of Markdown).
+    const card = await page.evaluate(async () => {
+      const lib = await globalThis.TavyaSelection.loadScreenshot();
+      const draw = lib.domToBlob;
+      return new Promise((resolve) => {
+        lib.domToBlob = (frame, options) => {
+          lib.domToBlob = draw;
+          const content = frame.querySelector('.shot-content').getBoundingClientRect();
+          const outside = [...frame.querySelectorAll('.shot-content *')].filter((el) => {
+            const r = el.getBoundingClientRect();
+            return (r.width || r.height) && (r.left < content.left - 0.5 || r.right > content.right + 0.5);
+          }).map((el) => el.className || el.tagName);
+          const clipped = [...frame.querySelectorAll('.shot-content *')].filter((el) => getComputedStyle(el).overflowX !== 'visible' && el.scrollWidth > el.clientWidth + 1).map((el) => el.className || el.tagName);
+          resolve({ width: frame.querySelector('.shot-card').offsetWidth, outside, clipped });
+          return draw(frame, options);
+        };
+        document.querySelector('.sel-menu [data-sel="shot"]').click();
+      });
+    });
+    await page.locator('.shot-overlay').waitFor();
+    await page.keyboard.press('Escape');
+    assert.deepEqual([card.outside, card.clipped], [[], []], `a card of items holds them all (${JSON.stringify(card)})`);
+    assert.ok(card.width >= 380 && card.width <= 640, `a card of items is as wide as prose (${card.width})`);
 
     // ── 2. Only a tool group: its line.
     await select(['details[data-conversation-key="fold:message:a1"] > summary'], ['details[data-conversation-key="fold:message:a1"] > summary']);
