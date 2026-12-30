@@ -487,6 +487,10 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (/^\/api\/error-reports\/[^/]+\/answer$/.test(p) && !read) return 'none';
   // A console page's own health: its stylesheet (counted like a person's report), its cache.
   if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
+  // A console tab's crash, as its browser reports it (src/platform/browser-crashes.ts): sent without
+  // credentials, answered before any session is read, and only counted on a fixed set of bugs. This
+  // exact path and method only: nothing under it, and no other method, is public.
+  if (p === BROWSER_REPORTS_PATH && method === 'POST') return 'none';
   // The save it relays is checked as its own request (Gateway.asCaller).
   if (p === '/api/message-forms/save' && !read) return 'none';
   // Announcements (wiki features/announcements): the email's unsubscribe link carries its own signed

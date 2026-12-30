@@ -5238,6 +5238,8 @@ function api(path, opts = {}) {
   }
   if (method !== 'GET') {
     pending.clear(); defaults.clear();
+    // `background`: a POST the page sends by itself (a tip asked or counted), which a reload loses nothing by.
+    if (opts.background) return fetchApi(path, opts).finally(() => { pending.clear(); defaults.clear(); });
     // The person's writes on their way (api.writes): an outdated page does not reload under them (unsentWork).
     api.writes = (api.writes || 0) + 1;
     return fetchApi(path, opts).finally(() => { api.writes--; pending.clear(); defaults.clear(); });
@@ -19574,7 +19576,7 @@ function repaintAutoTipSlot(v) {
 }
 async function offerAutoTip(body) {
   try {
-    const answer = await api('/api/user/tips', { method: 'POST', body: JSON.stringify(body) });
+    const answer = await api('/api/user/tips', { method: 'POST', background: true, body: JSON.stringify(body) });
     return answer?.tip || null;
   } catch { return null; } // a tip is never worth an error
 }
@@ -19595,7 +19597,7 @@ async function offerApproveTip(request) {
 }
 function autoTipEvent(kind, event, extra = {}) {
   // keepalive: a link's navigation must not cancel the count.
-  api(`/api/user/tips/${encodeURIComponent(kind)}`, { method: 'POST', keepalive: true, body: JSON.stringify({ event, ...extra }) }).catch(() => {});
+  api(`/api/user/tips/${encodeURIComponent(kind)}`, { method: 'POST', keepalive: true, background: true, body: JSON.stringify({ event, ...extra }) }).catch(() => {});
 }
 function closeAutoTip(box) {
   const kind = box.dataset.autoTip, subject = box.dataset.tipSubject;
