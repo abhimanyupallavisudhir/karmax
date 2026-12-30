@@ -16352,20 +16352,30 @@ function wireConversationEnd(thread, arrived) {
     // The thread shrinks as a phone's keyboard opens (the page resized, or fit
     // to the visual viewport): the caret of the box being written in stays
     // above it — a pinned box is above it already, the thread fit to what shows.
+    // A new width (a phone turned, a window resized) keeps the reader's place
+    // first; any other change of size, the thread's or its content's, notes it anew.
     if (typeof ResizeObserver === 'function') {
-      new ResizeObserver(() => {
+      thread.sizeObserver = new ResizeObserver(() => {
         if (!thread.isConnected) return;
+        if (scroller === thread) keepReadingPlace(thread);
         const active = document.activeElement;
         if (active?.classList?.contains('followup-input') && thread.contains(active)) revealCaret(active);
         if (composerPinned(thread)) measurePinnedComposer(thread);
         else if (scroller !== thread) measureEndGutter(thread);
-      }).observe(scroller);
+      });
+      thread.sizeObserver.observe(scroller);
       // The pinned box grows as it is written in: ↓ Latest stays above it.
       thread.composeObserver = new ResizeObserver(() => { if (composerPinned(thread)) measurePinnedComposer(thread); });
     }
     let frame = 0;
     scroller.addEventListener('scroll', () => {
-      if (thread.isConnected && composerPinned(thread) && !frame) frame = requestAnimationFrame(() => { frame = 0; mergePinnedComposer(thread); });
+      if (thread.isConnected && (scroller === thread || composerPinned(thread)) && !frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (!thread.isConnected) return;
+        if (composerPinned(thread)) mergePinnedComposer(thread);
+        // Where the reader is, at the width they read it at: a scroll the browser made by re-flowing the thread is not one.
+        if (scroller === thread && thread.readingPlace?.width === thread.clientWidth) noteReadingPlace(thread);
+      });
     }, { passive: true });
     thread.addEventListener('click', (event) => {
       if (event.target.closest('.ck-reply')) toggleComposerPin(thread);
@@ -16379,6 +16389,17 @@ function wireConversationEnd(thread, arrived) {
     thread.endTarget = end;
     if (end) thread.endObserver.observe(end);
   }
+  // The conversation as this render left it: its place, and its content watched for growing or shrinking.
+  if (scroller === thread) {
+    const content = thread.querySelector(':scope > .thread');
+    if (thread.sizeObserver && content !== thread.contentTarget) {
+      if (thread.contentTarget) thread.sizeObserver.unobserve(thread.contentTarget);
+      thread.contentTarget = content;
+      if (content) thread.sizeObserver.observe(content);
+    }
+    noteReadingPlace(thread);
+    watchMeasuredRows(thread);
+  }
   const compose = end?.querySelector(':scope > .ck-compose');
   if (thread.composeObserver && compose !== thread.composeTarget) {
     if (thread.composeTarget) thread.composeObserver.unobserve(thread.composeTarget);
@@ -16390,6 +16411,39 @@ function wireConversationEnd(thread, arrived) {
     else { measurePinnedComposer(thread); mergePinnedComposer(thread); }
   } else if (scroller !== thread) measureEndGutter(thread);
   paintConversationEnd(thread, arrived);
+}
+// Turning a phone re-flows the conversation at another width: the browser keeps
+// the scroll offset in pixels, which then shows another part of it — clamped far
+// above the end in landscape, and left there back in portrait. The reader's
+// place is kept instead: their row and its offset (or the end, or the bottom;
+// captureConversationScroll), noted at the width they read it at on each scroll
+// and render, and put back once the thread has another width. A new height
+// alone (a keyboard, the header tucking away, even as it animates under a
+// scrolling reader) re-flows nothing, and the browser keeps the rows in place.
+// A thread not drawn (width 0) has no place to note or keep.
+function noteReadingPlace(thread) { if (thread.clientWidth) thread.readingPlace = { ...captureConversationScroll(thread), width: thread.clientWidth }; }
+function keepReadingPlace(thread) {
+  const place = thread.readingPlace;
+  if (!thread.clientWidth) return;
+  if (place && place.width !== thread.clientWidth) {
+    restoreConversationScroll(thread, place);
+    // A reader the page had put on an answer is still there (settleConversation's landing follows them).
+    const landing = S.conversationLandings?.[`${thread.dataset.taskId}/${thread.dataset.role}`];
+    if (landing && Math.abs(landing.top - place.top) < 2) landing.top = thread.scrollTop;
+  }
+  noteReadingPlace(thread);
+}
+// A row drawn by a render is laid out in full: the page measures and scrolls by
+// real heights at once (settleConversation, restoreConversationScroll). Once
+// the browser has its height (it records it before a ResizeObserver hears of
+// the row), it is .measured, and off screen it is no longer styled or laid out
+// (styles.css, content-visibility), keeping that height.
+function watchMeasuredRows(thread) {
+  if (typeof ResizeObserver !== 'function') return;
+  thread.rowsMeasured ||= new ResizeObserver((entries) => {
+    for (const { target } of entries) { target.classList.add('measured'); thread.rowsMeasured.unobserve(target); }
+  });
+  for (const row of thread.querySelectorAll(':scope > .thread > :is(.msg, .conv-fold)[data-conversation-key]:not(.measured)')) thread.rowsMeasured.observe(row);
 }
 // What scrolls a page's end: the conversation's thread itself; the page body
 // around the Status tab.

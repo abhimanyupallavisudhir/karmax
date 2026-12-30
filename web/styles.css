@@ -1981,6 +1981,18 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-thread { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 24px 36px; background: var(--surface); }
 .ck-thread:focus, .ck-thread:focus-visible { outline: none; }
 .ck-thread > .thread { max-width: var(--read-width); margin: 0 auto; }
+/* Only the messages on screen are styled and laid out: turning a phone (or any
+   width change) re-flows those, not the whole conversation — that re-flow froze
+   a phone for seconds (messages and folds of steps: the rest are a line each).
+   A row is drawn in full until the browser has measured it
+   (.measured, watchMeasuredRows: the page scrolls by real heights at once after
+   every render); after that, off screen, it keeps the height it last had. The
+   containment this brings makes a row the frame of fixed descendants and clips
+   its ink, so a row whose fixed menu is open (Show tab ▾, Approve always ▾),
+   and an ask with its sticky answer bar, are always drawn; the clip leaves room
+   for focus rings and shadows. */
+.ck-thread > .thread > :is(.msg, .conv-fold) { contain-intrinsic-block-size: auto 200px; }
+.ck-thread > .thread > :is(.msg, .conv-fold).measured:not(.ask-msg, :has(details.ask-always[open])) { content-visibility: auto; overflow-clip-margin: 24px; }
 /* The message box and the task's actions end the thread (conversationPane):
    they scroll with it, like the answer form under a forum thread. The box is as
    tall as its draft or its grip makes it, without limit and without a scrollbar
