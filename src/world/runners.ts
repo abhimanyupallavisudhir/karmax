@@ -750,11 +750,13 @@ export class WorldLifecycleManager {
     const { handle, snapshot } = await this.releasable(taskId);
     const lost = async () => {
       // Already lost at its provider; whatever is left is deleted.
+      const comesBackFrom = await this.freedComesBackFrom(handle);
       const world = handle as WorldHandle;
       await this.worlds.get(world.kind).destroy?.(world).catch(() => undefined);
-      await this.store.setWorldState(handle, 'released');
-      await this.recordLifecycle(handle, 'world.destroyed', { reason: 'released' });
-      return { state: 'released' as const };
+      const state = await this.settleFreed(handle, comesBackFrom, true);
+      await this.recordLifecycle(handle, state === 'hibernated' ? 'world.hibernated' : 'world.destroyed',
+        { reason: 'released', ...(comesBackFrom ? { checkpointId: comesBackFrom.id } : {}) });
+      return { state };
     };
     if (snapshot.state === 'degraded') return lost();
     // Its last save failed and its machine was stopped for it (save-failure.ts):
@@ -764,16 +766,15 @@ export class WorldLifecycleManager {
     if (failed && snapshot.state === 'parked') return this.worlds.withOperation(taskId, async () => {
       if (await this.worlds.hasActiveAccess(taskId) || (await this.store.activeWorldLeaseCount(taskId)) > 0)
         throw new ComputerInUse();
+      const comesBackFrom = await this.freedComesBackFrom(handle);
       const world = handle as WorldHandle;
       const provider = this.worlds.get(world.kind);
       if (provider.destroy) await provider.destroy(world);
       else await (await this.worlds.open(world)).destroy();
-      const saved = await this.store.latestWorldCheckpoint(taskId);
-      const state = saved && saved.generation === (handle.generation ?? 1) ? 'hibernated' as const : 'released' as const;
-      await this.store.setWorldState(handle, state);
+      const state = await this.settleFreed(handle, comesBackFrom, true);
       await clearSaveFailure(this.store, taskId);
       await this.recordLifecycle(handle, state === 'hibernated' ? 'world.hibernated' : 'world.destroyed',
-        { reason: 'released', unsaved: failed.error, ...(saved ? { checkpointId: saved.id } : {}) });
+        { reason: 'released', unsaved: failed.error, ...(comesBackFrom ? { checkpointId: comesBackFrom.id } : {}) });
       return { state };
     });
     let failure: unknown;
@@ -788,6 +789,42 @@ export class WorldLifecycleManager {
       throw new ComputerInUse();
     }
     return { state: (await this.store.worldState(taskId)) === 'released' ? 'released' : 'hibernated' };
+  }
+
+  /**
+   * The save a world freed without a save of its own comes back from: its
+   * task's latest, whichever generation took it. `released` is only for a
+   * world whose task ended — every opener refuses it for good — so a live
+   * task's world is never released: freed, it is hibernated on that save, and
+   * Free computer is refused when there is none (tavya-error fdf6bf34930fa682:
+   * a waiting task's computer freed after its save failed was released because
+   * its only save was its previous generation's, and its next turn, six days
+   * later, could never open it).
+   */
+  private async freedComesBackFrom(handle: WorldHandleRef) {
+    const saved = await this.store.latestWorldCheckpoint(handle.id);
+    if (!saved && !(await taskEnded(this.store, handle.id)))
+      throw new ReleaseNotApplicable('none of its files were ever saved, so freeing it would lose them for good');
+    return saved;
+  }
+
+  /** A freed world's state: hibernated on its save, else (its task ended)
+   * released. `unsaved`: what it held since that save is lost, which its agent is told. */
+  private async settleFreed(handle: WorldHandleRef, saved: Awaited<ReturnType<Store['latestWorldCheckpoint']>>,
+    unsaved: boolean): Promise<'hibernated' | 'released'> {
+    if (!saved) {
+      await this.store.setWorldState(handle, 'released');
+      return 'released';
+    }
+    const current = await this.store.currentWorld(handle.id);
+    if (current && (current.generation ?? 1) === (handle.generation ?? 1) && current.checkpointId !== saved.id)
+      await this.store.attachWorldCheckpoint(handle, saved.id);
+    await this.store.setWorldState(handle, 'hibernated');
+    if (unsaved && !(await taskEnded(this.store, handle.id)))
+      await this.checkpoints.addNotice?.(handle.id, `This task's computer was freed before its latest files could be saved. `
+        + `It comes back from its last save (${new Date(saved.createdAt).toISOString().slice(0, 16).replace('T', ' ')} UTC): `
+        + 'commits pushed since then are on their remote branches, but changes made since that were not pushed are gone.');
+    return 'hibernated';
   }
 
   /** The task and the world Free computer would free, or why it does not apply. */

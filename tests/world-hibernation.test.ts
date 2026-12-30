@@ -398,6 +398,54 @@ it('frees a task\'s computer on request, unless the task is working', async () =
   finally { release(); }
 });
 
+// tavya-error fdf6bf34930fa682 (2026-12-24): Free computer of a waiting task's
+// world stopped after its save failed. Its only save was its previous
+// generation's, so it was released — the state of a world whose task ended,
+// which no opener reopens — and the task's next turn failed for good.
+it('frees a live task\'s computer whose save failed back to its latest save, of whatever generation', async () => {
+  const f = await endedFixture('waiting', 'parked');
+  await f.store.saveWorldCheckpoint({ id: 'checkpoint-gen1', worldId: f.task.id, generation: 1, projectId: f.handle.meta?.projectId ?? '',
+    runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now() - 60_000 } as any);
+  const second = await f.store.registerWorld({ ...(await f.store.currentWorld(f.task.id))!, generation: 2 }, (await f.store.getTask(f.task.id))!.projectId);
+  await f.store.setWorldState(second, 'parked');
+  await f.store.kvSet(`world-save-failed:${f.task.id}`, JSON.stringify({ generation: 2, error: 'object store PUT failed (503)', at: Date.now() }));
+  const notices: string[] = [];
+  (f.lifecycle as any).checkpoints.addNotice = async (_task: string, text: string) => { notices.push(text); };
+  expect(await f.lifecycle.release(f.task.id)).toEqual({ state: 'hibernated' });
+  expect(f.destroy).toHaveBeenCalledOnce();
+  expect(await f.store.worldState(f.task.id)).toBe('hibernated');
+  expect((await f.store.currentWorld(f.task.id))?.checkpointId).toBe('checkpoint-gen1');
+  expect((await f.store.eventsOfType(f.task.id, 'world.hibernated')).at(-1)?.payload)
+    .toMatchObject({ reason: 'released', unsaved: expect.stringMatching(/503/), checkpointId: 'checkpoint-gen1' });
+  expect(notices).toEqual([expect.stringMatching(/freed before its latest files could be saved/)]);
+});
+
+it('refuses to free a live task\'s computer of which nothing was ever saved', async () => {
+  const failed = await endedFixture('waiting', 'parked');
+  await failed.store.kvSet(`world-save-failed:${failed.task.id}`, JSON.stringify({ generation: 1, error: 'disk full', at: Date.now() }));
+  await expect(failed.lifecycle.release(failed.task.id)).rejects.toThrow(/none of its files were ever saved/);
+  expect(failed.destroy).not.toHaveBeenCalled();
+  expect(await failed.store.worldState(failed.task.id)).toBe('parked');
+
+  const lost = await endedFixture('waiting', 'parked');
+  await lost.store.setWorldState((await lost.store.currentWorld(lost.task.id))!, 'degraded');
+  await expect(lost.lifecycle.release(lost.task.id)).rejects.toThrow(/none of its files were ever saved/);
+  expect(await lost.store.worldState(lost.task.id)).toBe('degraded');
+});
+
+it('frees a live task\'s lost computer back to its save, and an ended task\'s for good', async () => {
+  const live = await endedFixture('waiting', 'parked');
+  await live.store.saveWorldCheckpoint({ id: 'checkpoint-1', worldId: live.task.id, generation: 1, projectId: (await live.store.getTask(live.task.id))!.projectId,
+    runnerPoolId: 'local', environmentDigest: 'test', repos: [], createdAt: Date.now() } as any);
+  await live.store.setWorldState((await live.store.currentWorld(live.task.id))!, 'degraded');
+  expect(await live.lifecycle.release(live.task.id)).toEqual({ state: 'hibernated' });
+  expect((await live.store.currentWorld(live.task.id))?.checkpointId).toBe('checkpoint-1');
+
+  const ended = await endedFixture('failed', 'parked');
+  await ended.store.setWorldState((await ended.store.currentWorld(ended.task.id))!, 'degraded');
+  expect(await ended.lifecycle.release(ended.task.id)).toEqual({ state: 'released' });
+});
+
 // tavya-error 9b2585d1a9b1b931 (2026-12-23): Free computer of a running
 // Agent37 world that took 88 minutes to save was done inside the request: it
 // was refused as busy while the task's own park held the world, and timed out
