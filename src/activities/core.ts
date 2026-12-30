@@ -135,7 +135,7 @@ import { projectRepositoryCredential } from '../world/project-files.js';
 import { agentCheckoutEnv, agentCheckoutWorld, agentEnvWorld } from '../world/agent-checkout.js';
 import { turnIsolation } from '../world/turn-isolation.js';
 import { makeAgentCheckoutActivities } from './agent-checkouts.js';
-import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts, viewHandle } from '../world/pr-view.js';
+import { pullRequestHandle, pullRequestView, proposalView, isPullRequestView, proposalCheckouts, viewHandle, handleTaskId } from '../world/pr-view.js';
 import { git as hostGit, isolatedGitEnvironment } from '../world/git.js';
 import { brokerFinalizeMerge, brokerPublishBranch, brokerPushBranches, describeGitPushError, describePublishFailures,
   isBranchContentRejection, isGithubWriteRefusal, isNonFastForwardPush, type GitBrokerAuth } from '../world/git-broker.js';
@@ -643,7 +643,7 @@ export function pullRequestText(details: OpenPrDetails, readers: PullRequestRead
  *  back to the karmax task (also what the webhook dispatcher's branch matching
  *  relies on being true). */
 function prFooter(handle: WorldHandle, num?: number, repoName?: string, requestedBy?: string): string {
-  const task = num != null ? `${BRAND} task #${num} (\`${handle.id}\`)` : `${BRAND} task \`${handle.id}\``;
+  const task = num != null ? `${BRAND} task #${num} (\`${handleTaskId(handle)}\`)` : `${BRAND} task \`${handleTaskId(handle)}\``;
   // Opened as the App for someone with no GitHub account: never silently.
   const requester = requestedBy
     ? `Requested in ${BRAND} by ${requestedBy.replace(/\s+/g, ' ').slice(0, 200)}, who has no GitHub account linked; `
@@ -1042,14 +1042,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   const recordLandings = async (handle: WorldHandle, landings: GitLanding[], local: boolean): Promise<void> => {
     if (!landings.length) return;
     try {
-      const task = await store.getTask(handle.id);
+      const task = await store.getTask(handleTaskId(handle));
       if (!task) return;
       const repositories = new Map<string, string>();
       if (local) for (const repo of worldRepos(handle)) if (path.isAbsolute(repo.repo)) repositories.set(repo.name, repo.repo);
       await recordGitLandings({ store, gitCredential: projectRepositoryCredential(store, { hosted: store.hosted, githubApp: deps.githubApp }) },
         { projectId: task.projectId, actor: `task:${task.id}`, via: 'task', landings, localRepositories: repositories });
     } catch (error) {
-      console.warn(`[file activity] task ${handle.id}: could not record what landed: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[file activity] task ${handleTaskId(handle)}: could not record what landed: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
   /** A pull request GitHub merged for the task: the merge commit (`sha`), or the fast-forward from `from`. */
@@ -1172,7 +1172,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const projectId = typeof handle.meta?.projectId === 'string'
       ? handle.meta.projectId
       : taskId ? (await store.taskProjectIdAsync(taskId)) : undefined;
-    return (await developmentGitBinding(taskId ?? handle.id, projectId,
+    return (await developmentGitBinding(taskId ?? handleTaskId(handle), projectId,
       typeof profileName === 'string' ? profileName : undefined));
   };
 
@@ -1487,7 +1487,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   async function enrolledRepositoryForCheckout(handle: WorldHandle, repo: ReturnType<typeof worldRepos>[number]): Promise<Repository | undefined> {
     const projectId = typeof handle.meta?.projectId === 'string'
       ? handle.meta.projectId
-      : (await store.getTask(handle.id))?.projectId;
+      : (await store.getTask(handleTaskId(handle)))?.projectId;
     if (!projectId) return undefined;
     const linked = (await store.listProjectRepositories(projectId)).map((entry) => entry.repository);
     const wiki = (await store.projectWiki(projectId))?.repository;
@@ -1579,7 +1579,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           detail: `GitHub reports ${expectedLandedSha} landed, but ${source} does not contain it yet.`,
         };
       }
-      (await record(handle.id, result.coherent ? 'checkout.synced' : 'checkout.sync-blocked', {
+      (await record(handleTaskId(handle), result.coherent ? 'checkout.synced' : 'checkout.sync-blocked', {
         repo: checkout.name,
         target,
         sha: result.sha,
@@ -1591,7 +1591,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // The live-restart loop keys off the same event as deterministic local
         // landing. It can now restart npm-start Karmax after a GitHub PR advances
         // the checkout this process loaded, instead of continuing on stale code.
-        (await record(handle.id, 'merge.result', {
+        (await record(handleTaskId(handle), 'merge.result', {
           merged: true,
           sha: result.sha,
           target,
@@ -1624,7 +1624,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
     const fetched = await hostGitWithRepositoryCredential(repository, authority, [
       'fetch', '--no-tags', 'origin', `+refs/heads/${target}:${trackingRef}`,
-    ], { GIT_TERMINAL_PROMPT: '0', ...(await gitEnvFor(handle, handle.id)) });
+    ], { GIT_TERMINAL_PROMPT: '0', ...(await gitEnvFor(handle, handleTaskId(handle))) });
     if (fetched.code !== 0) {
       return {
         coherent: false,
@@ -1647,15 +1647,15 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   ): Promise<string | undefined> {
     const projectId = typeof handle.meta?.projectId === 'string'
       ? handle.meta.projectId
-      : (await store.getTask(handle.id))?.projectId;
-    const env = (await gitEnvFor(handle, handle.id));
+      : (await store.getTask(handleTaskId(handle)))?.projectId;
+    const env = (await gitEnvFor(handle, handleTaskId(handle)));
     if (env.GH_TOKEN) return env.GH_TOKEN;
     // A human task must never *silently* open its PR as the organization App.
     // Transport may use the installation, but authorship is the person's App
     // authorization (prApiFor), a manual profile fallback, or — only for a
     // creator who never linked a GitHub account — the App, with the PR body
     // naming who asked and a `pr.opened-by-app` task event (prApiFor decides).
-    if ((await gitBindingFromHandle(handle, handle.id)).scope.startsWith('user:')) return undefined;
+    if ((await gitBindingFromHandle(handle, handleTaskId(handle))).scope.startsWith('user:')) return undefined;
     if (projectId && deps.githubApp) {
       const repository = authorizedRepository ?? (await enrolledGithubRepository(projectId, slug));
       const connection = repository?.gitConnectionId ? (await store.getGitConnection(repository.gitConnectionId)) : undefined;
@@ -1673,7 +1673,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
 
   async function acceptPendingInvitation(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<boolean> {
     if (typeof deps.githubApp?.acceptPendingRepositoryInvitation !== 'function') return false;
-    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handle.id))?.projectId;
+    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handleTaskId(handle)))?.projectId;
     const repository = await enrolledGithubRepository(projectId, slug);
     if (!repository?.gitConnectionId) return false;
     return deps.githubApp.acceptPendingRepositoryInvitation(actor.userId, actor.accountId, repository, actor.login).catch((error) => {
@@ -1685,22 +1685,22 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   /** `actor` reaches `slug` now (an invitation accepted, or access given on
    * GitHub): what this task still asks its admins for is moot. */
   async function withdrawRepositoryAccess(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<void> {
-    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handle.id))?.projectId;
+    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handleTaskId(handle)))?.projectId;
     const repository = await enrolledGithubRepository(projectId, slug);
     if (!repository) return;
-    for (const request of await withdrawRepositoryAccessRequests(store, repository.organizationId, handle.id, repository.id))
-      (await record(handle.id, 'repository-access.approval-resolved', {
+    for (const request of await withdrawRepositoryAccessRequests(store, repository.organizationId, handleTaskId(handle), repository.id))
+      (await record(handleTaskId(handle), 'repository-access.approval-resolved', {
         requestId: request.id, action: 'withdraw', reason: `${actor.login} can see ${slug} now` }));
   }
 
   /** Ask the repository's GitHub admins to let `actor` see it: the request (`granted` when its
    * Authorizer's "Approve all I hold" approved it at once), or undefined when nobody was asked. */
   async function requestRepositoryAccess(handle: WorldHandle, actor: GithubPrActor, slug: string): Promise<RepositoryAccessRequest | undefined> {
-    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handle.id))?.projectId;
+    const projectId = typeof handle.meta?.projectId === 'string' ? handle.meta.projectId : (await store.getTask(handleTaskId(handle)))?.projectId;
     const repository = await enrolledGithubRepository(projectId, slug);
     if (!repository?.gitConnectionId || typeof deps.githubApp?.repositoryCollaborators !== 'function') return undefined;
     return new RepositoryAccessRequests({ store, githubApp: deps.githubApp })
-      .request({ taskId: handle.id, repository, userId: actor.userId, ...(actor.accountId ? { accountId: actor.accountId } : {}), login: actor.login })
+      .request({ taskId: handleTaskId(handle), repository, userId: actor.userId, ...(actor.accountId ? { accountId: actor.accountId } : {}), login: actor.login })
       .catch((error) => {
         console.warn(`[karmax] could not ask for ${actor.login}'s access to ${slug}:`, error instanceof Error ? error.message : error);
         return undefined;
@@ -1732,9 +1732,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   ): Promise<GithubPrApi> {
     const projectId = typeof handle.meta?.projectId === 'string'
       ? handle.meta.projectId
-      : (await store.getTask(handle.id))?.projectId;
-    const userId = (await store.taskCreatorUserId(handle.id));
-    const accountId = (await taskGithubAccountId(handle.id)) ?? (userId ? (await activeGithubAccountId(userId)) : undefined);
+      : (await store.getTask(handleTaskId(handle)))?.projectId;
+    const userId = (await store.taskCreatorUserId(handleTaskId(handle)));
+    const accountId = (await taskGithubAccountId(handleTaskId(handle))) ?? (userId ? (await activeGithubAccountId(userId)) : undefined);
     let repository = (await enrolledGithubRepository(projectId, slug));
     if (!repository && checkout) {
       const candidate = await enrolledRepositoryForCheckout(handle, checkout);
@@ -1861,8 +1861,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
   async function upstreamPrApi(handle: WorldHandle, slug: string): Promise<{ api: GithubPrApi; canWrite: boolean }> {
     const personal = await githubTokenFor(handle, slug);
     if (personal) return { api: new GithubPrApi(personal, deps.githubPr ?? {}), canWrite: true };
-    const userId = (await store.taskCreatorUserId(handle.id));
-    const accountId = (await taskGithubAccountId(handle.id)) ?? (userId ? (await activeGithubAccountId(userId)) : undefined);
+    const userId = (await store.taskCreatorUserId(handleTaskId(handle)));
+    const accountId = (await taskGithubAccountId(handleTaskId(handle))) ?? (userId ? (await activeGithubAccountId(userId)) : undefined);
     if (userId && (await deps.githubApp?.status(userId))?.userAuthorized) {
       return { api: new GithubPrApi(
         (options) => deps.githubApp!.userAccessToken(userId, { ...options, ...(accountId ? { accountId } : {}) }),
@@ -1890,7 +1890,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const origin = await world.exec('git', ['config', '--get', 'remote.origin.url'], { cwd: repo.root });
       const slug = githubSlug(worldRepoSource(repo)) ?? (origin.code === 0 ? githubSlug(origin.stdout.trim()) : undefined);
       if (!slug) {
-        (await record(handle.id, 'pr.skipped', { repo: repo.name, reason: 'no GitHub origin remote' }));
+        (await record(handleTaskId(handle), 'pr.skipped', { repo: repo.name, reason: 'no GitHub origin remote' }));
         continue;
       }
       const fork = await enrolledRepositoryForCheckout(handle, repo);
@@ -1942,10 +1942,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     env: Record<string, string>,
     repos: ReturnType<typeof worldRepos>,
   ) {
-    const expectedRemoteHeads = (await expectedTaskRemoteHeads(store, handle.id, checkoutBranches(repos)));
+    const expectedRemoteHeads = (await expectedTaskRemoteHeads(store, handleTaskId(handle), checkoutBranches(repos)));
     if (isRemote(handle.kind))
-      return brokerPushBranches(world, (await brokerAuthFor(handle, handle.id)), repos, expectedRemoteHeads,
-        recordOriginPublication(handle.id));
+      return brokerPushBranches(world, (await brokerAuthFor(handle, handleTaskId(handle))), repos, expectedRemoteHeads,
+        recordOriginPublication(handleTaskId(handle)));
     const pushed: string[] = [];
     const skipped: string[] = [];
     const errors: Record<string, string> = {};
@@ -1971,7 +1971,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             { cwd: repo.root, env: { GIT_TERMINAL_PROMPT: '0', ...env } });
       }
       if (push.code === 0) {
-        (await recordOriginPublication(handle.id)(repo, headSha));
+        (await recordOriginPublication(handleTaskId(handle))(repo, headSha));
         pushed.push(repo.name);
       }
       else {
@@ -6403,7 +6403,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       if (!repos.length) {
         const placed = placedByTavya(world.handle.meta);
         const review = reviewed((await world.listFiles()).filter((file) => !placed(file)).map((file) => `${file} (new)`), workspaceReviewSummary);
-        (await record(handle.id, 'review.built', { files: review.changedFileCount }));
+        (await record(handleTaskId(handle), 'review.built', { files: review.changedFileCount }));
         return review;
       }
       const roots = repos;
@@ -6445,7 +6445,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         );
       }
       const review = reviewed(changedFiles, gitDerivedReviewSummary);
-      (await record(handle.id, 'review.built', { files: review.changedFileCount }));
+      (await record(handleTaskId(handle), 'review.built', { files: review.changedFileCount }));
       return review;
     },
 
@@ -6482,11 +6482,11 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // reset/reparented recovery branch was discovered. Check at the explicit
       // Do → PR boundary instead. The helper repairs only the safe target-based,
       // content-neutral case and otherwise fails closed with local Git guidance.
-      const liveTarget = (await store.getTask(handle.id))?.lastView?.targetBranch
+      const liveTarget = (await store.getTask(handleTaskId(handle)))?.lastView?.targetBranch
         ?? world.handle.target ?? handle.target ?? world.handle.base;
       const ancestry = await ensureTaskBranchAncestry(world, liveTarget);
       if (ancestry.repaired.length) {
-        for (const repair of ancestry.repaired) (await record(handle.id, 'branch.ancestry-repaired', repair));
+        for (const repair of ancestry.repaired) (await record(handleTaskId(handle), 'branch.ancestry-repaired', repair));
       }
       if (Object.keys(ancestry.errors).length) {
         return {
@@ -6506,8 +6506,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const profileName = handle.meta?.gitProfile;
       if (typeof profileName === 'string' && profileName) {
         try {
-          const binding = (await gitBindingFromHandle(handle, handle.id));
-          identity = binding.profile ? (await binding.profiles.identity(binding.profile, { taskId: handle.id })) : undefined;
+          const binding = (await gitBindingFromHandle(handle, handleTaskId(handle)));
+          identity = binding.profile ? (await binding.profiles.identity(binding.profile, { taskId: handleTaskId(handle) })) : undefined;
         } catch {
           identity = undefined; // fall back to ensureIdentity inside finalizeMerge
         }
@@ -6518,9 +6518,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const enrolledOnly = worldRepos(world.handle).length > 0
         && worldRepos(world.handle).every((repo) => !path.isAbsolute(repo.repo) && repo.sourceAuthority === 'origin');
       const result = isRemote(handle.kind) || enrolledOnly
-        ? await brokerFinalizeMerge(world, target, identity, (await brokerAuthFor(handle, handle.id)))
+        ? await brokerFinalizeMerge(world, target, identity, (await brokerAuthFor(handle, handleTaskId(handle))))
         : await finalizeMerge(world, target, identity);
-      (await record(handle.id, 'merge.result', { merged: result.merged, sha: result.sha, conflict: result.conflict, dirty: result.dirty }));
+      (await record(handleTaskId(handle), 'merge.result', { merged: result.merged, sha: result.sha, conflict: result.conflict, dirty: result.dirty }));
       if (result.merged) {
         // Each repository that landed something: its target's tip now is the merge commit.
         const repos = worldRepos(world.handle);
@@ -6889,9 +6889,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         return { destroy: false };
       }
       if (isRemote(world.handle.kind) && worldRepos(world.handle).length) {
-        const pushed = await publishTaskBranch(world, handle.id, true);
+        const pushed = await publishTaskBranch(world, handleTaskId(handle), true);
         if (pushed.skipped.length) throw new Error(`could not persist branch for ${describePublishFailures(pushed)}`);
-        (await record(handle.id, 'push.branch', { branch: world.handle.branch, repos: pushed.pushed, reason: 'checkpoint' }));
+        (await record(handleTaskId(handle), 'push.branch', { branch: world.handle.branch, repos: pushed.pushed, reason: 'checkpoint' }));
       }
       const checkpoint = await deps.checkpoints.checkpoint(world.handle);
       (await record(handle.id, 'checkpoint.created', { checkpointId: checkpoint.id,
@@ -6925,7 +6925,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           committed &&= add.code === 0 && (commit.code === 0 || nothing) && head.code === 0;
           sha = head.stdout.trim() || sha;
         }
-        (await record(handle.id, 'work.committed', { committed, repos: roots.length }));
+        (await record(handleTaskId(handle), 'work.committed', { committed, repos: roots.length }));
         return { committed, sha };
       } finally { clearInterval(pulse); }
     },
@@ -6938,16 +6938,16 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const world = await openWorld(handle);
       await enrollLiveProjectRepositories(world, handle.id);
       const ancestry = await ensureTaskBranchAncestry(world,
-        (await store.getTask(handle.id))?.lastView?.targetBranch ?? world.handle.target ?? world.handle.base);
+        (await store.getTask(handleTaskId(handle)))?.lastView?.targetBranch ?? world.handle.target ?? world.handle.base);
       if (Object.keys(ancestry.errors).length)
         throw new Error(`cloud task branch was not persisted for: ${Object.entries(ancestry.errors)
           .map(([repo, detail]) => `${repo}: ${detail}`).join('; ')}`);
-      for (const repair of ancestry.repaired) (await record(handle.id, 'branch.ancestry-repaired', repair));
-      const result = await publishTaskBranch(world, handle.id);
+      for (const repair of ancestry.repaired) (await record(handleTaskId(handle), 'branch.ancestry-repaired', repair));
+      const result = await publishTaskBranch(world, handleTaskId(handle));
       if (!result.pushed.length || result.skipped.length) {
         throw new Error(`cloud task branch was not persisted${result.skipped.length ? ` for: ${describePublishFailures(result)}` : ' because it has no remote repository'}`);
       }
-      (await record(handle.id, 'push.branch', { branch: handle.branch, repos: result.pushed }));
+      (await record(handleTaskId(handle), 'push.branch', { branch: handle.branch, repos: result.pushed }));
       return { pushed: result.pushed };
     },
 
@@ -7538,7 +7538,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         throw new Error('This project\'s tasks open GitHub pull requests, but none of this task\'s repositories is on GitHub.'
           + ' In Project settings → Task defaults, set Remote policy to "Push after merging", or move the repositories to GitHub; then press Retry.');
       }
-      const task = (await store.getTask(handle.id));
+      const task = (await store.getTask(handleTaskId(handle)));
       const workflowMinor = Number(String(task?.workflowVersion ?? '').split('.')[1] ?? 0);
       if (workflowMinor >= 21) {
         const githubCheckoutNames = new Set(targets.map(({ repo }) => repo.name));
@@ -7580,7 +7580,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             + ` ${ahead.stderr || ahead.stdout || 'git rev-list failed'}`);
         }
         if (ahead.stdout.trim() === '0') {
-          (await record(handle.id, 'pr.skipped', { repo: repo.name, reason: `no commits ahead of ${base}` }));
+          (await record(handleTaskId(handle), 'pr.skipped', { repo: repo.name, reason: `no commits ahead of ${base}` }));
           continue;
         }
         proposals.push({ ...candidate, base });
@@ -7596,7 +7596,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // Current workflows prepare before PR, while finalizeMergeActivity still
       // rejects dirty worktrees, so returning [] neither loses work nor weakens
       // the protected-target merge invariant.
-      const pushed = await pushTaskBranches(world, handle, (await gitEnvFor(handle, handle.id)), changed.map(({ repo }) => repo));
+      const pushed = await pushTaskBranches(world, handle, (await gitEnvFor(handle, handleTaskId(handle))), changed.map(({ repo }) => repo));
       const opened: TaskPullRequest[] = [];
       for (const { repo, slug, api, base, headRepository, canWrite } of changed) {
         if (!pushed.pushed.includes(repo.name)) {
@@ -7660,7 +7660,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const title = details.title?.trim() || `${BRAND}: ${repo.branch}`;
           const existing = await api.findByHead(slug, repo.branch, headRepository.split('/')[0]);
           if (!existing || existing.merged) {
-            (await record(handle.id, 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base }));
+            (await record(handleTaskId(handle), 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base }));
             continue;
           }
           // Someone's own words in it stand (pr-description.ts).
@@ -7671,14 +7671,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ? await api.update(slug, existing.number, { title, ...(body !== undefined ? { body } : {}) }).catch(() => existing)
             : existing;
           const ref = upstreamRef(repo.name, slug, headRepository, live);
-          (await record(handle.id, 'pr.updated', { ...ref, base, branch: repo.branch }));
+          (await record(handleTaskId(handle), 'pr.updated', { ...ref, base, branch: repo.branch }));
           opened.push(ref);
           continue;
         }
         // The agent's report reaches only a private repository's readers.
         const description = {
           text: pullRequestText(details, await api.isPrivate(slug) ? 'private' : 'public'),
-          footer: prFooter(handle, (await store.getTask(handle.id))?.num, changed.length > 1 ? repo.name : undefined,
+          footer: prFooter(handle, (await store.getTask(handleTaskId(handle)))?.num, changed.length > 1 ? repo.name : undefined,
             openedByApp.get(api)?.requestedBy),
         };
         const propose = async () => api.openOrUpdate(slug, {
@@ -7715,7 +7715,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         } catch (error) {
           if (error instanceof ApplicationFailure) throw error;
           if (!refusedAsEmpty(error)) throw error;
-          (await record(handle.id, 'pr.skipped', { repo: repo.name, reason: `GitHub has no commits between ${base} and ${repo.branch}` }));
+          (await record(handleTaskId(handle), 'pr.skipped', { repo: repo.name, reason: `GitHub has no commits between ${base} and ${repo.branch}` }));
           continue;
         }
         const { pr, created } = opening;
@@ -7727,10 +7727,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           ...(pr.headSha ? { headSha: pr.headSha } : {}),
           ...(pr.nodeId ? { nodeId: pr.nodeId } : {}),
         };
-        (await record(handle.id, created ? 'pr.opened' : 'pr.updated', { ...ref, base, branch: repo.branch,
+        (await record(handleTaskId(handle), created ? 'pr.opened' : 'pr.updated', { ...ref, base, branch: repo.branch,
           ...(opening.bodyKept ? { descriptionKept: true } : {}) }));
         const byApp = openedByApp.get(api);
-        if (byApp) (await record(handle.id, 'pr.opened-by-app', { repo: repo.name, slug, number: pr.number, url: pr.url,
+        if (byApp) (await record(handleTaskId(handle), 'pr.opened-by-app', { repo: repo.name, slug, number: pr.number, url: pr.url,
           created, userId: byApp.userId, requestedBy: byApp.requestedBy, reason: byApp.reason }));
         opened.push(ref);
       }
@@ -7770,7 +7770,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (ahead.stdout.trim() !== '0') changed.push({ ...candidate, base, ...(await githubPrAccess(handle, candidate)) });
       }
       if (!changed.length) return { prs: [], pending: [] };
-      const pushed = await pushTaskBranches(world, handle, (await gitEnvFor(handle, handle.id)), changed.map(({ repo }) => repo));
+      const pushed = await pushTaskBranches(world, handle, (await gitEnvFor(handle, handleTaskId(handle))), changed.map(({ repo }) => repo));
       const result: UpstreamProposal = { prs: [], pending: [] };
       for (const { repo, slug, api, base, headRepository, canWrite } of changed) {
         if (!pushed.pushed.includes(repo.name)) {
@@ -7790,12 +7790,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const opening = await api.openOrUpdate(slug, { head: repo.branch, base, title, description, headOwner })
             .catch((error) => { if (refusedAsEmpty(error)) return undefined; throw error; });
           if (!opening) {
-            (await record(handle.id, 'pr.skipped', { repo: repo.name, slug,
+            (await record(handleTaskId(handle), 'pr.skipped', { repo: repo.name, slug,
               reason: `GitHub has no commits between ${slug}:${base} and ${headOwner}:${repo.branch}` }));
             continue;
           }
           pr = opening.pr;
-          (await record(handle.id, opening.created ? 'pr.opened' : 'pr.updated',
+          (await record(handleTaskId(handle), opening.created ? 'pr.opened' : 'pr.updated',
             { ...upstreamRef(repo.name, slug, headRepository!, pr), base, branch: repo.branch }));
         }
         if (pr) {
@@ -7803,7 +7803,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           continue;
         }
         const url = upstreamPullRequestUrl(slug, { base, headRepository: headRepository!, head: repo.branch, title, description });
-        (await record(handle.id, 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base, url }));
+        (await record(handleTaskId(handle), 'pr.upstream-pending', { repo: repo.name, slug, headRepository, base, url }));
         result.pending.push({ repo: repo.name, slug, url });
       }
       return result;
@@ -7852,7 +7852,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // landing would reach, so a red or conflicting head goes back to Do before
       // anyone approves it. Reruns are fine; it never changes the PR branch.
       const reviewCi = options?.mode === 'review-ci';
-      const task = (await store.getTask(handle.id));
+      // A pull request of a task with several branches lands through its
+      // parent's world (its `handle.id`), but it is its own task's landing.
+      const taskId = handleTaskId(handle);
+      const task = (await store.getTask(taskId));
       if (!task || !deps.githubApp) {
         return { status: 'needs-authorizer', prs, detail: 'GitHub is not connected for human-attributed merges.' };
       }
@@ -7873,18 +7876,30 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // installed, its sponsor (wiki features/events-and-automations § Who an
       // automation is for). Never someone who has left the organization: their
       // GitHub account no longer merges for it.
-      const taskFor = (await store.taskCreatorUserId(handle.id));
+      const taskFor = (await store.taskCreatorUserId(taskId));
       const organizationId = (await store.getProject(task.projectId))?.organizationId ?? 'org_personal';
       const forLeft = !!taskFor && !(await store.organizationMembership(organizationId, taskFor));
       const creator = forLeft ? undefined : taskFor;
-      const events = await store.eventsOfTypes(handle.id, [
+      const landingTypes = [
         'task.confirmation-voted', 'github.merge.authorization-revoked', 'github.merge.review-stale',
         'github.ci.external-wait', 'github.ci.cancelled-reconciled', 'github.ci.repair-requested',
         'github.ci.rerun-requested', 'github.ci.superseded', 'github.ci.target-red', 'github.ci.terminal-observed',
         'github.ci.triaged', 'github.ci.held', 'github.ci.elsewhere-red', 'github.ci.target-related-change',
         'github.ci.validation-current', 'github.pr.branch-update-requested', 'github.pr.queued',
         'github.pr.review-approved', 'github.pr.review-skipped',
-      ]);
+      ];
+      let events = await store.eventsOfTypes(taskId, landingTypes);
+      // Until tavya-error c3c93b22a5054075 a pull request's landing was recorded
+      // on its parent's task: what those records say of its own pull requests
+      // (never the parent's votes) still counts, so a landing under way keeps
+      // its holds, reruns and repairs across the deploy.
+      if (taskId !== handle.id) {
+        const aboutOwn = (event: { payload?: any }) => prs.some((ref) =>
+          event.payload?.slug === ref.slug && Number(event.payload?.number) === ref.number);
+        const recordedOnWorld = (await store.eventsOfTypes(handle.id, landingTypes.filter((type) => type.startsWith('github.'))))
+          .filter(aboutOwn);
+        if (recordedOnWorld.length) events = [...recordedOnWorld, ...events].sort((a, b) => a.seq - b.seq);
+      }
       const eventAuthorizesCurrentHeads = (event: { payload?: any }) => {
         const heads = event.payload?.githubPrHeads;
         return Array.isArray(heads) && prs.filter((ref) => !ref.merged).every((ref) =>
@@ -7928,7 +7943,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         ...(sponsor ? [sponsor] : []), ...voters.reverse(),
       ])];
       const accountFor = async (userId: string) => userId === creator
-        ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp!.activeUserAccountId(userId))
+        ? (await taskGithubAccountId(taskId)) ?? (await deps.githubApp!.activeUserAccountId(userId))
         : (await deps.githubApp!.activeUserAccountId(userId));
 
       // GitHub could not say who may merge: this landing step is retried (the
@@ -7973,7 +7988,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         try { landedByApp = await appLanding(task, candidates, prs); }
         catch (error) {
           if (!githubRefused(error)) return couldNotCheck(error);
-          console.warn(`[karmax] could not prepare an App merge for ${handle.id}:`, error instanceof Error ? error.message : error);
+          console.warn(`[karmax] could not prepare an App merge for ${taskId}:`, error instanceof Error ? error.message : error);
         }
         if (landedByApp) { actorUserId = landedByApp.userId; actorPermissions = landedByApp.permissions; }
       }
@@ -7984,7 +7999,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // always happens again immediately before a real merge request.
         let eligibleUserIds: string[];
         try {
-          eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(handle.id, ['@project'])),
+          eligibleUserIds = await mergeCapableUsers(deps.githubApp, (await store.humanAudience(taskId, ['@project'])),
             [...new Set(prs.filter((ref) => !ref.merged).map((ref) => ref.slug))]);
         } catch (error) {
           if (!(error instanceof GitHubUnreachableError)) throw error;
@@ -7994,9 +8009,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // (indike-org #77: an operator who is no member started the attempt its
         // chain came from, so no creator was recorded): name them, so the wait
         // says why nobody here asked for it.
-        const actsFor = taskFor ? undefined : (await store.taskPersonUserId(handle.id));
+        const actsFor = taskFor ? undefined : (await store.taskPersonUserId(taskId));
         const outsider = actsFor && !(await store.organizationMembership(organizationId, actsFor)) ? actsFor : undefined;
-        (await record(handle.id, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
+        (await record(taskId, 'github.merge.authorization-required', { eligibleUserIds, repositories: prs.map((ref) => ref.slug),
           ...(taskFor ? { taskFor } : {}), ...(forLeft ? { taskForLeft: true } : {}), ...(outsider ? { outsider } : {}) }));
         // Why nobody it acts for lands it, naming only someone who exists.
         const why = !taskFor
@@ -8033,7 +8048,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         }
       }
       if (landedByApp && !readyCheck && !observeOnly && !inspectExact && !participantPreflight && !claimProviderOnly && !reviewCi)
-        (await record(handle.id, 'github.merge.by-app', { userId: actorUserId, requestedBy: landedByApp.requestedBy,
+        (await record(taskId, 'github.merge.by-app', { userId: actorUserId, requestedBy: landedByApp.requestedBy,
           repositories: prs.filter((ref) => !ref.merged).map((ref) => ref.slug),
           reason: `${landedByApp.requestedBy} has no GitHub account linked; ${BRAND} lets them land work on this branch` }));
       // PR authorship, approval and landing remain attributable to the selected
@@ -8092,7 +8107,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       // new head is accepted as this landing's own (fair landing, above).
       const updateFromTarget = async (ref: TaskPullRequest, current: TaskPullRequest[],
         conflictFingerprint: (message: string) => string | undefined): Promise<GitHubMergeAuthorization> => {
-        (await record(handle.id, 'github.pr.branch-update-requested', {
+        (await record(taskId, 'github.pr.branch-update-requested', {
           ...ref, actorUserId, expectedHeadSha: ref.headSha,
         }));
         let update;
@@ -8106,7 +8121,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             repair: { kind: 'conflict', preserveAuthorization: true, ...(fingerprint ? { fingerprint } : {}) },
           };
         }
-        if (update.headSha) (await record(handle.id, 'github.pr.branch-updated', {
+        if (update.headSha) (await record(taskId, 'github.pr.branch-updated', {
           ...ref, actorUserId, previousHeadSha: ref.headSha, headSha: update.headSha,
         }));
         return {
@@ -8136,7 +8151,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             forbidden: error instanceof GithubApiError && [401, 403, 404].includes(error.status) };
         }
         if (result.ready) {
-          (await record(handle.id, 'github.pr.marked-ready', { ...ref, by: 'app', connectionId: inspection.connectionId }));
+          (await record(taskId, 'github.pr.marked-ready', { ...ref, by: 'app', connectionId: inspection.connectionId }));
           return { ready: true };
         }
         let missing = '';
@@ -8152,7 +8167,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 ? ` Its installation on ${connection!.accountLogin} has not approved Pull requests: Read and write${status!.installationSettingsUrl ? ` (${status!.installationSettingsUrl})` : ''}.`
                 : ' Its App holds Pull requests: Read and write, so GitHub refused for another reason.';
         }
-        (await record(handle.id, 'github.pr.mark-ready-failed', { ...ref, detail: result.message }));
+        (await record(taskId, 'github.pr.mark-ready-failed', { ...ref, detail: result.message }));
         return { ready: false, why: `GitHub answered "${result.message}".${missing}` };
       };
       // `brief` is for people: a line of each check's output, not its log.
@@ -8197,7 +8212,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const state = String(run.conclusion ?? run.status).toLowerCase();
           const observationKey = `${key}:run:${run.id}:attempt:${run.attempt}:state:${state}`;
           if (!recordedObservations.has(observationKey)) {
-            (await record(handle.id, 'github.ci.terminal-observed', {
+            (await record(taskId, 'github.ci.terminal-observed', {
               key, observationKey, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
               runId: run.id, attempt: run.attempt, state, disposition: decision.disposition,
             }));
@@ -8209,7 +8224,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const state = String(run.conclusion ?? run.status).toLowerCase();
           const observation = `${key}:${run.id}:${run.attempt}:${state}`;
           if (recordedCurrents.has(observation)) return;
-          (await record(handle.id, 'github.ci.validation-current', {
+          (await record(taskId, 'github.ci.validation-current', {
             key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
             runId: run.id, attempt: run.attempt, state,
           }));
@@ -8218,7 +8233,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const externalWait = async (key: string, detail: string, exhausted?: string): Promise<GitHubMergeAuthorization> => {
           const previous = events.filter((event) => event.type === 'github.ci.external-wait'
             && event.payload?.key === key).length;
-          (await record(handle.id, 'github.ci.external-wait', { key, slug: ref.slug, number: ref.number,
+          (await record(taskId, 'github.ci.external-wait', { key, slug: ref.slug, number: ref.number,
             candidateHead: ref.headSha, poll: previous + 1 }));
           if (previous + 1 >= MAX_SUPERSEDED_CI_POLLS) return {
             status: 'needs-human', prs: current, actorUserId, releaseAdmission: true,
@@ -8231,7 +8246,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const observationKey = `${key}:run:${runIds[0] ?? 0}:attempt:0:state:${disposition}`;
           const repeated = recordedObservations.has(observationKey);
           if (!repeated) {
-            (await record(handle.id, 'github.ci.terminal-observed', {
+            (await record(taskId, 'github.ci.terminal-observed', {
               key, observationKey, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
               runId: runIds[0] ?? 0, attempt: 0, disposition, inspectionUnavailable: true,
             }));
@@ -8289,7 +8304,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   && reconciliation.successful.id !== inspected.run.id) {
                   const supersession = `${reconciliation.key}:${inspected.run.id}:${inspected.run.attempt}:${reconciliation.successful.id}:${reconciliation.successful.attempt}`;
                   if (!recordedSupersessions.has(supersession)) {
-                    (await record(handle.id, 'github.ci.superseded', {
+                    (await record(taskId, 'github.ci.superseded', {
                       key: reconciliation.key, slug: ref.slug, number: ref.number,
                       candidateHead: ref.headSha, runId: inspected.run.id, attempt: inspected.run.attempt,
                       supersedingRunId: reconciliation.successful.id,
@@ -8320,7 +8335,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   && Number(event.payload?.runId) === inspected.run.id
                   && Number(event.payload?.attempt) === inspected.run.attempt).length;
                 if (prior + 1 < CANCELLED_RUN_RECONCILIATIONS) {
-                  (await record(handle.id, 'github.ci.cancelled-reconciled', {
+                  (await record(taskId, 'github.ci.cancelled-reconciled', {
                     key: reconciliation.key, slug: ref.slug, number: ref.number,
                     candidateHead: ref.headSha, runId: inspected.run.id,
                     attempt: inspected.run.attempt, observation: prior + 1,
@@ -8337,7 +8352,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             } catch (error) {
               inspectionFailures.push({ runId, error });
               actionReconciliationFailed = true;
-              (await record(handle.id, 'github.ci.inspection-failed', {
+              (await record(taskId, 'github.ci.inspection-failed', {
                 ...ref, runId, detail: error instanceof Error ? error.message : String(error),
               }));
             }
@@ -8392,7 +8407,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             && event.payload?.key === fallbackKey);
           if (repairRequested) return (await externalWait(fallbackKey,
             `${briefSummary}\n\nThis exact terminal CI result was already sent for repair, but the pull-request candidate is unchanged. Waiting for a new run or candidate instead of waking Do again.`));
-          (await record(handle.id, 'github.ci.repair-requested', {
+          (await record(taskId, 'github.ci.repair-requested', {
             key: fallbackKey, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
             runId: runIds[0] ?? 0, attempt: 0,
           }));
@@ -8422,7 +8437,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               ...(blocked ? { eligibleUserIds: [actorUserId] } : {}),
             };
           }
-          (await record(handle.id, 'github.ci.rerun-requested', {
+          (await record(taskId, 'github.ci.rerun-requested', {
             ...ref, key, runId: id, observedAttempt: attempt, rerunNumber, ...(reason ? { reason } : {}),
           }));
           return undefined;
@@ -8464,7 +8479,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         const ciHold = async (text: string, waitReason: string, links = true): Promise<GitHubMergeAuthorization> => {
           for (const candidate of [...failing, ...(firstHuman ? [firstHuman] : [])]) if (heldAt(candidate) === undefined) {
             const { id, attempt } = candidate.decision.inspection.run;
-            (await record(handle.id, 'github.ci.held', { key: candidate.key, slug: ref.slug, number: ref.number,
+            (await record(taskId, 'github.ci.held', { key: candidate.key, slug: ref.slug, number: ref.number,
               candidateHead: ref.headSha, runId: id, attempt }));
           }
           const shown = `${text}${links && runLinks ? `\n\n${runLinks}` : ''}`;
@@ -8575,7 +8590,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ? await inspection.api.compare(ref.slug, readiness.baseSha, ref.headSha).then((comparison) => comparison.files, () => undefined)
             : undefined;
           const facts: Facts = { jobs, elsewhere, ...(changedFiles ? { changedFiles } : {}) };
-          (await record(handle.id, 'github.ci.triaged', { key: candidate.key, slug: ref.slug, number: ref.number,
+          (await record(taskId, 'github.ci.triaged', { key: candidate.key, slug: ref.slug, number: ref.number,
             candidateHead: ref.headSha, runId: run.id, attempt: run.attempt, facts }));
           return facts;
         };
@@ -8658,7 +8673,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const linked = status(url ? `[${name}](${url})` : name);
           if (shared && state && (await claimSharedFailureNotice(store, shared, state, now))) {
             const why = state.repair.state === 'none' && state.repair.reason ? ` (${state.repair.reason})` : '';
-            (await record(handle.id, 'task.mentioned', { recipients: ['@admins'], by: 'tavya', ask: false,
+            (await record(taskId, 'task.mentioned', { recipients: ['@admins'], by: 'tavya', ask: false,
               text: `${branch} needs a fix in ${ref.slug}: ${linked}${why}. ${describeFailure(worst.verdict)} (${shared.run.url}).${
                 state.repair.state === 'none' ? '' : ' It has lasted over 4 hours.'} Pull requests that fail the same way wait for it.`.slice(0, 900) }));
           }
@@ -8703,7 +8718,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const checks = [...new Set(worst.verdict.deciding.map(describeFailedJob))];
             if (!events.some((event) => event.type === 'github.ci.target-red' && event.payload?.key === worst.key
               && Number(event.payload?.targetRunId) === run.id)) {
-              (await record(handle.id, 'github.ci.target-red', {
+              (await record(taskId, 'github.ci.target-red', {
                 key: worst.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
                 target, targetRunId: run.id, checks,
               }));
@@ -8717,7 +8732,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             if (updated) return updated;
             const branches = worst.verdict.branches ?? [];
             if (!recordedFor('github.ci.elsewhere-red', worst.key))
-              (await record(handle.id, 'github.ci.elsewhere-red', { key: worst.key, slug: ref.slug, number: ref.number,
+              (await record(taskId, 'github.ci.elsewhere-red', { key: worst.key, slug: ref.slug, number: ref.number,
                 candidateHead: ref.headSha, branches }));
             return awaitRepair(`It fails on ${branches.slice(0, 5).join(', ')} too.`);
           }
@@ -8737,7 +8752,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const moved = await inspection.api.compare(ref.slug, ref.headSha, target).catch(() => undefined);
           const overlap = (moved?.files ?? []).filter((file) => named.has(file));
           if (moved && moved.aheadBy > 0 && overlap.length) {
-            (await record(handle.id, 'github.ci.target-related-change', { key: revision.key, slug: ref.slug, number: ref.number,
+            (await record(taskId, 'github.ci.target-related-change', { key: revision.key, slug: ref.slug, number: ref.number,
               candidateHead: ref.headSha, target, files: overlap.slice(0, 20) }));
             return updateFromTarget(ref, current, (message) =>
               `${ref.slug.toLowerCase()}#${ref.number}:${ref.headSha}:${target}:conflict:${message}`);
@@ -8758,7 +8773,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           return (await rerun(revision, 1, 'unchanged-after-repair'))
             ?? { status: 'waiting', prs: current, actorUserId, detail: 'Rerunning CI' };
         }
-        (await record(handle.id, 'github.ci.repair-requested', {
+        (await record(taskId, 'github.ci.repair-requested', {
           key: revision.key, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
           runId: revision.decision.inspection.run.id, attempt: revision.decision.inspection.run.attempt,
         }));
@@ -8839,7 +8854,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             && event.payload?.slug === ref.slug && Number(event.payload?.number) === ref.number
             && event.payload?.expectedHeadSha === ref.headSha);
           if (requested) {
-            (await record(handle.id, 'github.pr.branch-updated', {
+            (await record(taskId, 'github.pr.branch-updated', {
               ...ref, actorUserId, previousHeadSha: ref.headSha, headSha: live.headSha,
             }));
             ref = { ...next, headSha: live.headSha };
@@ -8848,9 +8863,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           }
         }
         if (!ref.headSha || !live.headSha || ref.headSha !== live.headSha) {
-          (await record(handle.id, 'github.merge.review-stale', { ...ref, reviewedHead: ref.headSha, liveHead: live.headSha }));
+          (await record(taskId, 'github.merge.review-stale', { ...ref, reviewedHead: ref.headSha, liveHead: live.headSha }));
           if (intentAuthorizedLanding) {
-            (await record(handle.id, 'github.merge.authorization-revoked', {
+            (await record(taskId, 'github.merge.authorization-revoked', {
               ...ref, reason: 'head-changed-outside-repair', reviewedHead: ref.headSha, liveHead: live.headSha,
             }));
             return {
@@ -8933,7 +8948,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           }
           if (readiness?.reviewDecision === 'CHANGES_REQUESTED') {
             if (intentAuthorizedLanding)
-              (await record(handle.id, 'github.merge.authorization-revoked', { ...ref, reason: 'changes-requested' }));
+              (await record(taskId, 'github.merge.authorization-revoked', { ...ref, reason: 'changes-requested' }));
             return {
               status: 'needs-revision', prs: current, actorUserId,
               detail: `GitHub reviewers requested changes on pull request ${ref.slug}#${ref.number}. Inspect their review comments and update the proposal.`,
@@ -8971,7 +8986,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               const detail = check.detail?.trim();
               return `- ${check.name}: ${check.state}${check.url ? ` (${check.url})` : ''}${detail ? `\n${detail.slice(0, 12_000)}` : ''}`;
             });
-            (await record(handle.id, 'github.pr.queue-ejected', {
+            (await record(taskId, 'github.pr.queue-ejected', {
               ...ref, actorUserId, reason, removedAt: removal.createdAt,
               ...(removal.beforeCommitSha ? { mergeGroupSha: removal.beforeCommitSha } : {}),
               failedChecks: failedChecks.map((check) => ({ name: check.name, state: check.state, url: check.url })),
@@ -9008,7 +9023,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 const observationKey = `${key}:run:${runId}:attempt:0:state:${providerFailure.disposition}`;
                 const observed = events.some((event) => event.type === 'github.ci.terminal-observed'
                   && (event.payload?.observationKey === observationKey || event.payload?.key === key));
-                if (!observed) (await record(handle.id, 'github.ci.terminal-observed', {
+                if (!observed) (await record(taskId, 'github.ci.terminal-observed', {
                   key, observationKey, slug: ref.slug, number: ref.number, candidateHead: ref.headSha,
                   runId, attempt: 0, disposition: providerFailure.disposition, inspectionUnavailable: true,
                 }));
@@ -9105,8 +9120,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (mayMirrorApproval && !alreadyMirrored && !ref.headRepository) {
           await reviewApi.approve(ref.slug, ref.number, ref.headSha,
             `Approved in ${BRAND} after reviewing this exact pull-request head.`)
-            .then(async () => (await record(handle.id, 'github.pr.review-approved', { ...ref, actorUserId: reviewerUserId })))
-            .catch(async (error) => (await record(handle.id, 'github.pr.review-skipped', {
+            .then(async () => (await record(taskId, 'github.pr.review-approved', { ...ref, actorUserId: reviewerUserId })))
+            .catch(async (error) => (await record(taskId, 'github.pr.review-skipped', {
               ...ref, actorUserId: reviewerUserId, detail: error instanceof Error ? error.message : String(error),
             })));
         }
@@ -9128,7 +9143,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           }
           if (readiness.reviewDecision === 'CHANGES_REQUESTED') {
             if (intentAuthorizedLanding)
-              (await record(handle.id, 'github.merge.authorization-revoked', { ...ref, reason: 'changes-requested' }));
+              (await record(taskId, 'github.merge.authorization-revoked', { ...ref, reason: 'changes-requested' }));
             return {
               status: 'needs-revision', prs: current, actorUserId,
               detail: `GitHub reviewers requested changes on pull request ${ref.slug}#${ref.number}. Inspect their review comments and update the proposal.`,
@@ -9233,7 +9248,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const localSync = await syncGithubTargetToLocal(handle, ref, live.base, ref.headSha);
             lastSha = ref.headSha;
             settled.push(landed);
-            (await record(handle.id, 'github.pr.merged', {
+            (await record(taskId, 'github.pr.merged', {
               ...ref, sha: ref.headSha, actorUserId, strategy: 'front-held-exact-fast-forward',
             }));
             await landedOnGithub(handle, ref, live.base, ref.headSha, readiness.baseSha);
@@ -9302,7 +9317,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               const providerParticipant = participant('provider', 'queued');
               if (providerParticipant) participants.push(providerParticipant);
               settled.push(next);
-              (await record(handle.id, 'github.pr.queued', { ...ref, actorUserId }));
+              (await record(taskId, 'github.pr.queued', { ...ref, actorUserId }));
               continue;
             }
             // GraphQL mutation errors are commonly the capability probe saying
@@ -9325,7 +9340,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                 const providerParticipant = participant('provider', 'queued');
                 if (providerParticipant) participants.push(providerParticipant);
                 settled.push(next);
-                (await record(handle.id, 'github.pr.auto-merge-enabled', { ...ref, actorUserId, mergeMethod }));
+                (await record(taskId, 'github.pr.auto-merge-enabled', { ...ref, actorUserId, mergeMethod }));
                 continue;
               }
             }
@@ -9356,7 +9371,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               queuedOwner = 'provider';
               pendingDetail = 'GitHub auto-merge owns completion while repository requirements are pending.';
               settled.push(next);
-              (await record(handle.id, 'github.pr.auto-merge-enabled', { ...ref, actorUserId, mergeMethod }));
+              (await record(taskId, 'github.pr.auto-merge-enabled', { ...ref, actorUserId, mergeMethod }));
               continue;
             }
           }
@@ -9404,7 +9419,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const localSync = await syncGithubTargetToLocal(handle, ref, live.base, merged.sha);
             settled.push(landed);
             lastSha = merged.sha ?? localSync.sha ?? lastSha;
-            (await record(handle.id, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId, strategy: 'provider-policy' }));
+            (await record(taskId, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId, strategy: 'provider-policy' }));
             await landedOnGithub(handle, ref, live.base, merged.sha);
             continue;
           }
@@ -9442,7 +9457,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             queued = true;
             pendingDetail = 'GitHub accepted the pull request into its merge queue.';
             settled.push(next);
-            (await record(handle.id, 'github.pr.queued', { ...ref, actorUserId }));
+            (await record(taskId, 'github.pr.queued', { ...ref, actorUserId }));
             continue;
           }
           if (queueError) return errorDecision(queueError, current);
@@ -9494,7 +9509,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const localSync = await syncGithubTargetToLocal(handle, ref, live.base, ref.headSha);
             lastSha = ref.headSha;
             settled.push(landed);
-            (await record(handle.id, 'github.pr.merged', {
+            (await record(taskId, 'github.pr.merged', {
               ...ref, sha: ref.headSha, actorUserId, strategy: 'exact-fast-forward',
             }));
             await landedOnGithub(handle, ref, live.base, ref.headSha, readiness?.baseSha);
@@ -9532,7 +9547,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           const localSync = await syncGithubTargetToLocal(handle, ref, live.base, merged.sha);
           lastSha = merged.sha ?? localSync.sha ?? lastSha;
           settled.push(landed);
-          (await record(handle.id, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId }));
+          (await record(taskId, 'github.pr.merged', { ...ref, sha: merged.sha, actorUserId }));
           await landedOnGithub(handle, ref, live.base, merged.sha);
           continue;
         }
@@ -9546,7 +9561,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           queued = true;
           pendingDetail = 'GitHub accepted the pull request into its merge queue.';
           settled.push(next);
-          (await record(handle.id, 'github.pr.queued', { ...ref, actorUserId }));
+          (await record(taskId, 'github.pr.queued', { ...ref, actorUserId }));
           continue;
         }
         const mergeMethod = actorPermissions.get(ref.slug)?.mergeMethod ?? 'merge';
@@ -9559,7 +9574,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           queued = true;
           pendingDetail = 'GitHub auto-merge is enabled for the reviewed pull-request head.';
           settled.push(next);
-          (await record(handle.id, 'github.pr.auto-merge-enabled', { ...ref, actorUserId, mergeMethod }));
+          (await record(taskId, 'github.pr.auto-merge-enabled', { ...ref, actorUserId, mergeMethod }));
           continue;
         }
         const refusal = [merged.message, queueResult?.message, autoMerge?.message].filter(Boolean).join('; ');
@@ -9604,7 +9619,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           status: 'retryable-error', prs: current, actorUserId,
           detail: `GitHub refused to merge pull request ${ref.slug}#${ref.number}: ${refusal || merged.message}`,
         };
-        (await record(handle.id, 'github.pr.merge-waiting', { ...ref, actorUserId, detail: merged.message }));
+        (await record(taskId, 'github.pr.merge-waiting', { ...ref, actorUserId, detail: merged.message }));
         return {
           status: 'waiting', prs: [...settled, next, ...prs.slice(settled.length + 1)], actorUserId,
           detail: merged.message,
@@ -9656,14 +9671,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       prs: TaskPullRequest[],
       actorUserId?: string,
     ): Promise<{ withdrawn: string[]; failed: Record<string, string>; reconciled: TaskPullRequest[] }> {
-      const task = (await store.getTask(handle.id));
-      const actor = actorUserId ?? (await store.taskCreatorUserId(handle.id));
+      const task = (await store.getTask(handleTaskId(handle)));
+      const actor = actorUserId ?? (await store.taskCreatorUserId(handleTaskId(handle)));
       if (!task || !actor || !deps.githubApp) return {
         withdrawn: [], failed: Object.fromEntries(prs.map((ref) => [`${ref.slug}#${ref.number}`, 'no GitHub actor is available'])),
         reconciled: prs,
       };
-      const accountId = actor === (await store.taskCreatorUserId(handle.id))
-        ? (await taskGithubAccountId(handle.id)) ?? (await deps.githubApp.activeUserAccountId(actor))
+      const accountId = actor === (await store.taskCreatorUserId(handleTaskId(handle)))
+        ? (await taskGithubAccountId(handleTaskId(handle))) ?? (await deps.githubApp.activeUserAccountId(actor))
         : (await deps.githubApp.activeUserAccountId(actor));
       const api = prApiForUser(actor, accountId);
       const withdrawn: string[] = [];
@@ -9678,7 +9693,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               ...(live.headSha ? { headSha: live.headSha } : {}) };
             reconciled.push(landed);
             if (live.base) await syncGithubTargetToLocal(handle, ref, live.base, live.mergeCommitSha).catch(() => undefined);
-            (await record(handle.id, 'github.pr.merged', { ...ref, sha: live.mergeCommitSha, actorUserId: actor, strategy: 'provider-raced-cleanup' }));
+            (await record(handleTaskId(handle), 'github.pr.merged', { ...ref, sha: live.mergeCommitSha, actorUserId: actor, strategy: 'provider-raced-cleanup' }));
             await landedOnGithub(handle, ref, live.base, live.mergeCommitSha);
             continue;
           }
@@ -9691,14 +9706,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         if (accepted) {
           withdrawn.push(key);
           reconciled.push(ref);
-          (await record(handle.id, 'github.pr.landing-withdrawn', { ...ref, actorUserId: actor, reason: 'sibling-failed' }));
+          (await record(handleTaskId(handle), 'github.pr.landing-withdrawn', { ...ref, actorUserId: actor, reason: 'sibling-failed' }));
         } else {
           reconciled.push(ref);
           const details = outcomes.map((outcome) => outcome.status === 'fulfilled'
             ? outcome.value.message
             : outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason));
           failed[key] = details.join('; ').slice(0, 2_000);
-          (await record(handle.id, 'github.pr.landing-withdraw-failed', { ...ref, actorUserId: actor, detail: failed[key] }));
+          (await record(handleTaskId(handle), 'github.pr.landing-withdraw-failed', { ...ref, actorUserId: actor, detail: failed[key] }));
         }
       }
       return { withdrawn, failed, reconciled };
@@ -9736,12 +9751,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             : landed ? `${BRAND} merged this branch into \`${outcome.target}\`${as} and pushed it. Closing.`
             : `${BRAND} merged this branch into \`${outcome.target}\` locally${as}, but could not push`
               + ` \`${outcome.target}\` to origin. This pull request stays open until that target lands.`,
-            JSON.stringify([handle.id, 'finalize', outcome.target, outcome.sha, landed])));
+            JSON.stringify([handleTaskId(handle), 'finalize', outcome.target, outcome.sha, landed])));
           const next = { ...ref, state: after.state, merged: after.merged };
-          (await record(handle.id, after.merged ? 'pr.merged' : after.state === 'closed' ? 'pr.closed' : 'pr.open', next));
+          (await record(handleTaskId(handle), after.merged ? 'pr.merged' : after.state === 'closed' ? 'pr.closed' : 'pr.open', next));
           settled.push(next);
         } catch (error) {
-          (await record(handle.id, 'pr.finalize_failed', { ...ref, error: error instanceof Error ? error.message : String(error) }));
+          (await record(handleTaskId(handle), 'pr.finalize_failed', { ...ref, error: error instanceof Error ? error.message : String(error) }));
           settled.push(ref);
         }
       }
@@ -9768,18 +9783,18 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             const next = { ...ref, state: live.state, merged: live.merged,
               ...(live.headSha ? { headSha: live.headSha } : {}) };
             reconciled.push(next);
-            if (live.merged) (await record(handle.id, 'pr.merged', next));
+            if (live.merged) (await record(handleTaskId(handle), 'pr.merged', next));
             continue;
           }
           await worlds.withOperation(handle.id, () => api.commentOnce(ref.slug, ref.number, reason,
-            JSON.stringify([handle.id, 'close', reason])));
+            JSON.stringify([handleTaskId(handle), 'close', reason])));
           const closed = await api.update(ref.slug, ref.number, { state: 'closed' });
           const next = { ...ref, state: closed.state, merged: closed.merged,
             ...(closed.headSha ? { headSha: closed.headSha } : {}) };
           reconciled.push(next);
-          (await record(handle.id, closed.merged ? 'pr.merged' : 'pr.closed', { ...next, reason }));
+          (await record(handleTaskId(handle), closed.merged ? 'pr.merged' : 'pr.closed', { ...next, reason }));
         } catch (error) {
-          (await record(handle.id, 'pr.close_failed', { ...ref, error: error instanceof Error ? error.message : String(error) }));
+          (await record(handleTaskId(handle), 'pr.close_failed', { ...ref, error: error instanceof Error ? error.message : String(error) }));
           reconciled.push(ref);
         }
       }
@@ -9792,7 +9807,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
      * merge is the deliverable; every skip/failure is recorded, never thrown.
      */
     async pushTarget(handle: WorldHandle, target: string): Promise<{ pushed: string[]; skipped: string[] }> {
-      const env = { GIT_TERMINAL_PROMPT: '0', ...(await gitEnvFor(handle, handle.id)) };
+      const env = { GIT_TERMINAL_PROMPT: '0', ...(await gitEnvFor(handle, handleTaskId(handle))) };
       const world = await openWorld(handle);
       const pushed: string[] = [];
       const skipped: string[] = [];
@@ -9815,10 +9830,10 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             ['push', 'origin', repoTarget], env);
           if (push.code === 0) {
             pushed.push(r.name);
-            (await record(handle.id, 'push.done', { repo: r.name, target: repoTarget }));
+            (await record(handleTaskId(handle), 'push.done', { repo: r.name, target: repoTarget }));
           } else {
             skipped.push(r.name);
-            (await record(handle.id, 'push.failed', { repo: r.name, target: repoTarget, detail: (push.stderr || push.stdout).slice(0, 300) }));
+            (await record(handleTaskId(handle), 'push.failed', { repo: r.name, target: repoTarget, detail: (push.stderr || push.stdout).slice(0, 300) }));
           }
         }
         return { pushed, skipped };
@@ -9832,7 +9847,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           : await world.exec('git', ['remote', 'get-url', 'origin'], { cwd: r.repo, env });
         if (hasOrigin.code !== 0) {
           skipped.push(r.name);
-          (await record(handle.id, 'push.skipped', { repo: r.name, reason: 'no origin remote' }));
+          (await record(handleTaskId(handle), 'push.skipped', { repo: r.name, reason: 'no origin remote' }));
           continue;
         }
         const push = appConnected
@@ -9840,7 +9855,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           : await world.exec('git', ['push', 'origin', repoTarget], { cwd: r.repo, env });
         if (push.code === 0) {
           pushed.push(r.name);
-          (await record(handle.id, 'push.done', { repo: r.name, target }));
+          (await record(handleTaskId(handle), 'push.done', { repo: r.name, target }));
         } else {
           skipped.push(r.name);
           (await record(handle.id, 'push.failed', { repo: r.name, target, detail: (push.stderr || push.stdout).slice(0, 300) }));
