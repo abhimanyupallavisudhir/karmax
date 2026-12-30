@@ -1,12 +1,12 @@
 name: Pull a pinned image
 description: >-
-  Pull an image of .github/ci-images by its digest from the first of several
+  Pull an image of .github/ci-images/Dockerfile by its digest from the first of several
   registries that serves it, so no single registry's outage or pull limit
   fails the job (pull.sh says why). Outputs the reference pulled.
 
 inputs:
   image:
-    description: The image as .github/ci-images names it, e.g. postgres:16
+    description: The image as .github/ci-images/Dockerfile names it, e.g. postgres:16
     required: true
   registries:
     description: Repository prefixes to try in order, one per line (e.g. public.ecr.aws/docker/library)

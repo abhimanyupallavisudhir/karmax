@@ -173,7 +173,7 @@ Public on 2026-12-30 (53 jobs, "Data limit exceeded") failed test shards in
 registry before any step can help. So no job depends on one registry:
 
 - **The shards' PostgreSQL** is started in steps, not as a service.
-  `.github/actions/pull-image` pulls the digest pinned in `.github/ci-images`
+  `.github/actions/pull-image` pulls the digest pinned in `.github/ci-images/Dockerfile`
   from the first registry that serves it: `ghcr.io/<owner>/mirror` (with the
   job's own read-only token), ECR Public, Docker Hub (logged in), then
   `mirror.gcr.io`, going through the list again after 10 s and 30 s. It boots
@@ -184,13 +184,12 @@ registry before any step can help. So no job depends on one registry:
   `.github/actions/docker-hub-mirror`: the daemon tries `mirror.gcr.io`
   first and Docker Hub after it.
 
-`.github/workflows/mirror-images.yml` copies each image of `.github/ci-images`
-to GHCR by digest when that file changes on master, weekly and on demand
-(Actions → Mirror CI images → Run workflow). To move PostgreSQL to a newer
-image, put its index digest in `.github/ci-images`
-(`docker buildx imagetools inspect postgres:16 --format '{{json .Manifest}}' | jq -r .digest`);
-until the copy lands on master, CI pulls it from ECR Public, so nothing waits
-on the mirror.
+The pins are `FROM` lines of `.github/ci-images/Dockerfile`, which nothing
+builds: Dependabot proposes each new digest there weekly, as for the images we
+build. `.github/workflows/mirror-images.yml` copies each pinned image to GHCR
+by digest when that file changes on master, weekly and on demand (Actions →
+Mirror CI images → Run workflow); until a new digest's copy is there, CI pulls
+it from the next registry, so nothing waits on the mirror.
 
 ## The live-agent test
 

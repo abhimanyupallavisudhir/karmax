@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pull one image of .github/ci-images by its digest from the first registry
+# Pull one image of .github/ci-images/Dockerfile by its digest from the first registry
 # that serves it, and print the reference pulled ("ref=…", also to
 # $GITHUB_OUTPUT when set).
 #
@@ -14,7 +14,7 @@
 #             every registry failed (default "10 30": three rounds in all).
 # PULL_TIMEOUT  seconds one pull may take (default 300): a stalled registry
 #             costs that, then the next one is tried.
-# CI_IMAGES   the pinned list (default .github/ci-images beside this action).
+# CI_IMAGES   the pinned list (default .github/ci-images/Dockerfile).
 #
 # Why a list: a registry that refuses us fails no job any more. Docker Hub
 # answered GitHub's shared runner IPs with 429s (2026-12-16, task #1482), ECR
@@ -25,8 +25,8 @@ set -uo pipefail
 
 name=${1:?usage: pull.sh <name:tag>}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-images=${CI_IMAGES:-$here/../../ci-images}
-pinned=$(grep -v '^[[:space:]]*#' "$images" | grep -F -m1 -- "$name@sha256:" | tr -d '[:space:]')
+images=${CI_IMAGES:-$here/../../ci-images/Dockerfile}
+pinned=$(awk -v want="$name@sha256:" 'toupper($1) == "FROM" && index($2, want) == 1 { print $2; exit }' "$images")
 case "$pinned" in
   "$name"@sha256:*) ;;
   *) echo "::error::$name is not pinned by digest in $images" >&2; exit 2 ;;

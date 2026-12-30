@@ -138,10 +138,10 @@ describe('PostgreSQL for the test shards', () => {
   });
 });
 
-/** The images CI pulls by digest (.github/ci-images), as name:tag@sha256:…. */
+/** The images CI pulls by digest (.github/ci-images/Dockerfile's FROM lines), as name:tag@sha256:…. */
 function pinnedImages(): string[] {
-  return fs.readFileSync(path.join(repoRoot, '.github', 'ci-images'), 'utf8').split('\n')
-    .map((line) => line.trim()).filter((line) => line && !line.startsWith('#'));
+  return fs.readFileSync(path.join(repoRoot, '.github', 'ci-images', 'Dockerfile'), 'utf8').split('\n')
+    .map((line) => line.trim().split(/\s+/)).filter(([word]) => word?.toUpperCase() === 'FROM').map(([, image]) => image!);
 }
 
 describe('pulling a pinned image from the first registry that serves it', () => {
@@ -154,7 +154,7 @@ describe('pulling a pinned image from the first registry that serves it', () => 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pull-image-'));
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(dir, 'ci-images'), `# pinned\npostgres:16@${digest}\n`);
+    fs.writeFileSync(path.join(dir, 'Dockerfile'), `# pinned\nFROM node:22-slim@sha256:${'b'.repeat(64)}\nFROM postgres:16@${digest}\n`);
     // Logs every call with the Docker configuration it used and what login read on stdin.
     fs.writeFileSync(path.join(bin, 'docker'), `#!/usr/bin/env bash
 input=''; [ "$1" = login ] && input=$(cat)
@@ -166,7 +166,7 @@ done
 echo "$3"
 `, { mode: 0o755 });
     const run = spawnSync(script, [image], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CI_IMAGES: path.join(dir, 'ci-images'),
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CI_IMAGES: path.join(dir, 'Dockerfile'),
         REGISTRIES, PULL_RETRY_DELAYS: '0 0', GITHUB_OUTPUT: path.join(dir, 'output'), GITHUB_STEP_SUMMARY: path.join(dir, 'summary'), ...env },
       encoding: 'utf8',
     });
@@ -218,10 +218,19 @@ echo "$3"
   });
 
   it('refuses an image that is not pinned by digest', () => {
-    const run = pull([], {}, 'node:22');
-    expect(run.status).toBe(2);
-    expect(run.calls).toEqual([]);
-    expect(run.stderr).toContain('node:22 is not pinned by digest');
+    for (const image of ['node:22', 'postgres:1']) {
+      const run = pull([], {}, image);
+      expect(run.status).toBe(2);
+      expect(run.calls).toEqual([]);
+      expect(run.stderr).toContain(`${image} is not pinned by digest`);
+    }
+  });
+
+  // Dependabot proposes each new digest of a FROM line, as for the images we build.
+  it('keeps its pins where Dependabot updates them', () => {
+    const dependabot = parse(fs.readFileSync(path.join(repoRoot, '.github', 'dependabot.yml'), 'utf8'));
+    const docker = dependabot.updates.find((update: { 'package-ecosystem': string }) => update['package-ecosystem'] === 'docker');
+    expect(docker.directories).toContain('/.github/ci-images');
   });
 });
 
@@ -231,11 +240,11 @@ describe('the GHCR mirror of pinned images', () => {
   const run: string = mirror.jobs.mirror.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
 
   it('copies each pinned image when the list changes on master, weekly, and on demand', () => {
-    expect(mirror.on.push).toEqual({ branches: ['master'], paths: ['.github/ci-images', '.github/workflows/mirror-images.yml'] });
+    expect(mirror.on.push).toEqual({ branches: ['master'], paths: ['.github/ci-images/**', '.github/workflows/mirror-images.yml'] });
     expect(mirror.on.schedule).toHaveLength(1);
     expect(mirror.on).toHaveProperty('workflow_dispatch');
     expect(mirror.permissions).toEqual({ contents: 'read', packages: 'write' });
-    expect(run).toContain('.github/ci-images');
+    expect(run).toContain('.github/ci-images/Dockerfile');
   });
 
   it('copies by digest, and fails unless GHCR then serves that same digest', () => {

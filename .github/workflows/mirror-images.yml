@@ -1,21 +1,21 @@
 name: Mirror CI images
 
-# Copies every image of .github/ci-images, by digest, to
+# Copies every image of .github/ci-images/Dockerfile, by digest, to
 # ghcr.io/<owner>/mirror/<name>: the first registry CI pulls it from
 # (.github/actions/pull-image), with the job's own token, so GitHub's shared
 # runner IPs meet no anonymous pull limit there. The copy is the same digest,
 # so it is the same bytes as Docker Hub's, ECR Public's and mirror.gcr.io's,
 # which CI falls back to in that order.
 #
-# It runs when the list changes on master (a new digest: until it has run, CI
-# pulls that one from the next registry), weekly (to put back a copy someone
+# It runs when the list changes on master (a new digest, which Dependabot
+# proposes: until it has run, CI pulls that one from the next registry), weekly (to put back a copy someone
 # deleted) and on demand. A digest already in GHCR costs one manifest read.
 # The package is private unless made public (package settings → visibility);
 # the karmax repository's workflows read it either way, fork pull requests too.
 on:
   push:
     branches: [master]
-    paths: [.github/ci-images, .github/workflows/mirror-images.yml]
+    paths: [.github/ci-images/**, .github/workflows/mirror-images.yml]
   schedule:
     - cron: '41 5 * * 1'
   workflow_dispatch: {}
@@ -49,7 +49,7 @@ jobs:
           owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin >/dev/null
           trap 'docker logout ghcr.io >/dev/null' EXIT
-          grep -v '^[[:space:]]*#' .github/ci-images | tr -d '[:blank:]' | sed '/^$/d' | while read -r pinned; do
+          awk 'toupper($1) == "FROM" { print $2 }' .github/ci-images/Dockerfile | while read -r pinned; do
             name=${pinned%@*} digest=${pinned#*@}
             repository=${name%%:*} tag=${name#*:}
             target="ghcr.io/$owner/mirror/$repository"
