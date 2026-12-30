@@ -299,13 +299,13 @@ const NEW_PROJECT = 'big-idea';
     sh('~/random', 'tavya task new "Sort my photos in whatever manner seems best to you."', path.join(LAPTOP, 'random'));
     await waitStage('random', 'Sort my photos', ['review']);
     await open('random', 'Sort my photos');
-    await shot('photos-review', { tile: page.getByRole('button', { name: 'Albums' }), confirm: page.getByRole('button', { name: /^Confirm/ }) });
+    await shot('photos-review', { tile: page.getByRole('button', { name: 'Albums' }), confirm: page.getByRole('button', { name: /^Finish/ }) });
     await page.getByRole('button', { name: 'Albums' }).first().click();
     await sleep(1500);
     await shot('albums');
     await page.getByRole('button', { name: 'Close' }).first().click();
     await sleep(300);
-    await page.getByRole('button', { name: /^Confirm/ }).first().click();
+    await page.getByRole('button', { name: /^Finish/ }).first().click();
     await waitStage('random', 'Sort my photos', ['done']);
     sh('~/random', 'tavya pull && ls photos', path.join(LAPTOP, 'random'));
     }

@@ -18,7 +18,7 @@ const ACTIONS: Array<[RegExp, string]> = [
   [/^task:conversation:(?:fork|share)$/, 'share or fork tasks’ conversations'], [/^task:review:execute$/, 'run Review actions'],
   [/^task:review:write$/, 'add to Reviews'], [/^task:event:read$/, 'read tasks’ events'], [/^task:escalate$/, 'ask people for decisions'],
   [/^task:git:/, 'publish or import tasks’ branches'], [/^task:manage-own$/, 'manage your own tasks'], [/^task:/, 'change tasks'],
-  [/^review:approve$/, 'confirm Reviews'], [/^(?:confirm|resolve)-decision$/, 'answer this'], [/^merge-into:/, 'land changes on this branch'],
+  [/^review:approve$/, 'finish Reviews'], [/^(?:confirm|resolve)-decision$/, 'answer this'], [/^merge-into:/, 'land changes on this branch'],
   [/^project:create$/, 'create projects'], [/^project:read$/, 'open this project'], [/^project:delete$/, 'delete this project'],
   [/^project:settings:read$/, 'see the project’s settings'], [/^project:settings:write$/, 'change the project’s settings'],
   [/^project:secret:use$/, 'use the project’s secrets'], [/^project:files:share$/, 'share files'], [/^project:files:/, 'open the project’s files'],

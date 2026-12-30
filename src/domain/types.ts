@@ -2272,6 +2272,8 @@ export interface DeclaredAction {
   name: string;
   kind: ActionKind;
   label: string;
+  /** What pressing it does, in a few words: its hover (and tap) tip, e.g. Finish's "Approve and merge the PR". */
+  tip?: string;
   enabled: boolean;
   danger?: boolean;
   args?: ActionArg[];

@@ -279,20 +279,20 @@ describe('in-flight param edits (SPEC §4.5/§5.5)', () => {
       args: [routed({ taskId, repo, prompt: '@write p.txt :: hi\n@review done' }, [human('@creator'), human('@creator')])],
     });
     const detail = async () => (await view(handle)).waitingFor?.detail;
-    await expect.poll(detail, { timeout: 15_000 }).toBe('confirm layer 1/2');
+    await expect.poll(detail, { timeout: 15_000 }).toBe('Review step 1 of 2');
 
     await handle.signal('confirm'); // layer 1 of the OLD route passes
-    await expect.poll(detail, { timeout: 10_000 }).toBe('confirm layer 2/2');
+    await expect.poll(detail, { timeout: 10_000 }).toBe('Review step 2 of 2');
 
     // Swap in a three-layer route: the banked click was for a gate that no longer
     // exists, so the new route plays from its first layer.
     await handle.executeUpdate('updateParams', { args: [{ confirm: { layers: [human('@creator'), human('@creator'), human('@creator')] } }] });
-    await expect.poll(detail, { timeout: 10_000 }).toBe('confirm layer 1/3');
+    await expect.poll(detail, { timeout: 10_000 }).toBe('Review step 1 of 3');
 
     await handle.signal('confirm');
-    await expect.poll(detail, { timeout: 10_000 }).toBe('confirm layer 2/3');
+    await expect.poll(detail, { timeout: 10_000 }).toBe('Review step 2 of 3');
     await handle.signal('confirm');
-    await expect.poll(detail, { timeout: 10_000 }).toBe('confirm layer 3/3');
+    await expect.poll(detail, { timeout: 10_000 }).toBe('Review step 3 of 3');
     await handle.signal('confirm');
     expect((await handle.result()).stage).toBe('done');
   });

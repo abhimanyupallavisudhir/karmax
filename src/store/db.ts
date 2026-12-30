@@ -15764,7 +15764,7 @@ export class Store {
       if (change && 'begin' in change) {
         if (state.reviewId !== change.begin) state = { reviewId: change.begin, excluded: state.excluded, frozen: false };
       } else if (change && 'resourceId' in change) {
-        if (state.frozen) throw new Error('resource choices have already been confirmed');
+        if (state.frozen) throw new Error('resource choices are final: its Review is finished');
         state.excluded = state.excluded.filter((id: string) => id !== change.resourceId);
         if (change.excluded) state.excluded.push(change.resourceId);
       } else if (change && 'freeze' in change) state.frozen = true;

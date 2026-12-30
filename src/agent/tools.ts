@@ -275,7 +275,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'respond_to_sub_task',
     description:
-      'Answer a sub-task that raised to you, or a task you created that asks for your review. action: "open_pr" (its completed work should open a PR and enter Review), "confirm" (approve what it has: lands a PR at Review, or opens the PR of a child whose turn ended without one), "comment" (send guidance/answer its question so it keeps working), "retry" (retry a failed step), "cancel" (abandon it), or "keep_own" (only when its raise offers it: its publication was refused over files it and a newer version changed differently; publish again keeping its version of them). Omit child_task_id to answer all waiting children. The answer is delivered when your current turn ends. A question only a person can answer: pass it to them with escalate(to, note, task_id) instead of relaying it.',
+      'Answer a sub-task that raised to you, or a task you created that asks for your review. action: "open_pr" (its completed work should open a PR and enter Review), "confirm" (Finish: approve what it has: lands a PR at Review, or opens the PR of a child whose turn ended without one), "comment" (send guidance/answer its question so it keeps working), "retry" (retry a failed step), "cancel" (abandon it), or "keep_own" (only when its raise offers it: its publication was refused over files it and a newer version changed differently; publish again keeping its version of them). Omit child_task_id to answer all waiting children. The answer is delivered when your current turn ends. A question only a person can answer: pass it to them with escalate(to, note, task_id) instead of relaying it.',
     parameters: {
       type: 'object',
       properties: {
@@ -696,7 +696,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'propose_project_resource',
     description:
-      'Stage newly-created non-Git task output as a durable candidate for Review. A path must contain no secrets; it is checked now and snapshotted into encrypted object storage when the task reaches Review (refreshed if it changes before Confirm), so keep it in place (Review shows whether it was saved); a vault_item_id references a credential this task just stored without revealing it. The resource becomes a project default on confirmation; reviewers can exclude it with PUT /api/tasks/:taskId/resources/:resourceId/selection {excluded:true} through platform_request. Provide exactly one source (path or vault_item_id) and one target (target_path, target_environment, or target_service). For direct administration, agents with project:settings:write can instead use platform_request on project resources, including storageLocationId and other authorized projects.',
+      'Stage newly-created non-Git task output as a durable candidate for Review. A path must contain no secrets; it is checked now and snapshotted into encrypted object storage when the task reaches Review (refreshed if it changes before Finish), so keep it in place (Review shows whether it was saved); a vault_item_id references a credential this task just stored without revealing it. The resource becomes a project default when its Review is finished; reviewers can exclude it with PUT /api/tasks/:taskId/resources/:resourceId/selection {excluded:true} through platform_request. Provide exactly one source (path or vault_item_id) and one target (target_path, target_environment, or target_service). For direct administration, agents with project:settings:write can instead use platform_request on project resources, including storageLocationId and other authorized projects.',
     parameters: {
       type: 'object',
       properties: {
@@ -717,7 +717,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'propose_environment_change',
     description:
-      "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is confirmed, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
+      "Propose a change to this project's environment recipe (Project Settings → Environment), which every future task's computer is made with. Name only the fields you change, each with its whole new list of commands (other fields stay as they are): setup — system-level, runs before any repository is checked out and is baked into the project's image (apt-get, language toolchains, CLIs installed system-wide); install — per repository, needs its checkout, run by each task's agent before it builds or tests and ahead of time in ready images (npm ci, pip install -r, lake exe cache get); boot — runs every time a computer starts (starting a service). Split a setup script by that rule rather than proposing it whole for one field. Run the commands yourself first. It answers at once: tavya then re-runs each new Install and Boot command in your computer in the background (Install in its repository's checkout), records its exit code and duration, and applies the change only once they pass; you get a message, with the output, if one fails. Setup is checked by the image build applying it starts; you hear if that fails. It goes with your Review and is applied when the Review is finished, unless the reviewer excludes it; with now: true (or when this task will not reach Review soon: long-running or coordinating work) it asks this task's Authorizer to apply it instead. Proposing again replaces your earlier pending proposal. Never ask people to edit these settings by hand: propose the change.",
     parameters: {
       type: 'object',
       properties: {
@@ -1038,7 +1038,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'signal_task',
-    description: `Send a signal to a task (confirm, cancel, retry, or followUp with text; on a CI hold, confirm is Retry CI and repairCi sends the failure to its agent). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
+    description: `Send a signal to a task (confirm: Finish its Review, which approves and lands it; cancel; retry; or followUp with text; on a CI hold, confirm is Retry CI and repairCi sends the failure to its agent). For a followUp, \`role\` optionally addresses one of the task's attached agents (${AGENT_ROLE_NAMES.join(', ')}); it defaults to the Do agent.`,
     parameters: {
       type: 'object',
       properties: {
@@ -1305,7 +1305,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         authorizer_id: { type: 'string', description: 'Explain whether you (or task_id) may call this Authorizer in.' },
         authorized_agent_id: { type: 'string', description: 'An old name of authorizer_id.' },
         avatar_id: { type: 'string', description: 'An old name of authorizer_id.' },
-        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id> (an app\'s question) or confirmation:<task id> (a task waiting on a person).' },
+        request: { type: 'string', description: 'Explain who may decide this request: credential:<id>, spend:<id>, permission:<id>, authorization:<id>, elicitation:<card id> (an app\'s question) or confirmation:<task id> (a task whose Review waits on a person to finish it).' },
         verb: { type: 'string', enum: ['approve', 'deny', 'dismiss'] },
       },
     },
@@ -1543,12 +1543,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'confirm_decision',
     description:
-      'Your verdict, when the workflow asked this turn for one: a Reviewer\'s turn, or the main agent\'s final exact-candidate verification. Review the already-open proposal; do NOT keep building it in this turn. action: "confirm" (accept the candidate), "revise" (return specific repair feedback in `text`), or "reject" (require human Review when the workflow says so). Calling this ends your turn.',
+      'Your verdict, when the workflow asked this turn for one: a Reviewer\'s turn, or the main agent\'s final exact-candidate verification. Review the already-open proposal; do NOT keep building it in this turn. action: "confirm" (Finish: accept the candidate), "revise" (return specific repair feedback in `text`), or "reject" (require human Review when the workflow says so). Calling this ends your turn.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['confirm', 'revise', 'reject'] },
-        otherAttempts: { type: 'string', enum: ['keep', 'cancel'], description: 'On confirmation, keep sibling attempts running and eligible to merge, or cancel them. The first attempt entering Merge fixes this choice for the group.' },
+        otherAttempts: { type: 'string', enum: ['keep', 'cancel'], description: 'On Finish, keep sibling attempts running and eligible to merge, or cancel them. The first attempt entering Merge fixes this choice for the group.' },
         text: { type: 'string', description: 'For revise: the feedback the Do agent should act on. For reject: why the work is being cancelled.' },
       },
       required: ['action'],
@@ -1834,7 +1834,7 @@ export function platformToolHandlers(
       // it remembers this tool): the same decision as confirm_decision.
       if (ctx.role === 'confirm' && (!named || named === self || child?.taskId === self)) {
         const verdict = ({ confirm: 'confirm', comment: 'revise', cancel: 'reject' } as const)[action as 'confirm' | 'comment' | 'cancel'];
-        if (!verdict) return 'You are this task\'s reviewer: decide with confirm_decision ("confirm", "revise" with what to change, or "reject" to cancel it).';
+        if (!verdict) return 'You are this task\'s reviewer: decide with confirm_decision ("confirm" to finish it, "revise" with what to change, or "reject" to cancel it).';
         await ctx.confirmDecision({ action: verdict, ...(args?.text ? { text: String(args.text) } : {}) });
         return `You are this task's reviewer, so this is your decision on its Review: confirm_decision ${verdict}.`;
       }
@@ -2190,7 +2190,7 @@ export function platformToolHandlers(
           : args.target_service ? { kind: 'service', name: String(args.target_service) }
             : { kind: 'environment', name: String(args.target_environment) },
       });
-      await ctx.createReviewInfo({ summary: `Project resource proposed: ${String(args.name ?? '')}. Included on confirmation unless excluded.`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
+      await ctx.createReviewInfo({ summary: `Project resource proposed: ${String(args.name ?? '')}. Included when its Review is finished, unless excluded.`.slice(0, MAX_REVIEW_TEXT_LENGTH) });
       return JSON.stringify(result);
     },
     async propose_environment_change(args) {

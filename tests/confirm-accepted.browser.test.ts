@@ -16,13 +16,13 @@ import { KarmaxApi } from '../src/platform/api.js';
 import { seedProfiles } from '../src/agent/profiles.js';
 
 /**
- * Confirm PR is accepted the moment Temporal takes the signal, but the
+ * Finish is accepted the moment Temporal takes the signal, but the
  * workflow acts on it only at its next workflow task, which for a long history
  * evicted from the worker's cache waits on a replay (pramana#111: two minutes).
- * Meanwhile the page, reloaded or not, says the confirmation is under way
- * instead of offering Confirm PR again.
+ * Meanwhile the page, reloaded or not, says the Finish is under way
+ * instead of offering Finish again.
  */
-it('keeps an accepted Confirm PR under way until the workflow publishes, across a reload', async () => {
+it('keeps an accepted Finish under way until the workflow publishes, across a reload', async () => {
   const priorHome = process.env.KARMAX_HOME;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'confirm-accepted-'));
   process.env.KARMAX_HOME = dir;
@@ -41,7 +41,7 @@ it('keeps an accepted Confirm PR under way until the workflow publishes, across 
     params: { prompt: 'Ship the release', 'agent:do': { provider: 'mock' } } });
   const review = { taskId: task.id, title: task.title, workflow: 'software-dev', stage: 'review', status: 'waiting',
     waitingFor: { kind: 'human', audience: ['@creator'] }, branch: `tavya/${task.id}`, targetBranch: 'main', state: {}, updatedAt: 3821,
-    actions: [{ name: 'confirm', kind: 'signal', label: 'Confirm PR', enabled: true },
+    actions: [{ name: 'confirm', kind: 'signal', label: 'Finish', tip: 'Approve and merge the PR', enabled: true },
       { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true }],
     messages: [{ id: 'm0', role: 'user', text: 'Ship the release', ts: 1 }, { id: 'a1', role: 'agent', text: 'Ready for review.', ts: 2 }] } as any;
   await store.saveView(task.id, review);
@@ -58,15 +58,15 @@ it('keeps an accepted Confirm PR under way until the workflow publishes, across 
     const confirm = foot.locator('[data-act="confirm"]');
     await page.goto(`${running.url}/personal/release/tasks/${task.num}`);
     await confirm.click();
-    await expect.poll(() => foot.locator('.action-pending').textContent()).toBe('Confirming…');
+    await expect.poll(() => foot.locator('.action-pending').textContent()).toBe('Finishing…');
     expect(await confirm.count()).toBe(0);
     expect(signals).toEqual(['confirm']);
-    expect(await page.locator('.toast').first().textContent()).toContain('Confirmed');
+    expect(await page.locator('.toast').first().textContent()).toContain('Finished');
     const screenshots = process.env.KARMAX_SCREENSHOT_DIR;
     if (screenshots) await page.screenshot({ path: path.join(screenshots, 'confirm-accepted.png') });
 
     await page.reload();
-    await expect.poll(() => foot.locator('.action-pending').textContent()).toBe('Confirming…');
+    await expect.poll(() => foot.locator('.action-pending').textContent()).toBe('Finishing…');
     expect(await confirm.count()).toBe(0);
     expect(await foot.locator('[data-act="cancel"]').count()).toBe(1);
 

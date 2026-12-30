@@ -25,7 +25,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
       lastView: { stage: 'review', status: 'active' } };
     const schema = [{ name: 'software-dev', params: [], stages: [{ key: 'do', label: 'Working' }, { key: 'review', label: 'Review' }] }];
     const messages = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? 'agent' : 'user', text: `Message ${i} `.repeat(30), ts: i + 1 }));
-    const actions = [{ name: 'followUp', enabled: true, args: ['text'] }, { name: 'confirm', label: 'Confirm PR', enabled: true },
+    const actions = [{ name: 'followUp', enabled: true, args: ['text'] }, { name: 'confirm', label: 'Finish', tip: 'Approve and merge the PR', enabled: true },
       { name: 'cancel', label: 'Cancel', enabled: true, danger: true }];
 
     const open = async (viewport, colorScheme) => {

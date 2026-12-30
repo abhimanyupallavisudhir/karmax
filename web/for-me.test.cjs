@@ -195,7 +195,7 @@ test('a Status item gone meanwhile is no error to show; anything else is', () =>
 // card from For me. A task's one row draws everything it asks of the reader,
 // each with the server's one-tap answers (#1852, src/domain/ask-answers.ts).
 const ROW_FNS = ['rowAskHtml', 'rowAskDecisionsHtml', 'rowLoadsAsks', 'rowNeedsRequests', 'rowAskView', 'rowRequestsHtml', 'rowShowsAsk',
-  'rowAnswerButtons', 'rowStatusSteps', 'plainStepHow', 'rowDecisionKey', 'rowOrganizationId', 'loadRowDecisions', 'rowReviewArtifacts', 'askLineHtml'];
+  'rowAnswerButtons', 'touchTipDot', 'rowStatusSteps', 'plainStepHow', 'rowDecisionKey', 'rowOrganizationId', 'loadRowDecisions', 'rowReviewArtifacts', 'askLineHtml'];
 const rowContext = (S, api = async () => ({ items: [] })) => vm.createContext({ esc: (value) => String(value), rowDecisions: new Map(), rowDecisionLoads: new Map(),
   rowAskVersions: new Map(), rowAskEpoch: 0, rowAnswered: new Set(), rowAnswering: new Set(), CONNECTION_KINDS: new Set(['connection', 'account', 'project-account']),
   KarmaxMarkdown: { formMediaKind: () => 'image' }, projectById: () => ({ organizationId: 'org_personal' }), avatarDecisionHtml: () => '',
@@ -246,20 +246,20 @@ test('a row that says “Needs you: approval” shows the request’s answers, w
   assert.equal(ctx.rowAskHtml({ id: 't1', projectId: 'p1', lastView: {} }), '');
 });
 
-// The owner (28 Dec 2026): Confirm on the list too. A Review the reader may confirm in one tap carries it, beside the
+// The owner (28 Dec 2026): Finish on the list too. A Review the reader may finish in one tap carries it, beside the
 // artifacts it is reviewed on; one that needs a choice (other attempts, merge rights) only opens.
-test('a Review row: its artifacts and Confirm', async () => {
-  const items = [{ id: 'review:t1', kind: 'review', requestId: 't1', title: 'Review and confirm', open: true, mayDecide: true,
-    inlineAnswers: [{ id: 'confirm', label: 'Confirm', primary: true, unlock: true }] },
+test('a Review row: its artifacts and Finish', async () => {
+  const items = [{ id: 'review:t1', kind: 'review', requestId: 't1', title: 'Review and finish', open: true, mayDecide: true,
+    inlineAnswers: [{ id: 'confirm', label: 'Finish', tip: 'Approve and merge the PR', primary: true, unlock: true }] },
   { id: 'artifact:0', section: 'artifacts', title: 'Screenshot' }, { id: 'artifact:1', section: 'artifacts', title: 'Report' }];
   const ctx = rowContext({ searchResult: { mine: { t1: ['review-requested'] } } }, async (path) => (path.includes('/status') ? { items } : []));
   vm.runInContext(ROW_FNS.map(fn).join('\n'), ctx);
   const t = { id: 't1', projectId: 'p1', lastView: {} };
   await ctx.loadRowDecisions(t);
-  assert.match(ctx.rowAskHtml(t), /data-ask="review:t1"[\s\S]*data-ask-answer="confirm">Confirm<\/button>[\s\S]*2 artifacts/);
+  assert.match(ctx.rowAskHtml(t), /data-ask="review:t1"[\s\S]*data-ask-answer="confirm" title="Approve and merge the PR">Finish<\/button><button type="button" class="info-dot touch-tip"[\s\S]*2 artifacts/);
   items[0].inlineAnswers = undefined;
   ctx.rowAskEpoch = 1;
   await ctx.loadRowDecisions(t);
-  assert.doesNotMatch(ctx.rowAskHtml(t), /Confirm<\/button>/, 'not one tap: the artifacts only, Confirm on the task');
+  assert.doesNotMatch(ctx.rowAskHtml(t), /Finish<\/button>/, 'not one tap: the artifacts only, Finish on the task');
   assert.match(ctx.rowAskHtml(t), /2 artifacts/);
 });

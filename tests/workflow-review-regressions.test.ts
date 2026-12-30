@@ -581,7 +581,7 @@ describe('a landing failure unchanged after its repair', () => {
     expect(hold.waitingFor.audience).toContain('@creator');
     expect(hold.waitingFor.detail).toContain(failure.detail);
     expect(hold.waitingFor.detail).toMatch(/last repair did not change what fails/);
-    expect(hold.waitingFor.detail).toMatch(/Confirm to send it back to the agent/);
+    expect(hold.waitingFor.detail).toMatch(/Authorize GitHub merge sends it back to the agent/);
     expect(hold.landing.detail).toBe(hold.waitingFor.detail);
     expect(hold.actions.map((action: any) => action.name)).toEqual(expect.arrayContaining(['confirm', 'cancel']));
     // Not charged: it was the same observation.
@@ -1298,7 +1298,7 @@ describe('resource publication by sub-tasks', () => {
     expect(merge.args.role).toBe('do');
     expect(merge.view).toMatchObject({ stage: 'review', state: { mergingResources: true } });
     expect(merge.view.messages.at(-1).text)
-      .toBe(`This task is confirmed, but publishing its resources needs you first.\n${guide}\nDo only that, then end your turn: publishing resumes after it.`);
+      .toBe(`This task's Review is finished, but publishing its resources needs you first.\n${guide}\nDo only that, then end your turn: publishing resumes after it.`);
     expect(merge.view.actions).toEqual([]);
     expect(views.some((view) => view.stage === 'escalated')).toBe(false);
     expect(wf.childSignal).not.toHaveBeenCalledWith('raiseFromChild', expect.objectContaining({ type: 'blocked' }));
@@ -2294,13 +2294,13 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     expect(published.some((view) => ['merge', 'done'].includes(view.stage))).toBe(true);
   });
 
-  it('a person reviewing sees it in Review, never as Needs input, with Confirm (no PR to confirm)', async () => {
+  it('a person reviewing sees it in Review, never as Needs input, with Finish that ends the task (no PR to merge)', async () => {
     const views = drive([{ output: REPORT, providerCompleted: true }]);
     await softwareDevV1_30(withRepo(HUMAN));
     expect(neededInput(views)).toBe(false);
     const review = views.find((view) => view.stage === 'review' && view.waitingFor?.kind === 'human');
     expect(review).toBeDefined();
-    expect(review.actions.find((action: any) => action.name === 'confirm')?.label).toBe('Confirm');
+    expect(review.actions.find((action: any) => action.name === 'confirm')).toMatchObject({ label: 'Finish', tip: 'End the task' });
     expect(review.messages.at(-1).text).toBe(REPORT);
   });
 
@@ -2399,7 +2399,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
       const note = notes(views)[0];
       expect(notes(views)).toHaveLength(1);
       expect(note).toContain('"Rebuild each source as a test", "Finish the coin work"');
-      expect(note).toMatch(/Confirm lands it and ends the task/);
+      expect(note).toMatch(/Finish lands it and ends the task/);
       expect(note).toMatch(/pause with needs_input/);
       expect(note).not.toMatch(/open_pr with that branch/);
       // Its second report waits for the person, with Open PR still theirs to press.

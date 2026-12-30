@@ -33,7 +33,7 @@ const { fakeConsole, launch, taskView } = require('../tests/helpers/fake-console
         return view;
       }
       if (p === '/api/organizations/o/views') return orgViews;
-      if (p === '/api/tasks/t') return taskView(task, { actions: [{ name: 'confirm', label: 'Confirm', enabled: true }],
+      if (p === '/api/tasks/t') return taskView(task, { actions: [{ name: 'confirm', label: 'Finish', enabled: true }],
         transcripts: [{ role: 'do', label: 'Agent', messages: [{ id: 'm', role: 'user', text: 'Ship it' }] }] });
     } });
     context.setDefaultTimeout(8000);

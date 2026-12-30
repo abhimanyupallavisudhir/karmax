@@ -7750,3 +7750,6 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 /* The field that takes keys and the phone's keyboard: there, never seen. */
 .tab-view-keys { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; font-size: 16px; caret-color: transparent; pointer-events: none; }
 .tab-view-hint { margin: 0; color: var(--ink-2); font-size: var(--fs-12); text-align: center; overflow-wrap: anywhere; }
+/* Finish's tip where nothing hovers (a phone): an ⓘ beside the button, a tap toasts it; with a mouse the button's own tooltip says it. */
+.info-dot.touch-tip { display: none; }
+@media (hover: none) { .info-dot.touch-tip { display: inline-flex; flex: none; align-self: center; width: 28px; height: 28px; margin-left: -2px; background: transparent; font-size: var(--fs-14); } }

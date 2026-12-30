@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { WorktreeProvider } from '../src/world/worktree.js';
 import { finalizeMerge } from '../src/world/merge.js';
 import { worldRepos } from '../src/world/types.js';
-import { pullRequestHandle, pullRequestView, isPullRequestView } from '../src/world/pr-view.js';
+import { pullRequestHandle, pullRequestView, isPullRequestView, handleTaskId } from '../src/world/pr-view.js';
 import { git, gitOrThrow, ensureIdentity } from '../src/world/git.js';
 
 /**
@@ -57,6 +57,10 @@ describe('a pull request seen as a view of its task\'s world', () => {
     expect(view.repos![0]!.root).toBe(path.join(world.handle.root, '.karmax-injection', 'pull-requests', 'task_child'));
     expect(isPullRequestView(view)).toBe(true);
     expect(isPullRequestView(world.handle)).toBe(false);
+    // The world is the task's; the work done through the view is the pull
+    // request's own task's (tavya-error c3c93b22a5054075).
+    expect(handleTaskId(view)).toBe('task_child');
+    expect(handleTaskId(world.handle)).toBe('t-pr');
 
     // The agent keeps working in its own checkout after shipping.
     await commitIn(docs!.root, 'draft.md', 'not reviewed\n');

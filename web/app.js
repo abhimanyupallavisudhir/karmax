@@ -3742,8 +3742,8 @@ function cfLayerHtml(f, layer, agentDefault) {
   return `<div class="cf-layer" data-kind="${esc(layer.kind)}"${liveAttr}>
     <div class="cf-layer-head route-row">
       <span class="cf-layer-num"></span>
-      <select class="cf-kind" aria-label="Review step" hidden>${[['human', 'Human confirms'], ['agent', 'Agent reviews']].map(([k, l]) => `<option value="${k}" ${k === layer.kind ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>${routeKindSegmented(layer.kind, 'Review step', 'A person confirms, or an agent reviews')}
-      <div class="cf-human" ${isAgent ? 'hidden' : ''}>${audienceComboHtml('cf-audience', audience, 'Who confirms')}</div>
+      <select class="cf-kind" aria-label="Review step" hidden>${[['human', 'Human finishes'], ['agent', 'Agent reviews']].map(([k, l]) => `<option value="${k}" ${k === layer.kind ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>${routeKindSegmented(layer.kind, 'Review step', 'A person finishes, or an agent reviews')}
+      <div class="cf-human" ${isAgent ? 'hidden' : ''}>${audienceComboHtml('cf-audience', audience, 'Who finishes')}</div>
       <span class="cf-layer-tools">
         <button type="button" class="btn sm cf-move" data-dir="-1" title="Move this step up" aria-label="Move this step up">↑</button>
         <button type="button" class="btn sm cf-move" data-dir="1" title="Move this step down" aria-label="Move this step down">↓</button>
@@ -3765,7 +3765,7 @@ function renderConfirmerField(f, own, inherited, alt) {
   const altAttr = alt ? ` data-inherit-alt='${esc(JSON.stringify(alt.value ?? null))}'` : '';
   return `<div class="confirmer-field" data-confirmer="${esc(f.role || f.name)}" data-inherit='${esc(JSON.stringify(inh))}'${altAttr} data-agent-default='${esc(JSON.stringify(agentDefault))}'>
     <div class="cf-layers">${cfListHtml(f, layers, agentDefault)}</div>
-    <div class="cf-empty" ${layers.length ? 'hidden' : ''}>Auto-confirms</div>
+    <div class="cf-empty" ${layers.length ? 'hidden' : ''}>Finishes by itself</div>
     <button type="button" class="btn sm cf-add">+ Add step</button>
   </div>`;
 }
@@ -4474,7 +4474,7 @@ async function confirmMergeRights(action, v) {
     recipients: humanAudienceOptions().filter((option) => !(answer.audience || []).includes(option.value))
       .map((option) => ({ value: option.value, label: option.label.replace(/^(Person|Team) · /, ''),
         kind: option.value.startsWith('user:') ? 'person' : 'group' })),
-    limit: authorizingMerge ? null : { label: 'Confirm anyway', tip: 'Approve now; the merge waits for someone who may merge' },
+    limit: authorizingMerge ? null : { label: 'Finish anyway', tip: 'Approve now; the merge waits for someone who may merge' },
   });
   if (decision?.action === 'limit') return true;
   if (decision?.action === 'ask') {
@@ -8379,7 +8379,7 @@ function connectWs() {
         if ((S.view.longRunning || ev.payload?.longRunning) && !other) loadAgentNotes(S.view, true);
         if (ev.type === 'long-running.changed') refreshTask('params');
       }
-      // A message of mine that waited carried the work on in a new task (after Confirm).
+      // A message of mine that waited carried the work on in a new task (after Finish).
       if (ev.type === 'conversation.pending') for (const { messageId, task } of ev.payload?.continued || [])
         if (S.view?.pendingMessages?.some((p) => p.mine && p.message.id === messageId)) toast(`Continued in #${task.num ?? task.id}`);
       if (ev.type === 'view.updated' || ev.type.includes('stage') || ev.type === 'merge.result' || ev.type === 'turn.result'
@@ -11036,7 +11036,7 @@ function rowAnswerButtons(item) {
   return (item.inlineAnswers || []).map((answer) => {
     const tip = [answer.recommended ? 'Recommended' : '', answer.tip || ''].filter(Boolean).join(' · ');
     return `<button type="button" class="btn sm${answer.primary ? ' primary' : ''}${answer.recommended ? ' rec' : ''}${answer.media ? ' row-media-answer' : ''}" data-ask-answer="${esc(answer.id)}"${tip ? ` title="${esc(tip)}"` : ''}>${answer.media
-      ? `<span class="ask-media" data-media-ref="${esc(answer.media)}" data-kind="${KarmaxMarkdown.formMediaKind(answer.media)}" aria-hidden="true"></span>` : ''}${esc(answer.label)}</button>`;
+      ? `<span class="ask-media" data-media-ref="${esc(answer.media)}" data-kind="${KarmaxMarkdown.formMediaKind(answer.media)}" aria-hidden="true"></span>` : ''}${esc(answer.label)}</button>${answer.id === 'confirm' ? touchTipDot(answer.tip) : ''}`;
   }).join('');
 }
 const CONNECTION_KINDS = new Set(['connection', 'account', 'project-account']);
@@ -14901,7 +14901,7 @@ async function openTaskForm(workflow, draft, seedText, seedParams, opts) {
 // terminal, sub-tasks, branches, priority/tags, notes). Parameters is the only
 // other view, and Status the whole Status card (wiki features/task-status). Every fact appears once. The workflow still owns everything shown —
 // actions, stages, params, widgets and transcripts all come off the declared view;
-// the host only lays them out. Declared actions (Confirm/Cancel/…) live in a
+// the host only lays them out. Declared actions (Finish/Cancel/…) live in a
 // footer bar under the conversation that stays visible on every view.
 const TASK_TABS = [
   { key: 'checkin', label: 'Chat', icon: 'chat' },
@@ -18266,7 +18266,7 @@ async function openReviewGallery(v, index, src = reviewActionSource(v)) {
 }
 
 // A branch's pull request (software-dev ≥1.30) is approved on its own task:
-// the same Confirm its page offers, from its row under Branches.
+// the same Finish its page offers, from its row under Branches.
 function wirePullRequestApprovals() {
   document.querySelectorAll('[data-approve-pr]').forEach((btn) =>
     btn.addEventListener('click', () => approvePullRequest(btn.dataset.approvePr)));
@@ -18886,7 +18886,7 @@ function approvePullRequestButton(row, cls = 'btn sm') {
 // The branches of a task with several (SPEC §11.1), first in its rail: where
 // each one's newest pull request is, linked, approved right in its row when it
 // is a pull request of its own. The task's own proposal has one approval for
-// all its branches: Confirm PR.
+// all its branches: Finish.
 // A checkout as people name it: the project wiki's is "Memory", whatever its folder.
 function checkoutLabel(v, name) {
   return name && name === v?.worldWiki ? `<b title="${esc(name)}">Memory</b>` : `<b>${esc(name)}</b>`;
@@ -19207,7 +19207,7 @@ function conversationReviewInfo(v) {
   const info = v.reviewInfo || {};
   const caption = reviewInfoCaption(info);
   const stalled = info.completion === 'stalled'
-    ? '<div class="review-warn">⚠ The agent stopped without signalling completion — verify before confirming.</div>' : '';
+    ? '<div class="review-warn">⚠ The agent stopped without signalling completion — verify before finishing.</div>' : '';
   return `<div class="msg agent review-info" data-conversation-key="review-info">
     <div class="review-info-line"><span class="role">Review</span>${caption ? `<span class="review-info-caption">${esc(caption)}</span>` : ''}</div>
     ${stalled}
@@ -19264,7 +19264,7 @@ const AUTO_TIP_LEAD = { approve: 'Tired of approving by hand?', review: 'Tired o
 const AUTO_TIP_VERB = { review: 'review', answer: 'answer' };
 const AUTO_TIP_INFO = {
   approve: 'The Authorizer is an agent that approves this project’s requests for you, judging each one. Spending and your personal items still come to you. A web page, file or message a task reads could trick it into granting access.',
-  review: 'An agent Reviewer checks the work, then confirms it or sends it back. You can keep yourself as a later step.',
+  review: 'An agent Reviewer checks the work, then finishes it or sends it back. You can keep yourself as a later step.',
   answer: 'An agent Responder answers the agent’s questions. What only a person can decide still comes to you.',
 };
 const AUTO_TIP_FIELD = { review: 'confirm', answer: 'responder' };
@@ -19319,7 +19319,7 @@ function autoTipKindFor(v) {
     && (v.todos?.items || []).some((item) => item.kind === 'question' && item.wait && item.mayDecide === true)) return 'answer';
   return null;
 }
-// The slot above the message box (and so above Confirm): the tip once the
+// The slot above the message box (and so above Finish): the tip once the
 // server answered, nothing before. Asking is one POST per task and kind.
 function autoTipSlotHtml(v) {
   const kind = autoTipKindFor(v);
@@ -20213,7 +20213,7 @@ function followUpFor(v, t) {
 function followupComposerHtml(v, t) {
   const followUp = followUpFor(v, t);
   if (!followUp) return '';
-  // After Confirm the approved PR lands as it is: a message to the agent
+  // After Finish the approved PR lands as it is: a message to the agent
   // carries the work on in a new task (wiki features/continue-after-confirm):
   // the main agent's while it lands, any agent's once it is done.
   const continues = followUp.label === 'Continue' && (v.stage === 'done' || !t.shared || defaultRecipientFor(v) === 'agent:do');
@@ -23327,7 +23327,7 @@ function waitingText(w) {
   // A paused agent's ask carries the time it carries on without an answer.
   // (When it carries on without one is its tooltip: taskStatus.)
   if (w?.kind === 'human') return 'Needs you: an answer';
-  // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Confirm steps in for.
+  // Another task's agent holds the Review: who ("Task #2 reviews it"), so a person sees whom Finish steps in for.
   if (w?.kind === 'confirm' && w.reviewerTask && typeof w.detail === 'string' && w.detail.trim()) return w.detail.trim().slice(0, 72);
   // A CI failure the target shares: who is fixing it.
   if (w?.kind === 'github' && typeof w.summary === 'string' && w.summary.trim()) return w.summary.trim().slice(0, 96);
@@ -23412,10 +23412,10 @@ function conversationWaitNotice(v) {
       ? said.replace(name, `<a href="${esc(safeHref(w.repairTask.url))}" data-app-link>${name}</a>`) : said;
     return `<div class="msg system wait-notice" role="status"${w.detail ? ` title="${esc(String(w.detail).replace(/\[([^\]\n]+)\]\([^\s)]+\)/g, '$1'))}"` : ''}>${link}</div>`;
   }
-  // Another task's agent holds the Review: who, beside the Confirm that steps in for it (#1629).
+  // Another task's agent holds the Review: who, beside the Finish that steps in for it (#1629).
   if (w?.kind === 'confirm' && w.reviewerTask && w.detail) {
     const canConfirm = (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
-    return `<div class="msg system wait-notice" role="status"${canConfirm ? ' title="Or confirm it yourself."' : ''}>${esc(waitingText(w))}</div>`;
+    return `<div class="msg system wait-notice" role="status"${canConfirm ? ' title="Or finish it yourself."' : ''}>${esc(waitingText(w))}</div>`;
   }
   const reason = w?.kind === 'account' ? accountWaitReason(w) : '';
   if (reason === 'held')
@@ -24133,7 +24133,7 @@ function wireNotes(v) {
 // (the whole card) with it expanded. Seen is per person: Answers, Info and finished
 // work are marked seen (crossed out, folded under "N seen"); seen two weeks
 // ago, or put away, they go to the Archive. With nothing left open and a
-// Review waiting on the reader, the card's foot is the one Confirm.
+// Review waiting on the reader, the card's foot is the one Finish.
 
 // What each kind of derived Needs-you item is: a glyph and its tooltip.
 const TODO_KINDS = {
@@ -24212,13 +24212,13 @@ function sortedTodos(items) {
 }
 
 // What the card and the Status tab show: the items, minus a Review the card's
-// "All done → Confirm" already offers (one Confirm, never two).
+// "All done → Finish" already offers (one Finish, never two).
 function todoView(v) {
   const all = sortedTodos(v.todos?.items || []);
   const targets = todoConfirmTargets(v);
   const open = all.filter((item) => !todoIsReview(item) && (itemSection(item) === 'you' || itemSection(item) === 'work') && !todoClosed(item));
   // Someone else's Review reads "All done" only on a card that had items: one
-  // that never had one shows only for a Confirm that is the reader's.
+  // that never had one shows only for a Finish that is the reader's.
   const listed = all.filter((item) => !todoIsReview(item));
   const allDone = !open.length && targets.some((target) => target.mine || (listed.length && (target.other || target.pending)));
   const items = allDone ? listed : all;
@@ -24288,7 +24288,7 @@ function todoByline(item) {
     item.withdrawn && `Withdrawn${item.withdrawn.reason ? `: ${item.withdrawn.reason}` : ''}`,
     item.done && item.doneByLabel && `Done by ${item.doneByLabel}${item.doneAt ? `, ${fmtWhen(item.doneAt)}` : ''}`,
     todoIsDerived(item) && item.mayDecide === false && item.waitingOn && `Waiting on ${item.waitingOn}`,
-    todoIsDerived(item) && item.asMaintainer && `Waits on ${item.waitingOn || 'someone else'} · you can confirm as maintainer`,
+    todoIsDerived(item) && item.asMaintainer && `Waits on ${item.waitingOn || 'someone else'} · you can finish it as maintainer`,
     item.seenAt && !item.unseen && (item.putAway ? `Put away ${fmtWhen(item.seenAt)}` : `Seen ${fmtWhen(item.seenAt)}`),
   ].filter(Boolean).join(' · ');
 }
@@ -24864,10 +24864,10 @@ const MAINTAINER_CONFIRM_TIP = 'You are not asked, but a maintainer of this proj
 const WAITING_CONFIRM_TIP = 'Only they, or a maintainer of this project, can decide this.';
 function maintainerConfirmNote(signal, name = 'confirm') {
   if (!signal?.asMaintainer) return '';
-  return `<span class="task-sub confirm-as-maintainer" title="${esc(MAINTAINER_CONFIRM_TIP)}">Waits on ${esc(signal.waitingOn || 'someone else')} · you can ${name === 'openPr' ? 'open it' : 'confirm'} as maintainer</span>`;
+  return `<span class="task-sub confirm-as-maintainer" title="${esc(MAINTAINER_CONFIRM_TIP)}">Waits on ${esc(signal.waitingOn || 'someone else')} · you can ${name === 'openPr' ? 'open it' : 'finish it'} as maintainer</span>`;
 }
 
-// What the card's Confirm would act on: the task's own proposal in Review and
+// What the card's Finish would act on: the task's own proposal in Review and
 // each pull request of its own (several branches) not confirmed yet. `mine`:
 // it waits on this person; `blocked`: it cannot be confirmed now, and why.
 function todoConfirmTargets(v) {
@@ -24898,15 +24898,17 @@ function todoConfirmTargets(v) {
   return targets;
 }
 
-// "Confirm PR", or "Confirm N PRs" for more than one.
-function todoConfirmLabel(targets) {
+// What the card's Finish does, as its tip: "Approve and merge the PR", "… the 3 PRs"
+// for more than one, or the Review's own tip (a report: "End the task").
+function todoConfirmTip(targets) {
   const count = targets.reduce((sum, target) => sum + Math.max(1, target.prs.length), 0);
-  if (count > 1) return `Confirm ${count} PRs`;
+  if (count > 1) return `Approve and merge the ${count} PRs`;
   const only = targets[0];
-  return only?.kind === 'own' && !only.prs.length && !/\bPR\b/.test(only.action?.label || '') ? 'Confirm' : 'Confirm PR';
+  if (only?.kind === 'own' && !only.prs.length) return only.action?.tip || finishTip(null, only.action) || 'Approve and merge the PR';
+  return 'Approve and merge the PR';
 }
 
-// The "All done" line: the Confirm the Review would offer this person, or —
+// The "All done" line: the Finish the Review would offer this person, or —
 // when it is someone else's — just "All done".
 function todoAllDoneHtml(v, targets) {
   const mine = targets.filter((target) => target.mine);
@@ -24914,25 +24916,25 @@ function todoAllDoneHtml(v, targets) {
   const pending = targets.some((target) => target.pending);
   const waiting = targets.filter((target) => target.other).map((target) => target.waiting).filter(Boolean);
   if (!mine.length) {
-    const tip = pending ? 'Confirming…' : waiting[0] || 'Someone else confirms this';
+    const tip = pending ? 'Finishing…' : waiting[0] || 'Someone else finishes this';
     return `<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="${esc(tip)}">All done</span>${pending
-      ? '<button type="button" class="btn sm primary action-pending" disabled aria-busy="true">Confirming…</button>' : ''}</div>`;
+      ? '<button type="button" class="btn sm primary action-pending" disabled aria-busy="true">Finishing…</button>' : ''}</div>`;
   }
-  const label = todoConfirmLabel(mine);
+  const tip = todoConfirmTip(mine);
   const reasons = blocked.map((target) => `${target.label}: ${target.blocked}`).join('\n');
   const several = targets.length > 1;
   const open = S.todoPrsOpen === v.taskId;
   const prLink = (pr) => pr?.url ? `<a href="${esc(safeHref(pr.url))}" target="_blank" rel="noopener" class="todo-pr-link">#${esc(pr.number)}</a>` : '';
   const rows = targets.map((target) => `<li class="todo-pr" data-todo-target="${esc(target.id)}">
       <span class="todo-pr-name" title="${esc(target.label)}">${esc(target.label)}</span>${target.prs.map(prLink).join(' ')}
-      ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}">Confirm</button>`
-        : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else confirms this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
+      ${target.mine ? `<button type="button" class="btn sm" data-todo-confirm-one="${esc(target.id)}" title="${esc(todoConfirmTip([target]))}">Finish</button>`
+        : `<span class="chip ${target.blocked ? 'blocked' : 'waiting'}" title="${esc(target.blocked || target.waiting || 'Someone else finishes this')}">${esc(target.blocked ? 'Blocked' : 'Not yours')}</span>`}
     </li>`).join('');
   const asMaintainer = mine.find((target) => target.asMaintainer)?.asMaintainer;
   return `<div class="todo-alldone" id="todo-alldone">
       <span class="todo-alldone-text">All done</span>${maintainerConfirmNote(asMaintainer)}
-      <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't confirm yet:\n${reasons}`)}"` : ''}>
-        <button type="button" class="btn sm primary" id="todo-confirm" data-label="Confirm PR" ${blocked.length ? 'disabled' : ''}>${esc(label)}</button>
+      <span class="todo-confirm-wrap"${blocked.length ? ` title="${esc(`Can't finish yet:\n${reasons}`)}"` : ''}>
+        <button type="button" class="btn sm primary" id="todo-confirm" data-label="Finish"${blocked.length ? '' : ` title="${esc(tip)}"`} ${blocked.length ? 'disabled' : ''}>Finish</button>${blocked.length ? '' : touchTipDot(tip)}
       </span>
       ${several ? `<button type="button" class="btn sm ghost todo-prs-toggle" id="todo-prs-toggle" aria-expanded="${open}" title="Each pull request">${open ? '▴' : '▾'}</button>` : ''}
     </div>
@@ -25001,7 +25003,7 @@ function answeredText(action) {
   if (action?.agentWords) return `Answered: ${label}`;
   const resent = resentText(label);
   if (resent) return resent;
-  return /^Confirm\b/.test(label) ? 'Confirmed' : /^Done\b/.test(label) ? 'Done' : /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
+  return /^(?:Finish|Confirm)\b/.test(label) ? 'Finished' : /^Done\b/.test(label) ? 'Done' : /^I did it\b/.test(label) ? 'Done' : /^Deny\b/.test(label) ? 'Denied' : /^Decline\b/.test(label) ? 'Declined' : /^Apply\b/.test(label) ? 'Applied'
     : /^(?:Approve|Retry)\b/.test(label) ? 'Approved' : /^Accept\b/.test(label) ? 'Accepted' : /^(?:No charge|Not charged)\b/.test(label) ? 'Returned to the budget'
     : /^Charged\b/.test(label) ? 'Counted as spent' : /^(?:Pay once|This task|Always)\b/.test(label) ? 'Approved' : 'Allowed';
 }
@@ -25021,7 +25023,7 @@ async function answerTodo(v, item, index, button) {
   await refreshTask('todos');
 }
 
-// The card's Confirm runs exactly what the Review offers: the footer's Confirm
+// The card's Finish runs exactly what the Review offers: the footer's Finish
 // for the task's own proposal, each pull request's own Approve for those of
 // several branches — never a second path.
 async function confirmFromTodos(v, button, targets) {
@@ -25272,7 +25274,7 @@ function restoreTodoFocus() { roveStatusAll(document.getElementById('task-status
 // item's markdown, forms answered in place, ticking, a work item's status,
 // marking seen, putting away, adding, editing title and body (Write/Preview),
 // deleting one's own; each section newest first (sortedTodos); at its foot
-// what else waits on the person: the Review, its pull requests' Confirm,
+// what else waits on the person: the Review, its pull requests' Finish,
 // changed files, resources. On a focused row ↑/↓ move, Enter opens, Space
 // ticks (or marks seen), R replies; every other key is the page's. While it is
 // open the rail does not repeat the card. `S.statusTab`, per task:
@@ -25582,7 +25584,7 @@ function statusArtifactsTabHtml(v, items, held, state) {
 
 // The tab's foot: what else waits on the person, otherwise at the end of the
 // conversation — the Review's caption and actions, its pull requests
-// with All done → Confirm, the changed files, and the resources to include.
+// with All done → Finish, the changed files, and the resources to include.
 function statusFootHtml(v) {
   const { targets, allDone } = todoView(v);
   const atReview = v.stage === 'review' && !['done', 'cancelled', 'failed'].includes(v.status);
@@ -25603,12 +25605,12 @@ function statusFootHtml(v) {
   const widgets = renderWidgetGroups(S.widgets);
   const resources = atReview && !S.publicView ? '<div class="status-resources" data-status-resources></div>' : '';
   if (!review && !allDone && !prs && !widgets && !resources) return '';
-  // The task's own Confirm is docked right below the tab (the page's actions):
+  // The task's own Finish is docked right below the tab (the page's actions):
   // "All done" offers its own only for what that one does not confirm, other
-  // branches' pull requests — one Confirm, never two.
+  // branches' pull requests — one Finish, never two.
   const footerConfirms = targets.every((target) => target.kind === 'own') && (v.actions || []).some((action) => action.name === 'confirm' && action.enabled);
   const done = !allDone ? '' : footerConfirms
-    ? '<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="Confirm below">All done</span></div>' : todoAllDoneHtml(v, targets);
+    ? '<div class="todo-alldone" id="todo-alldone"><span class="todo-alldone-text" title="Finish below">All done</span></div>' : todoAllDoneHtml(v, targets);
   return `<div class="status-foot-head">Review</div>${done}${prs}${review}${widgets}${resources}`;
 }
 
@@ -25741,7 +25743,7 @@ function wireStatusTab(host) {
       if (row && !event.target.closest('.todo-detail, .status-reply-box, .status-reply-sent, input, textarea, select, form')) toggle(row.dataset.todoId);
       return;
     }
-    // The foot's own controls (Confirm, review actions, resources) are wired where they are drawn, as are an item's attachments,
+    // The foot's own controls (Finish, review actions, resources) are wired where they are drawn, as are an item's attachments,
     // the message box and Reply here.
     if (button.closest('#status-foot') && !button.closest('.todo-alldone, .todo-prs')) return;
     if (button.closest('#status-tab > :is(.ck-end, .ck-latest-dock)')) return;
@@ -25882,7 +25884,7 @@ function statusItemLabel(item) {
   const files = item.attachments?.length || 0;
   if (files) states.push(files === 1 ? '1 attachment' : `${files} attachments`);
   if (todoIsDerived(item) && item.mayDecide === false && item.waitingOn) states.push(`Waiting on ${item.waitingOn}`);
-  if (todoIsDerived(item) && item.asMaintainer) states.push(`Waits on ${item.waitingOn || 'someone else'}, you can confirm as maintainer`);
+  if (todoIsDerived(item) && item.asMaintainer) states.push(`Waits on ${item.waitingOn || 'someone else'}, you can finish it as maintainer`);
   return [item.title, item.line, ...states].filter(Boolean).join(', ');
 }
 
@@ -26606,7 +26608,7 @@ function displayParam(f, val) {
   if (f.type === 'computer') return computerSummary(val);
   if (f.type === 'confirmer') {
     const layers = cfLayersOf(val);
-    if (!layers.length) return 'Auto-confirms';
+    if (!layers.length) return 'Finishes by itself';
     return layers.map((l) => (l.kind === 'agent' ? `Agent (${agent(l)})` : (l.audience || ['@creator']).join(', '))).join(' → ');
   }
   if (f.type === 'responder') {
@@ -26834,20 +26836,35 @@ function taskActionLabel(v, action) {
   if (action.name === 'openPr' && action.label === 'Review anyway') return action.label;
   if (action.name === 'openPr')
     return hasOpenPullRequest(v) ? 'Back to review' : 'Manually send to review';
-  // Waiting for the person to open the upstream pull request: Confirm checks now.
+  // Waiting for the person to open the upstream pull request: Finish checks now.
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason === 'merge')
     return 'I opened it';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human' && v.waitingFor.reason === 'ci')
     return 'Retry CI';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.kind === 'human')
     return 'Authorize GitHub merge';
+  // A view published before the rename still says Confirm (PR): it is Finish now (#1870).
+  if (action.name === 'confirm' && /^Confirm(?: PR)?$/.test(action.label || '')) return 'Finish';
   return action.label || action.name;
+}
+
+// Finish's tip for a view published before the server declared one (`action.tip`): its label said PR or not.
+function finishTip(v, action) {
+  if (!/^Confirm\b/.test(action?.label || '')) return '';
+  if (!/\bPR\b/.test(action.label)) return 'End the task';
+  return `Approve and merge the ${(v?.prs || []).filter((pr) => pr?.state === 'open' && !pr.merged).length > 1 ? 'PRs' : 'PR'}`;
+}
+
+// A server-declared tip (Finish's) a phone can open too: an ⓘ by the button, shown only where nothing hovers.
+function touchTipDot(tip) {
+  return tip ? `<button type="button" class="info-dot touch-tip" title="${esc(tip)}" aria-label="${esc(tip)}">ⓘ</button>` : '';
 }
 
 // What a task's main buttons do, in a sentence, for whoever has not pressed them before.
 function taskActionTip(v, action) {
   const target = v?.targetBranch || 'main';
-  if (action.name === 'confirm' && v?.stage === 'review') return `Approve this work. tavya then adds it to ${target}.`;
+  // Finish says what it does (the server's tip: "Approve and merge the PR", "End the task").
+  if (action.name === 'confirm' && v?.stage === 'review') return action.tip || finishTip(v, action) || `Approve this work. tavya then adds it to ${target}.`;
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.reason === 'ci') return 'Run the failed CI jobs again.';
   if (action.name === 'repairCi') return 'Ask the agent to find the cause and fix it.';
   if (action.name === 'confirm' && v?.stage === 'merge' && v.waitingFor?.reason !== 'merge') return 'Let tavya merge this on GitHub as you.';
@@ -26899,7 +26916,7 @@ function taskActions(v) {
   let slot = 0; // digits 1–9 press the Nth ENABLED button (see the command registry)
   let waitingShown = false;
   for (const a of simple) {
-    // Confirm and Open PR while it waits on people: only for whom their route allows (the server's `humanSignals`).
+    // Finish and Open PR while it waits on people: only for whom their route allows (the server's `humanSignals`).
     const signal = v.humanSignals?.[a.name];
     if (signal && !signal.allow) {
       if (!waitingShown && signal.waitingOn) html += `<span class="task-sub" title="${esc(WAITING_CONFIRM_TIP)}">Waiting on ${esc(signal.waitingOn)}</span>`;
@@ -26911,11 +26928,13 @@ function taskActions(v) {
     const label = checking ? 'Checking…' : taskActionLabel(v, a);
     const kbd = a.enabled && slot < 9 ? `<span class="kbd">${++slot}</span>` : '';
     // `data-label` carries the bare label because the keyboard digit renders
-    // INSIDE the button: reading `textContent` yields "Confirm1", which fails
-    // actionToast's standard-verb match and produced "Confirm1 — done" instead
-    // of "Confirmed" on the most-used control in the app.
+    // INSIDE the button: reading `textContent` yields "Finish1", which fails
+    // actionToast's standard-verb match and produced "Finish1 — done" instead
+    // of "Finished" on the most-used control in the app.
     const tip = taskActionTip(v, a);
     html += `<button class="btn ${cls}" data-act="${esc(a.name)}" data-label="${esc(label)}"${tip ? ` title="${esc(tip)}"` : ''} ${a.enabled && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''}>${esc(label)}${kbd}</button>`;
+    // Finish's tip on a phone, where a tap on the button would press it.
+    if (a.name === 'confirm' && v?.stage === 'review' && a.enabled && !checking) html += touchTipDot(tip);
     if (signal?.asMaintainer) html += maintainerConfirmNote(signal, a.name);
   }
   // Target-branch editing lives in the Parameters tab (paramsSection), which
@@ -26928,7 +26947,7 @@ function taskActions(v) {
 }
 /** A cancel during a landing step (publishing data, merging) waits for the step to end. */
 const CANCEL_PENDING_TOAST = 'Cancels when this step ends';
-const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR…', retry: 'Retrying…', repairCi: 'Sending…' };
+const ACCEPTED_ACTION_LABELS = { confirm: 'Finishing…', openPr: 'Opening PR…', retry: 'Retrying…', repairCi: 'Sending…' };
 
 /**
  * One phrasing for "that action went through", used by the task footer, the command
@@ -26940,20 +26959,21 @@ const ACCEPTED_ACTION_LABELS = { confirm: 'Confirming…', openPr: 'Opening PR�
  * both toasted "Confirmed", contradicting the button the user had just clicked.
  */
 function actionToast(signal, label) {
-  if (signal === 'confirm' && String(label).toLowerCase() === 'done') return 'Confirmation sent';
-  const standard = { confirm: 'confirm', openPr: 'manually open & confirm pr', cancel: 'cancel', finish: 'cancel', retry: 'retry', resume: 'resume', followUp: 'send' };
-  const done = { confirm: 'Confirmed', openPr: 'Opening PR and requesting confirmation', cancel: 'Cancelled', finish: 'Cancelling', retry: 'Retrying', resume: 'Resumed', followUp: 'Sent' };
+  if (signal === 'confirm' && String(label).toLowerCase() === 'done') return 'Finished';
+  const standard = { confirm: 'finish', openPr: 'manually open & confirm pr', cancel: 'cancel', finish: 'cancel', retry: 'retry', resume: 'resume', followUp: 'send' };
+  const done = { confirm: 'Finished', openPr: 'Opening PR and sending it to Review', cancel: 'Cancelled', finish: 'Cancelling', retry: 'Retrying', resume: 'Resumed', followUp: 'Sent' };
   const text = String(label || signal).trim();
   if (signal === 'openPr' && text.toLowerCase() === 'return to review & confirm') return 'Returning to Review';
-  if (signal === 'confirm' && text.toLowerCase() === 'confirm pr') return 'Confirmed';
+  // Its former labels (a view published before the rename).
+  if (signal === 'confirm' && /^confirm(?: pr)?$/.test(text.toLowerCase())) return 'Finished';
   if (signal === 'confirm' && text.toLowerCase() === 'retry ci') return 'Rerunning CI';
   if (signal === 'repairCi') return 'Sent to the agent';
   return text.toLowerCase() === standard[signal] ? done[signal] : `${text} — done`;
 }
 
-const MANUAL_OPEN_PR_CONFIRMATION = "Open and confirm this proposal if you are authorized? Make sure the agent’s work is complete.";
-const ERROR_OPEN_PR_CONFIRMATION = 'Commit all preserved changes, open the PR, and confirm it if you are authorized?';
-const returnToReviewConfirmation = () => `Return this pull request to Review and confirm it if you are authorized? ${siteName()} will first verify that the current proposal is clean and committed.`;
+const MANUAL_OPEN_PR_CONFIRMATION = "Open this proposal and finish it if you are authorized? Make sure the agent’s work is complete.";
+const ERROR_OPEN_PR_CONFIRMATION = 'Commit all preserved changes, open the PR, and finish it if you are authorized?';
+const returnToReviewConfirmation = () => `Return this pull request to Review and finish it if you are authorized? ${siteName()} will first verify that the current proposal is clean and committed.`;
 
 function confirmTaskAction(action, v = S.view) {
   if (action === 'cancel') return confirm('Cancel this task?');
@@ -27042,7 +27062,7 @@ function wireActions(v) {
 }
 
 // A task's declared action, as its footer button runs it — and every other
-// button that offers the same action (the to-do card's Confirm): the same
+// button that offers the same action (the to-do card's Finish): the same
 // checks, dialogs, signal and feedback.
 async function runTaskAction(v, act, btn) {
   if (btn.disabled || !confirmTaskAction(act, v)) return;
@@ -27741,7 +27761,7 @@ function postReply(v, role, payload) {
     : api(`/api/tasks/${v.taskId}/signal`, { method: 'POST', body: JSON.stringify({ signal: 'followUp', role,
       ...Object.fromEntries(Object.entries(payload).filter(([k]) => k !== 'to' && k !== 'agents')) }) });
 }
-// After Confirm a message carries the work on in a new task: go there.
+// After Finish a message carries the work on in a new task: go there.
 function followContinuation(v, result) {
   toast(`Continuing in #${result.continuedIn.num ?? result.continuedIn.id}`);
   refreshTasks();
@@ -27823,7 +27843,7 @@ function wireFollowupBox(view, box) {
     let sent = false;
     try {
       // The recipient chip is the message's first mention, sent as if typed —
-      // but after Confirm the message starts a new task (Continue), whose
+      // but after Finish the message starts a new task (Continue), whose
       // prompt names no agent of this one: there it only picks who carries on.
       const said = shared ? chippedText(v, key, text) : { text, mentions: [] };
       const sealed = (v.actions || []).find((a) => a.name === 'followUp')?.label === 'Continue';
@@ -48308,7 +48328,7 @@ const SITE_FUNNEL = [
   ['signups', 'Opened sign-up', 'Visitors who opened Sign in or Create account'],
   ['accounts', 'Accounts', 'Accounts created'],
   ['firstTasks', 'First task', 'Organizations that started their first task'],
-  ['firstConfirmed', 'First task done', 'Organizations whose first task was confirmed'],
+  ['firstConfirmed', 'First task done', 'Organizations whose first task was finished'],
 ];
 const trafficInt = (n) => Number(n || 0).toLocaleString();
 function siteTrafficRange(days) {

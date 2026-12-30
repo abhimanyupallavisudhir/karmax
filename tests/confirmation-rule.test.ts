@@ -49,7 +49,7 @@ describe('judgeConfirmation: who may answer a task waiting on people', () => {
     expect(decision.allow).toBe(false);
     expect(decision.missing).toEqual({ capability: 'review:approve', text: 'a maintainer\'s role in this project' });
     expect(decision.whoCanGrant).toEqual(['user:dana', 'user:olga', 'user:max']);
-    expect(decision.summary).toBe('It waits on Dana Dev. To confirm it for them, you need to be a maintainer of this project; {grantors} can');
+    expect(decision.summary).toBe('It waits on Dana Dev. To finish it for them, you need to be a maintainer of this project; {grantors} can');
     expect(decision.whoCanGrantText).toBe('Dana Dev or Olga Owner or Max Maintainer');
     // No rule names in what the person reads.
     expect(decision.summary).not.toMatch(/review:approve|capability/);

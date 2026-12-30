@@ -37,7 +37,7 @@ it('clones a task as its cloud world, runs a command there, and pushes edited da
   expect(JSON.parse(pushed.stdout)).toMatchObject({ resources: { raw_data: 'pushed' }, imported: { resources: [f.data.id], parked: true } });
   expect(files(path.join(world.handle.root, 'data'))).toEqual(files(path.join(ws, 'site', 'data')));
   expect(fs.existsSync(path.join(world.handle.root, 'data', 'from-agent.txt'))).toBe(false);
-  // The project's version is unchanged: the task publishes at Confirm.
+  // The project's version is unchanged: the task publishes at Finish.
   expect((await f.store.getResourceAttachment(f.data.id))?.currentRevisionId).toBe(f.first.id);
   expect((await f.store.eventsSince(task.id, 0)).some((event) => event.type === 'world.resource-imported')).toBe(true);
 

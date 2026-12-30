@@ -254,7 +254,7 @@ describe('continue after Confirm', () => {
     expect(f.started).toEqual([]);
     await expect(f.api.continueTask(owner, f.source.id, { text: '   ' })).rejects.toThrow(/needs text/);
     await f.store.saveView(f.source.id, { ...f.landed, stage: 'review', status: 'waiting', waitingFor: { kind: 'human' } });
-    await expect(f.api.continueTask(owner, f.source.id, { text: 'go' })).rejects.toThrow(/confirmed/);
+    await expect(f.api.continueTask(owner, f.source.id, { text: 'go' })).rejects.toThrow(/whose Review was finished/);
     await f.store.close();
   });
 

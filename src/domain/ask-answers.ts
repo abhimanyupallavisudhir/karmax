@@ -12,7 +12,7 @@
  * An answer exists only where one tap says everything: a request's own
  * answers (Allow / Deny, Pay, Give access, Apply…), a quick question's
  * options (one single-choice field, at most six options, nothing saved), a
- * Needs-you step's Done and a Review's Confirm. Anything that needs words
+ * Needs-you step's Done and a Review's Finish. Anything that needs words
  * (a fill-in card, a code, a reason, a comment) is answered on the task.
  *
  * Pure: the API, the push adapter and their tests use it.
@@ -25,7 +25,7 @@ import { cleanWords, verbatimLine } from './alert-text.js';
 export interface AskAnswer {
   /** Stable within its ask while the ask stands: what an answer call names. */
   id: string;
-  /** Fixed words ("Allow", "Deny", "Confirm"); a quick question's option is the agent's (`agentWords`). */
+  /** Fixed words ("Allow", "Deny", "Finish"); a quick question's option is the agent's (`agentWords`). */
   label: string;
   primary?: true;
   /** Says no (Deny, Decline): never grants anything. */
@@ -118,21 +118,21 @@ export function stepAnswers(taskId: string, stepId: string): AskAnswer[] {
     route: { method: 'PATCH', path: `/api/tasks/${encodeURIComponent(taskId)}/status/${encodeURIComponent(stepId)}`, body: { done: true } } }];
 }
 
-/** A Review's Confirm: the task page's own call (`POST /api/tasks/:id/signal {signal: 'confirm'}`). It lands work. */
-export function confirmAnswers(taskId: string): AskAnswer[] {
-  return [{ id: 'confirm', label: 'Confirm', primary: true, unlock: true,
+/** A Review's Finish: the task page's own call (`POST /api/tasks/:id/signal {signal: 'confirm'}`). It lands work. */
+export function confirmAnswers(taskId: string, tip?: string): AskAnswer[] {
+  return [{ id: 'confirm', label: 'Finish', primary: true, unlock: true, ...(tip ? { tip } : {}),
     route: { method: 'POST', path: `/api/tasks/${encodeURIComponent(taskId)}/signal`, body: { signal: 'confirm' } } }];
 }
 
 /**
- * The inline answers of one Status item for its reader, or none. `confirm`: whether the reader's Confirm of
+ * The inline answers of one Status item for its reader, or none. `confirm`: whether the reader's Finish of
  * this task's Review is one tap now (the API decides: theirs to give, no other attempts to choose about, not
- * held for merge rights, no other branch waiting with it).
+ * held for merge rights, no other branch waiting with it); `confirmTip`: what that Finish does, as the task's own says it.
  */
-export function itemAnswers(taskId: string, item: TodoItemView, context: { confirm?: boolean } = {}): AskAnswer[] {
+export function itemAnswers(taskId: string, item: TodoItemView, context: { confirm?: boolean; confirmTip?: string } = {}): AskAnswer[] {
   if (item.section === 'artifacts' || item.done || item.dismissed || item.replaced || item.withdrawn) return [];
   if (item.kind === 'review' || item.kind === 'review-named') {
-    return item.mayDecide === true && context.confirm && item.requestId === taskId ? confirmAnswers(taskId) : [];
+    return item.mayDecide === true && context.confirm && item.requestId === taskId ? confirmAnswers(taskId, context.confirmTip) : [];
   }
   if (item.kind) {
     if (item.open === false || item.mayDecide === false) return [];
@@ -196,7 +196,7 @@ export const ASK_TITLE_MAX = 80;
  */
 export const ANSWER_SETS: ReadonlyArray<readonly string[]> = [
   ['Allow', 'Deny'], ['Allow', 'Decline', 'Always'], ['Allow', 'Decline'], ['Approve', 'Deny'], ['Give access', 'Deny'],
-  ['Accept', 'Decline'], ['Apply', 'Decline'], ['Charged'], ['Confirm'], ['Done'], ['Resend code'], ['Send again'],
+  ['Accept', 'Decline'], ['Apply', 'Decline'], ['Charged'], ['Finish'], ['Done'], ['Resend code'], ['Send again'],
   ['Allow'], ['Approve'], ['Deny'],
 ];
 

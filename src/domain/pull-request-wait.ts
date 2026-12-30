@@ -66,6 +66,6 @@ export function pullRequestsInReviewNote(view: Pick<TaskView, 'shipments' | 'sub
     return `"${shipment.checkout}"${whom ? ` (waiting on ${whom})` : ''}`;
   }).join(', ');
   return `Your pull request${one ? '' : 's'} for ${said} ${one ? 'is' : 'are'} still in ${one ? 'its' : 'their'} own Review: `
-    + `this task waits for ${one ? 'it' : 'them'} to land before anything else, and Confirm on this task (or on its Status card's review) approves ${one ? 'it' : 'them'}. `
+    + `this task waits for ${one ? 'it' : 'them'} to land before anything else, and Finish on this task (or on its Status card's review) approves ${one ? 'it' : 'them'}. `
     + `Say so in your reply: calling open_pr again changes nothing.`;
 }

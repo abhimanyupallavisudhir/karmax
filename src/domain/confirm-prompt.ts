@@ -29,7 +29,7 @@ Please check whether the agent has completed the task as specified, then call co
  *  opened no PR and asked nothing (software-dev EXPLICIT_ASKS, #1119). The
  *  Reviewer role's own prompt (v1.27+) says the same. */
 export const REPORT_REVIEW_NOTE = 'This response is the agent\'s report: its turn opened no PR and asked nothing explicitly. '
-  + 'Never confirm a report that still asks something nobody has answered: revise it, or, when only a person can answer, '
+  + 'Never finish (confirm) a report that still asks something nobody has answered: revise it, or, when only a person can answer, '
   + 'call no decision and say what they must answer, so it goes to them.';
 
 /** Bindings a confirm-prompt template may reference. Beyond the two in the

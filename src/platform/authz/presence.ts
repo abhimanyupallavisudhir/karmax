@@ -43,7 +43,7 @@ export function decideAsAgentText(url: string | undefined, holder: { mintedBy?: 
   const who = holder.own ? 'You are an agent: you decide nothing in a person’s place.'
     : holder.mintedBy ? `This token stands for a person but an agent made it (${holder.mintedBy}), so it decides nothing for them.`
     : 'This is an MCP client’s token: it stands for a person but decides nothing for them.';
-  return `${who} To confirm a task’s Review, confirm it with the token that created that task, or with your own agent token `
+  return `${who} To finish a task’s Review, finish it with the token that created that task, or with your own agent token `
     + 'holding review:approve (ask for it with request_permission). Anything else is theirs to decide: ask them (escalate_to_human)'
     + `${url ? ` to decide it at ${url}` : ', in tavya in their browser'}.`;
 }

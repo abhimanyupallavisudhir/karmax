@@ -267,7 +267,7 @@
       ['responder', 'Responder', 'Answers when a task’s agent asks something. You by default, or an agent. A sub-task’s parent answers for it.'],
       ['lent', 'Lent to agents', 'What agents may use as you: a vault item, an app account, a site in your own Chrome. Asked once; a yes covers all your tasks until you revoke it.', 'identity, /api/user/lent, Autonomy (before)'],
       ['task-authorizer', 'A task’s Authorizer', 'Who approves a task’s requests for access, vault items or money: its creator, or people, teams or agents you name. If they can’t, everyone who can is asked.', 'params.authorizer, Approve all I hold'],
-      ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Confirm lands it; a message sends it back.', 'Review route, confirm (API, CLI)'],
+      ['review', 'Review', 'Checks a task’s work before it lands: people or agents (Reviewers), one step after another. Finish lands it; a message sends it back.', 'Review route, Confirm (before), confirm (API), tavya task finish'],
       ['request', 'Request', 'An agent asks for something it wasn’t given: access, a vault item, an app or money. Each says who decides it, and why.', 'approval, Access request, permission request, authorization request'],
       ['escalation', 'Escalation', 'A task asks named people for something only a person can give: an approval, a secret, a real-world action.', 'escalate_to_human'],
       ['avatar', 'Authorizer', 'A task others can call in to decide or work for them. Its forks act with its authorization and spend from its budget, without asking again.', 'is:authorizer, authorizer:<task id>, Callable by, avatar (API)'],

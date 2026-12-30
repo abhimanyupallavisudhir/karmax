@@ -18,7 +18,7 @@ const view = {
   messages: [{ id: 'm1', role: 'user', text: 'Stream Claude histories over 512 MiB instead of reading them into one string.', ts: 1 }],
   prs: [{ repo: 'widgets', slug: 'acme/widgets', number: 1034, url: 'https://github.com/acme/widgets/pull/1034', state: 'open' }],
   actions: [
-    { name: 'confirm', kind: 'signal', label: 'Confirm', enabled: true },
+    { name: 'confirm', kind: 'signal', label: 'Finish', enabled: true },
     { name: 'repairCi', kind: 'signal', label: 'Send to the agent', enabled: true },
     { name: 'followUp', kind: 'signal', label: 'Send follow-up', enabled: true, args: [{ name: 'text', type: 'text', label: 'Message', required: true }] },
     { name: 'cancel', kind: 'signal', label: 'Cancel', enabled: true, danger: true },

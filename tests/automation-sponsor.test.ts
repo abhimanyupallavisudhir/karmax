@@ -141,7 +141,7 @@ describe.each(storeBackends)('who an automation tavya installs is for ($name)', 
     // A Merge only she can confirm asks her: For me, and her devices ring.
     const second = (await store.getTask((await api.fireTriggeredTask(await system(site.id, organization.id), seriesId, 'clone')).startedTaskId))!;
     await publish(store, second.id, { stage: 'merge', status: 'waiting', waitingFor: { kind: 'human', audience: ['user:olga', '@creator'],
-      detail: 'pia, who this task is for, cannot merge these pull requests on GitHub. Ask a listed project member with GitHub merge access to confirm the merge.' } });
+      detail: 'pia, who this task is for, cannot merge these pull requests on GitHub. Ask a listed project member with GitHub merge access to authorize the merge.' } });
     const asks = await inbox();
     expect(asks).toEqual([expect.objectContaining({ taskId: second.id, actionable: true })]);
     expect(Number(await deliveries())).toBeGreaterThan(0);

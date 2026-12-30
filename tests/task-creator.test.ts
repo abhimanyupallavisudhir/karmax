@@ -117,7 +117,7 @@ it('gives the repair of failed deploys to whoever made the project, quietly', as
   expect(await f.g.store.listInbox(f.user.id, f.organization.id)).toEqual([]);
   // A Merge only she can confirm is.
   await publish({ stage: 'merge', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'],
-    detail: 'Ada, who this task is for, cannot merge these pull requests on GitHub. Ask a listed project member with GitHub merge access to confirm the merge.' } });
+    detail: 'Ada, who this task is for, cannot merge these pull requests on GitHub. Ask a listed project member with GitHub merge access to authorize the merge.' } });
   expect(await forMe()).toContain(runId);
   await publish({ stage: 'done', status: 'done' });
   expect(await forMe()).not.toContain(runId);

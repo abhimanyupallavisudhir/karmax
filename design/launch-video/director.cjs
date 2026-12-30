@@ -221,7 +221,7 @@ S.domain = async () => {
   await demo('camera', 1);
   await sleep(300);
   mark('domain-confirm', 1);
-  await click(F().getByRole('button', { name: /Confirm/ }).first());
+  await click(F().getByRole('button', { name: /Finish/ }).first());
   await sleep(400);
   await demo('move', 900, 300, 600);
   await sleep(500);
@@ -322,7 +322,7 @@ S.overhaul = async () => {
   await hold(2000);
   await click(F().getByRole('button', { name: 'Close' }).first());
   await sleep(300);
-  await click(F().getByRole('button', { name: /Confirm/ }).first());
+  await click(F().getByRole('button', { name: /Finish/ }).first());
   await hold(1400);
 };
 
@@ -401,7 +401,7 @@ S.cli = async () => {
   await hold(2300);
   await click(F().getByRole('button', { name: 'Close' }).first());
   await sleep(250);
-  await click(F().getByRole('button', { name: /^Confirm/ }).first());
+  await click(F().getByRole('button', { name: /^Finish/ }).first());
   mark('cli-landing', 4);
   await waitStage('random', 'Sort my photos', ['done']);
   mark('cli-pull', 1);

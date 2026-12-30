@@ -43,7 +43,7 @@ describe('a task waiting on its own pull requests', () => {
     };
     const note = pullRequestsInReviewNote(view);
     expect(note).toBe('Your pull request for "news" (waiting on Ila) is still in its own Review: this task waits for it to land before anything else, '
-      + 'and Confirm on this task (or on its Status card\'s review) approves it. Say so in your reply: calling open_pr again changes nothing.');
+      + 'and Finish on this task (or on its Status card\'s review) approves it. Say so in your reply: calling open_pr again changes nothing.');
     let opened = 0;
     const handlers = platformToolHandlers({} as any, { taskId: 'task_parent', openPr: () => { opened++; }, signalCompletion() {},
       platformRequest: async (_method: string, at: string) => {

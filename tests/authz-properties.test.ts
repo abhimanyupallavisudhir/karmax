@@ -536,7 +536,7 @@ async function waitingTask(s: Services, world: World, shape: { creator: number; 
   const publish = async () => s.store.saveView(task.id, {
     taskId: task.id, workflow: 'software-dev', stage: shape.signal === 'confirm' ? 'review' : 'do', status: 'waiting', messages: [],
     waitingFor: { kind: 'human', detail: 'Please decide this.', ...(audience.length ? { audience } : {}) },
-    actions: [{ name: shape.signal, kind: 'signal', label: shape.signal === 'confirm' ? 'Confirm' : 'Open PR', enabled: true }],
+    actions: [{ name: shape.signal, kind: 'signal', label: shape.signal === 'confirm' ? 'Finish' : 'Open PR', enabled: true }],
     updatedAt: ++version } as unknown as TaskView);
   await publish();
   return { task, publish, projectId };
@@ -1663,7 +1663,7 @@ describe('who decides an app\'s question and a task\'s wait (fixed examples)', (
     const theirs = await waitingTask(s, world, { creator: 1, signal: 'confirm', audience: ['@creator'] });
     const devSession = await world.session(dev, world.projects[0]);
     await expect(s.api.signalTask(devSession, theirs.task.id, 'confirm'))
-      .rejects.toThrow(/^It waits on Max Maintainer\. To confirm it for them, you need to be a maintainer of this project; .*Max Maintainer.* can\.$/);
+      .rejects.toThrow(/^It waits on Max Maintainer\. To finish it for them, you need to be a maintainer of this project; .*Max Maintainer.* can\.$/);
     const devView = (await s.api.getTaskView(devSession, theirs.task.id))!;
     expect(devView.humanSignals?.confirm).toEqual({ allow: false, waitingOn: 'Max Maintainer' });
     // Waits on Dana: her maintainer confirms it in one step, shown as such first.

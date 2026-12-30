@@ -36,7 +36,7 @@ const ALL = [
     { id: 'spend:sreq_1', kind: 'spend', requestId: 'sreq_1', section: 'you', title: 'Pay $6.85 to Hall & Co.', mayDecide: true, open: true,
       actions: [{ label: 'Approve', primary: true, route: route('/x/approve') }, { label: 'Deny', route: route('/x/deny') }] }),
   message(1852, 'Answer asks straight from notifications', 'review-requested', 'normal', { type: 'task.review-requested' },
-    { id: 'review:task_1852', kind: 'review', requestId: 'task_1852', section: 'you', title: 'Review and confirm', mayDecide: true, open: true }),
+    { id: 'review:task_1852', kind: 'review', requestId: 'task_1852', section: 'you', title: 'Review and finish', mayDecide: true, open: true }),
   message(1744, 'Refresh the landing page', 'escalated', 'critical', { type: 'task.escalated', payload: { headline: 'Which hero image?' } },
     { id: 'form:m:0', kind: 'question', section: 'you', title: 'Which hero image?', mayDecide: true, open: true,
       form: JSON.stringify({ label: 'Which hero image?', options: [{ label: 'Skyline', recommended: true }, 'Workshop'] }) }),

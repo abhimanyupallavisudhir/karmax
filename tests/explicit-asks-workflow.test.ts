@@ -73,7 +73,7 @@ describe('a Do turn that asks nothing goes to Review (#1119)', () => {
     } finally { await run.stop(); }
     expect(run.seen.some(neededInput)).toBe(false);
     const review = await view(run.handle);
-    expect(review.actions.find((action: any) => action.name === 'confirm')?.label).toBe('Confirm');
+    expect(review.actions.find((action: any) => action.name === 'confirm')).toMatchObject({ label: 'Finish', tip: 'End the task' });
     await run.handle.signal('confirm');
     expect((await run.handle.result()).stage).toBe('done');
   });

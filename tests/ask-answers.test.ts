@@ -47,13 +47,18 @@ describe('itemAnswers: what one tap answers', () => {
     expect(itemAnswers('t1', { ...later, mayDecide: false })).toEqual([]);
   });
 
-  it('a Needs-you step: Done; a Review: Confirm only when the API says one tap confirms it', () => {
+  it('a Needs-you step: Done; a Review: Finish only when the API says one tap finishes it, with its tip', () => {
     expect(itemAnswers('t1', item({ id: 'rrq_1' }))[0]).toEqual({ id: 'done', label: 'Done', primary: true,
       route: { method: 'PATCH', path: '/api/tasks/t1/status/rrq_1', body: { done: true } } });
     const review = item({ id: 'review:t1', kind: 'review', requestId: 't1', mayDecide: true });
     expect(itemAnswers('t1', review)).toEqual([]);
-    expect(strip(itemAnswers('t1', review, { confirm: true }))).toEqual([{ id: 'confirm', label: 'Confirm', primary: true, unlock: true }]);
-    // A sub-task's pull request reviewed here: its own task's Confirm, not this one's.
+    expect(strip(itemAnswers('t1', review, { confirm: true }))).toEqual([{ id: 'confirm', label: 'Finish', primary: true, unlock: true }]);
+    expect(strip(itemAnswers('t1', review, { confirm: true, confirmTip: 'Approve and merge the PRs' })))
+      .toEqual([{ id: 'confirm', label: 'Finish', primary: true, unlock: true, tip: 'Approve and merge the PRs' }]);
+    // A notification shows no tip: its answer is the label alone.
+    expect(notificationAnswers(strip(itemAnswers('t1', review, { confirm: true, confirmTip: 'End the task' }))).answers)
+      .toEqual([{ id: 'confirm', label: 'Finish', primary: true, unlock: true }]);
+    // A sub-task's pull request reviewed here: its own task's Finish, not this one's.
     expect(itemAnswers('t1', { ...review, id: 'review:t2', requestId: 't2' }, { confirm: true })).toEqual([]);
     expect(itemAnswers('t1', item({ id: 'artifact:a', section: 'artifacts' as never }))).toEqual([]);
   });

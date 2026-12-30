@@ -12,10 +12,12 @@ import { type World, type WorldHandle, type WorldRepo, worldRepos, worldRepoTarg
  * the task's agent's, made in its own checkout, and moved here when it opens
  * the pull request again.
  *
- * The view's handle is the task's world handle (its id is the task's, so its
- * lease, credentials and records stay the task's) with `repos` narrowed to the
- * pull request's worktree. `openWorld` returns the world through the view, so
- * every activity — Review packet, PR, merge, landing — sees that one checkout.
+ * The view's handle is the task's world handle (its id is the task's world's,
+ * so its lease, park and checkpoints stay that world's) with `repos` narrowed
+ * to the pull request's worktree. `openWorld` returns the world through the
+ * view, so every activity — Review packet, PR, merge, landing — sees that one
+ * checkout. What such an activity does is the pull request's own task's work:
+ * it records on, reads and acts for `handleTaskId(handle)`, never `handle.id`.
  */
 export interface PullRequestViewMeta {
   /** The sub-task owning the pull request. */
@@ -33,6 +35,16 @@ export function pullRequestHandle(handle: WorldHandle, checkout: WorldRepo, chil
   const repo: WorldRepo = { ...checkout, root, branch: taskBranch(childTaskId), base: target, target, targetPinned: true };
   delete repo.branchAdjustment;
   return { ...handle, branch: repo.branch, base: target, target, workdir: root, repos: [repo], meta: { ...handle.meta, pullRequest: childTaskId } };
+}
+
+/** The task a world handle works for. A pull request's view is its parent's
+ * world, so its `id` is the parent's; but the work done through it (its PR,
+ * CI, Review and landing; their events, people and authority) is the pull
+ * request's own task's. Use `handle.id` only for the world itself: its state,
+ * lease, lock, park and checkpoints (tavya-error c3c93b22a5054075). */
+export function handleTaskId(handle: Pick<WorldHandle, 'id' | 'meta'>): string {
+  const pullRequest = handle.meta?.pullRequest;
+  return typeof pullRequest === 'string' && pullRequest ? pullRequest : handle.id;
 }
 
 export function isPullRequestView(handle: Pick<WorldHandle, 'meta'> | undefined): boolean {

@@ -26,7 +26,7 @@ const root = __dirname;
       waitingFor: { kind: 'human' }, state: {}, branch: 'tavya/t1', targetBranch: 'main', subTasks: ['t2'],
       reviewInfo: { caption: 'Toggle lives in Settings → Appearance.', actions: [{ kind: 'run', label: 'Run tests', command: 'npm test' }] },
       notes: 'Ask design', editableParams: [], agents: {}, worldAvailable: true,
-      actions: [{ name: 'confirm', label: 'Confirm PR', enabled: true }, { name: 'followUp', enabled: true, args: ['text'] }],
+      actions: [{ name: 'confirm', label: 'Finish', tip: 'Approve and merge the PR', enabled: true }, { name: 'followUp', enabled: true, args: ['text'] }],
       messages: [{ id: 'm0', role: 'user', text: 'Add it', ts: 1 }, { id: 'm1', role: 'agent', text: 'Done — see the review.', ts: 2 }],
     };
     let notes = null;

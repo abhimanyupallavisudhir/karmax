@@ -59,7 +59,7 @@ describe.each(storeBackends)('a Merge wait for work an outsider started ($name)'
     const waiting = await land(child.id);
     expect(waiting).toMatchObject({ status: 'needs-authorizer', eligibleUserIds: ['olga'] });
     expect(waiting.detail).toBe('Abe Outsider, who started this work, is not a member of this organization, so this task is for nobody here.'
-      + ' Ask a listed project member with GitHub merge access to confirm the merge.');
+      + ' Ask a listed project member with GitHub merge access to authorize the merge.');
     const [required] = await store.eventsOfTypes(child.id, ['github.merge.authorization-required']);
     expect(required?.payload).toMatchObject({ eligibleUserIds: ['olga'], repositories: [SLUG], outsider: 'abe' });
     expect(required?.payload).not.toHaveProperty('taskFor');
