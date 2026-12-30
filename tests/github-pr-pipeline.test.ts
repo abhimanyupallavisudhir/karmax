@@ -627,6 +627,131 @@ describe('software-dev with remote policy "pr" (real Temporal + git, stub GitHub
     }
   }, 150_000);
 
+  // tavya-error c3c93b22a5054075 (found by #1869, 2026-12-29): a branch's pull
+  // request lands through its parent's world, whose handle id is the parent's,
+  // and every record of its PR, CI and landing went on the parent; its own
+  // event log (list_events, event triggers) never saw them, and its landing
+  // read the parent's votes and holds instead of its own.
+  it('v1.30 records a branch pull request\'s PR, CI and landing on its own task, not its parent\'s', async () => {
+    const repo = await repoWithOrigin('branches-own-events');
+    const project = (await h.store.createProject('Branches own events', { repos: [repo], remote: 'pr', multiPr: true }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'branches-own-events-installation', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'branches-own-events-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Split change', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', multiPr: true, _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: "@branch docs\n@run cd ../docs && echo '# docs' > DOCS.md && git add -A && git commit -qm docs\n@ship docs\n"
+          + '@write core.js :: export const core = 1;\n@run git add -A && git commit -qm core',
+        base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr', multiPr: true }, githubPollMs: 10,
+      }],
+    });
+    try {
+      await expect.poll(async () => (await view(handle)).subTasks?.length ?? 0, { timeout: 30_000 }).toBe(1);
+      const docsId = (await view(handle)).subTasks[0] as string;
+      const docs = h.client.workflow.getHandle(docsId);
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      const docsPr = prs.find((pr) => pr.head.ref === `tavya/${docsId}`)!;
+      expect(docsPr).toBeDefined();
+      // Its provenance names the pull request's own task.
+      expect(docsPr.body).toContain(`\`${docsId}\``);
+      expect(docsPr.body).not.toContain(`\`${task.id}\``);
+      // A transient Actions failure on its head: rerun, then green.
+      githubReadiness = {
+        mergeStateStatus: 'UNSTABLE',
+        statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+          __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'TIMED_OUT',
+          detailsUrl: `https://github.com/${SLUG}/actions/runs/42/job/99`,
+        }] } },
+      };
+      await docs.signal('confirm');
+      await expect.poll(() => actionsReruns, { timeout: 30_000 }).toBe(1);
+      githubReadiness = {};
+      expect((await docs.result()).stage).toBe('done');
+
+      const own = await h.store.eventsSince(docsId, 0);
+      const parents = await h.store.eventsSince(task.id, 0);
+      const aboutDocsPr = (event: { payload?: any }) => event.payload?.number === docsPr.number;
+      expect(own.filter((event) => event.type === 'github.ci.rerun-requested')).toHaveLength(1);
+      expect(own.some((event) => event.type === 'pr.opened' && aboutDocsPr(event))).toBe(true);
+      expect(own.some((event) => event.type === 'github.pr.merged' && aboutDocsPr(event))).toBe(true);
+      expect(own.some((event) => event.type === 'merge.result')).toBe(true);
+      expect(own.some((event) => event.type === 'push.head' && event.payload?.branch === `tavya/${docsId}`)).toBe(true);
+      // None of it on the parent, whose world it went through.
+      expect(parents.filter((event) => (event.type.startsWith('github.') || event.type.startsWith('pr.')) && aboutDocsPr(event))
+        .map((event) => event.type)).toEqual([]);
+      expect(parents.some((event) => event.type === 'push.head' && event.payload?.branch === `tavya/${docsId}`)).toBe(false);
+      expect(parents.filter((event) => event.type.startsWith('github.ci.') || event.type === 'merge.result')).toEqual([]);
+      // The parent's world keeps what happened to it: the pull request's snapshot.
+      expect(parents.some((event) => event.type === 'pull-request.snapshot' && event.payload?.childTaskId === docsId)).toBe(true);
+    } finally {
+      await handle.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
+
+  // The same, for a landing under way when the fix deployed: what an earlier
+  // release recorded on the parent about this pull request still counts, so it
+  // does not ask GitHub for the same rerun again.
+  it('v1.30 keeps a branch pull request\'s landing records its parent holds from before', async () => {
+    const repo = await repoWithOrigin('branches-inherited-events');
+    const project = (await h.store.createProject('Branches inherited events', { repos: [repo], remote: 'pr', multiPr: true }));
+    const connection = (await h.store.upsertGitConnection({ organizationId: project.organizationId!, provider: 'github',
+      installationId: 'branches-inherited-events-installation', accountLogin: 'acme', accountType: 'Organization' }));
+    const enrolled = (await h.store.upsertRepository({ organizationId: project.organizationId!, provider: 'github',
+      providerId: 'branches-inherited-events-repo', owner: 'acme', name: 'pipeline', sshUrl: REMOTE, defaultBranch: 'main',
+      private: true, gitConnectionId: connection.id }));
+    (await h.store.attachProjectRepository({ projectId: project.id, repositoryId: enrolled.id }));
+    const task = (await h.store.createTask({ projectId: project.id, title: 'Split change', workflow: 'software-dev',
+      workflowVersion: '1.30.0', params: { prompt: 'x', multiPr: true, _githubAccountId: 'a-github' },
+      createdBy: { kind: 'user', userId: 'a' } }));
+    const handle = await h.client.workflow.start('softwareDev@1.30.0', {
+      taskQueue: TASK_QUEUE, workflowId: task.id, args: [{
+        taskId: task.id, projectId: project.id, title: task.title,
+        prompt: "@branch docs\n@run cd ../docs && echo '# docs' > DOCS.md && git add -A && git commit -qm docs\n@ship docs\n"
+          + '@write core.js :: export const core = 1;\n@run git add -A && git commit -qm core',
+        base: 'main', target: 'main',
+        project: { repos: [repo], defaultBase: 'main', defaultTarget: 'main', remote: 'pr', multiPr: true }, githubPollMs: 10,
+      }],
+    });
+    try {
+      await expect.poll(async () => (await view(handle)).subTasks?.length ?? 0, { timeout: 30_000 }).toBe(1);
+      const docsId = (await view(handle)).subTasks[0] as string;
+      const docs = h.client.workflow.getHandle(docsId);
+      await expect.poll(async () => { const v = await view(docs); return `${v.stage}/${v.waitingFor?.kind}`; }, { timeout: 30_000 }).toBe('review/human');
+      const docsPr = prs.find((pr) => pr.head.ref === `tavya/${docsId}`)!;
+      // An earlier release asked for this run's rerun and recorded it on the parent.
+      (await h.store.appendEvent({ taskId: task.id, type: 'github.ci.rerun-requested', ts: Date.now(), payload: {
+        repo: 'docs', slug: SLUG, number: docsPr.number, headSha: docsPr.head.sha,
+        key: `${SLUG}#${docsPr.number}:${docsPr.head.sha}:workflow:7:check:unit tests`,
+        runId: 42, observedAttempt: 1, rerunNumber: 1, reason: 'infrastructure' } }));
+      githubReadiness = {
+        mergeStateStatus: 'UNSTABLE',
+        statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{
+          __typename: 'CheckRun', name: 'unit tests', status: 'COMPLETED', conclusion: 'TIMED_OUT',
+          detailsUrl: `https://github.com/${SLUG}/actions/runs/42/job/99`,
+        }] } },
+      };
+      await docs.signal('confirm');
+      await expect.poll(async () => (await view(docs)).waitingFor?.detail ?? '', { timeout: 30_000 })
+        .toMatch(/Rerunning the failed jobs/);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      githubReadiness = {};
+      expect((await docs.result()).stage).toBe('done');
+      // That rerun was already asked for: not again.
+      expect(actionsReruns).toBe(0);
+      expect((await h.store.eventsSince(docsId, 0)).filter((event) => event.type === 'github.ci.rerun-requested')).toEqual([]);
+    } finally {
+      await handle.signal('cancel').catch(() => undefined);
+    }
+  }, 150_000);
+
   // tavya-error 418ba394d9ba31f1 (News Platform #6, 2026-12-22): the agent had
   // finished and its pull request waited 4.4 days in Review. Every 5 minutes the
   // task reread it, republished its whole view and parked its world again: 19 MB
