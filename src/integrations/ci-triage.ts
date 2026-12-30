@@ -45,10 +45,13 @@ const RERUN_MAY_CLEAR: ReadonlySet<Cause> = new Set<Cause>(['test-failure', 'unh
 
 const LOG_RULES: Array<[Cause, RegExp]> = [
   ['account-locked', /account is locked due to a billing issue/],
-  ['github-download', /curl: \(\d+\).*(returned error: (5\d\d|6\d\d|429)|github\.com.*Could not connect)|restic: downloading .*HTTP \d{3}|(fetch\.sh|wal-g): .*gave up/],
+  ['github-download', /curl: \(\d+\).*(returned error: (5\d\d|6\d\d|429)|github\.com.*Could not connect)|restic: downloading .*HTTP \d{3}|(fetch\.sh|wal-g): https?:\/\/\S+: gave up/],
   // apt-get exits 100 on these; Playwright's install-deps wraps the same apt run (CI #3401, #3402).
   ['apt-mirror', /E: (Failed to fetch|Unable to fetch)|Temporary failure resolving|Hash Sum mismatch|is no longer signed|Could not connect to \S*(archive|security|ports)\.ubuntu\.com|Failed to install browser dependencies/],
-  ['docker-hub', /toomanyrequests|unauthorized: authentication required|TLS handshake timeout|failed to resolve source metadata for docker\.io/],
+  // Docker Hub's outages: a 5xx or 429 from its registry or token service (CI
+  // #5530: a 502 for a blob of temporalio/admin-tools), and anonymous pulls
+  // refused as a bad login (2026-12-16, every shard's postgres service).
+  ['docker-hub', /toomanyrequests|unauthorized: authentication required|TLS handshake timeout|failed to resolve source metadata for docker\.io|unexpected status from \w+ request to https:\/\/(registry-1|auth)\.docker\.io\S*: (5\d\d|429)|authentication required - incorrect username or password/],
   ['npm-registry', /npm (ERR!|error) (code (ETIMEDOUT|ECONNRESET|E5\d\d|EAI_AGAIN)|network)/],
   ['temporal-server-gone', /Namespace \S+ was not found or otherwise could not be described.*(Connection refused|tcp connect error)|Runtime singleton has already been instantiated|Temporal dev server \S+ exited unexpectedly/],
   ['runner-lost', /The runner has received a shutdown signal|lost communication with the server/],
@@ -65,12 +68,16 @@ const plain = (log: string) => log.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\d{4
 
 /** A download retry that a later attempt may have made good is not a failure:
  * curl's error before fetch.sh's (or the wal-g build's) "download failed
- * (attempt n/N)", and fetch-restic's "…; retrying". Only a "gave up" or
+ * (attempt n/N)", fetch-restic's "…; retrying", and a service image pull
+ * GitHub backs off from and tries again. Only a "gave up" or
  * fetch-restic's last error says the download failed (CI #4119's Temporal CLI rode out three 504s,
  * then a test failed: task #1142). */
 const withoutRecoveredRetries = (text: string) => text
   .replace(/^.*curl: \(\d+\).*\n(?=.*(fetch\.sh|wal-g): .*: download failed \(attempt \d+\/\d+\))/gm, '')
-  .replace(/^.*restic: downloading .*; retrying$/gm, '');
+  .replace(/^.*restic: downloading .*; retrying$/gm, '')
+  // GitHub's own pull of a job's service image, which it retries (CI #4703:
+  // a 502 from Docker Hub, the next pull worked, then a test failed).
+  .replace(/^Error response from daemon: .*\n(?=##\[warning\]Docker pull failed with exit code \d+, back off)/gm, '');
 
 /** The cause of one failed job, from the step that failed and the job's log. */
 export function classifyFailure(step: string, log: string): Cause {

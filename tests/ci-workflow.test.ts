@@ -92,6 +92,17 @@ describe('Docker Hub login', () => {
     for (const service of Object.values<any>(ci.jobs.test.services))
       expect(service.credentials).toBeUndefined();
   });
+
+  // So they come from a registry other than Docker Hub: an anonymous service
+  // pull there failed every shard of 13 runs on 2026-12-16 (429 Too Many
+  // Requests, then "authentication required"; task #1482).
+  it('pulls the test shards\' services from outside Docker Hub', () => {
+    for (const service of Object.values<any>(ci.jobs.test.services)) {
+      const registry = String(service.image).split('/')[0]!;
+      expect(registry).toMatch(/\./);
+      expect(registry).not.toMatch(/(^|\.)docker\.io$/);
+    }
+  });
 });
 
 describe('deploy artifacts', () => {

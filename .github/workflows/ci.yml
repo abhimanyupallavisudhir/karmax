@@ -81,7 +81,12 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     services:
       postgres:
-        image: postgres:16
+        # Docker Hub's official image through AWS's ECR Public mirror (same
+        # digest). A service is pulled before any step, so neither the Docker
+        # Hub login nor a retry can help it: on 2026-12-16 20:28-21:18Z Docker
+        # Hub answered anonymous pulls with 429 and "authentication required"
+        # and every shard of 13 runs failed in Initialize containers (task #1482).
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: karmax_test
           POSTGRES_PASSWORD: karmax_test
