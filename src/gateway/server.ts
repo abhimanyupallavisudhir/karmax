@@ -12388,6 +12388,8 @@ export class Gateway {
           // site it does not list does (wiki features/login-sites § Adding a site).
           const noSites = `browser fill requires credential domains; "${item.label}" has none`;
           if (!item.domains?.length && field === 'totp') return this.json(res, 400, { error: `${noSites} — read its code with get_credential {itemId, field: "totp"} and type it` });
+          // Only a task's fill asks to add a site: anyone else's fill of an item with none stops here, saying so.
+          if (!item.domains?.length && !callerTaskId) return this.json(res, 400, { error: `${noSites}; add its site in the vault` });
           const fillDomains = item.domains?.length ? item.domains : [NO_SITE];
           // A refused fill's answer, with why tavya did not ask to add the site when it could not.
           const notAsked = (said: string, refusal: string) => `${said} ${BRAND} does not ask to add it to the login's sites: ${refusal}.`;
