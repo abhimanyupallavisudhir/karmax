@@ -84,8 +84,8 @@ it('shows a running turn from its own start, and names the steps it has not read
       const folds = page.locator('#ck-thread details.conv-fold');
       expect(await folds.count()).toBe(2);
       // The ended turn, none of it read: its own duration and number of steps.
-      expect(await folds.nth(0).locator('.fold-label').innerText()).toBe('Worked 39 min');
-      expect(await folds.nth(0).locator('.fold-count').innerText()).toBe('101 steps');
+      expect(await folds.nth(0).locator('.fold-label').textContent()).toBe('Worked 39 min'); // off screen: skipped rows have no innerText
+      expect(await folds.nth(0).locator('.fold-count').textContent()).toBe('101 steps');
       expect(await folds.nth(1).locator('.fold-count').innerText()).toBe('451 steps');
       const started = `${new Date(at(61)).toISOString()} Agent started working`;
       await expect.poll(() => rows(page)).toContain(started);
