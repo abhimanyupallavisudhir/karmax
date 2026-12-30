@@ -1,0 +1,2476 @@
+{
+ "runs": [
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "",
+   "attached": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "peak": {
+    "renderer": 523,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 523,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 471,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 36,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 485,
+    "gpu": 85
+   },
+   "case": "",
+   "attached": {
+    "renderer": 485,
+    "gpu": 85
+   },
+   "peak": {
+    "renderer": 520,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 520,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 469,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 35,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 84
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 605,
+    "gpu": 84
+   },
+   "peak": {
+    "renderer": 820,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 820,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 722,
+    "gpu": 87
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 334,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 488,
+    "gpu": 82
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 504,
+    "gpu": 83
+   },
+   "peak": {
+    "renderer": 683,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 683,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 630,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 195,
+    "gpu": 5
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "12.5mp-6.5mb.jpg",
+   "attached": {
+    "renderer": 612,
+    "gpu": 84
+   },
+   "peak": {
+    "renderer": 776,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 706,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 665,
+    "gpu": 87
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 289,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 482,
+    "gpu": 85
+   },
+   "case": "12.5mp-6.5mb.jpg",
+   "attached": {
+    "renderer": 608,
+    "gpu": 85
+   },
+   "peak": {
+    "renderer": 764,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 701,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 660,
+    "gpu": 88
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 282,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 85
+   },
+   "case": "12mp-3mb.jpg,12.5mp-6.5mb.jpg,50mp-25mb.jpg",
+   "attached": {
+    "renderer": 1138,
+    "gpu": 82
+   },
+   "peak": {
+    "renderer": 1444,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 1023,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 989,
+    "gpu": 88
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 957,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "12mp-3mb.jpg,12.5mp-6.5mb.jpg,50mp-25mb.jpg",
+   "attached": {
+    "renderer": 1213,
+    "gpu": 82
+   },
+   "peak": {
+    "renderer": 1518,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 977,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 943,
+    "gpu": 87
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 1031,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 505,
+    "gpu": 98
+   },
+   "case": "table",
+   "ms": 525,
+   "image": {
+    "width": 1920,
+    "height": 1036
+   },
+   "peak": {
+    "renderer": 653,
+    "gpu": 133
+   },
+   "after": {
+    "renderer": 653,
+    "gpu": 113
+   },
+   "settled": {
+    "renderer": 603,
+    "gpu": 111
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 148,
+    "gpu": 35
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 503,
+    "gpu": 98
+   },
+   "case": "table",
+   "ms": 763,
+   "image": {
+    "width": 1920,
+    "height": 1036
+   },
+   "peak": {
+    "renderer": 653,
+    "gpu": 136
+   },
+   "after": {
+    "renderer": 653,
+    "gpu": 115
+   },
+   "settled": {
+    "renderer": 603,
+    "gpu": 114
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 150,
+    "gpu": 38
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 502,
+    "gpu": 98
+   },
+   "case": "mixed",
+   "ms": 1875,
+   "image": {
+    "width": 1920,
+    "height": 5454
+   },
+   "peak": {
+    "renderer": 855,
+    "gpu": 141
+   },
+   "after": {
+    "renderer": 855,
+    "gpu": 118
+   },
+   "settled": {
+    "renderer": 736,
+    "gpu": 118
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 353,
+    "gpu": 43
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 502,
+    "gpu": 99
+   },
+   "case": "mixed",
+   "ms": 1697,
+   "image": {
+    "width": 1920,
+    "height": 5454
+   },
+   "peak": {
+    "renderer": 814,
+    "gpu": 140
+   },
+   "after": {
+    "renderer": 814,
+    "gpu": 120
+   },
+   "settled": {
+    "renderer": 695,
+    "gpu": 118
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 312,
+    "gpu": 41
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 499,
+    "gpu": 98
+   },
+   "case": "long",
+   "ms": 7485,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 1077,
+    "gpu": 137
+   },
+   "after": {
+    "renderer": 1065,
+    "gpu": 118
+   },
+   "settled": {
+    "renderer": 740,
+    "gpu": 118
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 578,
+    "gpu": 39
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 504,
+    "gpu": 100
+   },
+   "case": "long",
+   "ms": 7119,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 1067,
+    "gpu": 137
+   },
+   "after": {
+    "renderer": 1066,
+    "gpu": 119
+   },
+   "settled": {
+    "renderer": 744,
+    "gpu": 119
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 563,
+    "gpu": 37
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 502,
+    "gpu": 96
+   },
+   "case": "all",
+   "ms": 23294,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 1720,
+    "gpu": 136
+   },
+   "after": {
+    "renderer": 1356,
+    "gpu": 117
+   },
+   "settled": {
+    "renderer": 852,
+    "gpu": 117
+   },
+   "jsHeapMiB": 7,
+   "rise": {
+    "renderer": 1218,
+    "gpu": 40
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 504,
+    "gpu": 99
+   },
+   "case": "all",
+   "ms": 21219,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 1729,
+    "gpu": 135
+   },
+   "after": {
+    "renderer": 1384,
+    "gpu": 116
+   },
+   "settled": {
+    "renderer": 848,
+    "gpu": 116
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 1225,
+    "gpu": 36
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "table",
+   "ms": 464,
+   "image": {
+    "width": 2520,
+    "height": 1360
+   },
+   "peak": {
+    "renderer": 663,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 663,
+    "gpu": 95
+   },
+   "settled": {
+    "renderer": 607,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 176,
+    "gpu": 17
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 488,
+    "gpu": 85
+   },
+   "case": "table",
+   "ms": 488,
+   "image": {
+    "width": 2520,
+    "height": 1360
+   },
+   "peak": {
+    "renderer": 664,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 664,
+    "gpu": 95
+   },
+   "settled": {
+    "renderer": 607,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 176,
+    "gpu": 16
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 84
+   },
+   "case": "mixed",
+   "ms": 1724,
+   "image": {
+    "width": 2373,
+    "height": 6742
+   },
+   "peak": {
+    "renderer": 850,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 843,
+    "gpu": 96
+   },
+   "settled": {
+    "renderer": 703,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 364,
+    "gpu": 17
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 83
+   },
+   "case": "mixed",
+   "ms": 2114,
+   "image": {
+    "width": 2373,
+    "height": 6742
+   },
+   "peak": {
+    "renderer": 942,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 908,
+    "gpu": 95
+   },
+   "settled": {
+    "renderer": 768,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 456,
+    "gpu": 18
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 482,
+    "gpu": 84
+   },
+   "case": "long",
+   "ms": 6150,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 1062,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 1060,
+    "gpu": 96
+   },
+   "settled": {
+    "renderer": 728,
+    "gpu": 96
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 580,
+    "gpu": 17
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "long",
+   "ms": 6143,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 1122,
+    "gpu": 100
+   },
+   "after": {
+    "renderer": 1120,
+    "gpu": 95
+   },
+   "settled": {
+    "renderer": 794,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 635,
+    "gpu": 16
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "all",
+   "ms": 21082,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 1723,
+    "gpu": 102
+   },
+   "after": {
+    "renderer": 1551,
+    "gpu": 98
+   },
+   "settled": {
+    "renderer": 858,
+    "gpu": 98
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 1236,
+    "gpu": 18
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 84
+   },
+   "case": "all",
+   "ms": 20923,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 1711,
+    "gpu": 102
+   },
+   "after": {
+    "renderer": 1539,
+    "gpu": 98
+   },
+   "settled": {
+    "renderer": 913,
+    "gpu": 98
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 1225,
+    "gpu": 18
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "case": "",
+   "attached": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "sentAs": "nothing",
+   "peak": {
+    "renderer": 505,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 505,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 455,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 34,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 466,
+    "gpu": 84
+   },
+   "case": "",
+   "attached": {
+    "renderer": 466,
+    "gpu": 84
+   },
+   "sentAs": "nothing",
+   "peak": {
+    "renderer": 500,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 500,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 451,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 34,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 470,
+    "gpu": 84
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 481,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 512,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 512,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 460,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 42,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 82
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 483,
+    "gpu": 82
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 514,
+    "gpu": 85
+   },
+   "after": {
+    "renderer": 514,
+    "gpu": 85
+   },
+   "settled": {
+    "renderer": 462,
+    "gpu": 84
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 43,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "case": "12.5mp-6.5mb.jpg",
+   "attached": {
+    "renderer": 518,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 595,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 550,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 489,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 124,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 82
+   },
+   "case": "12.5mp-6.5mb.jpg",
+   "attached": {
+    "renderer": 519,
+    "gpu": 83
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 595,
+    "gpu": 85
+   },
+   "after": {
+    "renderer": 551,
+    "gpu": 85
+   },
+   "settled": {
+    "renderer": 490,
+    "gpu": 85
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 123,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 84
+   },
+   "case": "50mp-25mb.jpg",
+   "attached": {
+    "renderer": 555,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 631,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 631,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 536,
+    "gpu": 87
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 159,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 470,
+    "gpu": 85
+   },
+   "case": "50mp-25mb.jpg",
+   "attached": {
+    "renderer": 556,
+    "gpu": 85
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 629,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 628,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 533,
+    "gpu": 88
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 159,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "case": "108mp-24mb.jpg",
+   "attached": {
+    "renderer": 550,
+    "gpu": 85
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 625,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 625,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 528,
+    "gpu": 88
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 154,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "case": "108mp-24mb.jpg",
+   "attached": {
+    "renderer": 551,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 626,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 626,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 530,
+    "gpu": 87
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 155,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "case": "iphone.heic",
+   "attached": {
+    "renderer": 478,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 506,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 506,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 457,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 35,
+    "gpu": 3
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 83
+   },
+   "case": "iphone.heic",
+   "attached": {
+    "renderer": 479,
+    "gpu": 83
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 507,
+    "gpu": 85
+   },
+   "after": {
+    "renderer": 507,
+    "gpu": 85
+   },
+   "settled": {
+    "renderer": 458,
+    "gpu": 84
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 35,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 83
+   },
+   "case": "12mp-3mb.jpg,12.5mp-6.5mb.jpg,50mp-25mb.jpg",
+   "attached": {
+    "renderer": 600,
+    "gpu": 83
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 702,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 676,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 565,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 231,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 470,
+    "gpu": 84
+   },
+   "case": "12mp-3mb.jpg,12.5mp-6.5mb.jpg,50mp-25mb.jpg",
+   "attached": {
+    "renderer": 599,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 700,
+    "gpu": 88
+   },
+   "after": {
+    "renderer": 675,
+    "gpu": 88
+   },
+   "settled": {
+    "renderer": 563,
+    "gpu": 88
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 230,
+    "gpu": 4
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 490,
+    "gpu": 98
+   },
+   "case": "table",
+   "ms": 341,
+   "image": {
+    "width": 1920,
+    "height": 1036
+   },
+   "peak": {
+    "renderer": 584,
+    "gpu": 136
+   },
+   "after": {
+    "renderer": 583,
+    "gpu": 114
+   },
+   "settled": {
+    "renderer": 535,
+    "gpu": 113
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 94,
+    "gpu": 38
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 492,
+    "gpu": 97
+   },
+   "case": "table",
+   "ms": 421,
+   "image": {
+    "width": 1920,
+    "height": 1036
+   },
+   "peak": {
+    "renderer": 578,
+    "gpu": 136
+   },
+   "after": {
+    "renderer": 578,
+    "gpu": 113
+   },
+   "settled": {
+    "renderer": 530,
+    "gpu": 112
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 86,
+    "gpu": 39
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 490,
+    "gpu": 99
+   },
+   "case": "mixed",
+   "ms": 2328,
+   "image": {
+    "width": 1920,
+    "height": 6704
+   },
+   "peak": {
+    "renderer": 810,
+    "gpu": 140
+   },
+   "after": {
+    "renderer": 810,
+    "gpu": 123
+   },
+   "settled": {
+    "renderer": 667,
+    "gpu": 121
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 320,
+    "gpu": 41
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 97
+   },
+   "case": "mixed",
+   "ms": 2310,
+   "image": {
+    "width": 1920,
+    "height": 6704
+   },
+   "peak": {
+    "renderer": 806,
+    "gpu": 136
+   },
+   "after": {
+    "renderer": 806,
+    "gpu": 119
+   },
+   "settled": {
+    "renderer": 663,
+    "gpu": 117
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 319,
+    "gpu": 39
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 491,
+    "gpu": 98
+   },
+   "case": "long",
+   "ms": 2704,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 829,
+    "gpu": 138
+   },
+   "after": {
+    "renderer": 794,
+    "gpu": 118
+   },
+   "settled": {
+    "renderer": 640,
+    "gpu": 118
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 338,
+    "gpu": 40
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 490,
+    "gpu": 98
+   },
+   "case": "long",
+   "ms": 2685,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 827,
+    "gpu": 138
+   },
+   "after": {
+    "renderer": 794,
+    "gpu": 117
+   },
+   "settled": {
+    "renderer": 640,
+    "gpu": 117
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 337,
+    "gpu": 40
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 492,
+    "gpu": 99
+   },
+   "case": "all",
+   "ms": 3628,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 940,
+    "gpu": 136
+   },
+   "after": {
+    "renderer": 928,
+    "gpu": 117
+   },
+   "settled": {
+    "renderer": 633,
+    "gpu": 117
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 448,
+    "gpu": 37
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 484,
+    "gpu": 96
+   },
+   "case": "all",
+   "ms": 3687,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 926,
+    "gpu": 134
+   },
+   "after": {
+    "renderer": 920,
+    "gpu": 115
+   },
+   "settled": {
+    "renderer": 626,
+    "gpu": 115
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 442,
+    "gpu": 38
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 84
+   },
+   "case": "table",
+   "ms": 493,
+   "image": {
+    "width": 2520,
+    "height": 1360
+   },
+   "peak": {
+    "renderer": 588,
+    "gpu": 99
+   },
+   "after": {
+    "renderer": 585,
+    "gpu": 93
+   },
+   "settled": {
+    "renderer": 530,
+    "gpu": 93
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 116,
+    "gpu": 15
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 84
+   },
+   "case": "table",
+   "ms": 448,
+   "image": {
+    "width": 2520,
+    "height": 1360
+   },
+   "peak": {
+    "renderer": 586,
+    "gpu": 99
+   },
+   "after": {
+    "renderer": 586,
+    "gpu": 94
+   },
+   "settled": {
+    "renderer": 531,
+    "gpu": 93
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 114,
+    "gpu": 15
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 473,
+    "gpu": 84
+   },
+   "case": "mixed",
+   "ms": 2494,
+   "image": {
+    "width": 2140,
+    "height": 7474
+   },
+   "peak": {
+    "renderer": 823,
+    "gpu": 103
+   },
+   "after": {
+    "renderer": 733,
+    "gpu": 98
+   },
+   "settled": {
+    "renderer": 675,
+    "gpu": 97
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 350,
+    "gpu": 19
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 471,
+    "gpu": 84
+   },
+   "case": "mixed",
+   "ms": 2475,
+   "image": {
+    "width": 2140,
+    "height": 7474
+   },
+   "peak": {
+    "renderer": 805,
+    "gpu": 100
+   },
+   "after": {
+    "renderer": 729,
+    "gpu": 96
+   },
+   "settled": {
+    "renderer": 671,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 334,
+    "gpu": 16
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 468,
+    "gpu": 82
+   },
+   "case": "long",
+   "ms": 2709,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 806,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 781,
+    "gpu": 95
+   },
+   "settled": {
+    "renderer": 627,
+    "gpu": 95
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 338,
+    "gpu": 19
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 467,
+    "gpu": 84
+   },
+   "case": "long",
+   "ms": 2719,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 810,
+    "gpu": 103
+   },
+   "after": {
+    "renderer": 780,
+    "gpu": 97
+   },
+   "settled": {
+    "renderer": 626,
+    "gpu": 96
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 343,
+    "gpu": 19
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 84
+   },
+   "case": "all",
+   "ms": 3823,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 915,
+    "gpu": 101
+   },
+   "after": {
+    "renderer": 895,
+    "gpu": 98
+   },
+   "settled": {
+    "renderer": 634,
+    "gpu": 98
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 443,
+    "gpu": 17
+   }
+  },
+  {
+   "flow": "shot",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 472,
+    "gpu": 84
+   },
+   "case": "all",
+   "ms": 3874,
+   "image": {
+    "width": 1922,
+    "height": 8322
+   },
+   "peak": {
+    "renderer": 926,
+    "gpu": 103
+   },
+   "after": {
+    "renderer": 837,
+    "gpu": 97
+   },
+   "settled": {
+    "renderer": 636,
+    "gpu": 97
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 454,
+    "gpu": 19
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 480,
+    "gpu": 84
+   },
+   "case": "50mp-25mb.jpg",
+   "attached": {
+    "renderer": 933,
+    "gpu": 82
+   },
+   "sentAs": "file",
+   "peak": {
+    "renderer": 1240,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 736,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 706,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 760,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 483,
+    "gpu": 82
+   },
+   "case": "50mp-25mb.jpg",
+   "attached": {
+    "renderer": 945,
+    "gpu": 80
+   },
+   "sentAs": "file",
+   "peak": {
+    "renderer": 1242,
+    "gpu": 84
+   },
+   "after": {
+    "renderer": 738,
+    "gpu": 84
+   },
+   "settled": {
+    "renderer": 708,
+    "gpu": 84
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 759,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 84
+   },
+   "case": "108mp-24mb.jpg",
+   "attached": {
+    "renderer": 1307,
+    "gpu": 82
+   },
+   "sentAs": "file",
+   "peak": {
+    "renderer": 2003,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 905,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 883,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 1517,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 84
+   },
+   "case": "108mp-24mb.jpg",
+   "attached": {
+    "renderer": 1316,
+    "gpu": 82
+   },
+   "sentAs": "file",
+   "peak": {
+    "renderer": 2005,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 904,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 881,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 1519,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 487,
+    "gpu": 84
+   },
+   "case": "iphone.heic",
+   "attached": {
+    "renderer": 491,
+    "gpu": 84
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 523,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 523,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 473,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 36,
+    "gpu": 2
+   }
+  },
+  {
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 486,
+    "gpu": 84
+   },
+   "case": "iphone.heic",
+   "attached": {
+    "renderer": 490,
+    "gpu": 85
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 522,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 522,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 472,
+    "gpu": 87
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 36,
+    "gpu": 3
+   }
+  }
+ ],
+ "capped": [
+  {
+   "cap": "480m",
+   "cgroupPeakMiB": 480,
+   "oomKills": 0,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 484,
+    "gpu": 83
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 495,
+    "gpu": 83
+   },
+   "peak": {
+    "renderer": 562,
+    "gpu": 85
+   },
+   "after": {
+    "renderer": 539,
+    "gpu": 85
+   },
+   "settled": {
+    "renderer": 484,
+    "gpu": 85
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 78,
+    "gpu": 2
+   }
+  },
+  {
+   "cap": "850m",
+   "cgroupPeakMiB": 850,
+   "oomKills": 1,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": true,
+   "baseline": {
+    "renderer": 499,
+    "gpu": 97
+   },
+   "case": "long",
+   "peak": {
+    "renderer": 869,
+    "gpu": 100
+   },
+   "after": null,
+   "rise": {
+    "renderer": 370,
+    "gpu": 3
+   }
+  },
+  {
+   "cap": "480m",
+   "cgroupPeakMiB": 428,
+   "oomKills": 0,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 463,
+    "gpu": 84
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 467,
+    "gpu": 84
+   },
+   "peak": {
+    "renderer": 505,
+    "gpu": 86
+   },
+   "after": {
+    "renderer": 505,
+    "gpu": 86
+   },
+   "settled": {
+    "renderer": 453,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 42,
+    "gpu": 2
+   }
+  },
+  {
+   "cap": "850m",
+   "cgroupPeakMiB": 850,
+   "oomKills": 0,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 482,
+    "gpu": 96
+   },
+   "case": "long",
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 891,
+    "gpu": 131
+   },
+   "after": {
+    "renderer": 771,
+    "gpu": 109
+   },
+   "settled": {
+    "renderer": 547,
+    "gpu": 109
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 409,
+    "gpu": 35
+   }
+  },
+  {
+   "cap": "480m",
+   "cgroupPeakMiB": 480,
+   "oomKills": 1,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": true,
+   "baseline": {
+    "renderer": 479,
+    "gpu": 83
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 547,
+    "gpu": 76
+   },
+   "error": "page.waitForTimeout: Page crashed"
+  },
+  {
+   "cap": "850m",
+   "cgroupPeakMiB": 850,
+   "oomKills": 3,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": true,
+   "baseline": {
+    "renderer": 495,
+    "gpu": 99
+   },
+   "case": "long",
+   "peak": {
+    "renderer": 905,
+    "gpu": 99
+   },
+   "after": null,
+   "rise": {
+    "renderer": 410,
+    "gpu": 0
+   }
+  },
+  {
+   "cap": "480m",
+   "cgroupPeakMiB": 420,
+   "oomKills": 0,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 469,
+    "gpu": 83
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 480,
+    "gpu": 83
+   },
+   "peak": {
+    "renderer": 512,
+    "gpu": 85
+   },
+   "after": {
+    "renderer": 512,
+    "gpu": 85
+   },
+   "settled": {
+    "renderer": 458,
+    "gpu": 84
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 43,
+    "gpu": 2
+   }
+  },
+  {
+   "cap": "850m",
+   "cgroupPeakMiB": 850,
+   "oomKills": 0,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 483,
+    "gpu": 97
+   },
+   "case": "long",
+   "ms": 5597,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 882,
+    "gpu": 120
+   },
+   "after": {
+    "renderer": 766,
+    "gpu": 96
+   },
+   "settled": {
+    "renderer": 516,
+    "gpu": 96
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 399,
+    "gpu": 23
+   }
+  },
+  {
+   "cap": "480m",
+   "cgroupPeakMiB": 480,
+   "oomKills": 2,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": true,
+   "baseline": {
+    "renderer": 479,
+    "gpu": 83
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 541,
+    "gpu": 83
+   },
+   "error": "page.waitForTimeout: Page crashed"
+  },
+  {
+   "cap": "850m",
+   "cgroupPeakMiB": 850,
+   "oomKills": 1,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": true,
+   "baseline": {
+    "renderer": 497,
+    "gpu": 100
+   },
+   "case": "long",
+   "ms": 7079,
+   "peak": {
+    "renderer": 857,
+    "gpu": 100
+   },
+   "after": null,
+   "rise": {
+    "renderer": 360,
+    "gpu": 0
+   }
+  },
+  {
+   "cap": "480m",
+   "cgroupPeakMiB": 426,
+   "oomKills": 0,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 468,
+    "gpu": 84
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 483,
+    "gpu": 84
+   },
+   "peak": {
+    "renderer": 510,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 510,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 458,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 42,
+    "gpu": 3
+   }
+  },
+  {
+   "cap": "850m",
+   "cgroupPeakMiB": 850,
+   "oomKills": 0,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 483,
+    "gpu": 98
+   },
+   "case": "long",
+   "ms": 4093,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 879,
+    "gpu": 126
+   },
+   "after": {
+    "renderer": 761,
+    "gpu": 106
+   },
+   "settled": {
+    "renderer": 509,
+    "gpu": 106
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 396,
+    "gpu": 28
+   }
+  },
+  {
+   "cap": "4g",
+   "cgroupPeakMiB": 685,
+   "oomKills": 0,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 482,
+    "gpu": 82
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 492,
+    "gpu": 82
+   },
+   "peak": {
+    "renderer": 678,
+    "gpu": 87
+   },
+   "after": {
+    "renderer": 678,
+    "gpu": 87
+   },
+   "settled": {
+    "renderer": 625,
+    "gpu": 86
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 196,
+    "gpu": 5
+   }
+  },
+  {
+   "cap": "4g",
+   "cgroupPeakMiB": 1306,
+   "oomKills": 0,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "before",
+   "crashed": false,
+   "baseline": {
+    "renderer": 496,
+    "gpu": 97
+   },
+   "case": "long",
+   "ms": 7501,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 1131,
+    "gpu": 137
+   },
+   "after": {
+    "renderer": 1131,
+    "gpu": 118
+   },
+   "settled": {
+    "renderer": 798,
+    "gpu": 118
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 635,
+    "gpu": 40
+   }
+  },
+  {
+   "cap": "4g",
+   "cgroupPeakMiB": 458,
+   "oomKills": 0,
+   "flow": "photo",
+   "profile": "phone",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 469,
+    "gpu": 83
+   },
+   "case": "12mp-3mb.jpg",
+   "attached": {
+    "renderer": 482,
+    "gpu": 83
+   },
+   "sentAs": "picture",
+   "peak": {
+    "renderer": 513,
+    "gpu": 85
+   },
+   "after": {
+    "renderer": 512,
+    "gpu": 85
+   },
+   "settled": {
+    "renderer": 459,
+    "gpu": 85
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 44,
+    "gpu": 2
+   }
+  },
+  {
+   "cap": "4g",
+   "cgroupPeakMiB": 1037,
+   "oomKills": 0,
+   "flow": "shot",
+   "profile": "laptop",
+   "build": "after",
+   "crashed": false,
+   "baseline": {
+    "renderer": 484,
+    "gpu": 96
+   },
+   "case": "long",
+   "ms": 4220,
+   "image": {
+    "width": 1920,
+    "height": 8313
+   },
+   "peak": {
+    "renderer": 928,
+    "gpu": 135
+   },
+   "after": {
+    "renderer": 928,
+    "gpu": 117
+   },
+   "settled": {
+    "renderer": 703,
+    "gpu": 117
+   },
+   "jsHeapMiB": 6,
+   "rise": {
+    "renderer": 444,
+    "gpu": 39
+   }
+  }
+ ]
+}

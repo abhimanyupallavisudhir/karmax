@@ -5475,39 +5475,209 @@ function postAttachment(kind, body, projectId, upload) {
   });
 }
 
+// ── What the page is doing, for a crash report ──────────────────────────────
+// A tab that dies ("Aw, Snap!") takes its scripts with it, but the browser
+// reports the crash (src/platform/browser-crashes.ts) with the keys the page
+// set (Chrome's window.crashReport): so the heavy steps say what they are
+// while they run. `doing(what)` returns the function that says it is over.
+const doingNow = new Map();
+let crashKeys = null;
+function doing(what) {
+  const api = globalThis.crashReport;
+  if (typeof api?.set !== 'function') return () => {};
+  const say = () => crashKeys.then(() => {
+    try { if (doingNow.size) api.set('doing', [...new Set(doingNow.values())].join(', ').slice(0, 120)); else api.delete('doing'); } catch { /* not this browser's */ }
+  });
+  crashKeys ||= Promise.resolve().then(() => api.initialize?.(256)).catch(() => {});
+  const id = Symbol(what);
+  doingNow.set(id, what);
+  say();
+  return () => { doingNow.delete(id); say(); };
+}
+
+// ── Pictures made small ─────────────────────────────────────────────────────
+// A browser decodes all of a picture to show it, whatever size it is shown
+// at: a 12 MP phone photo costs a tab ~190 MB (its renderer and GPU process)
+// for a 52 px chip, as much again for each further copy (the chip, the sent
+// message's thumbnail), a 50 MP one ~500 MB; and re-encoding one at full size
+// held two full copies. A phone's tab died of it ("Aw, Snap!", task #1878).
+// So a picture is made small before it is drawn: decoded at a fraction of its
+// size where the browser can (ImageDecoder's desired size: a JPEG decodes at
+// 1/2…1/8 scale, ~25 MB for 12 MP), else decoded and let go at once, and one
+// at a time, so pictures never add up. Measured: benchmarks/console-memory.cjs.
+let shrinking = Promise.resolve();
+/**
+ * `source` (a Blob, or a function giving one) drawn at most `edge` px on its
+ * longer side and encoded by `encode(canvas, context)` (default WebP, else
+ * the browser's PNG); null when this browser cannot decode it.
+ */
+function shrinkImage(source, edge, encode = (canvas) => new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82))) {
+  const run = shrinking.then(async () => {
+    const blob = typeof source === 'function' ? await source() : source;
+    if (!blob) return null;
+    const over = doing('making a picture small');
+    try { return await drawSmall(blob, edge, encode); } finally { over(); }
+  });
+  shrinking = run.catch(() => null);
+  return run.catch(() => null);
+}
+async function drawSmall(blob, edge, encode) {
+  let decoder = null, frame = null, bitmap = null;
+  const canvas = document.createElement('canvas');
+  try {
+    if (globalThis.ImageDecoder && blob.type && await ImageDecoder.isTypeSupported(blob.type).catch(() => false)) {
+      decoder = new ImageDecoder({ data: blob.stream(), type: blob.type, desiredWidth: edge, desiredHeight: edge });
+      frame = (await decoder.decode()).image;
+    } else bitmap = await createImageBitmap(blob);
+    // A frame's display size has the photo's EXIF rotation applied, as drawing it does.
+    const [width, height] = frame ? [frame.displayWidth, frame.displayHeight] : [bitmap.width, bitmap.height];
+    const fit = Math.min(1, edge / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * fit));
+    canvas.height = Math.max(1, Math.round(height * fit));
+    const context = canvas.getContext('2d');
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(frame || bitmap, 0, 0, canvas.width, canvas.height);
+    frame?.close(); frame = null;
+    bitmap?.close?.(); bitmap = null;
+    return await encode(canvas, context);
+  } finally {
+    frame?.close();
+    decoder?.close();
+    bitmap?.close?.();
+    canvas.width = canvas.height = 0; // its pixels go now, not when the collector runs
+  }
+}
+
 // A copied picture reaches the clipboard as a bitmap, which the browser hands
 // over as PNG: a 0.5 MB photo or scan becomes 4 MB, a minute's upload on a slow
 // line. Such an image goes as WebP (JPEG where the browser can't write WebP and
 // the image is opaque) when that at least halves it; a screenshot is already
 // small, and stays a lossless PNG. A chosen or dropped file keeps its own
-// bytes unless it is over the image limit, which would refuse it.
+// bytes unless it is over the image limit, which would refuse it: then it goes
+// at most IMAGE_EDGE px on its longer side (more than any model reads: they
+// scale a picture to 1,568–2,048 px), a photo as JPEG (lean to encode: WebP
+// took a phone 50 MB more), and as a file with its original bytes if even
+// that is over the limit.
 const IMAGE_LIMIT_BYTES = 5 * 1024 * 1024; // MAX_IMAGE_BYTES, src/store/attachments.ts
 const COMPACT_PASTES_OVER_BYTES = 1024 * 1024;
+const IMAGE_EDGE = 3072;
 async function compactImage(file, fromClipboard) {
   const over = file.size > IMAGE_LIMIT_BYTES;
   if (file.type === 'image/gif' || !(over || (fromClipboard && file.size > COMPACT_PASTES_OVER_BYTES))) return file;
-  try {
-    const bitmap = await createImageBitmap(file);
-    const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const context = canvas.getContext('2d');
-    context.drawImage(bitmap, 0, 0);
-    bitmap.close?.();
+  const blob = await shrinkImage(file, IMAGE_EDGE, async (canvas, context) => {
     const encode = (type) => new Promise((resolve) => canvas.toBlob(resolve, type, 0.9));
-    let blob = await encode('image/webp');
-    if (blob?.type !== 'image/webp') {
-      const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
-      let opaque = true;
-      for (let i = 3; i < data.length && opaque; i += 4) opaque = data[i] === 255;
-      blob = opaque ? await encode('image/jpeg') : null;
-    }
-    if (!blob || blob.size > (over ? IMAGE_LIMIT_BYTES : file.size / 2)) return file;
-    const name = `${(file.name || 'image').replace(/\.[^.]*$/, '')}.${blob.type === 'image/webp' ? 'webp' : 'jpg'}`;
-    return new File([blob], name, { type: blob.type });
-  } catch {
-    return file; // undecodable here: the server judges the original
+    if (file.type === 'image/jpeg') return encode('image/jpeg');
+    const webp = await encode('image/webp');
+    if (webp?.type === 'image/webp') return webp;
+    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+    let opaque = true;
+    for (let i = 3; i < data.length && opaque; i += 4) opaque = data[i] === 255;
+    return opaque ? encode('image/jpeg') : null;
+  });
+  // Undecodable here (HEIC on most browsers): the server judges the original.
+  if (!blob || blob.size > (over ? IMAGE_LIMIT_BYTES : file.size / 2)) return file;
+  const name = `${(file.name || 'image').replace(/\.[^.]*$/, '')}.${blob.type === 'image/webp' ? 'webp' : 'jpg'}`;
+  return new File([blob], name, { type: blob.type });
+}
+
+// Thumbnails: a picture shown small (a chip while it uploads, a sent message's
+// pictures, a form's photo) is shown from its small copy, made when it comes
+// into view and kept for the page's life (the newest THUMBS_KEPT, ~30 KB each).
+// `thumbs`: by picture (`att:<attachment id>`, `upload:<n>`), { url } once
+// made (null: shown as it is), { making } meanwhile. A small file is shown as
+// it is: there is nothing to save.
+const THUMB_EDGE = 480; // px: a message's 180 CSS px on a 2.6× phone
+const THUMB_FROM_BYTES = 256 * 1024;
+const THUMBS_KEPT = 400;
+const thumbs = new Map();
+/** Pictures being attached, by key, until their thumbnail is made. */
+const thumbSources = new Map();
+const shownAsIs = (type, bytes) => /^image\/(?:gif|svg)/.test(type || '') || (Number.isFinite(bytes) && bytes <= THUMB_FROM_BYTES);
+
+/**
+ * An <img>'s source attributes for picture `key`, shown small: its thumbnail
+ * if made, else made once it comes into view. `original`: its own address
+ * (shown if no thumbnail can be made); `file`: its bytes, while attaching it.
+ */
+function thumbAttrs(key, { original = '', file = null, type = '', bytes = NaN } = {}) {
+  if (file) {
+    if (!thumbs.has(key) && shownAsIs(file.type, file.size)) thumbs.set(key, { url: URL.createObjectURL(file), own: true });
+    else if (!thumbs.has(key)) thumbSources.set(key, file);
+  } else if (original && shownAsIs(type, bytes)) return `src="${esc(original)}"`;
+  const made = thumbs.get(key);
+  if (made && 'url' in made) {
+    thumbs.delete(key); thumbs.set(key, made); // newest last
+    return `src="${esc(made.url || original)}"`;
   }
+  scheduleThumbs();
+  return `data-thumb="${esc(key)}"${original ? ` data-thumb-src="${esc(original)}"` : ''}`;
+}
+/** The thumbnail of `key` (its object URL; null: show the original). */
+function makeThumb(key, original) {
+  let entry = thumbs.get(key);
+  if (entry) return entry.making || Promise.resolve(entry.url);
+  entry = {};
+  thumbs.set(key, entry);
+  entry.making = shrinkImage(thumbSources.get(key) || (original ? () => fetchPicture(original) : null), THUMB_EDGE).then((small) => {
+    thumbSources.delete(key);
+    delete entry.making;
+    entry.url = small ? URL.createObjectURL(small) : null;
+    entry.own = !!small;
+    for (const [old, kept] of thumbs) {
+      if (thumbs.size <= THUMBS_KEPT) break;
+      if (kept.making) continue;
+      thumbs.delete(old);
+      if (kept.own && ![...thumbs.values()].includes(kept)) URL.revokeObjectURL(kept.url);
+    }
+    return entry.url;
+  });
+  return entry.making;
+}
+/** A picture of this installation's, as a Blob (null: it could not be read). */
+async function fetchPicture(url) {
+  const response = await fetch(url, { credentials: 'same-origin', headers: S.token ? { authorization: `Bearer ${S.token}` } : {} }).catch(() => null);
+  return response?.ok ? response.blob() : null;
+}
+/** The same picture under another key: an upload's thumbnail is its attachment's once it lands. */
+function aliasThumb(key, as) {
+  const entry = thumbs.get(key);
+  // Made or being made: the same thumbnail; else its bytes, until it is.
+  if (entry) { if (!thumbs.has(as)) thumbs.set(as, entry); }
+  else if (thumbSources.has(key) && !thumbSources.has(as)) thumbSources.set(as, thumbSources.get(key));
+}
+/** Forget a picture that was never sent (a removed chip). */
+function forgetThumb(key) {
+  thumbSources.delete(key);
+  const entry = thumbs.get(key);
+  thumbs.delete(key);
+  if (entry?.own && entry.url && ![...thumbs.values()].includes(entry)) URL.revokeObjectURL(entry.url);
+}
+// Every <img data-thumb> a render drew is watched, a frame later, and filled as it nears the view.
+let thumbsScheduled = 0, thumbView = null;
+function scheduleThumbs() {
+  if (thumbsScheduled || typeof document === 'undefined') return;
+  thumbsScheduled = requestAnimationFrame(() => {
+    thumbsScheduled = 0;
+    if (!thumbView && typeof IntersectionObserver === 'function') thumbView = new IntersectionObserver((entries) => {
+      for (const entry of entries) if (entry.isIntersecting) { thumbView.unobserve(entry.target); fillThumb(entry.target); }
+    }, { rootMargin: '600px' });
+    for (const img of document.querySelectorAll('img[data-thumb]:not([data-thumb-watched])')) {
+      img.dataset.thumbWatched = '1';
+      if (thumbView) thumbView.observe(img); else fillThumb(img);
+    }
+  });
+}
+function fillThumb(img) {
+  const key = img.dataset.thumb, original = img.dataset.thumbSrc || '';
+  if (!key) return;
+  makeThumb(key, original).then((url) => {
+    // Every copy of it on the page: a repaint may have drawn it again meanwhile.
+    for (const each of document.querySelectorAll(`img[data-thumb="${CSS.escape(key)}"]`)) {
+      if (url || each.dataset.thumbSrc) each.src = url || each.dataset.thumbSrc;
+      each.removeAttribute('data-thumb');
+      each.removeAttribute('data-thumb-watched');
+    }
+  });
 }
 
 async function uploadConversationFile(file) {
@@ -5590,8 +5760,6 @@ const attachmentUploads = new WeakMap();
 const pendingAttachments = (images) => attachmentUploads.get(images) || [];
 // Resolves once every upload now in flight for `images` has ended, however it ended.
 const attachmentsSettled = (images) => Promise.all(pendingAttachments(images).map((upload) => upload.done));
-// What this browser uploaded, so a finished chip shows it without fetching it back.
-const attachmentPreviews = new Map();
 let attachmentUploadSeq = 0;
 
 function paintUploadProgress(upload, fraction) {
@@ -5619,7 +5787,7 @@ function pendingAttachmentChip(upload) {
     upload.progress == null ? '' : ` aria-valuenow="${Math.round(upload.progress * 100)}"`}></span>`;
   const cancel = (cls) => `<button class="${cls}" data-cancel="${upload.key}" title="Cancel upload">✕</button>`;
   return upload.image
-    ? `<span class="img-chip" ${attrs}><img src="${esc(upload.preview)}" alt=""/>${ring}${cancel('img-chip-x')}</span>`
+    ? `<span class="img-chip" ${attrs}><img ${thumbAttrs(`upload:${upload.key}`, { file: upload.file })} alt=""/>${ring}${cancel('img-chip-x')}</span>`
     : `<span class="file-chip" ${attrs}>${ring}<span class="file-chip-name">${esc(upload.name)}</span><span class="file-chip-size">${formatAttachmentBytes(upload.bytes)}</span>${cancel('file-chip-x')}</span>`;
 }
 
@@ -5629,7 +5797,7 @@ function renderAttachmentChips(container, images = [], files = [], onChange, pro
   container.innerHTML = images
     .map(
       (ref, i) =>
-        `<span class="img-chip" title="${esc(ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><img src="${esc(attachmentPreviews.get(ref.id) || attachmentUrl(ref.id, undefined, projectId))}" alt="attachment"/><button class="img-chip-x" data-i="${i}" title="Remove">✕</button></span>`,
+        `<span class="img-chip" title="${esc(ref.mediaType)} · ${formatAttachmentBytes(ref.bytes)}"><img ${thumbAttrs(`att:${ref.id}`, { original: attachmentUrl(ref.id, undefined, projectId), type: ref.mediaType, bytes: ref.bytes })} alt="attachment"/><button class="img-chip-x" data-i="${i}" title="Remove">✕</button></span>`,
     )
     .join('') + files.map((ref, i) => {
       const name = keptInFiles(ref) ? `<a class="file-chip-name" href="${esc(keptFileHref(ref))}" target="_blank" rel="noopener">${esc(ref.name)}</a>`
@@ -5685,12 +5853,13 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
   attachmentUploads.set(images, list);
   // An image goes as one while the message has room for it (8); else as a file.
   const image = !!file.type?.startsWith('image/') && images.length + list.filter((entry) => entry.image).length < INLINE_IMAGES_MAX;
+  // `file`: the picture its chip shows small (thumbAttrs) while it uploads.
   const upload = { key: `upload-${++attachmentUploadSeq}`, image, name: file.name || (image ? 'image' : 'attachment'),
-    bytes: file.size, progress: null, preview: image ? URL.createObjectURL(file) : null };
+    bytes: file.size, progress: null, file: image ? file : null };
   const previous = list.at(-1)?.done ?? Promise.resolve();
   uploadsInFlight.add(upload);
   upload.done = previous.then(async () => {
-    let kept = null;
+    let sent = false;
     try {
       if (upload.cancelled) return;
       let body = image ? await compactImage(file, fromClipboard) : file;
@@ -5707,10 +5876,8 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
       const ref = route === 'data' ? await postAttachmentToData(body, project, upload)
         : await postAttachment(route === 'image' ? 'attachments' : 'files', body, project, upload);
       if (upload.cancelled) return;
-      if (route === 'image') {
-        kept = body === file ? upload.preview : URL.createObjectURL(body);
-        attachmentPreviews.set(ref.id, kept);
-      }
+      // Its thumbnail is the attachment's: the sent message shows it without fetching it back.
+      if (route === 'image') { aliasThumb(`upload:${upload.key}`, `att:${ref.id}`); sent = true; }
       (route === 'image' ? images : files).push(ref);
     } catch (error) {
       if (!upload.cancelled) toast(error.message, true);
@@ -5718,7 +5885,8 @@ function attachToPrompt(file, { images, files, onChange, projectId, fromClipboar
       uploadsInFlight.delete(upload);
       if (list.includes(upload)) list.splice(list.indexOf(upload), 1);
       if (!upload.cancelled) onChange();
-      if (upload.preview && upload.preview !== kept) URL.revokeObjectURL(upload.preview);
+      if (sent) { thumbs.delete(`upload:${upload.key}`); thumbSources.delete(`upload:${upload.key}`); } else forgetThumb(`upload:${upload.key}`);
+      upload.file = null;
     }
   });
   list.push(upload);
@@ -5829,11 +5997,11 @@ async function composedMessage(text, images, files) {
   return { text, ...(images.length ? { images: [...images] } : {}), ...(files.length ? { files: [...files] } : {}) };
 }
 
-// Render read-only image thumbnails for a message that carried attachments.
+// Render read-only image thumbnails for a message that carried attachments (small copies: thumbAttrs).
 function renderMessageImages(images) {
   if (!images || !images.length) return '';
   return `<div class="msg-images">${images
-    .map((ref) => `<a href="${attachmentUrl(ref.id)}" target="_blank" rel="noopener"><img src="${attachmentUrl(ref.id)}" alt="attachment"/></a>`)
+    .map((ref) => `<a href="${attachmentUrl(ref.id)}" target="_blank" rel="noopener"><img ${thumbAttrs(`att:${ref.id}`, { original: attachmentUrl(ref.id), type: ref.mediaType, bytes: ref.bytes })} alt="attachment"/></a>`)
     .join('')}</div>`;
 }
 
@@ -6059,6 +6227,9 @@ function installSelectionMenu() {
     brand: selectionBrand,
     math: () => markdownEnabled() && mathjaxEnabled(),
     typeset: (el) => ensureMathJax().then((ok) => (ok && window.MathJax?.typesetPromise ? window.MathJax.typesetPromise([el]) : null)).catch(() => null),
+    // A card's pictures, drawn at the size they show at (not decoded whole).
+    shrink: shrinkImage,
+    doing,
   });
 }
 function selectionSurface(root) {
@@ -21636,7 +21807,7 @@ function formMediaState(key) {
 function forgetFormMedia(key) {
   const state = S.formMedia?.get(key);
   if (!state) return;
-  for (const list of Object.values(state.files)) for (const entry of list) { entry.xhr?.abort(); if (entry.preview) URL.revokeObjectURL(entry.preview); }
+  for (const list of Object.values(state.files)) for (const entry of list) { entry.xhr?.abort(); if (entry.preview) forgetThumb(entry.preview); }
   for (const said of Object.values(state.voice)) if (said.url) URL.revokeObjectURL(said.url);
   S.formMedia.delete(key);
 }
@@ -21675,7 +21846,7 @@ function addFormFiles(v, key, field, files, drop) {
   const list = state.files[field.name] ||= [];
   const all = () => [...Object.values(state.files).flat(), ...Object.values(state.voice)];
   const room = field.multiple ? FORM_ANSWER_LIMITS.perField : 1;
-  if (!field.multiple) { for (const entry of list.splice(0)) { entry.xhr?.abort(); if (entry.preview) URL.revokeObjectURL(entry.preview); } }
+  if (!field.multiple) { for (const entry of list.splice(0)) { entry.xhr?.abort(); if (entry.preview) forgetThumb(entry.preview); } }
   for (const file of files) {
     if (list.length >= room) { toast(`At most ${room} here`, true); break; }
     if (file.size > FORM_ANSWER_LIMITS.bytes) { toast(`${file.name} is over 25 MB`, true); continue; }
@@ -21684,15 +21855,17 @@ function addFormFiles(v, key, field, files, drop) {
     if (total + file.size > FORM_ANSWER_LIMITS.total) { toast('One answer holds at most 50 MB', true); break; }
     const n = list.length + 1;
     const ext = /\.[A-Za-z0-9]{1,8}$/.exec(file.name || '')?.[0] || '';
-    const entry = { id: `f${++attachmentUploadSeq}`, name: file.name || `${field.name}${ext}`, size: file.size, progress: 0,
-      preview: file.type?.startsWith('image/') ? URL.createObjectURL(file) : null };
+    // `preview`: its picture's key, shown small (thumbAttrs).
+    const id = `f${++attachmentUploadSeq}`;
+    const entry = { id, name: file.name || `${field.name}${ext}`, size: file.size, progress: 0,
+      preview: file.type?.startsWith('image/') ? `form:${id}` : null, file };
     entry.paint = () => paintFormFiles(drop, list);
     list.push(entry);
     entry.done = uploadFormFile(v, entry, file, `${field.name}${n > 1 ? `-${n}` : ''}${ext}`, field.accept || 'any')
       .then((ref) => { entry.ref = ref; })
       .catch((error) => {
         if (list.includes(entry)) list.splice(list.indexOf(entry), 1);
-        if (entry.preview) URL.revokeObjectURL(entry.preview);
+        if (entry.preview) forgetThumb(entry.preview);
         if (!error.cancelled) toast(plainError(error), true);
       })
       .finally(() => { delete entry.xhr; paintFormFiles(drop, list); });
@@ -21703,7 +21876,7 @@ function paintFormFiles(drop, list) {
   const box = drop?.querySelector('.ask-files');
   if (!box) return;
   box.innerHTML = list.map((entry) => {
-    const face = entry.preview ? `<img src="${esc(entry.preview)}" alt="">`
+    const face = entry.preview ? `<img ${thumbAttrs(entry.preview, { file: entry.file })} alt="">`
       : `<span class="ask-file-ico" aria-hidden="true">${esc((entry.name.split('.').pop() || '').slice(0, 4).toUpperCase())}</span>`;
     const busy = !entry.ref ? ` data-state="uploading" style="--progress:${entry.progress || 0}"` : '';
     return `<span class="ask-file-chip"${busy}>${face}<span><b>${esc(entry.name)}</b><small>${formatAttachmentBytes(entry.size)}</small></span><button type="button" class="ask-file-x" data-file-x="${esc(entry.id)}" aria-label="Remove ${esc(entry.name)}" title="Remove">✕</button></span>`;
@@ -21740,7 +21913,7 @@ function wireFormFiles(formEl, v, key, form) {
       const entry = list.find((candidate) => candidate.id === x.dataset.fileX);
       if (!entry) return;
       entry.xhr?.abort();
-      if (entry.preview) URL.revokeObjectURL(entry.preview);
+      if (entry.preview) forgetThumb(entry.preview);
       list.splice(list.indexOf(entry), 1);
       paintFormFiles(drop, list);
     });
