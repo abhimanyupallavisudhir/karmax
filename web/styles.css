@@ -1954,9 +1954,10 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
 .ck-tools .tool-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--line); }
 /* A toolbar that would wrap shows its tools as icons (fitTaskBar), as a phone does. */
 .tp-bar.tools-compact .ck-tools .tool-label { display: none; }
-.tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; }
-/* ⋯ holds a phone's less used tools (openTaskToolsMenu); a computer shows them all. */
-.tp-more { display: none; }
+@media (min-width: 701px) { .tp-bar.tools-compact .ck-tools .btn.tool:not(.icon) { width: 32px; padding: 0; justify-content: center; } }
+/* What still does not fit goes into ⋯ (fitTaskBar, openTaskToolsMenu), which shows only then. */
+.tp-bar .in-more, .tp-bar .tool-sep:has(+ .in-more), .tp-more { display: none; }
+.tp-bar.tools-overflow .tp-more { display: inline-flex; }
 /* A phone: the tools as icons (each names itself in its tooltip), one line. */
 @media (max-width: 700px) {
   .ck-tools .tool-label, .tp-views .tool-label { display: none; }
@@ -1968,16 +1969,10 @@ details.rail-widgets[open] > summary::after { transform: rotate(90deg); }
   /* The stage on the top line already says it; the dot keeps the toolbar one line. */
   .tp-bar .conversation-presence { padding: 2px 4px; }
   .tp-bar .conversation-presence .presence-label { display: none; }
-  /* Work locally hands a computer a command: not for a phone. The rest scroll sideways rather than wrap. */
-  .ck-tools #local-checkout { display: none; }
-  .tp-bar { flex-wrap: nowrap; }
-  .tp-bar .ck-tools { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .tp-bar .ck-tools::-webkit-scrollbar { display: none; }
-  .tp-bar .ck-tools > * { flex: none; }
-  /* The views, Find and ⋯, each a thumb wide; Full screen is a computer's, the side panel is in ⋯ (Details). */
-  .tp-bar .in-more, .ck-tools .tool-sep, .ck-tools #conversation-fullscreen:not([aria-pressed="true"]), .tp-rail-sep { display: none; }
-  .tp-bar .tp-more { display: inline-flex; }
-  .tp-bar :is(.ck-tools .btn.tool, .tp-more), .tp-views .tab { width: 44px; }
+  /* Work locally hands a computer a command, Full screen is a computer's: not for a phone. */
+  .ck-tools :is(#local-checkout, .tool-sep, #conversation-fullscreen:not([aria-pressed="true"])), .tp-rail-sep { display: none; }
+  /* Every view and tool an icon --tap (40 px) wide, Details first, as many as fit; ⋯ holds the rest (fitTaskBar). */
+  .tp-bar :is(.ck-tools .btn.tool, .tp-rail-toggle, .tp-more), .tp-bar .tp-views .tab { width: 40px; min-width: 40px; padding: 0; }
 }
 @media (max-width: 700px) and (pointer: coarse) { .tp-bar .tp-views .tab { min-height: 44px; } }
 /* min-height:0 lets the thread SHRINK below its content (a flex item's default
