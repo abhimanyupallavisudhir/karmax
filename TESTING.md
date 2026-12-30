@@ -164,6 +164,33 @@ Pull requests that change only tests, docs or other workflows skip it.
 shards' PostgreSQL and a Temporal dev server; it needs
 `KARMAX_TEST_POSTGRES_URL`, like every PostgreSQL test.
 
+### Container images: no single registry
+
+GitHub's hosted runners share IP addresses, so a registry's per-IP limit can
+refuse every runner at once: Docker Hub on 2026-12-16 (245 jobs) and ECR
+Public on 2026-12-30 (53 jobs, "Data limit exceeded") failed test shards in
+`Initialize containers`, where a `services:` container is pulled from its one
+registry before any step can help. So no job depends on one registry:
+
+- **The shards' PostgreSQL** is started in steps, not as a service.
+  `.github/actions/pull-image` pulls the digest pinned in `.github/ci-images/Dockerfile`
+  from the first registry that serves it: `ghcr.io/<owner>/mirror` (with the
+  job's own read-only token), ECR Public, Docker Hub (logged in), then
+  `mirror.gcr.io`, going through the list again after 10 s and 30 s. It boots
+  while the job installs; `Wait for PostgreSQL` joins it before the tests.
+  The step summary names the registry that served it and any that refused.
+- **Every other Docker Hub pull** (the Docker suites' `node:22`, the deploy
+  artifacts' bases and stack, the VM image's base) goes through
+  `.github/actions/docker-hub-mirror`: the daemon tries `mirror.gcr.io`
+  first and Docker Hub after it.
+
+The pins are `FROM` lines of `.github/ci-images/Dockerfile`, which nothing
+builds: Dependabot proposes each new digest there weekly, as for the images we
+build. `.github/workflows/mirror-images.yml` copies each pinned image to GHCR
+by digest when that file changes on master, weekly and on demand (Actions →
+Mirror CI images → Run workflow); until a new digest's copy is there, CI pulls
+it from the next registry, so nothing waits on the mirror.
+
 ## The live-agent test
 
 Every suite that imports `tests/helpers/live-gate.js` (`live-agent`, `cloud-live`,

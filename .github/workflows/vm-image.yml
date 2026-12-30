@@ -43,6 +43,10 @@ jobs:
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "${{ steps.context.outputs.image }} is already published." >> "$GITHUB_STEP_SUMMARY"
           fi
+      # FROM debian:bookworm: through mirror.gcr.io, then Docker Hub, so
+      # Docker Hub's limits on GitHub's shared runner IPs cannot fail it.
+      - if: steps.published.outputs.exists != 'true'
+        uses: ./.github/actions/docker-hub-mirror
       - name: Build and push
         if: steps.published.outputs.exists != 'true'
         env:
