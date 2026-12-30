@@ -57,6 +57,8 @@ const ASK = "Your bank just texted a 6-digit code to your phone ending 0000. Ple
       const taps = [];
       const fake = await fakeConsole(context, { project, tasks: [task, other], schema, hello: () => ({ consoleRevision: state.revision }), async api(p, request) {
         if (p === '/api/push/events' && request.method() === 'POST') { taps.push(request.postDataJSON()); return { recorded: true }; }
+        // The page's own question whether to show a tip, never answered: it is not the person's write, and never holds a reload back.
+        if (p === '/api/user/tips') return new Promise(() => {});
         if (p === '/api/meta') return { siteName: 'tavya', hostLocal: true, consoleRevision: state.revision, agent: { provider: 'mock' }, worldProviders: [], messageForms: [] };
         if (views[p]) return views[p];
       } });

@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type http from 'node:http';
 import { MIME } from '../store/artifact-mime.js';
 import { artifactEdgeOrigin } from './artifact-urls.js';
+import { REPORTING_ENDPOINTS } from '../platform/browser-crashes.js';
 
 /**
  * The console has no build step, so the gateway itself is its asset server:
@@ -117,6 +118,8 @@ export function staticAssetHeaders(file: string, host?: string): Record<string, 
       ? "default-src 'none'; script-src 'self' https://cdn.paddle.com; connect-src 'self' https://*.paddle.com; frame-src https://*.paddle.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.paddle.com; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
       : consoleContentSecurityPolicy(host);
     headers['x-frame-options'] = 'SAMEORIGIN';
+    // Where the browser reports this page crashing ("Aw, Snap!"): src/platform/browser-crashes.ts.
+    headers['reporting-endpoints'] = REPORTING_ENDPOINTS;
   } else if (path.basename(file) === SERVICE_WORKER) {
     headers['content-security-policy'] = SERVICE_WORKER_CONTENT_SECURITY_POLICY;
   } else if (file.split(path.sep).join('/').endsWith(`/${PDF_WORKER}`)) {

@@ -263,7 +263,11 @@
       const numbers = lines.map((line) => Number(line.id?.slice(1))).filter(Boolean);
       return { md: `${ticks}${lang || ''}\n${text}\n${ticks}`, whole, text, lines: numbers.length ? [numbers[0], numbers.at(-1)] : null };
     }
-    if (whole && exact && source != null) return { md: String(source).replace(/\r\n?/g, '\n').trim(), whole };
+    if (whole && exact && source != null) {
+      // Its pictures as the page shows them, as a part's are (blocks → paragraph).
+      for (const img of root.querySelectorAll('img[data-md-src]')) images?.set(img.dataset.mdSrc, img.currentSrc || img.src || '');
+      return { md: String(source).replace(/\r\n?/g, '\n').trim(), whole };
+    }
     if (kind === 'plain') return { md: clippedText(root, clipped).trim(), whole };
     const math = !!root.querySelector('.md-math');
     // A selection inside one table cell is that cell's text, not a table.
@@ -520,7 +524,9 @@
    * or { kind: 'item', clone, area } for what lies between messages, drawn as
    * the page draws it) with `foot` ({ who, when, where }) and `brand` ({ mark,
    * name }). Attached out of sight so the page's styles (and theme) apply; the
-   * caller removes it.
+   * caller removes it. A card shows at most MAX_HEIGHT of a selection, so parts
+   * stop being added well past it (MAX_BUILT): selecting a whole conversation
+   * laid all of it out, pictures and all, to draw its first screens.
    */
   async function buildCard(parts, { foot, brand, math, typeset, images }) {
     const frame = document.createElement('div');
@@ -535,7 +541,7 @@
       if (part.kind === 'item' && groups.at(-1)?.items && groups.at(-1).area === part.area) groups.at(-1).items.push(part);
       else groups.push(part.kind === 'item' ? { items: [part], area: part.area } : part);
     }
-    const body = groups.map((part, n) => {
+    const partHtml = (part, n) => {
       if (part.items) return `<div class="shot-part shot-items-part" data-group="${n}"></div>`;
       const who = several && part.who ? `<div class="shot-said">${esc(cardSafe(part.who))}${part.ts ? `<time>${esc(clock(part.ts))}</time>` : ''}</div>` : '';
       if (part.kind === 'code') {
@@ -544,14 +550,19 @@
           `<div class="shot-line"><span class="shot-ln">${first + n}</span><span class="shot-lc" data-line="${esc(line)}">${esc(line) || ' '}</span></div>`).join('')}</div></div>`;
       }
       return `<div class="shot-part">${who}<div class="msg-text md shot-body${part.user ? ' shot-user' : ''}">${MD().renderMarkdown(part.md, { math })}</div></div>`;
-    }).join('');
+    };
     const brandHtml = `<div class="shot-brand">${brand?.mark ? `<img src="${esc(brand.mark)}" alt="">` : ''}<span>${esc(brand?.name || 'tavya.io')}</span></div>`;
     const footWho = [foot?.who, foot?.when].map(cardSafe).filter(Boolean).join(' · ');
-    frame.innerHTML = `<div class="shot-card">${head}<div class="shot-content">${body}</div><div class="shot-foot"><div class="shot-source">${footWho ? `<span class="shot-who">${esc(footWho)}</span>` : ''}${foot?.where ? `<span class="shot-where">${esc(cardSafe(foot.where))}</span>` : ''}</div>${brandHtml}</div></div>`;
-    groups.forEach((group, n) => {
-      if (!group.items) return;
-      // The area and whatever holds the items in it, as bare shells: the page's own rules draw them.
-      const shell = (el) => { const copy = el.cloneNode(false); for (const name of copy.getAttributeNames()) if (name !== 'class') copy.removeAttribute(name); return copy; };
+    frame.innerHTML = `<div class="shot-card">${head}<div class="shot-content"></div><div class="shot-foot"><div class="shot-source">${footWho ? `<span class="shot-who">${esc(footWho)}</span>` : ''}${foot?.where ? `<span class="shot-where">${esc(cardSafe(foot.where))}</span>` : ''}</div>${brandHtml}</div></div>`;
+    document.body.appendChild(frame);
+    const content = frame.querySelector('.shot-content');
+    // The area and whatever holds the items in it, as bare shells: the page's own rules draw them.
+    const shell = (el) => { const copy = el.cloneNode(false); for (const name of copy.getAttributeNames()) if (name !== 'class') copy.removeAttribute(name); return copy; };
+    for (const [n, group] of groups.entries()) {
+      // Enough to fill the cut even once tables widen the card (1.5×) and formulas are typeset.
+      if (content.scrollHeight > MAX_BUILT) { frame.dataset.more = '1'; break; }
+      content.insertAdjacentHTML('beforeend', partHtml(group, n));
+      if (!group.items) continue;
       const area = shell(group.area);
       area.classList.add('shot-items');
       const holders = new Map();
@@ -565,8 +576,8 @@
         }
         if (item.clone) into.append(item.clone);
       }
-      frame.querySelector(`[data-group="${n}"]`).append(area);
-    });
+      content.querySelector(`[data-group="${n}"]`).append(area);
+    }
     // A link in the card is its text: an image cannot be clicked, and its address stays private.
     frame.querySelectorAll('.shot-content a').forEach((a) => {
       const span = document.createElement('span');
@@ -581,7 +592,6 @@
       try { sameOrigin = !!shown && new URL(shown, location.href).origin === location.origin; } catch { /* not an address */ }
       if (sameOrigin) { img.src = shown; img.removeAttribute('loading'); } else img.replaceWith(document.createTextNode(img.alt || ''));
     });
-    document.body.appendChild(frame);
     // Code coloured, then each code-view line coloured as a whole file would be.
     await highlightCode(frame);
     if (code?.lang) {
@@ -627,6 +637,8 @@
 
   // A card holds at most this much of the selection (CSS px; styles.css .shot-cut): past it, a fade.
   const MAX_HEIGHT = 4000;
+  // How much of a selection a card is built from (buildCard): three times what it can show.
+  const MAX_BUILT = 3 * MAX_HEIGHT;
   // Safari draws no canvas over 16 777 216 pixels (4096²): it comes out blank. A card stays under it.
   const MAX_PIXELS = 16_000_000;
   /** How densely to draw a card of `width`×`height` CSS px: 2×, or the screen's density up to 3×, but never past MAX_PIXELS. */
@@ -634,17 +646,87 @@
     const wanted = Math.max(2, Math.min(3, density));
     return width > 0 && height > 0 ? Math.min(wanted, Math.sqrt(MAX_PIXELS / (width * height))) : wanted;
   }
-  /** The card drawn as a PNG blob, at 2× or the screen's density (see cardScale); `blob.scale` says which. */
-  async function drawCard(frame) {
+  /**
+   * The card drawn as a PNG blob, at 2× or the screen's density (see cardScale);
+   * `blob.scale` says which. The library copies every node's computed style
+   * and inlines every picture into one SVG, then draws all of it: so the card
+   * first loses what its cut hides (cutToShown) and its pictures are drawn
+   * from copies of the size they show at (`shrink`: the console's shrinkImage).
+   * A long selection took a tab past 1 GB and a minute before (task #1878).
+   */
+  async function drawCard(frame, { shrink } = {}) {
     const lib = await loadScreenshot();
-    if (frame.querySelector('.shot-content').scrollHeight > MAX_HEIGHT) frame.classList.add('shot-cut');
+    if (frame.querySelector('.shot-content').scrollHeight > MAX_HEIGHT || frame.dataset.more) {
+      frame.classList.add('shot-cut');
+      cutToShown(frame);
+    }
     const scale = cardScale(frame.offsetWidth, frame.offsetHeight);
-    const blob = await lib.domToBlob(frame, {
-      scale, type: 'image/png', backgroundColor: null, timeout: 15000,
-      fetch: { bypassingCache: false, placeholderImage: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==' },
-    });
-    blob.scale = scale;
-    return blob;
+    const made = await picturesAsDrawn(frame, scale, shrink);
+    try {
+      const blob = await lib.domToBlob(frame, {
+        scale, type: 'image/png', backgroundColor: null, timeout: 15000,
+        fetch: { bypassingCache: false, placeholderImage: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==' },
+      });
+      blob.scale = scale;
+      return blob;
+    } finally {
+      made.forEach((url) => URL.revokeObjectURL(url));
+    }
+  }
+
+  // What may lose its children below the cut without moving anything above it:
+  // a block's flow, a column of flex items. Not a table (its columns are sized
+  // by every row) nor a grid or a row: those stay whole.
+  const FLOWS = /^(?:block|flow-root|list-item)$/;
+  /**
+   * Takes out of a cut card everything wholly below its cut (MAX_HEIGHT): it
+   * would not show, yet it would be copied and drawn. The card keeps its width,
+   * so what stays lays out as it did.
+   */
+  function cutToShown(frame) {
+    const card = frame.querySelector('.shot-card');
+    const content = frame.querySelector('.shot-content');
+    card.style.width = `${card.getBoundingClientRect().width}px`;
+    const bottom = content.getBoundingClientRect().top + MAX_HEIGHT;
+    const keeps = (el) => {
+      const style = getComputedStyle(el);
+      return !(FLOWS.test(style.display) || (style.display.endsWith('flex') && style.flexDirection === 'column' && style.flexWrap === 'nowrap'));
+    };
+    const cut = (el) => {
+      if (keeps(el) && el !== content) return;
+      for (const child of Array.from(el.children)) { // a copy: children go as it runs
+        const box = child.getBoundingClientRect();
+        if (box.top >= bottom && getComputedStyle(child).position !== 'fixed') child.remove();
+        else if (box.bottom > bottom) cut(child);
+      }
+    };
+    cut(content);
+  }
+
+  /**
+   * Each picture in the card drawn from a copy the size it is drawn at
+   * (its box × `scale`) rather than its own: a 12 MP photo is otherwise
+   * inlined whole and decoded whole. Returns the copies' addresses.
+   */
+  async function picturesAsDrawn(frame, scale, shrink) {
+    const made = [];
+    if (!shrink) return made;
+    for (const img of frame.querySelectorAll('.shot-content img')) {
+      const box = img.getBoundingClientRect();
+      const edge = Math.ceil(Math.max(box.width, box.height) * scale);
+      if (!edge || !img.naturalWidth || Math.max(img.naturalWidth, img.naturalHeight) <= edge * 1.25) continue;
+      const small = await shrink(() => fetch(img.currentSrc || img.src).then((r) => (r.ok ? r.blob() : null), () => null), edge,
+        (canvas) => new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.92)));
+      if (!small) continue;
+      const url = URL.createObjectURL(small);
+      made.push(url);
+      // Its box stays as it was.
+      img.style.width = `${box.width}px`;
+      img.style.height = `${box.height}px`;
+      img.src = url;
+      await img.decode().catch(() => {});
+    }
+    return made;
   }
 
   // ── The menu ─────────────────────────────────────────────────────────────
@@ -837,8 +919,11 @@
         ? { kind: 'item', area: state.area, root: part.root, clone: itemClone(part.root, part.nodes, state.range, look) }
         : { md: part.md, kind: part.kind, text: part.text, lines: part.lines, lang: part.lang, path: part.path, who: part.who, ts: part.ts, user: part.user }));
       const png = (async () => {
-        const frame = await buildCard(drawn, { foot: card.foot, brand: card.brand || config.brand?.(), math: config.math?.() ?? true, typeset: config.typeset, images });
-        try { return await drawCard(frame); } finally { frame.remove(); }
+        const over = config.doing?.('drawing a screenshot');
+        try {
+          const frame = await buildCard(drawn, { foot: card.foot, brand: card.brand || config.brand?.(), math: config.math?.() ?? true, typeset: config.typeset, images });
+          try { return await drawCard(frame, { shrink: config.shrink }); } finally { frame.remove(); }
+        } finally { over?.(); }
       })();
       // In the click itself, for Safari (see copyImage).
       const can = canCopyImage();
@@ -976,5 +1061,5 @@
     addEventListener('resize', follow);
   }
 
-  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, cardScale, highlightCode, loadScreenshot };
+  globalThis.TavyaSelection = { ICONS, install, rootMarkdown, richHtml, cardSafe, copyRich, copyImage, buildCard, drawCard, cardScale, cutToShown, highlightCode, loadScreenshot };
 })();

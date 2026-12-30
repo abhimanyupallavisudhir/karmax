@@ -4535,6 +4535,8 @@ html[data-theme="dark"] .github-signin-btn:active,
   max-width: 180px; max-height: 180px; object-fit: contain;
   border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2);
 }
+/* A picture whose small copy is being made (app.js thumbAttrs): its place, not its alt text. */
+.msg-images img:not([src]) { width: 120px; height: 90px; color: transparent; }
 .msg-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 .msg-file {
   display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 320px;

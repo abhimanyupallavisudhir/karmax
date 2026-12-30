@@ -645,3 +645,12 @@ changed part on the host; after: parts the world does not hold take the newer sn
 |---|---|---|---|
 | 0.1 | 169,450 | [164.7 s, 165 host comparisons](integrate-parts-0.1-before-2026-12-22.json) | [1.79 s, 0](integrate-parts-0.1-after-2026-12-22.json) |
 | 0.01 | 17,012 | [37.6 s, 165 host comparisons](integrate-parts-0.01-before-2026-12-22.json) | [0.87 s, 0](integrate-parts-0.01-after-2026-12-22.json) |
+
+## Console memory: attaching photos and Screenshot cards (console-memory-*)
+
+`benchmarks/console-memory.sh` runs `benchmarks/console-memory.cjs` (task #1878, "Aw, Snap!" on a phone attaching a camera photo
+and on a laptop taking a Screenshot of a selection) for master's console and the working tree's: the shipped console in Chromium
+against the fake API, a phone and a laptop profile, real camera photos (12 to 108 MP, HEIC), the tab's renderer and GPU
+resident memory sampled every 10 ms. `benchmarks/console-memory-report.mjs` turns its runs and the memory-capped ones (the
+same in `docker run --memory`, counting OOM kills) into [console-memory-2026-12-30.md](console-memory-2026-12-30.md)
+(chart: [svg](console-memory-2026-12-30.svg), [png](console-memory-2026-12-30.png); runs: [json](console-memory-2026-12-30.json)).

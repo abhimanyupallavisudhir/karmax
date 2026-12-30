@@ -64,7 +64,10 @@ global.postAttachmentToData = async (body, projectId, upload) => {
 global.paintUploadProgress = (upload, fraction) => { upload.progress = fraction; };
 global.attachmentUploads = new WeakMap();
 global.uploadsInFlight = new Set();
-global.attachmentPreviews = new Map();
+global.thumbs = new Map();
+global.thumbSources = new Map();
+eval(`global.aliasThumb = ${extractFn('aliasThumb')}`);
+eval(`global.forgetThumb = ${extractFn('forgetThumb')}`);
 global.attachmentUploadSeq = 0;
 global.attachmentsSettled = constant('attachmentsSettled');
 global.pendingAttachments = constant('pendingAttachments');
