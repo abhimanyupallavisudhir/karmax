@@ -515,9 +515,26 @@ export function AIM(labels) {
   const win = Reflect.get(Document.prototype, 'defaultView', doc);
   const root = Reflect.get(Document.prototype, 'documentElement', doc);
   const body = Reflect.get(Document.prototype, 'body', doc);
+  // The shadow roots the element is in, by host: a closed one too (a page's script cannot reach it, but this can).
+  const roots = new Map();
+  for (let at = Node.prototype.getRootNode.call(el); at instanceof ShadowRoot;) {
+    const host = Reflect.get(ShadowRoot.prototype, 'host', at);
+    roots.set(host, at);
+    at = Node.prototype.getRootNode.call(host);
+  }
+  // The slot that shows a host's light child in its shadow tree (a web component's words in its shadow <button>).
+  const slotOf = (node, host) => {
+    const root = Reflect.get(Element.prototype, 'shadowRoot', host) ?? roots.get(host);
+    if (!root) return undefined;
+    for (const slot of DocumentFragment.prototype.querySelectorAll.call(root, 'slot'))
+      if (HTMLSlotElement.prototype.assignedNodes.call(slot).includes(node)) return slot;
+    return undefined;
+  };
+  // Up the way a press's event goes (its composed path): a slotted node into its slot, a shadow root to its host.
   const parent = (node) => {
     const up = Reflect.get(Node.prototype, 'parentNode', node);
-    return up instanceof ShadowRoot ? Reflect.get(ShadowRoot.prototype, 'host', up) : up;
+    if (up instanceof ShadowRoot) return Reflect.get(ShadowRoot.prototype, 'host', up);
+    return (up instanceof Element && slotOf(node, up)) || up;
   };
   const inside = (node, of) => { for (let at = node; at; at = parent(at)) if (at === of) return true; return false; };
   const box = (e) => Element.prototype.getBoundingClientRect.call(e);
@@ -541,8 +558,8 @@ export function AIM(labels) {
     }
     return hit;
   };
-  // What a press there reaches: the candidate (or something in it), or an element it is part of (a button its text is
-  // in, a host whose closed shadow it is in), but never just the page itself.
+  // What a press there reaches: the candidate (or something in it, slotted words too), or an element it is part of (a
+  // button its text is in, a host whose closed shadow it is in), but never just the page itself.
   const takes = (hit, e) => !!hit && (inside(hit, e) || (hit !== root && hit !== body && inside(e, hit)));
   const words = (e) => {
     const tag = Reflect.get(Element.prototype, 'tagName', e).toLowerCase();
