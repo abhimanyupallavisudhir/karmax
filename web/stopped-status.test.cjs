@@ -27,7 +27,7 @@ const ctx = vm.createContext({
 });
 vm.runInContext([src.match(/const PARKED_WAITS = [^\n]*/)[0],
   src.match(/const ACCEPTED_ACTION_LABELS = [^\n]*/)[0],
-  ...['stoppedHold', 'taskStatus', 'resumesTip', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone',
+  ...['stoppedHold', 'taskStatus', 'holdWords', 'agentsAtWork', 'resumesTip', 'accountWaitReason', 'waitingLabel', 'waitDeadline', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou', 'statusTone',
     'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'plainError', 'storageFull', 'toolsDidNotStart', 'stuckProviderStop', 'plainTaskError',
     'offersAccountRecheck', 'taskActionLabel', 'taskActionTip', 'taskActions', 'participantLabelOf', 'stopAgentButton', 'activeAgentsHtml'].map(fn)].join('\n'), ctx);
 const label = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
