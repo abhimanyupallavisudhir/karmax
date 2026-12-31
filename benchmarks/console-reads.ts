@@ -106,7 +106,7 @@ async function main() {
       ['organizations', '/api/organizations'], ['projects', '/api/projects'], ['schema', `/api/schema?projectId=${pid}`], ['contributions', `/api/contributions?projectId=${pid}`],
       ['world providers', `/api/organizations/${oid}/world-providers`], ['onboarding', `/api/user/onboarding?organizationId=${oid}`], ['inbox', `/api/inbox?organizationId=${oid}`],
       ['avatars', `/api/projects/${pid}/avatars`], ['for-me counts', `/api/search?q=${forMe}&countBy=project`],
-      ['org list (for:me)', `/api/organizations/${oid}/search?q=${forMe}&limit=200`], ['project tasks', `/api/projects/${pid}/tasks?limit=200`],
+      ['org list (for:me)', `/api/organizations/${oid}/search?q=${forMe}&limit=200`], ['project tasks', `/api/projects/${pid}/tasks?page=1&limit=200&offset=0`],
       ['task view', `/api/tasks/${id}?messages=100&chars=40000`], ['events', `/api/tasks/${id}/events?steps=300`], ['widgets', `/api/tasks/${id}/widgets`],
       ['sessions', `/api/tasks/${id}/sessions?metadata=1`], ['attempts', `/api/tasks/${id}/attempts`], ['status', `/api/tasks/${id}/status`],
       ['connections', `/api/connections?taskId=${id}&organizationId=${oid}`], ['models', `/api/models?projectId=${pid}`], ['defaults', `/api/defaults/${pid}/software-dev`],
