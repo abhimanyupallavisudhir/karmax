@@ -82,6 +82,8 @@ vm.runInContext(
     extractConst('PARKED_WAITS'),
     extractFunction('stoppedHold'),
     extractFunction('taskStatus'),
+    extractFunction('holdWords'),
+    extractFunction('agentsAtWork'),
     extractFunction('stageLabel'),
     extractFunction('statusTone'),
     extractFunction('statusHtml'),

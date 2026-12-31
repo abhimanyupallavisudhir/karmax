@@ -41,6 +41,8 @@ eval(extractFn('stageLabel'));
 eval(extractFn('landingResolve'));
 eval(extractFn('stoppedHold'));
 eval(extractFn('taskStatus'));
+eval(extractFn('holdWords'));
+eval(extractFn('agentsAtWork'));
 eval(extractFn('waitTitle'));
 eval(extractFn('stageIndicator'));
 eval(extractFn('taskAttempts'));

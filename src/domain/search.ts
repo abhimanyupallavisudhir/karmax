@@ -17,6 +17,7 @@ import { TaskRecord, TaskQuery, FilterClause, Tag, SortClause, PRIORITIES, Atten
 import { normalizeTriggers, isRecurring, isSeries, nextCronFire, TaskTrigger } from './triggers.js';
 import { RESOLVE_AGENT_ENABLED } from '../config/features.js';
 import { AUTHORIZER_FACET, OLD_AUTHORIZER_FACETS } from './authorizer.js';
+import { reviewAwaitsWork } from './agents-at-work.js';
 
 /** A task as seen by search: the stored record, whose `lastView`/`tags` are hydrated. */
 export type SearchTask = TaskRecord;
@@ -330,7 +331,12 @@ const stoppedAutomationOf = (t: SearchTask): string | undefined => {
  *  of their own. */
 function attentionReasons(t: SearchTask, userId: string, ctx?: EvalContext): string[] {
   const asks = ctx?.attention?.get(userId);
-  const out = [...(asks?.get(t.id)?.kinds ?? []), ...(t.intentId && t.intentId !== t.id ? asks?.get(t.intentId)?.kinds ?? [] : [])];
+  const found = [asks?.get(t.id), t.intentId && t.intentId !== t.id ? asks?.get(t.intentId) : undefined];
+  let out = found.flatMap((ask) => ask?.kinds ?? []);
+  // Its own Review while one of its agents is at work (xatra#38): it waits for that work, not for them yet.
+  // A pull request's Review is its own ask and stays.
+  if (reviewAwaitsWork(t.lastView) && !found.some((ask) => ask?.pullRequests?.some((pr) => pr.kind === 'review-requested')))
+    out = out.filter((kind) => kind !== 'review-requested');
   if (t.params?.draft && !awaitingApproval(t) && stoppedAutomationOf(t) === userId) out.push('stopped');
   else if (myDraft(t, userId)) out.push('draft');
   if (isCeo(t, ctx)) out.push('ceo');

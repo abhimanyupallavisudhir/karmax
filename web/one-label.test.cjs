@@ -30,19 +30,22 @@ const ctx = vm.createContext({
   // The row's other columns: not what this test is about.
   isSeries: () => false, projectLabel: () => '', attentionChip: () => '', unreadRow: () => '', archiveButtonHtml: () => '', customBranch: () => false,
   priorityFlag: () => '', tagChips: () => '', coordinatorChip: () => '', statusUnseenChip: () => '', pipeline: () => '', rowWhen: () => '', rowAskHtml: () => '',
-  taskRecord: () => undefined, safeHref: (href) => href,
+  taskRecord: () => undefined, safeHref: (href) => href, taskAddress: () => '/attempt', projectBase: () => '',
   taskErrorHtml: (text) => `<div class="task-error">${text}<button data-fix>Retry</button></div>`, todoMarkdownHtml: (body) => `<div class="todo-md">${body}</div>`,
 });
 vm.runInContext([constant('PARKED_WAITS'), constant('URGENCY_LEVELS'), constant('LIVE_QUOTA_DETAIL'), constant('LET_THROUGH_TIPS'),
-  ...['stoppedHold', 'taskStatus', 'resumesTip', 'accountWaitReason', 'accountWaitLive', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
+  ...['stoppedHold', 'taskStatus', 'holdWords', 'agentsAtWork', 'resumesTip', 'accountWaitReason', 'accountWaitLive', 'waitingLabel', 'waitDeadline', 'machineWhy', 'waitingText', 'stageLabel', 'landingResolve', 'needsYou',
     'statusTone', 'statusHtml', 'waitTitle', 'needsLabel', 'heldOnly', 'taskLabel', 'viewStatusHtml', 'needsOnlyHtml', 'stageIndicator', 'stagePickerHtml', 'retireMove',
-    'urgencyRank', 'urgencyChip', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'authorizerDecidedRows', 'askDecidable'].map(fn)].join('\n'), ctx);
+    'urgencyRank', 'urgencyChip', 'attemptCard', 'subTaskState', 'statusNow', 'workingAgents', 'participantLabelOf', 'hasCalledAgents', 'taskRow', 'askActionHtml', 'statusItemBodyHtml', 'conversationApprovalRequests', 'authorizerDecidedRows', 'askDecidable'].map(fn)].join('\n'), ctx);
 const labels = (html) => [...html.matchAll(/class="status-label">([^<]*)</g)].map((m) => m[1]);
 const urgency = (html) => html.match(/urgency-chip (\w+)/)?.[1] || '';
 // The header's stage picker shows its label in its first option.
 const headerLabels = (html) => [...(html.match(/<option value="" selected>([^<]*) ▾<\/option>/) ? [html.match(/<option value="" selected>([^<]*) ▾<\/option>/)[1].replace(/&amp;/g, '&')] : []), ...labels(html)];
 
 const UNTIL = Date.UTC(2026, 11, 19, 9);
+// xatra#38: its main agent idle at a person's Review, Agent 1 called in and working.
+const AT_WORK = [{ key: 'do', label: 'Agent 0', role: 'do', state: 'idle' },
+  { key: 'agent-1', label: 'Agent 1', role: 'agent', state: 'running', turn: { turnId: 't#1', state: 'running', provider: 'claude' } }];
 const WAITS = {
   'a question': { status: 'waiting', waitingFor: { kind: 'human' } },
   'a loud question': { status: 'waiting', waitingFor: { kind: 'human', urgency: 'critical', summary: 'Pick a plan' } },
@@ -54,6 +57,8 @@ const WAITS = {
   'a stopped turn': { status: 'blocked', waitingFor: { kind: 'human', reason: 'error' } },
   'its Review': { stage: 'review', status: 'waiting', waitingFor: { kind: 'confirm' } },
   'a person\'s Review': { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } },
+  'a person\'s Review, Agent 1 at work (xatra#38)': { stage: 'review', status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] }, participants: AT_WORK },
+  'a question, Agent 1 at work': { status: 'waiting', waitingFor: { kind: 'human', detail: 'Which region?' }, participants: AT_WORK },
   'a timer (#1566)': { status: 'waiting', waitingFor: { kind: 'timer', until: UNTIL } },
   'a job': { status: 'waiting', waitingFor: { kind: 'job', summary: 'render', until: UNTIL } },
   'its parent': { status: 'waiting', waitingFor: { kind: 'parent' } },
@@ -168,6 +173,43 @@ test('an open ask to a person outranks a timer: it reads as needing them, the ti
   // A working task with a question open says both.
   assert.deepEqual(labels(ctx.viewStatusHtml({ ...timer, status: 'active', waitingFor: undefined, needs: { kinds: ['question'], open: 0, urgency: 1 } })),
     ['Working', 'Needs you: an answer']);
+});
+
+// The owner, 2026-12-31 (xatra#38, attempt 2): "Needs you: an answer" while Agent 1,
+// whom they had just called in at its Review, was working. Nothing was asked: the
+// attempt cards said the Review's generic words, and every surface said it needed
+// them while the work they asked for was under way.
+test('a person\'s Review reads the same everywhere, and reads as working while one of its agents is at work', () => {
+  const review = { taskId: 't1', stage: 'review', state: {}, status: 'waiting', waitingFor: { kind: 'human', audience: ['@creator'] } };
+  const row = (v, needs) => { ctx.S.searchResult = { needs: needs ? { t1: needs } : {} };
+    return labels(ctx.taskRow({ id: 't1', title: 'Ship', params: {}, lastView: v }).match(/<div class="task-state">([\s\S]*?)<\/div>\s*<div class="task-right">/)[1]); };
+  const header = (v) => headerLabels(ctx.stageIndicator({ ...v, stageTransitions: [{ target: 'done', label: 'Done' }] }, 't1'));
+  const attempt = (v) => labels(ctx.attemptCard({ id: 't1', attemptNumber: 2, lastView: v }, {}, { taskId: 't0' }));
+  const subTask = (v) => ctx.subTaskState({ lastView: v }).label;
+  // Its Review alone: "Needs you: review" in every place, the attempt card too (it said "Needs you: an answer").
+  for (const [where, said] of [['row', row(review)], ['header', header(review)], ['attempt card', attempt(review)], ['sub-task', [subTask(review)]]])
+    assert.deepEqual(said, ['Needs you: review'], where);
+  // Agent 1 at work on what the person asked: working everywhere; its Review waits for that work.
+  const atWork = { ...review, participants: AT_WORK };
+  for (const [where, said] of [['row', row(atWork)], ['header', header(atWork)], ['attempt card', attempt(atWork)], ['sub-task', [subTask(atWork)]]])
+    assert.deepEqual(said, ['Working'], where);
+  assert.deepEqual({ ...ctx.taskStatus(atWork) }, { label: 'Working', tone: 'working', title: 'Agent 1 working' });
+  assert.equal(ctx.taskLabel(atWork).human, false);
+  assert.deepEqual({ ...ctx.statusNow(atWork) }, { text: 'Agent 1 working', tone: 'working', own: false });
+  assert.equal(ctx.statusNow(review).tone, 'you');
+  // A question still open beside it is still asked, as loud as it was.
+  assert.deepEqual(row(atWork, { kinds: ['question'], open: 0, urgency: 1 }), ['Working', 'Needs you: an answer']);
+  assert.deepEqual(header({ ...atWork, needs: { kinds: ['spend'], open: 1, urgency: 3 } }), ['Working', 'Needs you: approval']);
+  // A hold that is a question (not a Review): the agent at work is said first, the question beside it.
+  const asked = { taskId: 't1', stage: 'do', state: {}, status: 'waiting', waitingFor: { kind: 'human', detail: 'Which region?', urgency: 'high' }, participants: AT_WORK };
+  assert.deepEqual(header(asked), ['Working', 'Needs you: an answer']);
+  assert.equal(ctx.taskLabel(asked).urgency, 'high');
+  assert.deepEqual(row({ ...asked, waitingFor: { kind: 'human', summary: 'Pick a plan' } }), ['Working', 'Needs you: Pick a plan']);
+  // The main agent's own turn counts too; an error hold does not become "Working".
+  assert.deepEqual(header({ ...review, agentTurn: { turnId: 't', role: 'do', state: 'running' } }), ['Working']);
+  assert.deepEqual(header({ ...review, waitingFor: { kind: 'human', reason: 'error' }, participants: AT_WORK }), ['Failed']);
+  // Once the work ends, its Review is the person's again.
+  assert.deepEqual(header({ ...review, participants: AT_WORK.map((p) => ({ ...p, state: 'idle', turn: undefined })) }), ['Needs you: review']);
 });
 
 test('an elicitation answered on its Status item is not repeated in the Requests card', () => {

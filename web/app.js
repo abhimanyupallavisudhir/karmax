@@ -11473,12 +11473,38 @@ function taskStatus(v, needs = v?.needs) {
   const tone = statusTone(v);
   const ask = tone === 'waiting' && v?.status === 'waiting' ? needsLabel(needs) : '';
   if (ask) return { label: ask, tone: 'human', title: resumesTip(v.waitingFor) || label };
+  const hold = holdWords(v);
+  // One of its agents is at work while it holds for a person (xatra#38: Agent 1,
+  // called in at its Review, read "Needs you"): it reads as working. A Review
+  // waits for that work; any other hold is still asked, beside it (taskLabel).
+  const working = tone === 'human' && v.status === 'waiting' && v.waitingFor?.kind === 'human' ? agentsAtWork(v) : [];
+  if (working.length) return { label: 'Working', tone: 'working', title: `${working.join(', ')} working`,
+    ...(hold?.[0] === 'Needs you: review' ? {} : { aside: hold?.[0] || label }) };
+  if (hold) return { label: hold[0], tone, title: hold[1] };
   // A paused agent's own ask: when it carries on without an answer.
   if (tone === 'human' && v?.status === 'waiting' && v.waitingFor?.kind === 'human' && !v.waitingFor.reason) {
     const tip = resumesTip(v.waitingFor);
     if (tip) return { label, tone, title: tip };
   }
   return { label, tone };
+}
+/** The words of a hold on a person that says no more than its kind (waitingFor.reason): [label, tooltip]. */
+function holdWords(v) {
+  const w = v?.waitingFor;
+  if (v?.status !== 'waiting' || w?.kind !== 'human' || String(w.summary || '').trim()) return undefined;
+  return {
+    error: ['Failed', 'Stopped on an error — needs you'],
+    authorization: ['Needs you: access', 'Needs an authorization you can grant'],
+    merge: ['Needs you: merging', 'Waiting for you to merge'],
+    ci: ['CI failed', 'CI failed and needs you'],
+    // A person's Review (software-dev's confirmation gate): no reason of its own.
+    review: ['Needs you: review', 'Waiting for your review'],
+  }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
+}
+/** The agents of a task at work now, by name: a turn running (the main agent's, or one called in). */
+function agentsAtWork(v) {
+  const listed = (v?.participants || []).filter((p) => p.state === 'running' || p.turn?.state === 'running').map((p) => p.label || p.key);
+  return listed.length || v?.agentTurn?.state !== 'running' ? listed : ['Agent'];
 }
 /** When a wait ends by itself, if it says (a timed pause, an ask with minutes): "Resumes by itself Mon 09:00". */
 function resumesTip(w) {
@@ -11654,18 +11680,8 @@ function taskLabel(view, needs = view?.needs) {
   const w = v.waitingFor;
   const status = taskStatus(v, needs);
   const first = { label: status.label, tone: status.tone, title: status.title || waitTitle(v) };
-  // A hold on a person that says no more than its kind (waitingFor.reason): its few words.
-  const hold = v.status === 'waiting' && w?.kind === 'human' && !String(w.summary || '').trim() && {
-    error: ['Failed', 'Stopped on an error — needs you'],
-    authorization: ['Needs you: access', 'Needs an authorization you can grant'],
-    merge: ['Needs you: merging', 'Waiting for you to merge'],
-    ci: ['CI failed', 'CI failed and needs you'],
-    // A person's Review (software-dev's confirmation gate): no reason of its own.
-    review: ['Needs you: review', 'Waiting for your review'],
-  }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
-  if (hold) [first.label, first.title] = hold;
   // Waiting only on requests its Authorizer is deciding (`held`, Authorizer first): nobody is asked yet.
-  const held = heldOnly(v, needs);
+  const held = !status.aside && status.tone !== 'working' && heldOnly(v, needs);
   if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
   else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = accountWaitLive(w)
@@ -11673,17 +11689,19 @@ function taskLabel(view, needs = view?.needs) {
     : 'Add or sign in to a login in Settings → Agents';
   // Its turn would have been held for higher-priority work, but continues what you are doing now.
   else if (v.letThrough && v.agentTurn && v.status !== 'waiting' && !first.title) first.title = LET_THROUGH_TIPS[v.letThrough] || '';
-  const parts = [first];
+  // The hold its working agents leave open (a question, not a Review): still asked, beside "Working".
+  const parts = status.aside ? [first, { label: status.aside, tone: 'human' }] : [first];
+  const asking = parts[parts.length - 1];
   // A question beside a hold on a person is that hold's own: said once.
-  const ask = held || (first.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
+  const ask = held || (asking.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
   // A generic hold on a person that is really this ask says so; otherwise the
   // ask is a second status beside what the task is doing.
-  if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { ...first, label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
-  else if (ask && first.label !== ask) parts.push({ label: ask, tone: 'human' });
+  if (ask && asking.tone === 'human' && /^Needs you: an answer\b/.test(asking.label)) parts[parts.length - 1] = { ...asking, label: asking.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
+  else if (ask && !parts.some((part) => part.label === ask)) parts.push({ label: ask, tone: 'human' });
   // The loudest of its requests and of the question it waits on (0 low … 3 critical).
   const levels = ['low', 'normal', 'high', 'critical'];
   const rank = Math.max(Number.isFinite(needs?.urgency) ? needs.urgency : -1,
-    first.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
+    asking.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
   return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 && !held ? levels[rank] : '' };
 }
 /** A task's status as HTML: what every list row, sub-task row and its page's header show. */
@@ -24497,7 +24515,9 @@ function statusParts(items, section, held = null) {
 function statusNow(v) {
   const state = `${v.stage || ''}/${v.status || ''}/${v.waitingFor?.kind || ''}`;
   const own = v.todos?.now;
-  const running = v.agentTurn?.state === 'running';
+  // One of its agents at work while it holds for a person reads as working (taskStatus).
+  const atWork = taskStatus(v).tone === 'working' && v.status === 'waiting' && v.waitingFor?.kind === 'human';
+  const running = v.agentTurn?.state === 'running' || atWork;
   // An open ask to a person outranks a timer or job the task waits on (taskStatus).
   const asked = v.status === 'waiting' && statusTone(v) === 'waiting' && taskStatus(v).tone === 'human';
   const tone = ['done'].includes(v.status) ? 'done' : ['failed', 'blocked'].includes(v.status) ? 'blocked'
@@ -24507,6 +24527,7 @@ function statusNow(v) {
   if (v.status === 'done') text = 'Done';
   else if (v.status === 'cancelled') text = stageLabel(v);
   else if (v.status === 'failed') text = 'Stopped on an error';
+  else if (atWork) text = taskStatus(v).title;
   else if (v.stage === 'review' && v.status === 'waiting') text = (v.todos?.reviewsForYou || []).length ? 'Waiting for your review' : 'In review';
   else if (heldOnly(v)) text = 'Authorizer deciding';
   else if (asked) text = taskStatus(v).label;
