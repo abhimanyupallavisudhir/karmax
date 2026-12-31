@@ -23,7 +23,7 @@ import type { Store } from '../store/db.js';
 import { markPersonDeviceUse } from '../scheduling/live-flow.js';
 import { randomUUID } from 'node:crypto';
 import {
-  DEVICE_ASIDE_MS, DEVICE_KINDS, DEVICE_WAIT_KEPT_MS, accountSelector, capabilityVersion, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
+  AGENT_INPUT_CAPABILITY, DEVICE_ASIDE_MS, DEVICE_KINDS, agentInputMinimum, outdatedBrowser, DEVICE_WAIT_KEPT_MS, accountSelector, capabilityVersion, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
   deviceGaveUpText, devicePutAsideText, deviceStepShowAt, deviceStepText, deviceTooOldText, endedBlocked, satisfies, selfHealing, versionAtLeast,
   type DeviceCause, type DeviceKind, type DeviceNeed, type DeviceSeen, type DeviceStepText, type DeviceWaiter, type RelayApp,
 } from '../domain/person-devices.js';
@@ -49,6 +49,8 @@ const ASK = 'person-device:ask:';
 const ASKED = 'person-device:asked:';
 /** "Not now" (DEVICE_ASIDE_MS): `person-device:aside:<user>:<kind>` = {at, title}. */
 const ASIDE = 'person-device:aside:';
+/** An outdated browser's step was raised (once per browser: its sign-in): `person-device:outdated:<user>:<grant>` = {at, version}. */
+const OUTDATED = 'person-device:outdated:';
 /** #1645's browser waiters: `person-browser:waiting:<owner>:<task>` = when (ms). */
 const LEGACY_BROWSER = 'person-browser:waiting:';
 
@@ -58,13 +60,14 @@ const seenKey = (user: string, kind: DeviceKind) => `${SEEN}${user}:${kind}`;
 const askKey = (user: string, kind: DeviceKind) => `${ASK}${user}:${kind}`;
 const askedKey = (taskId: string, user: string, kind: DeviceKind) => `${ASKED}${taskId}:${user}:${kind}`;
 const asideKey = (user: string, kind: DeviceKind) => `${ASIDE}${user}:${kind}`;
+const outdatedKey = (user: string, grant: string) => `${OUTDATED}${user}:${grant}`;
 const ENDED = new Set(['done', 'cancelled', 'failed']);
 
 /** A waiter row, parsed from its key and value. */
 export interface WaiterRow extends DeviceWaiter { user: string; kind: DeviceKind; taskId: string; key: string; raw: string; legacy?: boolean }
 
 /** When a device of this kind was last connected (kept per person and kind). */
-export interface DeviceLastSeen { at: number; version: string; label?: string; app?: RelayApp; service?: boolean }
+export interface DeviceLastSeen { at: number; version: string; label?: string; app?: RelayApp; service?: boolean; copy?: DeviceSeen['copy'] }
 
 /** The person said "Not now" to their step for a kind: when, and to what. */
 export interface DeviceAside { at: number; title: string }
@@ -89,6 +92,14 @@ export interface DeviceAsk {
   /** Its person was rung for it already (a per-task relay step carried over at boot): shown later without ringing. */
   quiet?: boolean;
   tasks: Array<{ taskId: string; at: number; why?: string }>;
+  /**
+   * Raised by tavya itself for an outdated browser (wiki features/person-devices § Outdated browsers), not by a task: it
+   * stays open with no task on it, until a browser of this kind that agents may give input to connects (settle), its
+   * person puts it aside, or every outdated browser it names (`grants`) is signed out.
+   */
+  standing?: boolean;
+  /** The outdated browsers (their sign-ins) a standing step was raised for. */
+  grants?: string[];
 }
 
 /** What an ask answered: the device is online (repeat the call), or the step is open for it. */
@@ -102,6 +113,8 @@ export interface PersonDevicesDeps {
   wake(taskId: string, text: string): Promise<void>;
   /** Have a task look again at what it waits on (a step it was parked on closed): KarmaxApi.connectionsChanged. */
   nudge?(taskId: string): Promise<void>;
+  /** Whether a browser's sign-in still stands (a standing step closes once every outdated browser it names is signed out). */
+  grantLive?(grantId: string): Promise<boolean>;
   now?: () => number;
 }
 
@@ -144,6 +157,7 @@ export async function deletePersonDeviceData(store: Pick<Store, 'kvDelete' | 'kv
     await store.kvDelete(asideKey(user, kind));
     for (const { key } of await store.kvEntries(`${WAIT}${user}:${kind}:`)) await store.kvDelete(key);
   }
+  for (const { key } of await store.kvEntries(`${OUTDATED}${user}:`)) await store.kvDelete(key);
   for (const prefix of [TASK, ASKED]) for (const { key } of await store.kvEntries(prefix)) {
     const parts = key.slice(prefix.length).split(':');
     if (parts.at(-2) === user) await store.kvDelete(key);
@@ -152,7 +166,7 @@ export async function deletePersonDeviceData(store: Pick<Store, 'kvDelete' | 'kv
 
 const seenOf = (device: DeviceSeen, at: number): DeviceLastSeen =>
   ({ at, version: device.version, ...(device.label ? { label: device.label } : {}), ...(device.app ? { app: device.app } : {}),
-    ...(device.service ? { service: true } : {}) });
+    ...(device.service ? { service: true } : {}), ...(device.copy ? { copy: device.copy } : {}) });
 
 export class PersonDevices {
   private presence = new Map<DeviceKind, (user: string) => DeviceSeen[]>();
@@ -250,8 +264,9 @@ export class PersonDevices {
     const { store } = this.deps;
     const now = this.now();
     await store.kvSet(seenKey(device.user, device.kind), JSON.stringify(seenOf(device, now)));
-    // A device the person set up ends their "Not now": asking again later rings again.
-    await store.kvDelete(asideKey(device.user, device.kind));
+    // A device the person set up ends their "Not now": asking again later rings again. A browser still too old for agents'
+    // input (one reconnecting after a restart) is not one they set up: their "Not now" to updating it holds.
+    if (!((device.kind === 'browser' || device.kind === 'computer-browser') && outdatedBrowser(device))) await store.kvDelete(asideKey(device.user, device.kind));
     await this.settle(device);
     const rows = await this.rowsOf(device.user, device.kind);
     let woken = 0;
@@ -376,6 +391,41 @@ export class PersonDevices {
     if (ask.showAt <= now || ask.shownAt !== undefined) await this.show(need.user, need.kind, { ring: ask.shownAt === undefined });
     return { status: 'asked', ask, text: deviceAskedText({ kind: need.kind, ...(ownerName ? { ownerName } : {}), title: ask.title,
       showAt: ask.shownAt ?? ask.showAt, now, joined: joined && ask.shownAt !== undefined, cause: ask.cause }) };
+  }
+
+  /**
+   * A browser said hello too old for agents' input (wiki features/person-devices § Outdated browsers): its person gets
+   * the one step for its kind at once, rung once, with no task needing to ask — raised once per browser (its sign-in),
+   * whatever happened to the step since. It ticks itself when a browser of this kind that agents may use connects
+   * (`settle`: capabilities decide). Not raised while the person's "Not now" holds, nor when one of theirs of this kind
+   * that agents may use is online too (agents use that one: BrowserHub.pick). Whether it was raised now.
+   */
+  async outdated(device: DeviceSeen, browser: { grant: string; organizationId: string }): Promise<boolean> {
+    const { store } = this.deps;
+    if ((device.kind !== 'browser' && device.kind !== 'computer-browser') || !outdatedBrowser(device)) return false;
+    const now = this.now();
+    if (!(await store.kvCompareAndSet(outdatedKey(device.user, browser.grant), undefined, JSON.stringify({ at: now, version: device.version })))) return false;
+    if (await this.aside(device.user, device.kind)) return false;
+    const minVersion = agentInputMinimum(device.kind === 'browser' ? 'extension' : device.app ?? 'cli');
+    const need: Need = { user: device.user, kind: device.kind, minVersion, capabilities: [AGENT_INPUT_CAPABILITY] };
+    if (this.onlineNow(need)) return false;
+    let ask: DeviceAsk | undefined;
+    for (let attempt = 0; attempt < 5 && !ask; attempt++) {
+      const raw = await store.kvGet(askKey(device.user, device.kind));
+      const prior = raw ? parseAsk(raw) : undefined;
+      const capabilities = union(prior?.capabilities, need.capabilities)!;
+      const highest = [prior?.minVersion, minVersion].filter((v): v is string => !!v).reduce((max, v) => versionAtLeast(v, max) ? v : max);
+      const grants = union(prior?.grants, [browser.grant])!;
+      const next: DeviceAsk = prior
+        ? { ...prior, standing: true, grants, cause: 'too-old', minVersion: highest, capabilities, showAt: Math.min(prior.showAt, now) }
+        : { id: `dev_${randomUUID().slice(0, 12)}`, cause: 'too-old', title: '', minVersion, capabilities, organizationId: browser.organizationId,
+          openedAt: now, showAt: now, tasks: [], standing: true, grants };
+      next.title = (await this.stepText(device.user, device.kind, next)).title;
+      if (await store.kvCompareAndSet(askKey(device.user, device.kind), raw, JSON.stringify(next))) ask = next;
+    }
+    if (!ask) return false;
+    await this.show(device.user, device.kind, { ring: ask.shownAt === undefined });
+    return true;
   }
 
   /** The steps a task waits on (its wait's words; a turn that ends on one parks). */
@@ -535,7 +585,7 @@ export class PersonDevices {
       if (device) { await this.online(device); counts.closed++; continue; }
       const live: DeviceAsk['tasks'] = [];
       for (const task of ask.tasks) if (!(await this.ended(task.taskId))) live.push(task);
-      if (!live.length) {
+      if (!live.length && !(ask.standing && await this.stillOutdated(user, kind, ask))) {
         if (await store.kvCompareAndSet(key, value, undefined)) { await store.syncDeviceInbox?.(user, kind, undefined); counts.closed++; }
         continue;
       }
@@ -549,8 +599,18 @@ export class PersonDevices {
     return counts;
   }
 
+  /** A standing step still has a browser to update: one of its kind connected that agents may not use, or one it names still signed in. */
+  private async stillOutdated(user: string, kind: DeviceKind, ask: DeviceAsk): Promise<boolean> {
+    if ((this.presence.get(kind)?.(user) ?? []).some(outdatedBrowser)) return true;
+    if (!this.deps.grantLive) return true;
+    for (const grant of ask.grants ?? []) if (await this.deps.grantLive(grant).catch(() => true)) return true;
+    return false;
+  }
+
   /** The step's words for its person: the exact command for their own account (src/domain/person-devices.ts deviceStepText). */
-  async stepText(user: string, kind: DeviceKind, ask: Pick<DeviceAsk, 'cause' | 'minVersion' | 'capabilities'>): Promise<DeviceStepText> {
+  async stepText(user: string, kind: DeviceKind, ask: Pick<DeviceAsk, 'cause' | 'minVersion' | 'capabilities'>,
+    /** The browser it is about, when not the one connected (a Profile row of one that is away). */
+    of?: { version?: string; app?: RelayApp; copy?: DeviceSeen['copy'] }): Promise<DeviceStepText> {
     const { store } = this.deps;
     const found = await store.findPerson?.({ id: user });
     const self: { id: string; name?: string; email?: string } = found
@@ -558,30 +618,35 @@ export class PersonDevices {
       : { id: user, ...((await store.userDisplayName(user)) ? { name: (await store.userDisplayName(user))! } : {}) };
     const linked = await Promise.all(((await store.linkedAccounts?.(user)) ?? []).map(async (id) => (await store.findPerson?.({ id })) ?? { id }));
     const lastSeen = await this.lastSeen(user, kind);
-    const online = (this.presence.get(kind)?.(user) ?? [])[0];
+    // Too old: the step speaks of the connected one that does not do what it needs (an old copy left beside a new one).
+    const connected = this.presence.get(kind)?.(user) ?? [];
+    const online = (ask.cause === 'too-old' ? connected.find((device) => !satisfies(device, ask)) : undefined) ?? connected[0];
     // tavya's browser says its program's own version, and its sign-in which program that is (the CLI's `tavya relay` or
     // the desktop app; one connected before the app could open it was the CLI's). Before it ever connected, the person's
     // relay tells which program they use.
     const browserSeen = kind === 'computer-browser' ? online ?? lastSeen : undefined;
     const relay = kind === 'computer-browser' && !browserSeen?.version
       ? (this.presence.get('computer')?.(user) ?? [])[0] ?? await this.lastSeen(user, 'computer') : undefined;
-    const app = kind !== 'computer-browser' ? undefined : browserSeen?.version ? browserSeen.app ?? 'cli' : relay?.app;
+    const app = kind !== 'computer-browser' ? undefined : of?.app ?? (browserSeen?.version ? browserSeen.app ?? 'cli' : relay?.app);
     const cliVersion = kind === 'computer' ? cliVersionOfRelay(online ?? lastSeen)
       : kind === 'computer-browser' ? (app === 'cli' && browserSeen?.version) || cliVersionOfRelay(relay) || undefined : undefined;
     const appVersion = kind === 'screen' ? parseRelayVersion((online ?? lastSeen)?.version).version || undefined
       : kind !== 'computer-browser' || app !== 'desktop' ? undefined
       : browserSeen?.version || (relay ? parseRelayVersion(relay.version).version : '') || undefined;
-    const version = online?.version ?? lastSeen?.version;
+    const version = of?.version ?? online?.version ?? lastSeen?.version;
     // What it needs, as the person's own program numbers it (the CLI and the app number their releases apart).
     const program = kind === 'browser' ? 'extension' as const : kind === 'computer-browser' ? app : undefined;
     const minVersion = capabilityVersion(ask.capabilities, program) ?? ask.minVersion;
     // Their CLI relay runs as a service (`tavya relay --install`): its update restarts the service.
     const relaySeen = kind === 'computer-browser' && app === 'cli' ? (this.presence.get('computer')?.(user) ?? [])[0] ?? await this.lastSeen(user, 'computer') : undefined;
+    // Which copy only a browser seen says; one never seen (or last seen before hellos said) is not told to move.
+    const copy = kind === 'browser' ? of?.copy ?? (online ?? lastSeen)?.copy : undefined;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },
       linked.map((a) => ({ id: a.id, ...('name' in a && a.name ? { name: a.name } : {}), ...('email' in a && a.email ? { email: a.email } : {}) }))),
       ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}), severalAccounts: linked.length > 0,
       ...(cliVersion ? { cliVersion } : {}), ...(version ? { version } : {}), ...(minVersion ? { minVersion } : {}),
-      ...(app ? { app } : {}), ...(appVersion ? { appVersion } : {}), ...(relaySeen?.service && relaySeen.app === 'cli' ? { service: true } : {}) });
+      ...(app ? { app } : {}), ...(appVersion ? { appVersion } : {}), ...(relaySeen?.service && relaySeen.app === 'cli' ? { service: true } : {}),
+      ...(kind === 'browser' && copy ? { copy } : {}) });
   }
 
   /** Show the step: its one row for the person (rung once, when it is first shown). Whether it was newly shown. */
@@ -598,7 +663,7 @@ export class PersonDevices {
     }));
     // A row that could not be written leaves the step unshown: the next sweepAsks shows it.
     const fresh = await store.syncDeviceInbox(user, kind, { organizationId: ask.organizationId, askId: ask.id, cause: ask.cause, title: step.title,
-      how: step.how, ...(step.command ? { command: step.command } : {}), tasks }, this.now(), { ring: opts.ring !== false && !ask.quiet })
+      how: step.how, ...(step.command ? { command: step.command } : {}), ...(step.link ? { link: step.link } : {}), ...(ask.standing ? { standing: true } : {}), tasks }, this.now(), { ring: opts.ring !== false && !ask.quiet })
       .catch((error) => { console.warn(`[devices] could not show ${ask.id}:`, (error as Error)?.message ?? error); return undefined; });
     if (fresh === undefined) return false;
     const shown = stepShown(step);
@@ -638,8 +703,10 @@ export class PersonDevices {
       const ask = raw ? parseAsk(raw) : undefined;
       if (!ask || !ask.tasks.some((t) => t.taskId === taskId)) return;
       const tasks = ask.tasks.filter((t) => t.taskId !== taskId);
-      if (!(await store.kvCompareAndSet(askKey(user, kind), raw, tasks.length ? JSON.stringify({ ...ask, tasks }) : undefined))) continue;
-      if (!tasks.length) await store.syncDeviceInbox?.(user, kind, undefined);
+      // A standing step (an outdated browser's) is its person's whatever tasks leave it.
+      const keep = tasks.length > 0 || ask.standing === true;
+      if (!(await store.kvCompareAndSet(askKey(user, kind), raw, keep ? JSON.stringify({ ...ask, tasks }) : undefined))) continue;
+      if (!keep) await store.syncDeviceInbox?.(user, kind, undefined);
       else if (ask.shownAt !== undefined) await this.show(user, kind);
       return;
     }

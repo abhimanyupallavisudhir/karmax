@@ -12,6 +12,7 @@
  */
 import { possessive } from './personal-items.js';
 import { matchAccounts, type AccountUser } from './account-match.js';
+import { STORE_EXTENSION_IDS } from './extension-ids.js';
 
 /**
  * `browser`: their own Chrome, through the tavya extension; `computer`: the browsing relay (`tavya relay`
@@ -65,6 +66,9 @@ export interface DeviceSeen {
   capabilities?: string[];
   /** A CLI relay running as a service (`tavya relay --install`; its hello says `cli 1.5.0 service`). */
   service?: boolean;
+  /** The tavya extension's copy (its hello's ID; copies released before 2026-12-31 never said): `store`, the Chrome Web Store's listing,
+   *  which Chrome keeps current; `other`, the first listing (unavailable, never updates) or the unpacked zip. */
+  copy?: ExtensionCopy;
 }
 
 /** Which program a computer's relay is. */
@@ -130,6 +134,32 @@ export const CAPABILITY_FROM: Readonly<Record<string, Partial<Record<DeviceProgr
   fills: { desktop: '1.11.0' },
   characters: { extension: '1.8.0', cli: '1.20.0', desktop: '1.11.0' },
 };
+
+/**
+ * The one minimum for agent input (clicks, typing, fills…) in a person's browser, per program (owner, 2026-12-30:
+ * indike #96's clicks on Google's Continue never registered in extension 1.0.0): `focused`, the first release whose
+ * tabs act as in a focused window and whose click says what followed (#1839). A browser whose hello does not say it
+ * is **outdated**: agents' input there is refused, and its person has one step to update it (wiki features/person-devices
+ * § Outdated browsers). Its versions are `CAPABILITY_FROM.focused`: the single source.
+ */
+export const AGENT_INPUT_CAPABILITY = 'focused';
+/** The first version of a program agents may give input to (`AGENT_INPUT_CAPABILITY`'s first release). */
+export const agentInputMinimum = (program: DeviceProgram): string => CAPABILITY_FROM[AGENT_INPUT_CAPABILITY]![program]!;
+/** Whether a browser is too old for agents' input: its hello does not say `focused` (capabilities decide; the version is only said).
+ *  A device whose capabilities are not known (not a browser's hello) is not judged. */
+export const outdatedBrowser = (device: Pick<DeviceSeen, 'capabilities'>): boolean =>
+  Array.isArray(device.capabilities) && !device.capabilities.includes(AGENT_INPUT_CAPABILITY);
+
+/**
+ * Which copy of the tavya extension a browser runs (src/domain/extension-ids.ts): the Chrome Web Store's listing updates
+ * itself; any other (the first listing, unavailable since 2026-12-21, or the unpacked zip) never does, so its person
+ * moves to the store's. A copy that did not say (released before 2026-12-31) is `other`: the store's own published copies before then
+ * (1.4.1, 1.7.1, 1.7.2) have long updated themselves, so one still that old is all but certainly another copy.
+ */
+export type ExtensionCopy = 'store' | 'other';
+export const extensionCopyOf = (extensionId: string | undefined): ExtensionCopy => extensionId === STORE_EXTENSION_IDS.chrome ? 'store' : 'other';
+/** The Chrome Web Store's listing of the tavya extension. */
+export const EXTENSION_STORE_URL = `https://chromewebstore.google.com/detail/tavya/${STORE_EXTENSION_IDS.chrome}`;
 
 /** The version of `program` that has every one of these capabilities (the highest of their firsts), if known. */
 export function capabilityVersion(capabilities: readonly string[] | undefined, program: DeviceProgram | undefined): string | undefined {
@@ -281,6 +311,8 @@ export interface DeviceStepText {
   how: string;
   /** The command to copy, when there is one (the console shows it with a copy button). */
   command?: string;
+  /** A page that does the step (the Chrome Web Store's listing): the console shows it as its button. */
+  link?: { label: string; url: string };
 }
 
 /**
@@ -293,11 +325,14 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
   /** tavya's browser: the program the person opens it with (unknown: either is offered); the desktop app's version. */
   app?: RelayApp; appVersion?: string;
   /** Their CLI relay runs as a service (`tavya relay --install`): an update restarts the service, not a terminal's relay. */
-  service?: boolean }): DeviceStepText {
+  service?: boolean;
+  /** The extension's copy, when a browser was seen: one not the store's never updates, so the step is the move to the store's. Unknown: Update. */
+  copy?: ExtensionCopy }): DeviceStepText {
   const who = args.name ? `**${args.name}**${args.severalAccounts && args.email ? ` (${args.email})` : ''}` : 'your tavya account';
   if (args.kind === 'browser') {
     if (args.cause === 'never') return { title: 'Install the tavya extension',
       how: `Add it to Chrome from [tavya.io/download](/download#in-your-browser), then click its icon and sign in as ${who}.` };
+    if (args.cause === 'too-old' && args.copy === 'other') return extensionMove(args, who);
     if (args.cause === 'too-old') return { title: 'Update the tavya extension',
       how: `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ?? 'a newer one'}. Chrome updates it by itself within hours; `
         + 'to update now, open chrome://extensions, turn on Developer mode and click **Update**.' };
@@ -343,6 +378,20 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
   return { title, command,
     how: `In the tavya app, switch to ${who} and turn on **Route agents’ browsing through this computer**. Or in a terminal:\n\n\`\`\`\n${command}\n\`\`\`\n\n`
       + `To keep it on while a laptop sleeps, run \`${install}\` on an always-on computer.` };
+}
+
+/**
+ * An outdated extension that is not the Chrome Web Store's copy (the first listing, or the unpacked zip) never updates:
+ * the step is the move to the store's (wiki ops/chrome-web-store § Moving from the zip to the store copy). Its old copy
+ * is removed, else both would run as two browsers; it ticks itself when the store's copy signs in (PersonDevices.settle).
+ */
+function extensionMove(args: { version?: string; minVersion?: string }, who: string): DeviceStepText {
+  return { title: 'Update the tavya extension from the Chrome Web Store', link: { label: 'Add to Chrome', url: EXTENSION_STORE_URL },
+    how: `Your tavya extension (${args.version || 'an old copy'}) never updates, and agents’ clicks may not register in it `
+      + `(they need ${args.minVersion ?? 'a newer one'} or later).\n\n`
+      + `1. [Add tavya to Chrome](${EXTENSION_STORE_URL}) from the Chrome Web Store.\n`
+      + '2. In `chrome://extensions`, remove the old tavya.\n'
+      + `3. Click the new tavya’s toolbar icon and sign in as ${who}.` };
 }
 
 /**

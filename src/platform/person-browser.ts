@@ -24,9 +24,9 @@ import type { DropdownOption } from '../autonomy/card-option.mjs';
 import { untrustedBlock } from '../domain/untrusted.js';
 import { ValidationError } from './errors.js';
 import { featureEnabled } from './early-access.js';
-import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_NEWER_ACTIONS, PERSON_BROWSER_UPLOAD_MAX_FILES } from '../domain/person-browser-tool.js';
+import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_INPUT_ACTIONS, PERSON_BROWSER_NEWER_ACTIONS, PERSON_BROWSER_UPLOAD_MAX_FILES } from '../domain/person-browser-tool.js';
 import { RENEWAL_SITES, namesSignInCallback, scrubSignInCodes, signInCodeFrom, type RenewalState } from '../domain/model-login-sign-in.js';
-import { CAPABILITY_FROM, deviceAsideText, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
+import { AGENT_INPUT_CAPABILITY, CAPABILITY_FROM, agentInputMinimum, deviceAsideText, extensionCopyOf, versionAtLeast, type DeviceKind } from '../domain/person-devices.js';
 import { browserCloseOf, browserLogLine, browserOfflineText, browserReconnectedText, lastDrop, lastSeenAt,
   type BrowserEvent } from '../domain/browser-connections.js';
 import { appendBrowserEvents, browserEvents } from './browser-connections.js';
@@ -258,10 +258,11 @@ export class PersonBrowser {
   }
 
   // ── devices and the log ──────────────────────────────────────────────────
-  async rememberDevice(grantId: string, device: { id: string; browser: string; version: string }): Promise<void> {
+  async rememberDevice(grantId: string, device: StoredDevice): Promise<void> {
     await this.deps.store.kvSet(deviceKey(grantId), JSON.stringify({ ...device, lastSeenAt: Date.now() }));
   }
-  async device(grantId: string): Promise<{ id: string; browser: string; version: string; lastSeenAt: number } | undefined> {
+  /** What a browser last said of itself (Profile → Browser & computer's row while it is away). */
+  async device(grantId: string): Promise<(StoredDevice & { lastSeenAt: number }) | undefined> {
     const raw = await this.deps.store.kvGet(deviceKey(grantId));
     return raw ? JSON.parse(raw) : undefined;
   }
@@ -516,6 +517,8 @@ export class PersonBrowser {
         to.attached.set(task.id, { organizationId, projectId: task.projectId, ...(person ? { person } : {}), at: Date.now() });
       };
       attach(connection);
+      // Too old for agents' input (wiki features/person-devices § Outdated browsers): nothing is done, and the task waits for an update.
+      if (PERSON_BROWSER_INPUT_ACTIONS.includes(action) && !connection.focused) throw await this.outdatedInput(context, connection);
       if (credential) {
         // An extension that cannot type a vault value would refuse the command as unknown: said truthfully, nothing resolved or sent.
         if (!connection.credentials) {
@@ -620,12 +623,8 @@ export class PersonBrowser {
           if (command.name === 'take_snapshot' && typeof result.data.snapshot === 'string') this.rememberSnapshot(task.id, result.data.page_id, result.data.snapshot);
           const where = String(result.data.site ?? siteFromUrl(result.data.url));
           const clicked = command.name === 'click' ? clickFollowed(result.data) : undefined;
-          // An older browser says "done" for any click, also one into a tab behind others that reached nothing (admin-docs #12).
-          const unsure = command.name === 'click' && !connection.focused ? olderClickText(connection, ownerName) : undefined;
-          // Its ask_person is then "Update", and the update wakes this task (never in place of a refusal's own wait).
-          if (unsure && connection.kind === 'computer' && !(await this.deps.devices.waitingFor(task.id)).some((row) => row.user === owner && row.kind === deviceKindOf('computer')))
-            await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['focused'], feature: 'click',
-              minVersion: connection.app === 'desktop' ? BROWSER_VERSIONS.focused.desktop : BROWSER_VERSIONS.focused.cli }, task.id).catch(() => undefined);
+          // An outdated browser reads and navigates; every answer says it takes no input (its input was refused before it was sent).
+          const outdated = !connection.focused ? outdatedNote(connection, ownerName) : undefined;
           await this.record(context, where, clicked ? 'no_effect' : 'done');
           // A site that refused this very browser (Google's "may not be secure"): why, and the one way on, so the agent stops retrying.
           const refusedHere = typeof result.data.url === 'string' ? siteRefusedBrowserNote(result.data.url, connection, ownerName) : undefined;
@@ -635,7 +634,7 @@ export class PersonBrowser {
           if (refusedHere && connection.kind === 'computer' && !looksOrdinary(connection))
             await this.deps.devices.wait({ user: owner, kind: deviceKindOf('computer'), capabilities: ['ordinary'], feature: 'google-sign-in',
               minVersion: connection.app === 'desktop' ? DESKTOP_ORDINARY_FROM : CLI_ORDINARY_FROM }, task.id).catch(() => undefined);
-          const notes = [clicked, went, refusedHere, unsure].filter(Boolean).join(' ');
+          const notes = [clicked, went, refusedHere, outdated].filter(Boolean).join(' ');
           const answered = answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName);
           return withTabLinks(clicked ? { ...answered, status: 'no_effect' } as BrowserAnswer : answered, context.address, action === 'new_page');
         }
@@ -810,13 +809,36 @@ export class PersonBrowser {
   /** A browser said hello: logged and kept, and the tasks refused while it was away are woken. */
   async connected(connection: BrowserConnection): Promise<void> {
     const event: BrowserEvent = { at: connection.helloAt ?? Date.now(), event: 'online', grant: connection.grantId, device: connection.device.id,
-      browser: connection.device.browser, version: connection.device.version, ...(connection.kind === 'computer' ? { kind: 'computer' as const } : {}) };
+      browser: connection.device.browser, version: connection.device.version, ...(connection.kind === 'computer' ? { kind: 'computer' as const } : {}),
+      ...(connection.device.extensionId ? { extension: connection.device.extensionId } : {}) };
     console.log(browserLogLine(event, connection.userId));
     await appendBrowserEvents(this.deps.store, connection.userId, [event]);
     // Every task waiting on this person's browser (theirs: another account's never wakes them) is woken once,
     // by the one mechanism (wiki features/person-devices): durable, and only from there.
-    await this.deps.devices.online({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
-      capabilities: browserCapabilities(connection), ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) });
+    const seen = deviceSeenOf(connection);
+    await this.deps.devices.online(seen);
+    // Too old for agents' input (wiki features/person-devices § Outdated browsers): its person's one step, at once, once per browser.
+    if (!connection.focused) await this.deps.devices.outdated(seen, { grant: connection.grantId, organizationId: await this.homeOrganization(connection.userId) });
+  }
+
+  /**
+   * Profile → Browser & computer: what an outdated browser's row says to do (its person's one step's words), when it is
+   * known to be outdated (its hello said what it can: rows kept before 2026-12-30 say nothing until it connects again).
+   */
+  async outdatedStep(userId: string, kind: BrowserKind, device: StoredDevice | undefined): Promise<{ minimum: string; title: string; how: string;
+    command?: string; link?: { label: string; url: string } } | undefined> {
+    if (!device?.capabilities || device.capabilities.includes(AGENT_INPUT_CAPABILITY)) return undefined;
+    const minimum = agentInputMinimum(kind === 'extension' ? 'extension' : device.app ?? 'cli');
+    const step = await this.deps.devices.stepText(userId, deviceKindOf(kind), { cause: 'too-old', minVersion: minimum, capabilities: [AGENT_INPUT_CAPABILITY] },
+      kind === 'extension' ? { version: device.version, copy: extensionCopyOf(device.extensionId) } : { version: device.version, ...(device.app ? { app: device.app } : {}) });
+    return { minimum, title: step.title, how: step.how, ...(step.command ? { command: step.command } : {}), ...(step.link ? { link: step.link } : {}) };
+  }
+
+  /** Where a person's own step is listed when no task asked for it: the organization their agents last used their browser in, else their first. */
+  private async homeOrganization(userId: string): Promise<string> {
+    const last = (await this.log(userId, 1))[0]?.organizationId;
+    if (last && await this.deps.store.hasOrganizationMembershipAsync(last, userId)) return last;
+    return (await this.deps.store.listOrganizations(userId))[0]?.id ?? 'org_personal';
   }
 
   /** A browser's socket closed: logged and kept, with when it was last heard (its "Last seen"). */
@@ -827,7 +849,7 @@ export class PersonBrowser {
       up: Math.round(Math.max(0, now - (connection.helloAt ?? connection.connectedAt)) / 1000), heard: connection.lastHeard };
     console.log(browserLogLine(event, connection.userId));
     await appendBrowserEvents(this.deps.store, connection.userId, [event]);
-    if (close.endedBy !== 'replaced') await this.deps.store.kvSet(deviceKey(connection.grantId), JSON.stringify({ ...connection.device, lastSeenAt: connection.lastHeard }));
+    if (close.endedBy !== 'replaced') await this.deps.store.kvSet(deviceKey(connection.grantId), JSON.stringify({ ...storedDevice(connection), lastSeenAt: connection.lastHeard }));
     if (close.endedBy !== 'replaced' && !this.deps.hub.online(connection.userId, connection.kind).length)
       await this.deps.devices.offline({ user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version,
         ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}) }, connection.lastHeard);
@@ -872,6 +894,24 @@ export class PersonBrowser {
     }
     if (action === 'new_page' && typeof out.url !== 'string') out.url = 'about:blank';
     return out;
+  }
+
+  /**
+   * Input (a click, typing, a fill…) for a browser too old for agents' input: refused before anything is sent, since
+   * a click there may not register and nothing says whether it did (indike #96: four clicks on Google's Continue, each
+   * "done", none taken). The task waits for one that may take it (its person's one step: raised at the browser's hello),
+   * and hears where else it may go meanwhile: their other browser when that one is current.
+   */
+  private async outdatedInput(context: Context, connection: BrowserConnection): Promise<Refused> {
+    const { owner, ownerName, task } = context;
+    const program = connection.kind === 'extension' ? 'extension' : connection.app ?? 'cli';
+    await this.deps.devices.wait({ user: owner, kind: deviceKindOf(connection.kind), capabilities: [AGENT_INPUT_CAPABILITY],
+      minVersion: agentInputMinimum(program), feature: context.input.action }, task.id).catch(() => undefined);
+    const other: BrowserKind = connection.kind === 'extension' ? 'computer' : 'extension';
+    const current = this.deps.hub.online(owner, other).find((c) => c.focused && c.helloAt !== undefined);
+    await this.record(context, '', 'refused');
+    return new Refused('outdated_browser', outdatedInputText({ connection, ownerName, ...(current ? { other: current } : {}) }), {
+      version: connection.device.version, minimum: agentInputMinimum(program) });
   }
 
   /**
@@ -1031,15 +1071,56 @@ function olderBrowserText(context: Context, connection: BrowserConnection, what:
     + 'Call person_browser {action: "ask_person", browser: "computer", why: "Update tavya for this step"}: they get one step to update it, and this task resumes by itself.';
 }
 
-/** A click in a browser older than `focused`: it cannot say whether the click took. */
-export function olderClickText(connection: Pick<BrowserConnection, 'kind' | 'app' | 'device'>, ownerName: string): string {
-  const versions = BROWSER_VERSIONS.focused;
-  const version = connection.device.version ? ` (${connection.device.version})` : '';
-  const update = connection.kind === 'extension' ? `version ${versions.extension} does, and Chrome updates it by itself`
-    : `${connection.app === 'desktop' ? `the tavya app ${versions.desktop}` : `the tavya CLI ${versions.cli}`} does: person_browser {action: "ask_person", browser: "computer", why: "Update tavya"} asks them to update`;
-  return `${possessive(ownerName)} ${connection.kind === 'extension' ? 'tavya extension' : 'tavya browser'}${version} does not say what followed a click, `
-    + 'and a click in a tab behind others may do nothing there: take_snapshot to see whether it took before you press it again, '
-    + `above all a pay, order or send button (${update}).`;
+/** What a browser stores of itself between connections (Profile → Browser & computer's row while it is away). */
+type StoredDevice = { id: string; browser: string; version: string; extensionId?: string; capabilities?: string[]; app?: 'cli' | 'desktop' };
+const storedDevice = (connection: BrowserConnection): StoredDevice => ({ ...connection.device, capabilities: browserCapabilities(connection),
+  ...(connection.app ? { app: connection.app } : {}) });
+export { storedDevice };
+
+/** A browser as the person-device registry sees it (src/gateway/server.ts presence, PersonDevices.online). */
+export function deviceSeenOf(connection: Pick<BrowserConnection, 'userId' | 'kind' | 'device' | 'app' | 'credentials' | 'receipts' | 'reveal' | 'ordinary' | 'files' | 'transfers' | 'selects' | 'focused' | 'characters'>) {
+  return { user: connection.userId, kind: deviceKindOf(connection.kind), version: connection.device.version, capabilities: browserCapabilities(connection),
+    ...(connection.device.browser ? { label: connection.device.browser } : {}), ...(connection.app ? { app: connection.app } : {}),
+    ...(connection.kind === 'extension' ? { copy: extensionCopyOf(connection.device.extensionId) } : {}) };
+}
+
+/** "Ada’s tavya extension (1.0.0)", "Ada’s tavya browser (tavya CLI 1.16.0)". */
+function browserNamed(connection: Pick<BrowserConnection, 'kind' | 'app' | 'device'>, ownerName: string): string {
+  const version = connection.device.version;
+  if (connection.kind === 'extension') return `${possessive(ownerName)} tavya extension${version ? ` (${version})` : ''}`;
+  const program = connection.app === 'desktop' ? 'tavya app' : connection.app === 'cli' ? 'tavya CLI' : '';
+  return `${possessive(ownerName)} tavya browser${version ? ` (${program ? `${program} ` : ''}${version})` : ''}`;
+}
+
+/** The minimum for agents' input, as the browser's own program numbers it. */
+const inputMinimumOf = (connection: Pick<BrowserConnection, 'kind' | 'app'>): string =>
+  agentInputMinimum(connection.kind === 'extension' ? 'extension' : connection.app ?? 'cli');
+
+/** Said with every answer from a browser too old for agents' input (wiki features/person-devices § Outdated browsers). */
+export function outdatedNote(connection: Pick<BrowserConnection, 'kind' | 'app' | 'device'>, ownerName: string): string {
+  return `${browserNamed(connection, ownerName)} is outdated: agents’ clicks and typing there are refused (they may not register; `
+    + `${inputMinimumOf(connection)} or later takes them). ${ownerName} has a step to update it.`;
+}
+
+/**
+ * Why input was refused in an outdated browser, and the way on: their other browser when it is current and the work
+ * needs nothing of this one's (its sign-ins); else wait for the update, which wakes the task. Never clicking blind.
+ */
+export function outdatedInputText(args: { connection: Pick<BrowserConnection, 'kind' | 'app' | 'device'>; ownerName: string;
+  other?: Pick<BrowserConnection, 'kind' | 'app' | 'device'> }): string {
+  const { connection, ownerName, other } = args;
+  const minimum = inputMinimumOf(connection);
+  const mine = connection.kind === 'extension' ? 'their own Chrome' : 'tavya’s browser on their computer';
+  const meanwhile = other
+    ? `If this work does not need what only ${mine} has (their sign-in to this site, e.g. their Google account), do it in `
+      + `${other.kind === 'computer' ? `tavya’s browser on their computer (browser: "computer"; ${browserNamed(other, ownerName)} is connected and current)`
+        : `their own Chrome (browser: "extension"; ${browserNamed(other, ownerName)} is connected and current)`}. If it does, `
+    : 'If this work does not need their sign-ins, use your own browser (chrome-devtools) meanwhile; if it does, ';
+  return `Refused, nothing was done: ${browserNamed(connection, ownerName)} is too old for agents’ input (it needs ${minimum} or later): `
+    + 'a click there may not register, and it cannot say whether one did. '
+    + `${ownerName} has a step to update it, and this task is woken when an updated one connects. ${meanwhile}`
+    + `wait for it: pause (e.g. pause {minutes: 240}); call ${connection.kind === 'extension' ? 'person_browser {action: "ask_person", why: "…"}' : 'person_browser {action: "ask_person", browser: "computer", why: "…"}'} `
+    + 'first if they should know this task waits on it. Do not retry here, and do not ask them in a message.';
 }
 
 /** What an agent may name as `browser`: their own (the extension), or tavya's browser on their computer. */
