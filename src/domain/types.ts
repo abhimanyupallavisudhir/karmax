@@ -304,6 +304,8 @@ export interface InboxItem {
   /** Resource-backed asks use the inbox without manufacturing a task merely to
    * carry a notification. */
   subject?: CredentialNotice | ComputeNotice | BillingNotice;
+  /** Critical by tavya's floor, not by its asker (wiki features/ask-loudness): why, which decides how it may wait to ring (ring-policy.ts). */
+  floor?: import('./ask-loudness.js').FloorReason;
 }
 
 /** A subscription's payment failed (src/billing/past-due.ts, DB-5). */

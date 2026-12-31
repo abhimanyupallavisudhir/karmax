@@ -1150,7 +1150,8 @@
     "createdAt": {"notnull":true,"default":false,"type":"INTEGER"},
     "readAt": {"notnull":false,"default":false,"type":"INTEGER"},
     "subject": {"notnull":false,"default":false,"type":"TEXT"},
-    "heldUntil": {"notnull":false,"default":false,"type":"INTEGER"}
+    "heldUntil": {"notnull":false,"default":false,"type":"INTEGER"},
+    "floor": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(id)","(userId, eventSeq, kind)","taskId, kind)"],
    "checks": []
@@ -3826,7 +3827,8 @@
     "createdAt": {"notnull":true,"default":false,"type":"BIGINT"},
     "readAt": {"notnull":false,"default":false,"type":"BIGINT"},
     "subject": {"notnull":false,"default":false,"type":"TEXT"},
-    "heldUntil": {"notnull":false,"default":false,"type":"BIGINT"}
+    "heldUntil": {"notnull":false,"default":false,"type":"BIGINT"},
+    "floor": {"notnull":false,"default":false,"type":"TEXT"}
    },
    "unique": ["(\"userId\", \"eventSeq\", kind)","(\"userId\", \"taskId\", kind)","(id)"],
    "checks": [],

@@ -13,7 +13,9 @@ import { taskRequests } from './task-asks.js';
  * the person's browser or computer (the mark the hubs write). An agent or an
  * Authorizer answering is not a person answering; nothing an agent says is read.
  */
-export async function liveFlowFacts(store: Store, taskId: string, nowMs = Date.now()): Promise<LiveFlowFacts | undefined> {
+export async function liveFlowFacts(store: Store, taskId: string, nowMs = Date.now(),
+  /** `requests: false`: not the requests' decisions (the inbox's floor reads only the asks and the device, inside its write). */
+  opts: { requests?: boolean } = {}): Promise<LiveFlowFacts | undefined> {
   const since = nowMs - Math.max(ANSWER_WINDOW_MS, MAX_ASK_MINUTES * 60_000);
   const facts: LiveFlowFacts = {};
   const person = (by: unknown) => typeof by === 'string' && by.startsWith('user:');
@@ -29,8 +31,8 @@ export async function liveFlowFacts(store: Store, taskId: string, nowMs = Date.n
     if (minutes && askedAt >= since && !ask.withdrawn && !ask.replaced)
       (facts.timeLimited ??= []).push({ askedAt, minutes, ...(answeredAt !== undefined ? { answeredAt } : {}) });
   }
-  const organizationId = (await store.taskTree(taskId).catch(() => undefined))?.organizationId;
-  if (organizationId) for (const request of await taskRequests(store, organizationId, taskId, undefined, {}, { lean: true }).catch(() => []))
+  const organizationId = opts.requests === false ? undefined : (await store.taskTree(taskId).catch(() => undefined))?.organizationId;
+  if (organizationId && opts.requests !== false) for (const request of await taskRequests(store, organizationId, taskId, undefined, {}, { lean: true }).catch(() => []))
     if (request.state === 'done' && person(request.decidedBy)) answered(request.decidedAt);
   const device = readDeviceUse(await store.kvGet(personDeviceUseKey(taskId)));
   if (device) facts.device = device;

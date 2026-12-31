@@ -697,7 +697,8 @@ export class PersonBrowser {
       throw new Refused('failed', `${context.label} (${browser}) kept refusing this although tavya allowed it: tavya and that browser disagree, so retrying `
         + `meets the same refusal. Report it as a tavya bug, and tell ${ownerName} what you could not do.`);
     } catch (error) {
-      if (error instanceof Waiting) return { status: 'waiting', card: error.card, reason: error.message };
+      // A site lend asked from the person's own browser: its page waits there, so tavya rings it critical (wiki features/ask-loudness).
+      if (error instanceof Waiting) return { status: 'waiting', card: error.card, reason: `${error.message} ${LEND_RINGS}` };
       if (error instanceof Answered) return error.answer as BrowserAnswer;
       if (error instanceof Refused) return refused(error.code, error.message, error.extra);
       throw error;
@@ -1150,6 +1151,8 @@ type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organ
   /** The browser it runs in (once picked). */
   connection?: BrowserConnection };
 
+/** What a waiting site lend adds: tavya alerts the person itself, as loudly as the waiting page needs. */
+export const LEND_RINGS = 'tavya alerts them itself, as urgently as a waiting page needs: don’t escalate it too.';
 class Waiting extends Error { constructor(readonly card: string, message: string) { super(message); } }
 /** The vault's own answer to a fill (needs_approval, denied…): the agent gets it as fill_credential's answer. */
 class Answered extends Error { constructor(readonly answer: Record<string, unknown>) { super('answered'); } }

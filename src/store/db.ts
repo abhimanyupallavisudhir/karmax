@@ -35,6 +35,9 @@ import { DELEGATION_NO_EXPIRY } from '../domain/delegation-expiry.js';
 import { alerts, askFirstLine, askReachNoticeKey, askRingKey, missedAlertKey, missedAlertPrefix, readMissedAlert, ringTime, type AlertReach, type MissedAlert } from '../domain/alert-reach.js';
 import { isDelegationWithdrawal } from '../domain/escalation.js';
 import { accountWaitLive, accountWaitNeedsPerson, LOGIN_WAIT_ALERT_DELAY_MS, LOGIN_WAIT_AUDIENCE } from '../domain/account-wait.js';
+import { askTimeLimit } from '../domain/message-forms.js';
+import { askClassOf, askDeadlineKey, askEventTimeLimited, deadlineLasts, loudnessFloor, readAskDeadline, withFloor, FLOOR_REASONS, type FloorReason } from '../domain/ask-loudness.js';
+import { liveFlow, type LiveFlowReason } from '../scheduling/live-flow.js';
 import { activeHold, AUTHORIZER_HOLD_MS, heldForAuthorizer, holdRelease, readRequestHold, requestHoldKey, requestHoldPrefix, type HoldRelease } from '../domain/authorizer-hold.js';
 import { humanAudience, reviewAudience, runAudienceAsync } from './task-audience.js';
 import { credentialIds, taskSelectionTimes, decayVaultUsage, type VaultSelectionUsage, type VaultUsage } from '../util/vault-usage.js';
@@ -1427,7 +1430,7 @@ export class Store {
         eventSeq INTEGER NOT NULL, taskId TEXT NOT NULL, kind TEXT NOT NULL,
         urgency INTEGER NOT NULL DEFAULT ${urgencyRank('normal')},
         unread INTEGER NOT NULL, actionable INTEGER NOT NULL, createdAt INTEGER NOT NULL,
-        readAt INTEGER, subject TEXT, heldUntil INTEGER, UNIQUE (userId, eventSeq, kind)
+        readAt INTEGER, subject TEXT, heldUntil INTEGER, floor TEXT, UNIQUE (userId, eventSeq, kind)
       );
       CREATE TABLE IF NOT EXISTS delivery_preferences (
         userId TEXT NOT NULL, organizationId TEXT NOT NULL, json TEXT NOT NULL,
@@ -2239,6 +2242,8 @@ export class Store {
     if (!inboxCols.some((c) => c.name === 'subject')) (await this.db.exec('ALTER TABLE inbox ADD COLUMN subject TEXT'));
     // Authorizer first: a request an Authorizer is deciding asks people only from heldUntil (wiki features/task-authorizer).
     if (!inboxCols.some((c) => c.name === 'heldUntil')) (await this.db.exec('ALTER TABLE inbox ADD COLUMN heldUntil INTEGER'));
+    // Why tavya rings it critical whatever its asker said (wiki features/ask-loudness): how it may wait (ring-policy.ts).
+    if (!inboxCols.some((c) => c.name === 'floor')) (await this.db.exec('ALTER TABLE inbox ADD COLUMN floor TEXT'));
     // …and how many of a task's open requests are held so, until when (TaskNeeds.held).
     const needsCols = (await this.db.prepare('PRAGMA table_info(task_needs)').all()) as { name: string }[];
     if (!needsCols.some((c) => c.name === 'held')) (await this.db.exec('ALTER TABLE task_needs ADD COLUMN held INTEGER'));
@@ -7321,7 +7326,9 @@ export class Store {
    * back, or the step was put aside). Returns whether it was newly shown.
    */
   async syncDeviceInbox(userId: string, device: string, notice: { organizationId: string; askId: string; [key: string]: unknown } | undefined,
-    createdAt = Date.now(), options: { ring?: boolean } = {}): Promise<boolean> {
+    createdAt = Date.now(), options: { ring?: boolean; /** Its floor (wiki features/ask-loudness): critical while a task it holds is in a live flow. */ urgency?: Urgency;
+      /** Rung again when it gets louder (default yes; a step its person was rung for already does not). */ raise?: boolean } = {}): Promise<boolean> {
+    const urgency = options.urgency ?? 'high';
     return this.db.transaction(async () => {
       const id = notice ? `inbox_device_${crypto.createHash('sha256').update(JSON.stringify([userId, device, notice.askId])).digest('hex').slice(0, 24)}` : undefined;
       const rows = ((await this.db.prepare(`SELECT id, organizationId FROM inbox WHERE userId=? AND json_extract(subject, '$.kind')='device'
@@ -7333,7 +7340,17 @@ export class Store {
       }
       if (!notice || !id) return false;
       const subject = JSON.stringify({ ...notice, kind: 'device', device });
-      if (Number((await this.db.prepare('UPDATE inbox SET subject=? WHERE id=?').run(subject, id)).changes)) return false;
+      const shown = (await this.db.prepare('SELECT urgency, unread FROM inbox WHERE id=?').get(id)) as { urgency: number | string; unread: number | string } | undefined;
+      if (shown) {
+        (await this.db.prepare('UPDATE inbox SET subject=? WHERE id=?').run(subject, id));
+        // A task in a live flow joined it (or one it holds became live): louder now, it rings again, once, unless read.
+        if (urgencyRank(urgency) > Number(shown.urgency)) {
+          (await this.db.prepare('UPDATE inbox SET urgency=?, floor=? WHERE id=?').run(urgencyRank(urgency), urgency === 'critical' ? 'device-step' : null, id));
+          if (Number(shown.unread) && options.raise !== false)
+            (await this.redeliver(id, userId, (await this.getDeliveryPreferences(userId, notice.organizationId)), urgency, createdAt));
+        }
+        return false;
+      }
       // (userId, eventSeq, kind) is unique: two steps shown in the same millisecond (a browser's and a computer's) take
       // the next free seq of that millisecond, never one already taken (INSERT OR IGNORE would drop the row unseen).
       const base = createdAt * 1000;
@@ -7342,12 +7359,12 @@ export class Store {
       let seq = base;
       while (taken.has(seq)) seq++;
       const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
-        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject)
-        VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?)`).run(
-        id, notice.organizationId, userId, seq, `device:${userId}:${device}`, urgencyRank('high'), createdAt, subject));
+        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, subject, floor)
+        VALUES (?, ?, ?, ?, ?, 'escalated', ?, 1, 1, ?, ?, ?)`).run(
+        id, notice.organizationId, userId, seq, `device:${userId}:${device}`, urgencyRank(urgency), createdAt, subject, urgency === 'critical' ? 'device-step' : null));
       // Not written at all: said, so the step is not marked shown (PersonDevices.show) and the next sweep tries again.
       if (!Number(inserted.changes)) throw new Error(`the step's inbox row could not be written (${id})`);
-      if (options.ring !== false) (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, notice.organizationId)), 'high', createdAt, { email: false }));
+      if (options.ring !== false) (await this.queueDeliveries(id, userId, (await this.getDeliveryPreferences(userId, notice.organizationId)), urgency, createdAt, { email: false }));
       return true;
     });
   }
@@ -8543,6 +8560,92 @@ export class Store {
    * not asks. Reporting `status === 'waiting'` as a review request is what
    * turned one task in review into 66 unread "review requested" rows.
    */
+  /**
+   * The floor of an ask event's urgency (wiki features/ask-loudness, src/domain/ask-loudness.ts
+   * loudnessFloor): critical when it lapses within minutes, or when it lends an identity in a
+   * live flow (raised by the person's device, or while the task works on it or has a code out).
+   * Read inside the event's write: the task's asks and its device mark only, never its requests.
+   */
+  private async askFloor(taskId: string, ev: Pick<KarmaxEvent, 'type' | 'payload' | 'ts'>, live?: LiveFlowReason) {
+    const requestId = typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
+    const deadline = requestId ? readAskDeadline(await this.kvGet(askDeadlineKey(requestId))) : undefined;
+    const timeLimited = askEventTimeLimited(ev.type, ev.payload);
+    const lasts = deadlineLasts(deadline, ev.ts);
+    const { ask, fromDevice } = askClassOf(ev.type, ev.payload);
+    if (!timeLimited && !lasts && ask === 'other') return undefined;
+    live ??= ask !== 'other' && !fromDevice && !timeLimited && !lasts ? (await this.liveFlowAt(taskId, ev.ts)) : undefined;
+    return loudnessFloor({ ask, timeLimited, deadline: lasts, ...(fromDevice ? { fromDevice } : {}), ...(live ? { live } : {}) });
+  }
+
+  /** A task's live flow at `at` from its asks and device mark (src/scheduling/live-flow.ts), as the floor reads it. */
+  private async liveFlowAt(taskId: string, at: number): Promise<LiveFlowReason | undefined> {
+    const { liveFlowFacts } = await import('../platform/live-flow-facts.js');
+    return liveFlow(await liveFlowFacts(this, taskId, at, { requests: false }).catch(() => undefined), at)?.reason;
+  }
+
+  /**
+   * A live flow started while some of a task's asks are open (its person's device ran something
+   * for it after a pause, or it asked for a code): each one it lifts to its floor rings critical
+   * now, once (wiki features/ask-loudness § A flow that starts later). One the person already
+   * read is only re-ordered (critical never rings for what they read); one held for its
+   * Authorizer keeps its hold, and rings critical only if it reaches them. Returns how many rose.
+   */
+  async raiseToFloor(taskId: string, at = Date.now(), live?: LiveFlowReason): Promise<number> {
+    return this.db.transaction(async () => {
+      const task = (await this.getTaskShallow(taskId));
+      const organizationId = task && (await this.getProject(task.projectId))?.organizationId;
+      if (!task || !organizationId) return 0;
+      const open = (await this.openRequestEvents(taskId, at));
+      if (!open.length) return 0;
+      live ??= await this.liveFlowAt(taskId, at);
+      if (!live) return 0;
+      let raised = 0;
+      for (const ev of open) {
+        const floor = await this.askFloor(taskId, { ...ev, ts: at }, live);
+        if (!floor) continue;
+        const kind = isTurnOnAsk(ev) ? 'needs-you' : 'approval-requested';
+        const users = (await this.approvalRecipients(task, organizationId, ev));
+        for (const userId of new Set(users)) {
+          const row = (await this.db.prepare(`SELECT id, organizationId, unread, heldUntil FROM inbox WHERE userId=? AND taskId=? AND kind=?
+            AND actionable=1 AND subject IS NULL AND urgency < ?`).get(userId, taskId, kind, urgencyRank(floor.urgency))) as
+            { id: string; organizationId: string; unread: number | string; heldUntil?: number | string | null } | undefined;
+          if (!row) continue;
+          (await this.db.prepare('UPDATE inbox SET urgency=?, floor=? WHERE id=?').run(urgencyRank(floor.urgency), floor.reason, row.id));
+          raised++;
+          // Held for its Authorizer: its ring waits with the hold, and goes at the new level (read when it is due).
+          const held = row.heldUntil != null && Number(row.heldUntil) > at;
+          if (Number(row.unread) && !held) {
+            const requestId = typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
+            (await this.redeliver(row.id, userId, (await this.getDeliveryPreferences(userId, row.organizationId)), floor.urgency, at,
+              requestId ? `request:${requestId}` : undefined));
+          }
+        }
+      }
+      return raised;
+    });
+  }
+
+  /** A task's requests (and turn-on steps) still open at `at`: raised, and neither answered nor put aside since (hasPendingApprovals' rule). */
+  private async openRequestEvents(taskId: string, at: number): Promise<Array<{ type: string; payload: Record<string, unknown> }>> {
+    const rows = (await this.db.prepare(`SELECT e.type, e.payload FROM events e
+      WHERE e.taskId=? AND e.type IN (${APPROVAL_ASKS})
+        AND NOT (e.type='mcp.elicitation-requested' AND e.ts < ?)
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.taskId=e.taskId AND r.seq > e.seq
+          AND (((r.type IN (${APPROVAL_SILENCERS}) OR ${CONNECTION_STOPPED_ASKING})
+              AND json_extract(r.payload, '$.requestId') = json_extract(e.payload, '$.requestId'))
+            OR (r.type='ask.dismissed' AND e.type='spend.approval-requested'
+              AND json_extract(r.payload, '$.itemId') = ('spend:' || json_extract(e.payload, '$.requestId')))))
+      ORDER BY e.seq`).all(taskId, at - ELICITATION_OPEN_FOR_MS)) as Array<{ type: string; payload: string }>;
+    const out: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    for (const row of rows) { try { out.push({ type: row.type, payload: JSON.parse(row.payload) as Record<string, unknown> }); } catch { /* skip */ } }
+    return out;
+  }
+
+  /** A tick listing a wait on a person for a code (a pause's time-limited ask). */
+  private codeWait(ev: Pick<KarmaxEvent, 'type' | 'payload'>): boolean {
+    return ev.type === 'view.updated' && ev.payload.waitingFor === 'human' && typeof ev.payload.waitingDetail === 'string' && !!askTimeLimit(ev.payload.waitingDetail);
+  }
+
   private async materializeInbox(eventSeq: number, ev: KarmaxEvent): Promise<void> {
     return this.db.transaction(async () => {
 
@@ -8698,7 +8801,11 @@ export class Store {
       // already routed to exactly the people who can answer it. An ignored one
       // asks nobody, so it does not stand in for the hold: no workflow waits on
       // an ignored request (`requestHoldsTask`), so the hold is the task's own.
-      if ((await this.approvalStandsForHold(task.id))) return;
+      if ((await this.approvalStandsForHold(task.id))) {
+        // …though a code it asks for meanwhile means the flow that request serves is live now.
+        if (this.codeWait(ev)) (await this.raiseToFloor(task.id, ev.ts, 'code'));
+        return;
+      }
       kind = ev.payload.stage === 'review' ? 'review-requested' : 'escalated';
       actionable = true;
       users = (await this.escalationAudience(task));
@@ -8736,8 +8843,14 @@ export class Store {
     // lifecycle ticks that restate it carry none. So an explicit level always
     // wins, and silence leaves whatever the ask was already raised at — never
     // demoting an agent's "critical" back to the kind's default on the next tick.
+    // …and tavya's floor (wiki features/ask-loudness): what lapses outside tavya if it waits rings critical,
+    // whatever the asker said. Its Authorizer still decides first (the hold above read the asker's own level).
+    const floor = actionable ? (await this.askFloor(task.id, ev)) : undefined;
+    const asked = ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
     const requested = coordinatorFailed ? 'critical' as const
-      : ev.payload.urgency === undefined ? undefined : normalizeUrgency(ev.payload.urgency);
+      : floor ? withFloor(asked ?? DEFAULT_URGENCY[kind], floor) : asked;
+    // Critical by the floor alone (its asker said less): how it may wait to ring is the floor's (ring-policy.ts).
+    const floorReason = !coordinatorFailed && floor && urgencyRank(asked ?? DEFAULT_URGENCY[kind]) < urgencyRank(floor.urgency) ? floor.reason : null;
     // Which ask a ring is about (ringTime): its words, or the key its asker gave (a reworded copy keeps the one it replaces).
     // A request (a card, an app, a payment…) is its own ask: a second card on a task rings a minute after the first, not five.
     const request = (kind === 'approval-requested' || kind === 'needs-you') && typeof ev.payload.requestId === 'string' && ev.payload.requestId ? ev.payload.requestId : undefined;
@@ -8782,8 +8895,8 @@ export class Store {
         // So is another request while its task's row still lists an earlier one (two cards open at once).
         const asked = actionable && (ev.type === 'task.escalated' || !!request);
         const raised = actionable && (asked || louder(existing));
-        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?' : ''}${raised ? ', unread=1, readAt=NULL, heldUntil=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
-          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested)] : []), ...(asked ? [ev.ts] : []), existing.id));
+        (await this.db.prepare(`UPDATE inbox SET eventSeq=?, actionable=?${requested ? ', urgency=?, floor=?' : ''}${raised ? ', unread=1, readAt=NULL, heldUntil=NULL' : ''}${asked ? ', createdAt=?' : ''} WHERE id=?`)
+          .run(eventSeq, actionable ? 1 : 0, ...(requested ? [urgencyRank(requested), floorReason] : []), ...(asked ? [ev.ts] : []), existing.id));
         // Unless it got louder: an escalation's urgency comes on `task.escalated`,
         // after the lifecycle tick that listed it at the kind's default (normal,
         // which pushes nothing by default), so a critical escalate_to_human rang no device (#1456).
@@ -8819,13 +8932,16 @@ export class Store {
       const item: InboxItem = { id: newId('inbox'), organizationId: project.organizationId, userId, eventSeq,
         taskId: task.id, kind, urgency: requested ?? DEFAULT_URGENCY[kind], unread: true, actionable, createdAt: ev.ts };
       const inserted = (await this.db.prepare(`INSERT OR IGNORE INTO inbox
-        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, heldUntil)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
-          item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt, heldUntil ?? null));
+        (id, organizationId, userId, eventSeq, taskId, kind, urgency, unread, actionable, createdAt, heldUntil, floor)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`).run(item.id, item.organizationId, item.userId, item.eventSeq,
+          item.taskId, item.kind, urgencyRank(item.urgency), item.actionable ? 1 : 0, item.createdAt, heldUntil ?? null, floorReason));
       if (Number(inserted.changes) && !quiet) (await this.queueDeliveries(item.id, userId, preferences, item.urgency, item.createdAt,
         { delayMs: heldUntil !== undefined ? heldUntil - item.createdAt : alertDelayMs, ...(ringAsk ? { ask: ringAsk } : {}),
           ...(heldUntil !== undefined ? { heldUntil } : {}), ...(kind === 'mentioned' && !actionable ? { news: true } : {}) }));
     }
+    // A code asked for: the task is mid sign-in, so the identity requests it has open lapse with it too
+    // (a pause's code ask reaches the store only as the tick that lists it).
+    if (floor?.reason === 'time-limited' || this.codeWait(ev)) (await this.raiseToFloor(task.id, ev.ts, 'code'));
   
     });
   }
@@ -9018,7 +9134,7 @@ export class Store {
       (await this.db.prepare("UPDATE delivery_outbox SET state='pending', claimedAt=NULL WHERE state='sending' AND claimedAt<?")
         .run(now - 60_000));
       const row = (await this.db.prepare(`SELECT d.*, i.organizationId, i.userId, i.eventSeq, i.taskId, i.kind, i.urgency,
-        i.unread, i.actionable, i.subject, i.createdAt inboxCreatedAt, i.readAt FROM delivery_outbox d
+        i.unread, i.actionable, i.subject, i.createdAt inboxCreatedAt, i.readAt, i.floor FROM delivery_outbox d
         JOIN inbox i ON i.id=d.inboxId WHERE d.state='pending' AND d.nextAt<=? ORDER BY d.createdAt LIMIT 1${
           this.db.dialect === 'postgres' ? ' FOR UPDATE OF d SKIP LOCKED' : ''}`).get(now)) as any;
       if (!row) { (await this.db.exec('COMMIT')); return undefined; }
@@ -9031,7 +9147,7 @@ export class Store {
       return { id: row.id, channel: row.channel, attempts: Number(row.attempts), queuedAt: Number(row.createdAt), inbox: rowToInbox({
         id: row.inboxId, organizationId: row.organizationId, userId: row.userId, eventSeq: row.eventSeq,
         taskId: row.taskId, kind: row.kind, urgency: row.urgency, unread: row.unread, actionable: row.actionable,
-        subject: row.subject,
+        subject: row.subject, floor: row.floor,
         createdAt: row.inboxCreatedAt, readAt: row.readAt,
       }) };
     } catch (error) {
@@ -16567,7 +16683,8 @@ function rowToInbox(r: any): InboxItem {
     createdAt: r.createdAt, readAt: r.readAt ?? undefined,
     // Listed only once its hold ended (NOT_HELD): that is when the person was first shown it.
     ...(r.heldUntil != null && Number(r.heldUntil) > Number(r.createdAt) ? { listedAt: Number(r.heldUntil) } : {}),
-    ...(r.subject ? { subject: JSON.parse(r.subject) } : {}) };
+    ...(r.subject ? { subject: JSON.parse(r.subject) } : {}),
+    ...(FLOOR_REASONS.includes(r.floor) ? { floor: r.floor as FloorReason } : {}) };
 }
 
 function rowToExecution(row: any): ExecutionRecord {

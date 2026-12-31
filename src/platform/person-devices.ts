@@ -20,7 +20,8 @@
  * browser waiters too, so none written before this is lost.
  */
 import type { Store } from '../store/db.js';
-import { markPersonDeviceUse } from '../scheduling/live-flow.js';
+import { markPersonDeviceUse, type LiveFlowReason } from '../scheduling/live-flow.js';
+import { loudnessFloor, withFloor } from '../domain/ask-loudness.js';
 import { randomUUID } from 'node:crypto';
 import {
   AGENT_INPUT_CAPABILITY, DEVICE_ASIDE_MS, DEVICE_KINDS, agentInputMinimum, outdatedBrowser, DEVICE_WAIT_KEPT_MS, accountSelector, capabilityVersion, cliVersionOfRelay, parseRelayVersion, deviceAskedText, deviceAsideText, deviceBackText, deviceCause,
@@ -116,6 +117,8 @@ export interface PersonDevicesDeps {
   /** Whether a browser's sign-in still stands (a standing step closes once every outdated browser it names is signed out). */
   grantLive?(grantId: string): Promise<boolean>;
   now?: () => number;
+  /** A task's live flow now (src/scheduling/live-flow.ts), if any: its step rings critical (wiki features/ask-loudness, rule 3). */
+  liveFlow?(taskId: string): Promise<LiveFlowReason | undefined>;
 }
 
 /** What a step said, to tell whether its words changed since it was shown. */
@@ -649,6 +652,16 @@ export class PersonDevices {
       ...(kind === 'browser' && copy ? { copy } : {}) });
   }
 
+  /** The first live flow among a step's tasks, if any. */
+  private async liveOf(taskIds: string[]): Promise<LiveFlowReason | undefined> {
+    if (!this.deps.liveFlow) return undefined;
+    for (const taskId of taskIds) {
+      const live = await this.deps.liveFlow(taskId).catch(() => undefined);
+      if (live) return live;
+    }
+    return undefined;
+  }
+
   /** Show the step: its one row for the person (rung once, when it is first shown). Whether it was newly shown. */
   private async show(user: string, kind: DeviceKind, opts: { ring?: boolean } = {}): Promise<boolean> {
     const { store } = this.deps;
@@ -662,8 +675,11 @@ export class PersonDevices {
       return { id: taskId, ...(task?.num !== undefined && task?.num !== null ? { num: task.num } : {}), title: task?.title ?? '', ...(task ? { projectId: task.projectId } : {}) };
     }));
     // A row that could not be written leaves the step unshown: the next sweepAsks shows it.
+    // While a task it holds is in a live flow (a sign-in, a checkout, a code out), what lapses is outside tavya: critical.
+    const floor = loudnessFloor({ ask: 'device-step', live: await this.liveOf(ask.tasks.map((t) => t.taskId)) });
     const fresh = await store.syncDeviceInbox(user, kind, { organizationId: ask.organizationId, askId: ask.id, cause: ask.cause, title: step.title,
-      how: step.how, ...(step.command ? { command: step.command } : {}), ...(step.link ? { link: step.link } : {}), ...(ask.standing ? { standing: true } : {}), tasks }, this.now(), { ring: opts.ring !== false && !ask.quiet })
+      how: step.how, ...(step.command ? { command: step.command } : {}), ...(step.link ? { link: step.link } : {}), ...(ask.standing ? { standing: true } : {}), tasks }, this.now(), { ring: opts.ring !== false && !ask.quiet,
+        urgency: withFloor('high', floor), raise: !ask.quiet })
       .catch((error) => { console.warn(`[devices] could not show ${ask.id}:`, (error as Error)?.message ?? error); return undefined; });
     if (fresh === undefined) return false;
     const shown = stepShown(step);
