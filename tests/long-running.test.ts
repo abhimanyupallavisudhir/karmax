@@ -151,7 +151,7 @@ describe('a session that starts on a long conversation (tavya-error b5ad914ef941
     expect(kept.at(-1)!.id).toBe('a299');
     expect(bound.last).toBeUndefined();
     const text = handedBriefingText({ messages, from: 0, bound, reason: 'too-large', status: '- [working] Map: bigger' });
-    expect(text.split('\n')[0]).toBe(`(tavya: this conversation is too large to hand you whole (601 messages, about ${Math.round(bound.chars / 1000)}k characters), so you get its newest ${kept.length} messages word for word, after the task's prompt, its Status card and your last exchanges before them below. search_history and read_history find any of the rest: every message, step and tool output.)`);
+    expect(text.split('\n')[0]).toBe(`(tavya: this conversation is too large to hand you whole (601 messages, about ${Math.round(bound.chars / 1000)}k characters), so you get its newest ${kept.length} messages word for word, after the task's prompt, its Status card, an outline of the rest and your last exchanges before them below. search_history and read_history find any of the rest: every message, step and tool output.)`);
     expect(text).toContain("## The task's prompt\nBuild the site.");
     expect(text).toContain('## The task\'s Status card\n- [working] Map: bigger');
     // Its last exchanges are the ones just before what it reads, never what it reads again.

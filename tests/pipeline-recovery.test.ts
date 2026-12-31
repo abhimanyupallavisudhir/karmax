@@ -665,7 +665,9 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await handle.result();
   }, 60_000);
 
-  it('asks a person when even a fresh session is larger than the model\'s context', async () => {
+  // Reached only when the model refuses even the newest message alone, after the
+  // turn's own fresh sessions (#1899): it says what tavya did and the one thing that helps.
+  it('asks a person only when even the newest message alone, in a fresh session, is refused', async () => {
     const repo = await h.makeRepo('app-context-overflow-fresh');
     const taskId = newId('task');
     const handle = await h.client.workflow.start('softwareDev', {
@@ -677,7 +679,8 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
     await expect.poll(async () => (await view(handle)).stage, { timeout: 30_000 }).toBe('escalated');
     const v = await view(handle);
     expect(v.status).toBe('blocked');
-    expect(v.error).toMatch(/prompt is too long.*refuses this conversation even in a fresh session/);
+    expect(v.error).toMatch(/prompt is too long.*tavya started fresh, shortened sessions down to the newest message alone, and this model refused each: choose a model with a larger context window/);
+    expect(v.error).not.toMatch(/start a new task/);
     expect((await h.store.eventsSince(taskId, 0)).some((e) => e.type === 'resolve.auto')).toBe(false);
     await handle.signal('cancel');
     await handle.result();

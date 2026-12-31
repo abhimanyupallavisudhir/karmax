@@ -65,7 +65,7 @@ import { SetupClock } from '../world/setup-clock.js';
 import { SAME_SETUP_FAILURE_LIMIT, SETUP_REPEATED, clearSetupFailures, countsAsRepeatable, noteSetupFailure, repeatedSetupLine } from '../world/setup-repeats.js';
 import { SETUP_ENDED_EVENT } from '../domain/metrics.js';
 import { candidatePick, errorFailure, failureLine, finishSetupLog, openSetupLog, withSetupLog } from '../world/setup-log.js';
-import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, freshSessionNotice, type LimitClassification, type LoginAccess } from '../agent/limits.js';
+import { AgentChannelLost, AgentToolsUnavailable, modelProviderUnavailable, toolsUnavailableActivity, toolsUnavailableNotice, ProviderCapacityFull, ProviderOutage, ProviderPolicyFailure, SandboxProviderFailure, confirmSandboxFailure, isProviderPolicyRejection, classifyProviderTurnError, isTransportError, isResourceKill, agentStopSignal, isUnsendableSession, isImageRefusal, freshSessionNotice, type LimitClassification, type LoginAccess } from '../agent/limits.js';
 import { cacheUsageReading, cappedModelLogins, probeClaudeAccess, probeClaudeUsage, probeCodexUsage, type UsageResult } from '../agent/usage.js';
 import { clearBranchUnpublished, markBranchUnpublished, markCheckpointStale } from '../world/checkpoint-staleness.js';
 import { usageAdmissionId as admissionIdFor, type RestartCause, type RestartFailure } from '../domain/turn-admission.js';
@@ -259,7 +259,11 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { FORK_BRIEFED_TITLES, FORK_REPLAY_MAX_CHARS, HANDED_BOUND_TITLES, HANDED_MAX_CHARS, HANDED_TAIL_CHARS, REFUSED_TAIL_CHARS, SESSION_RENEWED_TITLES, boundHanded, forkBriefingText, handedBriefingText, type HandedBoundReason, keepsNotes, longRunningOn, notesAgent, rolloverReason, type ForkBriefReason } from '../domain/long-running.js';
+import { FORK_BRIEFED_TITLES, HANDED_BOUND_TITLES, SESSION_RENEWED_TITLES, boundHanded, clampBriefing, forkBriefingText, handedBriefingText, type HandedBoundReason, keepsNotes, longRunningOn, notesAgent, rolloverReason, type ForkBriefReason } from '../domain/long-running.js';
+import { contextBudget, type ContextBudget } from '../domain/context-budget.js';
+import { HANDED_BRIEFING_CHARS } from '../domain/long-running.js';
+import { modelWindowTokens } from '../agent/model-prices.js';
+import { imagesAsFiles, spillLongMessages } from '../agent/files.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter, statusText } from './long-running.js';
 import { deviceWaitDetail } from '../domain/person-devices.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
@@ -4400,6 +4404,12 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         (vendorModelHarness(profile.provider) && !!process.env[apiKeyEnv(credentialProvider(profile))])
       ));
       const remoteSubscriptionRail = isRemote(args.worldHandle.kind) && !apiRail;
+      // What this turn may hand its model (wiki features/long-running § A
+      // conversation never outgrows the model): derived from the model's own
+      // context window — the harness's word when it gives one (the mock's), the
+      // catalogue's, else its family's. Refined below by the window the
+      // harness reported for the session it resumes.
+      let turnBudget: ContextBudget = contextBudget(deps.adapters.get(profile.provider)?.contextWindow?.(profile.model) ?? modelWindowTokens(profile.model));
       // ── Fork a prior agent (SPEC §10.5) ──────────────────────────────────────
       // Same-provider task forks use the provider's native branch operation. Cross-
       // provider histories, uploads, and public shares go through panagent; API rails
@@ -4784,7 +4794,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
             // replayed while it fits (#1802).
             const replayChars = srcMsgs.reduce((sum, message) => sum + message.text.length, 0);
             const briefReason: ForkBriefReason | undefined = source ? undefined
-              : sourceLongRunning && !cut && srcMsgs.length ? 'long-running' : replayChars > FORK_REPLAY_MAX_CHARS ? 'too-large' : undefined;
+              : sourceLongRunning && !cut && srcMsgs.length ? 'long-running' : replayChars > turnBudget.handedMax ? 'too-large' : undefined;
             if (briefReason) await brief(briefReason, { messages: srcMsgs.length, replayChars, ...(uncut ? { reason: uncut } : {}) });
             const seed = briefReason ? [] : source && !source.lastView && String(source.params.prompt ?? '').trim()
               ? [{ id: `${source.id}:prompt`, role: 'user' as const, text: String(source.params.prompt), ts: source.createdAt,
@@ -4939,6 +4949,29 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const longRunning = keepsNotes(args.role) && !!notesOwner && longRunningOn(turnParams);
       const turnStartedAt = Date.now();
       const previousMeter = keepsNotes(args.role) ? await readMeter(store, conversationTaskId, speaker).catch(() => undefined) : undefined;
+      // The window the harness itself reported for the session it resumes.
+      if (session && previousMeter?.window && previousMeter.session === session) turnBudget = contextBudget(previousMeter.window);
+      // Why this turn's session is new, said on the newest message so the
+      // agent does not repeat what ended the last (the workflow's cause, or
+      // the window it filled, below).
+      let freshCause = args.freshSessionCause;
+      // A session its harness let grow to the edge of the model's window — it
+      // did not compact it (one that cannot, or a model it does not know) —
+      // would be refused at its next request. Outside long-running mode (whose
+      // own rules renew far earlier) it is replaced now, at this turn boundary,
+      // by a fresh session handed a bounded conversation (below).
+      if (!longRunning && session && !fork && !resumedActivityAttempt && !stoppedResumed && previousMeter?.session === session
+        && (previousMeter.contextTokens ?? 0) >= turnBudget.renewAtTokens) {
+        const held = previousMeter.contextTokens!;
+        freshCause = `it held ${Math.round(held / 1000)}k tokens of the model's ${Math.round(turnBudget.windowTokens / 1000)}k-token context window, and the harness had not compacted it`;
+        dropSession();
+        const turnId = args.agentTurnId ?? legacyAgentTurnId;
+        (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          reason: 'size', window: turnBudget.windowTokens, previousTokens: held, ...(turnId ? { turnId } : {}) }));
+        (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed', title: SESSION_RENEWED_TITLES.size,
+          detail: `The last session held about ${Math.round(held / 1000)}k tokens of the model's ${Math.round(turnBudget.windowTokens / 1000)}k: it starts afresh from the conversation, bounded to what the model takes.`,
+          role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId, ...(turnId ? { turnId } : {}) }));
+      }
       // Its Notes ride in the project's inlined wiki pages, as they stood when
       // its session began: editing them never invalidates a running session's
       // prompt cache. The marker is filled in just before the provider call.
@@ -4952,7 +4985,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const longRunningPlan = longRunning && !resumedActivityAttempt && !stoppedResumed && !fork && !forkNotice
         ? await planLongRunningTurn(store, { taskId: conversationTaskId, speaker, params: turnParams,
           messages, ...(session ? { session } : {}), ...(deliveredMessages !== undefined ? { deliveredMessages } : {}), now: turnStartedAt,
-          notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}), ...(calledIn ? { agent: notesOwner } : {}) })
+          windowTokens: turnBudget.windowTokens, notesEmpty, ...(notesNow ? { notesChars: notesNow.body.length } : {}), ...(calledIn ? { agent: notesOwner } : {}) })
           .catch((error) => { console.warn(`[karmax] ${args.taskId}: long-running plan failed, resuming as before:`, error instanceof Error ? error.message : error); return undefined; })
         : undefined;
       let projectInstructions: string | undefined;
@@ -5182,7 +5215,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
                   const handle = deps.client!.workflow.getHandle(args.taskId);
                   const out = (await handle.query('pendingMessages', speaker, fromIndex)) as Message[] | undefined;
                   const pending = Array.isArray(out) && sharedConversation ? conversationFor(out, speaker, participantLabels([speaker, ...conversationAgentKeys([...said, ...out])])) : out;
-                  return Array.isArray(pending) ? await materializeFileAttachments(world, pending) : [];
+                  return Array.isArray(pending) ? await materializeFileAttachments(world, (await spillLongMessages(world, pending, turnBudget.messageInline)).messages) : [];
                 } catch (error) {
                   // Query not registered, workflow gone, a transient error or a bug: no
                   // injection this pull, said once per turn so a lasting cause is seen.
@@ -5277,9 +5310,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       }
       // A session replaced because it grew too large: say why, or the new one
       // views the same images (or reads the same output) and fails the same way.
-      if (args.freshSessionCause && !session && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
+      if (freshCause && !session && !resumedActivityAttempt && messages.length > (deliveredMessages ?? 0)) {
         const last = messages.length - 1;
-        const notice = freshSessionNotice(args.freshSessionCause);
+        const notice = freshSessionNotice(freshCause);
         messages = messages.map((message, index) => index === last ? { ...message, text: `${message.text}\n\n(${notice})` } : message);
       }
       // A Responder or Reviewer forked from another task's agent carries that
@@ -5425,6 +5458,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
       const savedResult = resultKey ? await store.kvGet(resultKey) : undefined;
       const checkpoint: { result: TurnResult; admissionId?: string } | undefined = savedResult ? JSON.parse(savedResult) : undefined;
       let result = checkpoint?.result;
+      // This turn renewed a session the provider refused (below): the meter starts a new one.
+      let renewedOnRefusal = false;
       resultCheckpointed = !!checkpoint;
       let providerInvoked = false;
       let providerUsage: AdapterTurn['usage'];
@@ -5585,7 +5620,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // File bytes never enter Temporal history or a provider attachment API.
         // Recreate their stable world paths immediately before every turn so a
         // restored cloud sandbox or a repeatedly-forked session can still read them.
-        const turnMessages = await materializeFileAttachments(world, messages);
+        // No one message is sent inline past what the model's window allows:
+        // a longer one is written whole into the world (or left to read_history),
+        // and the agent is told where (wiki features/long-running § One input
+        // larger than the model takes).
+        const spill = await spillLongMessages(world, messages, turnBudget.messageInline, session && !fork ? deliveredMessages ?? 0 : 0);
+        if (spill.spilled.length) (await record(args.taskId, 'session.spilled', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+          messages: spill.spilled, max: turnBudget.messageInline }));
+        const turnMessages = await materializeFileAttachments(world, spill.messages);
         const unreadyTools: string[] = [];
         const unreadyReasons: Record<string, string> = {};
         const chosenMcp = profile.mcpConnections === undefined || computerless ? [] : await timed('tool.connection.prepare', () => prepareConnections(
@@ -5993,6 +6035,8 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
               briefingChars: turnInput.briefing.length, ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
           }
         }
+        // The prompt as it was before its Notes were put in: a session renewed mid-turn pins them as they are then.
+        const promptWithNotesMarker = turnInput.systemPrompt;
         if (notesPin) {
           pinnedText ??= notesPin.section(await notesPin.read());
           turnInput.systemPrompt = withNotes(turnInput.systemPrompt, pinnedText);
@@ -6002,69 +6046,133 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         // bounded): a Reviewer's or Responder's (each starts afresh), an agent's
         // first turn when called in, a main agent's whose session was lost or
         // refused, a fork's own messages after its briefing. Past the bound it
-        // reads the task's prompt, Status card and its last exchanges, then the
-        // newest messages word for word (tavya-error b5ad914ef9411687: a
-        // Reviewer was handed its task's 601 messages, 2.3M characters, after
-        // its fork's briefing, and the provider refused it). A resumed session
-        // is the harness's own to keep (it compacts; long-running mode renews it).
-        const startsSession = !turnInput.session || !!turnInput.fork;
+        // reads the task's prompt, Status card, an outline of the rest and its
+        // last exchanges, then the newest messages word for word (tavya-error
+        // b5ad914ef9411687: a Reviewer was handed its task's 601 messages, 2.3M
+        // characters, after its fork's briefing, and the provider refused it).
+        // The bound is the model's (turnBudget), and a briefing ahead of it is
+        // held to its share too, so what a starting session reads is bounded by
+        // construction. A resumed session is the harness's own to keep (it
+        // compacts; long-running mode renews it; one that outgrows the window is
+        // renewed below, at once).
+        let startsSession = !turnInput.session || !!turnInput.fork;
         const turnRef = { role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
           ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) };
         const boundHandedConversation = async (reason: HandedBoundReason, limits: { max: number; tail: number }, extra: Record<string, unknown> = {}) => {
+          // What may precede the newest messages: the rest of the bound, and never less than the tail.
+          const briefRoom = Math.max(limits.tail, limits.max - limits.tail);
+          const ahead = turnInput.briefing?.length ?? 0;
+          if (turnInput.briefing !== undefined) turnInput.briefing = clampBriefing(turnInput.briefing, briefRoom);
+          const clamped = (turnInput.briefing?.length ?? 0) < ahead;
           const from = turnInput.briefing !== undefined ? Math.min(Math.max(turnInput.deliveredMessages ?? 0, 0), turnInput.messages.length) : 0;
           const bound = boundHanded(turnInput.messages, from, { ...limits, extra: turnInput.briefing?.length ?? 0 });
-          if (!bound) return false;
+          if (!bound) return clamped;
           // A long-running session's own briefing has the Status card already; a fork's has its source's.
           const status = turnInput.briefing !== undefined && turnInput.briefing !== forkBriefing ? undefined
             : statusText(await store.todoRows(args.taskId).catch(() => []));
           const text = handedBriefingText({ messages: turnInput.messages, from, bound, reason, key: sharedConversation ? speaker : MAIN_AGENT,
+            max: Math.max(2_000, Math.min(HANDED_BRIEFING_CHARS, briefRoom - (turnInput.briefing?.length ?? 0))),
             ...(status !== undefined ? { status } : {}) });
           if (bound.last) turnInput.messages = [...turnInput.messages.slice(0, -1), bound.last];
           turnInput.briefing = turnInput.briefing !== undefined ? `${turnInput.briefing}\n\n${text}` : text;
           turnInput.deliveredMessages = bound.tailStart;
           const kept = turnInput.messages.length - bound.tailStart;
+          const handedChars = turnInput.briefing.length + turnInput.messages.slice(bound.tailStart).reduce((sum, message) => sum + message.text.length, 0);
           (await record(args.taskId, 'session.bounded', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}), reason,
-            messages: bound.messages, chars: bound.chars, kept, briefingChars: turnInput.briefing.length, ...extra }));
+            messages: bound.messages, chars: bound.chars, kept, briefingChars: turnInput.briefing.length, handedChars,
+            window: turnBudget.windowTokens, budget: limits.max || limits.tail * 2, ...extra }));
           (await record(args.taskId, 'agent.activity', { id: 'session-bounded', kind: 'status', phase: 'completed', title: HANDED_BOUND_TITLES[reason],
-            detail: `It reads the newest ${kept} of ${bound.messages} messages (about ${Math.round(bound.chars / 1000)}k characters in all), after the task's prompt, Status card and its last exchanges; it can read the rest with read_history.`,
+            detail: `It reads the newest ${kept} of ${bound.messages} messages (about ${Math.round(bound.chars / 1000)}k characters in all), after the task's prompt, Status card, an outline of the rest and its last exchanges; it can read the rest with read_history.`,
             ...turnRef }));
           return true;
         };
-        // What it was handed before any cut: a refused attempt starts again from it.
-        const uncut = { messages: turnInput.messages, briefing: turnInput.briefing, deliveredMessages: turnInput.deliveredMessages };
-        if (startsSession) await boundHandedConversation('too-large', { max: HANDED_MAX_CHARS, tail: HANDED_TAIL_CHARS });
-        try {
-          result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
-        } catch (error) {
-          // A session that started this turn and whose conversation the provider
-          // refuses (larger than the model's context, or than it accepts: tokens
-          // are not characters) starts once more, at once, instead of stopping its
-          // task for a person: a fork from its source agent's memory (#1802), and
-          // any session from the newest part of its own conversation, cut tighter.
-          // Refused again — or with nothing left to leave out — it fails as any
-          // refused session does.
-          const refusal = error instanceof Error ? error.message : String(error);
-          if (!startsSession || signal?.aborted || !isUnsendableSession(refusal)) throw error;
-          Object.assign(turnInput, uncut);
-          let retried = false;
-          if (briefFork && forkBriefing === undefined) {
-            // Only this task's own messages follow the briefing: never the replayed source.
-            turnInput.messages = turnInput.messages.slice(Math.max(0, turnInput.messages.length - ownView.length));
-            turnInput.session = undefined;
-            turnInput.fork = false;
+        // A resumed session the provider refuses as too large — it outgrew the
+        // model's window mid-turn, its harness did not compact it, or the new
+        // messages alone are too much — is renewed at once, inside this turn, the
+        // way its own next turn would renew it: a long-running agent from its
+        // working memory and briefing, any other from the conversation, told why
+        // (the work in the world is as it left it); then bounded like any
+        // starting session (wiki features/long-running § A conversation never
+        // outgrows the model). Before this, only a Do agent's was retried, by the
+        // workflow, once, and everyone else's stopped the task for a person.
+        const renewRefusedSession = async (refusal: string) => {
+          const boundary = Math.min(Math.max(turnInput.deliveredMessages ?? 0, 0), turnInput.messages.length);
+          const number = (previousMeter?.number ?? 0) + 1;
+          turnInput.session = undefined;
+          turnInput.fork = false;
+          renewedOnRefusal = true;
+          if (longRunning && notesPin) {
+            // Its working memory as it stands now (the turn may have written it), pinned for the new session.
+            pinnedText = notesPin.section(await notesPin.read().catch(() => undefined));
+            turnInput.systemPrompt = withNotes(promptWithNotesMarker, pinnedText);
+            turnInput.deliveredMessages = boundary;
+            turnInput.briefing = await briefingFor(store, { taskId: conversationTaskId, messages: turnInput.messages,
+              plan: { reason: 'refused', boundary, number }, ...(calledIn ? { agent: notesOwner } : {}),
+              ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}) });
+          } else {
             turnInput.deliveredMessages = 0;
-            forkBriefing = turnInput.briefing = await briefFork('refused');
-            retried = true;
-            (await record(args.taskId, 'session.forked', { from: spec?.resumeFrom, role: args.role, native: false, briefed: 'refused',
-              briefingChars: turnInput.briefing.length, retried: true, refusal: refusal.slice(0, 300) }));
-            (await record(args.taskId, 'agent.activity', { id: 'fork-briefed', kind: 'status', phase: 'completed', title: FORK_BRIEFED_TITLES.refused,
-              detail: `${refusal.slice(0, 300)} — it starts again from the source agent's working memory, Status card and last exchanges.`, ...turnRef }));
+            turnInput.briefing = undefined;
+            const last = turnInput.messages.length - 1;
+            if (last >= 0) turnInput.messages = turnInput.messages.map((message, index) => index === last
+              ? { ...message, text: `${message.text}\n\n(${freshSessionNotice(refusal)})` } : message);
           }
-          if (await boundHandedConversation('refused', { max: 0, tail: REFUSED_TAIL_CHARS },
-            { retried: true, refusal: refusal.slice(0, 300) })) retried = true;
-          if (!retried) throw error;
-          finalActivity = undefined;
-          result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
+          (await record(args.taskId, 'session.renewed', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}),
+            reason: 'refused', number, upkeep: false, window: turnBudget.windowTokens, refusal: refusal.slice(0, 300),
+            ...(previousMeter?.contextTokens !== undefined ? { previousTokens: previousMeter.contextTokens } : {}),
+            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
+          (await record(args.taskId, 'agent.activity', { id: 'session-renewed', kind: 'status', phase: 'completed', title: SESSION_RENEWED_TITLES.refused,
+            detail: `${refusal.slice(0, 300)} — it goes on at once in a fresh session${longRunning && notesPin ? " from the agent's working memory, the Status card and its last exchanges" : ' from the conversation, bounded to what the model takes'}; the work in the world is as it was.`,
+            ...turnRef }));
+        };
+        // What it was handed before any cut: a refused attempt starts again from it.
+        let uncut = { messages: turnInput.messages, briefing: turnInput.briefing, deliveredMessages: turnInput.deliveredMessages };
+        if (startsSession) await boundHandedConversation('too-large', { max: turnBudget.handedMax, tail: turnBudget.handedTail });
+        let refusals = 0;
+        for (;;) {
+          try {
+            result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
+            break;
+          } catch (error) {
+            // Whatever the provider refuses as too large (or as content it cannot
+            // read) goes on at once, in this turn, in a session handed less each
+            // time — a fork from its source agent's memory (#1802), any session
+            // from its own memory and the newest part of its conversation — never
+            // a stop for a person over the size of a conversation. Only the newest
+            // message alone, at the tightest cut, refused still fails the turn.
+            const refusal = error instanceof Error ? error.message : String(error);
+            if (signal?.aborted || !isUnsendableSession(refusal) || refusals >= turnBudget.refusedTails.length) throw error;
+            const tail = turnBudget.refusedTails[refusals++]!;
+            let retried = false;
+            if (!startsSession) {
+              await renewRefusedSession(refusal);
+              startsSession = true;
+              retried = true;
+              uncut = { messages: turnInput.messages, briefing: turnInput.briefing, deliveredMessages: turnInput.deliveredMessages };
+            } else Object.assign(turnInput, uncut);
+            if (briefFork && forkBriefing === undefined) {
+              // Only this task's own messages follow the briefing: never the replayed source.
+              turnInput.messages = turnInput.messages.slice(Math.max(0, turnInput.messages.length - ownView.length));
+              turnInput.session = undefined;
+              turnInput.fork = false;
+              turnInput.deliveredMessages = 0;
+              forkBriefing = turnInput.briefing = await briefFork('refused');
+              uncut = { messages: turnInput.messages, briefing: turnInput.briefing, deliveredMessages: turnInput.deliveredMessages };
+              retried = true;
+              (await record(args.taskId, 'session.forked', { from: spec?.resumeFrom, role: args.role, native: false, briefed: 'refused',
+                briefingChars: turnInput.briefing.length, retried: true, refusal: refusal.slice(0, 300) }));
+              (await record(args.taskId, 'agent.activity', { id: 'fork-briefed', kind: 'status', phase: 'completed', title: FORK_BRIEFED_TITLES.refused,
+                detail: `${refusal.slice(0, 300)} — it starts again from the source agent's working memory, Status card and last exchanges.`, ...turnRef }));
+            }
+            // Pictures past what the provider accepts go on as files in the world, viewed only if needed.
+            if (isImageRefusal(refusal) && turnInput.messages.some((message) => message.images?.length)) {
+              turnInput.messages = await imagesAsFiles(world, turnInput.messages);
+              uncut = { ...uncut, messages: turnInput.messages };
+              retried = true;
+            }
+            if (await boundHandedConversation('refused', { max: 0, tail }, { retried: true, attempt: refusals, refusal: refusal.slice(0, 300) })) retried = true;
+            if (!retried) throw error;
+            finalActivity = undefined;
+          }
         }
         if (priorUsage) result = { ...result, usage: addUsage(priorUsage, result.usage) };
         if (notesPin && pinnedText !== undefined && result.session)
@@ -6338,7 +6446,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         (await recordMeter(store, { taskId: conversationTaskId, speaker, ...(result.session ? { session: result.session } : {}),
           ...(previousMeter ? { previous: previousMeter } : {}), ...(result.context ? { context: result.context } : {}),
           ...(schedulingAccount ? { login: schedulingAccount } : {}),
-          turnStartedAt, now: Date.now(), renewed: !!longRunningPlan?.reason }).catch(() => undefined));
+          turnStartedAt, now: Date.now(), renewed: !!longRunningPlan?.reason || renewedOnRefusal }).catch(() => undefined));
         if (result.usage) {
           const usage = result.usage;
           (await import('../scheduling/costs.js').then(({ usageCostUsd }) => addCost(store, args.taskId, usageCostUsd(usage, profile.model))).catch(() => undefined));

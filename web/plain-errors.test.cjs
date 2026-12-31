@@ -88,8 +88,15 @@ eq(plainTaskError('Activity task timed out → activity Heartbeat timeout').summ
   'A step of this task stopped responding. Retry usually fixes this.', 'older text too');
 eq(plainTaskError('infrastructure: Activity createWorld timed out → activity StartToClose timeout (still failing after 5 waits)').summary,
   'A step of this task took longer than its time limit. Retry usually fixes this.', 'start-to-close timeout');
-eq(plainTaskError('… the conversation is larger than the model\'s context window even in a fresh session').summary,
-  'The conversation grew too long for the AI model. Send a shorter message, or start a new task.', 'context window');
+// Overflow reaches a person only after tavya's own fresh sessions were refused:
+// it says what tavya did and the one thing that helps, never "start a new task".
+global.siteName ??= () => 'tavya';
+for (const raw of ['… the conversation is larger than the model\'s context window even in a fresh session',
+  'Activity task failed → Claude provider invalid_request: Prompt is too long — tavya started fresh, shortened sessions down to the newest message alone, and this model refused each: choose a model with a larger context window']) {
+  eq(plainTaskError(raw).summary,
+    'tavya started a fresh, shortened session and this AI model still refused it. Choose a model with a larger context window.', 'context window');
+  assert.doesNotMatch(plainTaskError(raw).summary, /start a new task|shorter message/); passed++;
+}
 eq(plainTaskError('Out of disk: this task\'s computer filled its 20 GB disk. Bigger disk fixes it (POST /api/tasks/task_1/bigger-disk). Last error: ENOSPC').summary,
   'Out of disk: this task\'s computer filled its 20 GB disk. Bigger disk fixes it.', 'disk keeps its own words, minus the API path');
 const plain = plainTaskError('GitHub account octo can’t see acme/web. Ask an admin of acme/web to add octo as a collaborator, then Retry.');

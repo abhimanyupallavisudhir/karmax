@@ -975,6 +975,8 @@ export class AcpAdapter implements AgentAdapter {
         if ((update as { sessionUpdate?: string }).sessionUpdate === 'usage_update') {
           const used = Number((update as { used?: unknown }).used);
           if (Number.isFinite(used) && used > 0) sessionContext.tokens = used;
+          const size = Number((update as { size?: unknown }).size);
+          if (Number.isFinite(size) && size > 0) sessionContext.window = size;
           return;
         }
         endThought();
@@ -1214,7 +1216,7 @@ export class AcpAdapter implements AgentAdapter {
         session: sessionId,
         output,
         delivered,
-        ...(sessionContext.tokens ? { context: sessionContext } : {}),
+        ...(sessionContext.tokens || sessionContext.window ? { context: sessionContext } : {}),
       };
     } catch (error) {
       // A dropped sandbox stream is the cause, not the closed ACP connection

@@ -153,7 +153,10 @@ export interface PlatformToolContext {
 }
 
 /** See AdapterTurn.context. */
-export interface SessionContext { tokens?: number; compacted?: boolean }
+/** A session's size after a turn: its last main-loop request's input (cache
+ *  included), whether the harness compacted it, and the model's context window
+ *  when the harness says (Claude Code's modelUsage, Codex's tokenUsage, ACP's usage_update). */
+export interface SessionContext { tokens?: number; compacted?: boolean; window?: number }
 
 export interface TurnInput {
   profile: AgentProfile;
@@ -318,6 +321,9 @@ export interface AgentAdapter {
    *  features/long-running). Either way the adapter reports the session's
    *  size as AdapterTurn.context. */
   readonly ownContextMeter?: boolean;
+  /** The model's context window (tokens) when the adapter knows it better than
+   *  the catalogue does (the mock's is set by the test). Absent: the catalogue's. */
+  contextWindow?(model: string | undefined): number | undefined;
   /** Run one turn. Call ctx methods when the agent uses platform tools. */
   runTurn(input: TurnInput, ctx: PlatformToolContext): Promise<AdapterTurn>;
   /** Run one turn of a task without a computer (its world is `none`): host-side,
