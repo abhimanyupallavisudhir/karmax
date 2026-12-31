@@ -166,11 +166,14 @@ describe.each(storeBackends)('what rings ($name)', ({ open }) => {
       expect(asked).toEqual(['approval-requested']);
       expect(f.rings()[0]).toMatchObject({ item: 'credential:req_1', unlock: true,
         answers: [{ id: 'allow', label: 'Allow', primary: true, unlock: true }, { id: 'deny', label: 'Deny', negative: true }] });
+      // The push log says how many it carried (#1883: "no buttons" is then read from the log, not inferred).
+      expect((await f.store.listPushSends('owner')).map((send) => send.answers)).toEqual([2]);
       // Its answers unreadable: it rings all the same, only opening the task.
       f.push.answersOf = async () => { throw new Error('down'); };
       await f.approval('critical', 'Another');
       await f.dispatcher.drain();
       expect(f.rings()[1]).not.toHaveProperty('answers');
+      expect((await f.store.listPushSends('owner')).map((send) => send.answers)).toEqual([0, 2]);
     } finally { await f.store.close(); }
   });
 

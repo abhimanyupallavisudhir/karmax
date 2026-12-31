@@ -5227,6 +5227,11 @@ a.avatar-decision-link:focus-visible { outline: 2px solid var(--accent); outline
 #notification-alerts { position:fixed; top:16px; right:16px; width:min(380px,calc(100vw - 32px)); z-index:95; display:grid; gap:8px; }
 .notification-alert { display:flex; align-items:center; gap:12px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-left:4px solid #c62828; padding:12px; border-radius:8px; box-shadow:0 8px 28px #0003; }
 .notification-open { flex:1; min-width:0; display:grid; gap:6px; text-align:left; border:0; background:transparent; color:inherit; cursor:pointer; overflow-wrap:anywhere; }
+/* An alert's one-tap answers (#1883): a list row's buttons, on their own line under its words, to the right. */
+.notification-alert.has-answers { flex-wrap:wrap; align-items:flex-start; row-gap:10px; }
+.notification-answers { flex-basis:100%; display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:6px; min-height:28px; }
+.notification-answered { font-size:var(--fs-12); color:var(--ink-2); }
+.notification-answered.warn { color:var(--danger); }
 
 /* The file viewer (showArtifactViewer): one header row of × · name · ‹ › · tools.
    A desktop card shows every tool in the row, × last; a phone is a full-screen

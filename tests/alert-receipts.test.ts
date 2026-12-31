@@ -40,7 +40,7 @@ describe.each(storeBackends)('alert receipts ($name)', ({ open }) => {
     expect(await store.alertReceiptsFor('abhi', (await row('abhi', organization.id, routine.id)).id)).toEqual([]);
 
     const recorded = await store.recordAlertReceipts('abhi', [
-      { inboxId: ask.id, surface: 'in-app', outcome: 'shown', visible: true, focused: false },
+      { inboxId: ask.id, surface: 'in-app', outcome: 'shown', visible: true, focused: false, buttons: 2 },
       { inboxId: ask.id, surface: 'push', outcome: 'closed', closeMs: 1_200 },
       // Not theirs: someone else's ask id, or one that never existed.
       { inboxId: 'inbox_nobody', surface: 'popup', outcome: 'shown' },
@@ -49,7 +49,9 @@ describe.each(storeBackends)('alert receipts ($name)', ({ open }) => {
     expect(await store.recordAlertReceipts('mallory', [{ inboxId: ask.id, surface: 'popup', outcome: 'shown' }])).toBe(0);
     const receipts = await store.alertReceiptsFor('abhi', ask.id);
     // Urgency and organization are the server's, never the caller's; no text anywhere.
-    expect(receipts.find((r) => r.surface === 'in-app')).toMatchObject({ urgency: 'critical', organizationId: organization.id, visible: true, focused: false });
+    // With how many answer buttons it put up (#1883).
+    expect(receipts.find((r) => r.surface === 'in-app')).toMatchObject({ urgency: 'critical', organizationId: organization.id, visible: true, focused: false, buttons: 2 });
+    expect(receipts.find((r) => r.surface === 'push')).not.toHaveProperty('buttons');
     expect(receipts.find((r) => r.surface === 'push')).toMatchObject({ outcome: 'closed', closeMs: 1_200 });
     expect(JSON.stringify(receipts)).not.toMatch(/Now, please|Rotate/);
   });
@@ -97,8 +99,13 @@ describe.each(storeBackends)('alert receipts ($name)', ({ open }) => {
       { inboxId: 'inbox_3', surface: 'inbox', outcome: 'shown' }, { inboxId: 'inbox_4', surface: 'popup', outcome: 'asked' },
       { inboxId: 'inbox_5', surface: 'push', outcome: 'answered' },
       { inboxId: 'not an id!', surface: 'popup', outcome: 'shown' },
+      // How many answer buttons it put up belongs to a shown one only, and is a small count (#1883).
+      { inboxId: 'inbox_6', surface: 'push', outcome: 'shown', buttons: 2 }, { inboxId: 'inbox_7', surface: 'push', outcome: 'closed', buttons: 2 },
+      { inboxId: 'inbox_8', surface: 'in-app', outcome: 'shown', buttons: 99 }, { inboxId: 'inbox_9', surface: 'in-app', outcome: 'shown', buttons: '2' },
     ] })).toEqual([{ inboxId: 'inbox_1', surface: 'popup', outcome: 'closed', visible: true, closeMs: 5 },
-      { inboxId: 'inbox_2', surface: 'push', outcome: 'shown' }]);
+      { inboxId: 'inbox_2', surface: 'push', outcome: 'shown' }, { inboxId: 'inbox_6', surface: 'push', outcome: 'shown', buttons: 2 },
+      { inboxId: 'inbox_7', surface: 'push', outcome: 'closed' }, { inboxId: 'inbox_8', surface: 'in-app', outcome: 'shown' },
+      { inboxId: 'inbox_9', surface: 'in-app', outcome: 'shown' }]);
     expect(parseAlertReceipts({ receipts: Array.from({ length: 50 }, (_, n) => ({ inboxId: `inbox_${n}`, surface: 'sound', outcome: 'shown' })) })).toHaveLength(20);
     expect(summarizeAlertReceipts([]).critical.asked).toBe(0);
   });

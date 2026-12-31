@@ -209,9 +209,11 @@ it('a background tab still counts and announces what asks for its person, and po
     await expect.poll(() => ui.page.title()).toMatch(/^\(1\) /);
     await expect.poll(() => ui.run(`[...document.querySelectorAll('#notification-alerts > .notification-alert')].map((alert) => alert.dataset.id)`)).toEqual(['i1']);
     expect(await ui.run('window.announced')).toEqual([]);
-    // Only the inbox and For me's count were read (the title's number): the list waits until someone looks.
+    // Only the inbox, For me's count (the title's number) and the alert's own answers (#1883) were read: the list waits until someone looks.
+    // Its receipt is posted once its answers are drawn.
+    await expect.poll(() => ui.calls.slice(before).some((call) => call.path === '/api/inbox/receipts')).toBe(true);
     const after = ui.calls.slice(before);
-    expect(after.filter((call) => call.method === 'GET').map((call) => call.path.split('?')[0])).toEqual(['/api/inbox', '/api/search']);
+    expect(after.filter((call) => call.method === 'GET').map((call) => call.path.split('?')[0]).sort()).toEqual(['/api/inbox', '/api/inbox/i1/answers', '/api/search']);
     // The one write is the alert's receipt (#1596): shown in app while the tab was hidden; no 'popup' surface.
     expect(after.filter((call) => call.method !== 'GET').map((call) => call.path)).toEqual(['/api/inbox/receipts']);
     const receipts = (after.find((call) => call.path === '/api/inbox/receipts')?.body as { receipts?: { surface: string }[] } | undefined)?.receipts ?? [];
