@@ -345,7 +345,7 @@ describe('Show tab: the routes', () => {
     ws.reveal = () => ({ ok: true, data: { page_id: 2 } });
     const readable = new Set([f.task.id]);
     const routes = new PersonBrowserRoutes({ store: f.store, grants: {} as never, service: {} as never, hub: f.hub, consoleHosts: () => [], pages: f.pages,
-      mayReadTask: async (_token, taskId) => readable.has(taskId) });
+      mayReadTask: async (_caller, taskId) => readable.has(taskId) });
     const me = { kind: 'interactive-human', userId: 'ada' };
     expect(await call(routes, 'GET', '/api/user/browser/pages', undefined, me)).toMatchObject({ status: 200, body: { tasks: { [f.task.id]: [{ page: 2 }] } } });
     expect(await call(routes, 'POST', '/api/user/browser/pages/show', { task: f.task.id, page: 2 }, me)).toMatchObject({ status: 200, body: { shown: true, page: 2 } });
@@ -458,7 +458,7 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     ws.viewStart = () => ({ ok: true, data: { page_id: 2, width: 1200, height: 800 } });
     const console = new ConsoleSocket();
     const audit = vi.spyOn(f.store, 'appendAudit');
-    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2, maxWidth: 1170 });
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2, maxWidth: 1170 });
     // First: where it is (and the last picture tavya has), at once; then live.
     expect(console.sent[0]).toMatchObject({ type: 'view', shown: false, code: 'pending', kind: 'computer', computer: 'manyu-ThinkPad-T480', page: 2 });
     expect(console.sent[1]).toMatchObject({ type: 'live', page: 2, width: 1200, height: 800, kind: 'computer', title: 'Create your Trello account' });
@@ -491,17 +491,17 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     const { connection } = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true });
     await f.opened(connection);
     const console = new ConsoleSocket();
-    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: false, taskId: f.task.id, page: 2 });
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', req: {} as never, interactive: false, taskId: f.task.id, page: 2 });
     expect(console.closed).toMatchObject({ code: 4403 });
     expect(console.sent).toEqual([]);
     // Jane is no person this task acts for: she learns nothing of Ada's tab.
     const jane = new ConsoleSocket();
-    await routesOf(f).tabView(jane as never, { userId: 'jane', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await routesOf(f).tabView(jane as never, { userId: 'jane', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
     expect(jane.sent).toEqual([expect.objectContaining({ type: 'view', shown: false, code: 'not_found' })]);
     expect(jane.closed?.code).toBe(1000);
     // Nor anyone who may not read the task.
     const unread = new ConsoleSocket();
-    await routesOf(f, false).tabView(unread as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await routesOf(f, false).tabView(unread as never, { userId: 'ada', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
     expect(unread.sent).toEqual([expect.objectContaining({ type: 'view', code: 'not_found' })]);
   });
 
@@ -511,7 +511,7 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     await f.opened(connection);
     ws.screenshot = () => ({ ok: true, data: { page_id: 2, png: 'iVBOR', title: 'Create your Trello account', url: 'https://trello.com/signup' } });
     const console = new ConsoleSocket();
-    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
     await vi.waitFor(() => expect(console.sent.some((m) => m.type === 'view' && m.shown)).toBe(true));
     const picture = console.sent.find((m) => m.type === 'view' && m.shown)!;
     expect(picture).toMatchObject({ image: 'data:image/png;base64,iVBOR', note: { reason: 'Picture only: update the tavya CLI to use it here.',
@@ -529,7 +529,7 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     await f.opened(first.connection);
     first.ws.viewStart = () => ({ ok: true, data: { page_id: 2, width: 1200, height: 800 } });
     const console = new ConsoleSocket();
-    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
     const view = first.ws.sent.find((m) => m.type === 'view-start')!.view;
     // Taken over by her phone: said, and this console's socket ends (asking again would take it back).
     first.ws.from({ type: 'view-ended', view, code: 'replaced', reason: 'Opened on another device.' });
@@ -537,7 +537,7 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     expect(console.closed?.code).toBe(1000);
     // A browser that drops ends its views with `offline`.
     const again = new ConsoleSocket();
-    await routesOf(f).tabView(again as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await routesOf(f).tabView(again as never, { userId: 'ada', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
     first.ws.close();
     expect(again.sent.at(-1)).toEqual({ type: 'ended', code: 'offline', reason: 'The browser disconnected.' });
     expect(again.closed).toBeUndefined();
@@ -546,7 +546,7 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     const second = await f.connect({ kind: 'computer', app: 'cli', device: 'c1', drive: true, holds: [{ taskId: f.task.id, pageId: 2 }] });
     second.ws.viewStart = () => ({ ok: false, error: 'That tab was closed.', code: 'no_page' });
     const gone = new ConsoleSocket();
-    await routesOf(f).tabView(gone as never, { userId: 'ada', token: 't', interactive: true, taskId: f.task.id, page: 2 });
+    await routesOf(f).tabView(gone as never, { userId: 'ada', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
     expect(gone.sent.at(-1)).toMatchObject({ type: 'view', shown: false, code: 'closed', reason: 'That tab was closed.' });
     expect(gone.closed?.code).toBe(1000);
   });

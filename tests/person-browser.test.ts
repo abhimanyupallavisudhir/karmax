@@ -23,6 +23,8 @@ import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-downlo
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_SERVER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import { getDomain } from 'tldts';
+import { taskRequests } from '../src/platform/task-asks.js';
+import { alertText } from '../src/domain/alert-text.js';
 
 /**
  * Agents in a person's own browser (wiki features/browser-extension, features/simple-permissions), below the browser:
@@ -173,8 +175,9 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; r
   const broadcasts: Array<{ userId: string; message: any }> = [];
   /** Sites Ada's Chrome holds sign-in data for. */
   const signedIn = new Set<string>();
+  // A current browser says it takes agents' input (`focused`); an outdated one is made by `focused: undefined`.
   const browser: any = { userId: 'ada', grantId: 'g1', kind, device: { id: 'd', browser: 'Chrome', version: options.version ?? manifest.version }, pages: new Set<string>(),
-    attached: new Map(), policy: { version: 0, json: '' } };
+    attached: new Map(), policy: { version: 0, json: '' }, focused: true };
   const opened = (url: string) => ({ ok: true as const, data: { page_id: 1, url, title: 'Page', site: getDomain(new URL(url).hostname) ?? '' } });
   const extension = (command: { name: string; args: Record<string, unknown>; approved?: any }): Reply => {
     const url = typeof command.args.url === 'string' ? command.args.url : undefined;
@@ -332,6 +335,98 @@ describe('borrowing Ada’s identity in her own Chrome (one request, Authorizer 
     expect(await f.run((await f.task('ada')).id, 'new_page', { url: sso })).toMatchObject({ status: 'done' });
     expect(await f.requests()).toHaveLength(1);
   });
+  it('a page held on its way to a site (indike #96): the agent hears it goes on by itself; lent, that page goes on, never a second tab', async () => {
+    const f = await fixture();
+    const LOGIN = 'https://en.wikipedia.org/wiki/Special:UserLogin';
+    const AUTH = 'https://auth.wikimedia.org/enwiki/wiki/Special:UserLogin';
+    const tasks: any[] = [];
+    // Her extension (1.9.0): Wikipedia's sign-in redirects to wikimedia.org, held on tavya's page in page 3.
+    f.respondWith((command: any) => {
+      tasks.push(command.task);
+      const lent = JSON.parse(f.browser.policy.json || '{}').sites?.['wikimedia.org']?.access === 'allowed';
+      if (command.name === 'new_page' && !lent)
+        return { ok: false, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: AUTH, acted: true, method: 'GET', page_id: 3, reason: 'signed-in' };
+      return { ok: true, data: { page_id: 3, url: AUTH, title: 'Log in', site: 'wikimedia.org' } };
+    });
+    const own = await f.task('ada');
+    const waiting = await f.run(own.id, 'new_page', { url: LOGIN });
+    expect(waiting).toMatchObject({ status: 'waiting' });
+    expect(String((waiting as any).reason)).toMatch(/Page 3 waits on its way there and goes on by itself once it is lent: don’t open it again\./);
+    // The held page's link: the task's Status in tavya, sent with every command.
+    expect(tasks[0]).toMatchObject({ id: own.id, status: expect.stringMatching(new RegExp(`/tasks/${own.num}/status$`)) });
+
+    // Lent already when the browser still held it (Approve all I hold, or a policy it had not had yet): page 3 goes on.
+    const again = await f.task('ada');
+    await lendSite(f.store, 'ada', 'wikimedia.org', 'user:ada');
+    f.respondWith((command: any) => command.name === 'new_page'
+      ? { ok: false, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: AUTH, acted: true, method: 'GET', page_id: 3, reason: 'signed-in' }
+      : { ok: true, data: { page_id: 3, url: AUTH, title: 'Log in', site: 'wikimedia.org' } });
+    const before = f.sent.length;
+    expect(await f.run(again.id, 'new_page', { url: LOGIN })).toMatchObject({ status: 'done', page_id: 3, url: AUTH });
+    expect(f.sent.slice(before).map((c) => [c.name, c.args])).toEqual([['new_page', { url: LOGIN }],
+      ['navigate_page', { type: 'url', url: AUTH, resume: true, page_id: 3 }]]);
+  });
+
+  it('a page held on its way from a site agents use: the one ask names where it came from, by site only (#1887)', async () => {
+    const f = await fixture();
+    const LOGIN = 'https://en.wikipedia.org/w/index.php?title=Special:UserLogin&returnto=Main+Page';
+    const AUTH = 'https://auth.wikimedia.org/enwiki/wiki/Special:UserLogin?returnto=Main+Page';
+    const held = (extra: Record<string, unknown>) => () => ({ ok: false as const, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: AUTH,
+      acted: true, method: 'GET', page_id: 3, reason: 'signed-in', ...extra });
+    // The ask as every place shows it: its question, the line under it, and a notification's title.
+    const ask = async (taskId: string) => {
+      const record: any = (await taskRequests(f.store, f.org, taskId)).find((r) => r.kind === 'credential' && r.state === 'open');
+      return [record.title, record.line, record.alertTitle];
+    };
+
+    // Extension 1.10.0: Wikipedia's sign-in redirected to auth.wikimedia.org (a sign-in page): the ask says so.
+    f.respondWith(held({ from: 'wikipedia.org', redirect: true }));
+    const own = await f.task('ada');
+    const waiting = await f.run(own.id, 'new_page', { url: LOGIN });
+    expect(waiting).toMatchObject({ status: 'waiting' });
+    expect(String((waiting as any).reason)).toContain('signed in to wikimedia.org (the page went there from wikipedia.org)');
+    expect((await f.requests())[0]?.site).toEqual({ site: 'wikimedia.org', reason: 'signed-in', came: { from: 'wikipedia.org', signIn: true } });
+    expect(await ask(own.id)).toEqual(['Let agents use wikimedia.org as you?', 'wikipedia.org’s sign-in goes there.',
+      'Let agents use wikimedia.org as you? wikipedia.org’s sign-in goes there.']);
+    // The notification's words and the event (counted by #1887's follow-up): the site it came from, never an address.
+    const event = (await f.store.eventsSince(own.id, 0)).find((e) => e.type === 'credential.approval-requested')!;
+    expect(event.payload).toMatchObject({ site: 'wikimedia.org', from: 'wikipedia.org', signIn: true });
+    expect(JSON.stringify(event.payload)).not.toMatch(/index\.php|UserLogin|returnto/);
+    expect(alertText({ kind: 'approval-requested', task: { num: 12, title: 'Edit' }, event: { type: event.type, payload: event.payload as any } }).title)
+      .toBe('Lend wikimedia.org to #12 (wikipedia.org’s sign-in)');
+    // Still one site lent: the yes lends wikimedia.org alone.
+    await f.decide(own.id, 'always');
+    expect(await siteLent(f.store, 'ada', 'wikimedia.org')).toBe(true);
+    expect(await siteLent(f.store, 'ada', 'wikipedia.org')).toBe(false);
+    await revokeSite(f.store, 'ada', 'wikimedia.org');
+    await f.service.pushPolicies('ada');
+
+    // A link (no redirect), or a redirect to a page that is no sign-in: it only came from there.
+    const link = await f.task('ada');
+    f.respondWith(held({ from: 'wikipedia.org' }));
+    await f.run(link.id, 'click', { uid: '4' });
+    expect(await ask(link.id)).toEqual(['Let agents use wikimedia.org as you?', 'wikipedia.org leads there.',
+      'Let agents use wikimedia.org as you? wikipedia.org leads there.']);
+
+    // An old browser sends no `from`: today's words.
+    for (const extra of [{}, { from: 'wikimedia.org', redirect: true }, // nor the site itself
+      // never an address: a path, a query, a scheme or credentials are dropped, not trimmed
+      { from: 'wikipedia.org/wiki/Secret_page', redirect: true }, { from: 'https://en.wikipedia.org/w/index.php?title=Special:UserLogin' },
+      { from: 'wikipedia.org?q=private' }, { from: 'ada:pw@wikipedia.org' }, { from: 'wikipedia.org#frag' }, { from: 42 }]) {
+      const task = await f.task('ada');
+      f.respondWith(held(extra));
+      await f.run(task.id, 'new_page', { url: LOGIN });
+      const request = (await f.vault.requests({ taskId: task.id }))[0]!;
+      expect(request.site).toEqual({ site: 'wikimedia.org', reason: 'signed-in' });
+      expect(await ask(task.id)).toEqual(['Let agents use wikimedia.org as you?', undefined, undefined]);
+    }
+    // A host is keyed as a site (en.wikipedia.org → wikipedia.org), as the console names sites.
+    const sub = await f.task('ada');
+    f.respondWith(held({ from: 'EN.Wikipedia.org', redirect: true }));
+    await f.run(sub.id, 'new_page', { url: LOGIN });
+    expect((await f.vault.requests({ taskId: sub.id }))[0]!.site?.came).toEqual({ from: 'wikipedia.org', signIn: true });
+  });
+
   it('a no is not asked again in that task; Revoke takes a yes back for every task', async () => {
     const f = await fixture();
     f.signedIn.add('x.com');
@@ -852,29 +947,60 @@ describe('tavya’s browser on the person’s computer', () => {
     expect(f.woke[0]!.text).toMatch(/tavya browser/);
   });
 
-  // admin-docs #12 (#1839): CLI 1.16.0 said "done" for a Finalize Order click that reached nothing (a tab behind others).
-  // A browser older than `focused` cannot say what followed a click: the agent is told to look before pressing again, and how to update.
-  it('a click in a browser too old to say what followed it: look before pressing again; an update is the person’s one step', async () => {
+  // indike #96 (2026-12-30): four clicks on Google's Continue in extension 1.0.0, each "done", none taken; the note said
+  // "Chrome updates it by itself", which a copy of the first listing or the zip never does. Input there is refused now.
+  it('an outdated browser takes no input: refused before anything is sent, the task waits for the update; reads still work and say so', async () => {
     const f = await fixture({ kind: 'computer' });
     const own = await f.task('ada');
     f.respondWith(() => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/checkout', title: 'Checkout', site: 'example.com' } }));
     Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.16.0' }, ordinary: true, focused: undefined });
-    const answer = await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any;
-    expect(answer.status).toBe('done');
-    expect(answer.note).toBe('Ada’s tavya browser (1.16.0) does not say what followed a click, and a click in a tab behind others may do nothing there: '
-      + 'take_snapshot to see whether it took before you press it again, above all a pay, order or send button '
-      + '(the tavya CLI 1.19.0 does: person_browser {action: "ask_person", browser: "computer", why: "Update tavya"} asks them to update).');
+    for (const [action, args] of [['click', { uid: '429' }], ['fill', { uid: '3', value: 'x' }], ['type_text', { text: 'x' }], ['press_key', { key: 'Enter' }],
+      ['hover', { uid: '4' }], ['drag', { from_uid: '1', to_uid: '2' }], ['fill_form', { elements: [{ uid: '3', value: 'x' }] }]] as const) {
+      const answer = await f.run(own.id, action, { ...args, page_id: 1 }) as any;
+      expect(answer, action).toMatchObject({ status: 'refused', code: 'outdated_browser', version: '1.16.0', minimum: '1.19.0' });
+    }
+    expect(f.sent.filter((c) => c.name !== 'list_pages')).toEqual([]);
+    const refusal = (await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any).reason as string;
+    expect(refusal).toMatch(/^Refused, nothing was done: Ada’s tavya browser \(tavya CLI 1\.16\.0\) is too old for agents’ input \(it needs 1\.19\.0 or later\): a click there may not register/);
+    expect(refusal).toContain('this task is woken when an updated one connects');
+    expect(refusal).toMatch(/pause/);
+    expect(refusal).not.toMatch(/npm install|tavya relay/);
     expect(await f.devices.waitingFor(own.id)).toEqual([expect.objectContaining({ kind: 'computer-browser', capabilities: ['focused'], minVersion: '1.19.0' })]);
+    // Reading goes on, and says the browser is outdated.
+    const read = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
+    expect(read.status).toBe('done');
+    expect(read.note).toBe('Ada’s tavya browser (tavya CLI 1.16.0) is outdated: agents’ clicks and typing there are refused (they may not register; 1.19.0 or later takes them). '
+      + 'Ada has a step to update it.');
     const asked = await f.run(own.id, 'ask_person', { browser: 'computer', why: 'Update tavya' }) as any;
     expect(asked).toMatchObject({ asked: true, outdated: true, version: '1.16.0' });
     expect(await f.devices.openAsk('ada', 'computer-browser')).toMatchObject({ cause: 'too-old', title: 'Update the tavya CLI', capabilities: ['focused'] });
-    // Other commands say nothing of it; a current one says what followed instead (clickFollowed).
-    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toBeUndefined();
+    // Updated: its input goes through, and nothing more is said of it.
     Object.assign(f.browser, { device: { ...f.browser.device, version: '1.19.0' }, focused: true });
     f.respondWith(() => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/done', title: 'Done', site: 'example.com', clicked: 'Pay', reached: true,
       after: { navigated: 'https://shop.example.com/done' } } }));
-    expect(await f.run(own.id, 'click', { uid: '429', page_id: 1 })).toMatchObject({ status: 'done' });
-    expect(((await f.run(own.id, 'click', { uid: '429', page_id: 1 })) as any).note).toBeUndefined();
+    const done = await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any;
+    expect(done.status).toBe('done');
+    expect(done.note).toBeUndefined();
+  });
+
+  it('indike #96: extension 1.0.0 (no ID said) refuses the click and steers to the person’s current tavya browser when it is connected', async () => {
+    const f = await fixture();
+    const own = await f.task('ada');
+    Object.assign(f.browser, { device: { id: 'd', browser: 'Chromium on Linux', version: '1.0.0' }, focused: undefined });
+    const current = { userId: 'ada', grantId: 'g2', kind: 'computer', app: 'cli', device: { id: 'c', browser: 'Chrome 150 on Linux', version: '1.21.1' }, focused: true,
+      helloAt: Date.now(), pages: new Set(), attached: new Map(), policy: { version: 0, json: '' } };
+    const online = f.hub.online;
+    f.hub.online = (userId: string, which: BrowserKind | 'any' = 'extension') => which === 'computer' ? [current] : online(userId, which);
+    const answer = await f.run(own.id, 'click', { uid: '35', page_id: 39 }) as any;
+    expect(answer).toMatchObject({ status: 'refused', code: 'outdated_browser', version: '1.0.0', minimum: '1.7.1' });
+    expect(answer.reason).toContain('Ada’s tavya extension (1.0.0) is too old for agents’ input (it needs 1.7.1 or later)');
+    expect(answer.reason).toContain('do it in tavya’s browser on their computer (browser: "computer"; Ada’s tavya browser (tavya CLI 1.21.1) is connected and current)');
+    expect(answer.reason).toContain('their sign-in to this site, e.g. their Google account');
+    expect(answer.reason).toContain('person_browser {action: "ask_person", why: "…"}');
+    expect(f.sent).toEqual([]);
+    // Without a current one elsewhere: their own browser's sign-ins are the only reason to wait; else the agent's own browser.
+    f.hub.online = online;
+    expect((await f.run(own.id, 'click', { uid: '35', page_id: 39 }) as any).reason).toContain('use your own browser (chrome-devtools) meanwhile');
   });
 
   // tavya-error 4bfde3fb1a535f1c (#1519, 2026-12-26): Google refused the browser itself after the address, whoever typed.

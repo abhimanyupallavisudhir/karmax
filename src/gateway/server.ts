@@ -80,7 +80,7 @@ import { settleActionCards } from '../platform/simple-permissions-migration.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { BrowserPages } from '../platform/browser-pages.js';
-import { PersonBrowser, browserCapabilities } from '../platform/person-browser.js';
+import { PersonBrowser, deviceSeenOf } from '../platform/person-browser.js';
 import { PersonDevices } from '../platform/person-devices.js';
 import type { DeviceKind } from '../domain/person-devices.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
@@ -218,7 +218,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
-import { offeredOwners, personalRequestTitle, siteRequestTitle } from '../platform/task-asks.js';
+import { offeredOwners, personalRequestTitle, siteCameAsk, siteRequestTitle } from '../platform/task-asks.js';
 import { isVaultItemId, siteRequestLine, unnamedVaultItem, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { appDisplayName } from '../domain/app-catalogue.js';
@@ -1581,6 +1581,8 @@ export class Gateway {
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve(),
       // A step a task is parked on closed: it looks again (core.pendingRelayAsk) and goes on.
       nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); },
+      // An outdated browser's step closes once every outdated browser it names is signed out.
+      grantLive: async (grantId) => !!(await this.appGrants.get(grantId)),
       // A step that holds a task in a live flow rings critical (wiki features/ask-loudness, rule 3).
       liveFlow: async (taskId) => {
         const [{ liveFlowFacts }, { liveFlow }] = await Promise.all([import('../platform/live-flow-facts.js'), import('../scheduling/live-flow.js')]);
@@ -1588,12 +1590,9 @@ export class Gateway {
         return liveFlow(await liveFlowFacts(deps.store as import('../store/db.js').Store, taskId, now), now)?.reason;
       } });
     if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
-    this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, capabilities: browserCapabilities(c), ...(c.device.browser ? { label: c.device.browser } : {}) })));
+    this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined).map(deviceSeenOf));
     // tavya's browser on the person's computer (`tavya relay` opens it): a browser socket of the CLI's sign-in.
-    this.personDevices.setPresence('computer-browser', (user) => this.browserHub.online(user, 'computer').filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'computer-browser' as const, version: c.device.version, capabilities: browserCapabilities(c),
-        ...(c.device.browser ? { label: c.device.browser } : {}), ...(c.app ? { app: c.app } : {}) })));
+    this.personDevices.setPresence('computer-browser', (user) => this.browserHub.online(user, 'computer').filter((c) => c.helloAt !== undefined).map(deviceSeenOf));
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, consoleHosts: hosts, devices: this.personDevices,
       // A site of the person's own Chrome: the one identity request (wiki features/simple-permissions), routed Authorizer first.
       borrow: async (input) => {
@@ -1657,9 +1656,10 @@ export class Gateway {
       } });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}), pages: browserPages,
-      mayReadTask: async (token, taskId) => {
-        const task = await deps.store.taskMetadata(taskId);
-        return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
+      // As opening the task would judge the caller: their session minted for that task's own project (any organization of theirs).
+      mayReadTask: async ({ req, record, token }, taskId) => {
+        const caller = record ?? await deps.tokens.verify(token);
+        return !!caller && !!(await this.taskScopedToken(req, caller, taskId));
       } });
     // Computer use on a person's own screen (wiki features/person-computer-use): the tavya app's screen socket, a hub of its own.
     let screenRoutes: PersonScreenRoutes | undefined;
@@ -1794,7 +1794,7 @@ export class Gateway {
       try { const n = queryNumber(url.searchParams, name, { integer: false }); return n !== undefined && n >= 200 ? Math.min(4000, Math.round(n)) : undefined; } catch { return undefined; }
     };
     const maxWidth = size('w'), maxHeight = size('h');
-    await this.personBrowserRoutes.tabView(ws, { userId, token: auth.apiToken, interactive: identity.actor.kind === 'interactive-human',
+    await this.personBrowserRoutes.tabView(ws, { userId, token: auth.apiToken, req, interactive: identity.actor.kind === 'interactive-human',
       taskId: url.searchParams.get('task') ?? '', ...(page === undefined ? {} : { page }),
       ...(maxWidth ? { maxWidth } : {}), ...(maxHeight ? { maxHeight } : {}) });
   }
@@ -2322,7 +2322,9 @@ export class Gateway {
       const { site } = request.site;
       const ask = await siteRequestTitle(this.deps.store, request);
       const words = { owner: { userId: request.ownerUserId, name: await name(request.ownerUserId) },
-        ...(requester ? { requester: { userId: requester, name: await name(requester) } } : {}), ask, label: site === '*' ? 'Chrome' : request.site.reason === 'app' ? request.site.from ?? site : site };
+        ...(requester ? { requester: { userId: requester, name: await name(requester) } } : {}), ask, label: site === '*' ? 'Chrome' : request.site.reason === 'app' ? request.site.from ?? site : site,
+        // Where its page came from, under the question (wiki features/simple-permissions § Where it came from).
+        ...(request.site.came ? { line: siteCameAsk(ask, request.site.came).line } : {}) };
       return { ...(await withDecisionMaker(this.deps.store, request)), ...words, task: taskRef };
     }
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
@@ -16550,7 +16552,10 @@ export class Gateway {
     const what = site === '*' ? 'their Chrome' : app ?? site;
     const brand = await this.siteName;
     const text = (approved: boolean) => `[${brand} ${app ? 'screen' : 'browser'} decision]\n\n` + (approved
-      ? `${ownerName} lent ${what} to agents acting for your person.${decidedBy} Repeat your last ${app ? 'desktop' : 'person_browser'} call.`
+      ? `${ownerName} lent ${what} to agents acting for your person.${decidedBy} ${app ? 'Repeat your last desktop call.'
+        : site === '*' ? 'Repeat your last person_browser call.'
+        // A page held on its way there (tavya's held page) has gone on by itself (lib/commands.js resumeHeld).
+        : `A page of yours held on its way to ${site} goes on by itself: take_snapshot it. Otherwise repeat your last person_browser call.`}`
       : `${ownerName} did not lend ${what} to agents.${decidedBy} Don’t ask again in this task; continue without it.`);
     const settled = action === 'deny' ? [] : await vault.settleLentSite(owner, site, resolved.resolution?.by ?? `user:${owner}`);
     let resume = { resumed: false } as Awaited<ReturnType<KarmaxApi['resumeAfterCredentialDecision']>>;

@@ -11188,7 +11188,7 @@ async function actOnRowStep(taskId, stepId, ignoring) {
   return true;
 }
 /** A step's how as a tooltip: its words, without markdown. */
-function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
+function plainStepHow(how) { return String(how).replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
 // One row per task draws everything it asks of the reader: the requests they
 // decide, the agent's quick question, its Review and, after them, its steps.
 // A question asked while a card is open hides neither (pramana#292).
@@ -11473,12 +11473,38 @@ function taskStatus(v, needs = v?.needs) {
   const tone = statusTone(v);
   const ask = tone === 'waiting' && v?.status === 'waiting' ? needsLabel(needs) : '';
   if (ask) return { label: ask, tone: 'human', title: resumesTip(v.waitingFor) || label };
+  const hold = holdWords(v);
+  // One of its agents is at work while it holds for a person (xatra#38: Agent 1,
+  // called in at its Review, read "Needs you"): it reads as working. A Review
+  // waits for that work; any other hold is still asked, beside it (taskLabel).
+  const working = tone === 'human' && v.status === 'waiting' && v.waitingFor?.kind === 'human' ? agentsAtWork(v) : [];
+  if (working.length) return { label: 'Working', tone: 'working', title: `${working.join(', ')} working`,
+    ...(hold?.[0] === 'Needs you: review' ? {} : { aside: hold?.[0] || label }) };
+  if (hold) return { label: hold[0], tone, title: hold[1] };
   // A paused agent's own ask: when it carries on without an answer.
   if (tone === 'human' && v?.status === 'waiting' && v.waitingFor?.kind === 'human' && !v.waitingFor.reason) {
     const tip = resumesTip(v.waitingFor);
     if (tip) return { label, tone, title: tip };
   }
   return { label, tone };
+}
+/** The words of a hold on a person that says no more than its kind (waitingFor.reason): [label, tooltip]. */
+function holdWords(v) {
+  const w = v?.waitingFor;
+  if (v?.status !== 'waiting' || w?.kind !== 'human' || String(w.summary || '').trim()) return undefined;
+  return {
+    error: ['Failed', 'Stopped on an error — needs you'],
+    authorization: ['Needs you: access', 'Needs an authorization you can grant'],
+    merge: ['Needs you: merging', 'Waiting for you to merge'],
+    ci: ['CI failed', 'CI failed and needs you'],
+    // A person's Review (software-dev's confirmation gate): no reason of its own.
+    review: ['Needs you: review', 'Waiting for your review'],
+  }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
+}
+/** The agents of a task at work now, by name: a turn running (the main agent's, or one called in). */
+function agentsAtWork(v) {
+  const listed = (v?.participants || []).filter((p) => p.state === 'running' || p.turn?.state === 'running').map((p) => p.label || p.key);
+  return listed.length || v?.agentTurn?.state !== 'running' ? listed : ['Agent'];
 }
 /** When a wait ends by itself, if it says (a timed pause, an ask with minutes): "Resumes by itself Mon 09:00". */
 function resumesTip(w) {
@@ -11654,18 +11680,8 @@ function taskLabel(view, needs = view?.needs) {
   const w = v.waitingFor;
   const status = taskStatus(v, needs);
   const first = { label: status.label, tone: status.tone, title: status.title || waitTitle(v) };
-  // A hold on a person that says no more than its kind (waitingFor.reason): its few words.
-  const hold = v.status === 'waiting' && w?.kind === 'human' && !String(w.summary || '').trim() && {
-    error: ['Failed', 'Stopped on an error — needs you'],
-    authorization: ['Needs you: access', 'Needs an authorization you can grant'],
-    merge: ['Needs you: merging', 'Waiting for you to merge'],
-    ci: ['CI failed', 'CI failed and needs you'],
-    // A person's Review (software-dev's confirmation gate): no reason of its own.
-    review: ['Needs you: review', 'Waiting for your review'],
-  }[w.reason || (v.stage === 'review' && !w.participant && !Number.isFinite(w.until) ? 'review' : '')];
-  if (hold) [first.label, first.title] = hold;
   // Waiting only on requests its Authorizer is deciding (`held`, Authorizer first): nobody is asked yet.
-  const held = heldOnly(v, needs);
+  const held = !status.aside && status.tone !== 'working' && heldOnly(v, needs);
   if (held) Object.assign(first, { label: 'Authorizer deciding', tone: 'waiting', title: AUTHORIZER_DECIDING_TIP });
   // A model login only a person can add or sign in again (src/domain/account-wait.ts): where to give it.
   else if (w?.kind === 'account' && first.tone === 'human' && !first.title) first.title = accountWaitLive(w)
@@ -11673,17 +11689,19 @@ function taskLabel(view, needs = view?.needs) {
     : 'Add or sign in to a login in Settings → Agents';
   // Its turn would have been held for higher-priority work, but continues what you are doing now.
   else if (v.letThrough && v.agentTurn && v.status !== 'waiting' && !first.title) first.title = LET_THROUGH_TIPS[v.letThrough] || '';
-  const parts = [first];
+  // The hold its working agents leave open (a question, not a Review): still asked, beside "Working".
+  const parts = status.aside ? [first, { label: status.aside, tone: 'human' }] : [first];
+  const asking = parts[parts.length - 1];
   // A question beside a hold on a person is that hold's own: said once.
-  const ask = held || (first.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
+  const ask = held || (asking.tone === 'human' && needsLabel(needs) === 'Needs you: an answer') ? '' : needsLabel(needs);
   // A generic hold on a person that is really this ask says so; otherwise the
   // ask is a second status beside what the task is doing.
-  if (ask && first.tone === 'human' && /^Needs you: an answer\b/.test(first.label)) parts[0] = { ...first, label: first.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
-  else if (ask && first.label !== ask) parts.push({ label: ask, tone: 'human' });
+  if (ask && asking.tone === 'human' && /^Needs you: an answer\b/.test(asking.label)) parts[parts.length - 1] = { ...asking, label: asking.label.replace(/^Needs you: an answer/, ask), tone: 'human' };
+  else if (ask && !parts.some((part) => part.label === ask)) parts.push({ label: ask, tone: 'human' });
   // The loudest of its requests and of the question it waits on (0 low … 3 critical).
   const levels = ['low', 'normal', 'high', 'critical'];
   const rank = Math.max(Number.isFinite(needs?.urgency) ? needs.urgency : -1,
-    first.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
+    asking.tone === 'human' && w?.kind === 'human' ? levels.indexOf(w.urgency) : -1);
   return { parts, human: parts.some((part) => part.tone === 'human'), urgency: rank >= 2 && !held ? levels[rank] : '' };
 }
 /** A task's status as HTML: what every list row, sub-task row and its page's header show. */
@@ -24497,7 +24515,9 @@ function statusParts(items, section, held = null) {
 function statusNow(v) {
   const state = `${v.stage || ''}/${v.status || ''}/${v.waitingFor?.kind || ''}`;
   const own = v.todos?.now;
-  const running = v.agentTurn?.state === 'running';
+  // One of its agents at work while it holds for a person reads as working (taskStatus).
+  const atWork = taskStatus(v).tone === 'working' && v.status === 'waiting' && v.waitingFor?.kind === 'human';
+  const running = v.agentTurn?.state === 'running' || atWork;
   // An open ask to a person outranks a timer or job the task waits on (taskStatus).
   const asked = v.status === 'waiting' && statusTone(v) === 'waiting' && taskStatus(v).tone === 'human';
   const tone = ['done'].includes(v.status) ? 'done' : ['failed', 'blocked'].includes(v.status) ? 'blocked'
@@ -24507,6 +24527,7 @@ function statusNow(v) {
   if (v.status === 'done') text = 'Done';
   else if (v.status === 'cancelled') text = stageLabel(v);
   else if (v.status === 'failed') text = 'Stopped on an error';
+  else if (atWork) text = taskStatus(v).title;
   else if (v.stage === 'review' && v.status === 'waiting') text = (v.todos?.reviewsForYou || []).length ? 'Waiting for your review' : 'In review';
   else if (heldOnly(v)) text = 'Authorizer deciding';
   else if (asked) text = taskStatus(v).label;
@@ -40377,7 +40398,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.itemId || request.site ? '' : '<span class="chip approval-needed">Not in vault</span>'}
             ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
-          ${request.kind === 'site' && request.line ? `<div class="approval-request-${request.line.startsWith('⚠') ? 'warn' : 'help'}">${esc(request.line)}</div>` : ''}
+          ${(request.kind === 'site' || request.site?.came) && request.line ? `<div class="approval-request-${request.line.startsWith('⚠') ? 'warn' : 'help'}">${esc(request.line)}</div>` : ''}
           ${requestReasonLine(request, request.why, inTask)}
           ${request.site?.note ? `<div class="approval-request-warn caution">${esc(request.site.note)}</div>` : ''}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}
@@ -41853,6 +41874,17 @@ function browserHistoryRows(history) {
     return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.kind === 'computer' ? 'tavya’s browser' : e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
   }).join('');
 }
+// A browser too old for agents' input (wiki features/person-devices § Outdated browsers): a chip whose tip says why and
+// what to do (its person's step), and the step's own button (the Chrome Web Store) or command to copy.
+function browserOutdatedHtml(b) {
+  const o = b.outdated;
+  if (!o) return '';
+  const tip = `Agents’ clicks may not register in ${b.version || 'this version'}: they need ${o.minimum} or later. ${plainStepHow(o.how)}`;
+  const action = o.link?.url && o.link.url.startsWith('https://')
+    ? `<a class="btn sm primary" href="${esc(o.link.url)}" target="_blank" rel="noopener" data-browser-update>${esc(o.link.label || 'Update')} ↗</a>`
+    : o.command ? `<button type="button" class="btn sm" data-browser-copy="${esc(o.command)}" title="${esc(`Copy: ${o.command}`)}" aria-label="Copy the update command">${ICON.copy} Update</button>` : '';
+  return `<span class="browser-outdated"><span class="chip failed">Outdated</span>${policyTip(tip)}${action}</span>`;
+}
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
   if (!box) return;
@@ -41868,7 +41900,7 @@ async function hydratePersonalBrowser(card) {
   // tavya's browser on a computer (`tavya relay`) is named so, its Chrome beside; its window stops it, so it has no sign-out here.
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row browser-row">
       <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.kind === 'computer' ? 'tavya’s browser' : b.browser)}</span><span class="personal-sites setting-muted" title="${esc([b.online ? 'Connected' : `Last seen ${fmtAgo(b.lastSeenAt)}`, b.kind === 'computer' ? b.browser : '', b.version].filter(Boolean).join(' · '))}">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.kind === 'computer' ? ` · ${esc(b.browser)}` : ''}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
-      <span class="setting-value"></span>
+      <span class="setting-value">${browserOutdatedHtml(b)}</span>
       <span class="setting-actions">${b.kind === 'computer' ? policyTip('A Chrome window of its own that tavya relay opens on your computer for your agents. Close it to stop it.')
         : `<button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button>`}</span>
     </div>`).join('');
@@ -41903,6 +41935,8 @@ async function hydratePersonalBrowser(card) {
       value: String(view.signIns.length), body: signIns }) : '')
     + foldRow({ key: 'activity', cls: 'browser-log', name: `Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}`, body: log || '<div class="queue-empty">Nothing yet.</div>' })
     + (view.history?.length ? foldRow({ key: 'history', cls: 'relay-history browser-history', name: 'Connection', body: `<table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table>` }) : ''));
+  box.querySelectorAll('[data-browser-copy]').forEach((button) => button.addEventListener('click', () =>
+    copyToClipboard(button.dataset.browserCopy || '').then(() => toast('Copied: run it in a terminal'), () => toast('Could not copy', true))));
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
   box.querySelectorAll(`select[${attr}][data-sharing]`).forEach((select) => select.addEventListener('change', () =>
@@ -43347,8 +43381,10 @@ function inboxRowLabel(item) {
   }
   // A person's one step for their browser or computer (wiki features/person-devices § The ask): how many tasks wait on it.
   if (item.subject?.kind === 'device') {
-    const n = (item.subject.tasks || []).length || 1;
-    return `${n} task${n === 1 ? '' : 's'} waiting`;
+    const n = (item.subject.tasks || []).length;
+    // An outdated browser's own step (wiki features/person-devices § Outdated browsers) needs no task to wait on it.
+    if (!n && item.subject.standing) return 'Outdated';
+    return `${n || 1} task${n === 1 || !n ? '' : 's'} waiting`;
   }
   if (item.subject?.kind === 'billing') return `Payment failed — pay by ${new Date(item.subject.graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
   if (item.subject?.kind === 'storage') return item.subject.stage === 'deleted'
@@ -43410,7 +43446,8 @@ function deviceStepHtml(item) {
   const step = item.subject || {};
   const kind = ['browser', 'computer-browser', 'screen'].includes(step.device) ? step.device : 'computer';
   const install = (kind === 'browser' || kind === 'screen') && step.cause === 'never'
-    ? `<a class="btn sm primary" href="/download${kind === 'browser' ? '#in-your-browser' : ''}" target="_blank" rel="noopener" data-device-install>Install ↗</a>` : '';
+    ? `<a class="btn sm primary" href="/download${kind === 'browser' ? '#in-your-browser' : ''}" target="_blank" rel="noopener" data-device-install>Install ↗</a>`
+    : step.link?.url && step.link.url.startsWith('https://') ? `<a class="btn sm primary" href="${esc(step.link.url)}" target="_blank" rel="noopener" data-device-link>${esc(step.link.label || 'Open')} ↗</a>` : '';
   return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
     <div class="row-decision">
       ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
@@ -45531,7 +45568,8 @@ function inboxItemRoute(item) {
   // A device step opens the first task waiting on it (its wait says what for).
   if (item?.subject?.kind === 'device') {
     const first = (item.subject.tasks || []).find((t) => t.projectId && projectById(t.projectId));
-    return first ? taskUrl(first.id, first) : null;
+    // An outdated browser's own step: its row in Profile → Browser & computer.
+    return first ? taskUrl(first.id, first) : item.subject.standing ? `${profileRoute()}#browser` : null;
   }
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;

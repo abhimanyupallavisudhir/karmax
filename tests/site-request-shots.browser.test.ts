@@ -24,7 +24,7 @@ type Command = { name: string; args: Record<string, unknown> };
 /** The person's tavya extension, standing in: the field is on `origin`, refused unless the login lists its site. */
 function extension(userId: string, origin: () => string) {
   const connection = { id: 'c-owner', kind: 'extension', userId, grantId: 'g-owner', device: { id: 'd-owner', browser: 'Chrome', version: '1.8.1' },
-    pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials: true, characters: true, pending: new Map(),
+    pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials: true, characters: true, focused: true, pending: new Map(),
     alive: true, lastHeard: Date.now(), connectedAt: Date.now(), helloAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
   Object.assign((g.gateway as any).browserHub, {
     pick: () => connection, online: () => [connection], whenOnline: async () => false, policyHeld: async () => true,

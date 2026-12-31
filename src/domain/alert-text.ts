@@ -40,6 +40,13 @@ export function headlineOf(value: unknown): string | undefined {
 const TITLE_MAX = 80;
 const BODY_MAX = 100;
 
+/** A site request's origin, after its site (wiki features/simple-permissions § Where it came from): " (wikipedia.org’s sign-in)",
+ * " (from wikipedia.org)". Only a bare site is named (the request stores one; anything else is left out). */
+function cameText(payload: Record<string, unknown>): string {
+  const from = typeof payload.from === 'string' && /^[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/.test(payload.from) ? payload.from : undefined;
+  return from ? payload.signIn === true ? ` (${from}’s sign-in)` : ` (from ${from})` : '';
+}
+
 const clip = (text: string, max: number): string => {
   const chars = [...text];
   if (chars.length <= max) return text;
@@ -95,7 +102,7 @@ export function verbatimLine(text: unknown, max: number): string {
   const masked = line.split(' ').map((word) => {
     // A word's quotes and brackets around it (“wise.com”, (github.com)) are not part of it.
     const [, head = '', core = word, tail = ''] = /^([“‘"(]*)(.*?)([?!.,;:)”’"]*)$/.exec(word) ?? [];
-    return /^#\d+(?:['’]s)?$/.test(core) || /^(?:[a-z-]+\.)+[a-z]{2,}$/i.test(core) ? `${head}Allowedword${tail}` : word;
+    return /^#\d+(?:['’]s)?$/.test(core) || /^(?:[a-z-]+\.)+[a-z]{2,}(?:['’]s)?$/i.test(core) ? `${head}Allowedword${tail}` : word;
   }).join(' ');
   return cleanWords(masked) === masked ? line : '';
 }
@@ -175,7 +182,7 @@ function actionFor(kind: InboxItem['kind'], event: AlertTextInput['event'], payl
     case 'approval-requested':
       // A site of the person's own Chrome, or an app account: lending an identity (wiki features/simple-permissions).
       if (type === 'credential.approval-requested' && typeof payload.site === 'string')
-        return payload.site === '*' ? 'Lend your browser to {ref}' : `Lend ${payload.site.replace(/^app:/, '')} to {ref}`;
+        return payload.site === '*' ? 'Lend your browser to {ref}' : `Lend ${payload.site.replace(/^app:/, '')} to {ref}${cameText(payload)}`;
       // A site to add to a saved login (wiki features/login-sites § Adding a site).
       if (type === 'credential.approval-requested' && payload.kind === 'site') return 'Approve a new site for a login of {ref}';
       if (type === 'credential.approval-requested')

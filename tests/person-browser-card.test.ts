@@ -97,7 +97,7 @@ describe.each(storeBackends)('fill_payment_card in a person’s own browser ($na
     const browsers = new Map<string, any>();
     const browser = (userId: string, credentials = true, selects = true) => {
       const connection = { id: `c-${userId}`, userId, grantId: `g-${userId}`, kind: 'computer', app: 'cli', device: { id: `d-${userId}`, browser: 'Chrome', version: credentials ? '1.11.1' : '1.2.0' },
-        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, selects, pending: new Map(), alive: true, lastHeard: Date.now(),
+        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, selects, focused: true, pending: new Map(), alive: true, lastHeard: Date.now(),
         connectedAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
       browsers.set(userId, connection);
       return connection;

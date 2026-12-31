@@ -269,3 +269,34 @@ describe('project: — the organization list filter', () => {
     expect(groups.map((g) => [g.label, g.count])).toEqual([['Mobile', 1], ['Website Redesign', 5]]);
   });
 });
+
+// xatra#38 (2026-12-31): a person's Review whose agent they had just called in for
+// more work read "Needs you" in For you, the sidebar and the bell while Agent 1
+// worked. The Review waits for that work: off For you until it ends.
+describe('for: — a Review one of its agents is still working on', () => {
+  const review = { status: 'waiting', stage: 'review', updatedAt: NOW, waitingFor: { kind: 'human', audience: ['@creator'] } };
+  const agent1 = (state: string) => [{ key: 'do', label: 'Agent 0', role: 'do', state: 'idle' },
+    { key: 'agent-1', label: 'Agent 1', role: 'agent', state, ...(state === 'running' ? { turn: { turnId: 't#1', state: 'running' } } : {}) }];
+  const forMe = (view: Record<string, unknown>, asked: AttentionAsk = ask('review-requested')) => {
+    const result = evaluateQuery([task('xatra-38', { lastView: { ...review, ...view } })], parseQuery('for:me'),
+      { now: NOW, userId: alice, attention: new Map([[alice, new Map([['xatra-38', asked]])]]) });
+    return { ids: result.tasks.map((t) => t.id), reasons: result.reasons };
+  };
+
+  it('is not for them while Agent 1 works, and is again once it stops', () => {
+    expect(forMe({ participants: agent1('running') }).ids).toEqual([]);
+    expect(forMe({ participants: agent1('idle') })).toEqual({ ids: ['xatra-38'], reasons: { 'xatra-38': ['review-requested'] } });
+    expect(forMe({}).ids).toEqual(['xatra-38']);
+    // The main agent's own turn counts too.
+    expect(forMe({ agentTurn: { turnId: 't', role: 'do', state: 'running' } }).ids).toEqual([]);
+  });
+
+  it('keeps every other ask: a question, a request, a pull request\'s Review, a hold with a reason', () => {
+    const working = { participants: agent1('running') };
+    expect(forMe(working, ask('review-requested', 'escalated')).reasons).toEqual({ 'xatra-38': ['escalated'] });
+    expect(forMe(working, ask('approval-requested')).ids).toEqual(['xatra-38']);
+    expect(forMe(working, { ...ask('review-requested'), pullRequests: [{ checkout: 'web', kind: 'review-requested' }] }).ids).toEqual(['xatra-38']);
+    expect(forMe({ ...working, waitingFor: { kind: 'human', reason: 'merge' } }).ids).toEqual(['xatra-38']);
+    expect(forMe({ ...working, stage: 'do', waitingFor: { kind: 'human' } }, ask('escalated')).ids).toEqual(['xatra-38']);
+  });
+});

@@ -40,6 +40,25 @@ describe('policy', () => {
   });
 });
 
+/** A page held on its way to a site (lib/held-page.js) stays open: the refusal naming it makes it the task's page (Show tab, list). */
+describe('pages', () => {
+  it('a refusal that names its page records that page, with the address it is held at', async () => {
+    let changed = 0;
+    let connection!: BrowserConnection;
+    const hub = new BrowserHub({ hello: async (c) => { connection = c; }, message: async () => {}, grantLive: async () => true, pagesChanged: async () => { changed++; } });
+    const ws = new FakeSocket();
+    hub.accept(ws as never, { id: 'grant_1', userId: 'ada' });
+    ws.from({ type: 'hello', device: { id: 'd1', browser: 'Chrome', version: '1.9.0' }, policy: { identity: 1 } });
+    await vi.waitFor(() => expect(connection).toBeDefined());
+    const answer = hub.commandOn(connection, { taskId: 'task_96', name: 'new_page', args: { url: 'https://en.wikipedia.org/wiki/Special:UserLogin' } }, 5_000, 'c1');
+    ws.from({ type: 'result', id: 'c1', ok: false, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: 'https://auth.wikimedia.org/login', acted: true, method: 'GET', page_id: 40 });
+    expect(await answer).toMatchObject({ code: 'needs_site', page_id: 40 });
+    expect(connection.pages.has('task_96:40')).toBe(true);
+    expect(connection.pageInfo.get('task_96:40')).toMatchObject({ url: 'https://auth.wikimedia.org/login' });
+    expect(changed).toBe(1);
+  });
+});
+
 /**
  * Connects and drops (wiki features/browser-extension § Connection; tavya #1644): the hub says
  * who ended a connection and why, answers the extension's own ping, lets the same browser

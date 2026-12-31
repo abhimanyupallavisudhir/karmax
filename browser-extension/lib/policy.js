@@ -71,6 +71,37 @@ export function siteAccess(policy, url, { consoleHosts = [], siteOf } = {}) {
   return { access: 'ask', site };
 }
 
+// ── where a held page came from (wiki features/simple-permissions § Where it came from) ──────────────
+// A navigation from a site agents may use, held on its way to one not lent (wikipedia.org's sign-in redirecting to
+// auth.wikimedia.org), asks in words that name where it came from. Wording only: the lend is the one site asked for,
+// and only a site is ever named — never the address it came from (its path or query).
+
+/** The site a held navigation came from, as the browser said it (`from`): a site key, or undefined for anything
+ * that is not a bare host (an address with a path, a query, credentials or a scheme is dropped, never trimmed). */
+export function cameFromSite(value, siteOf = approxSite) {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!text || text.length > 253 || !/^[a-z0-9-]+(\.[a-z0-9-]+)*(:\d{1,5})?$/.test(text)) return undefined;
+  return siteKey(`https://${text}/`, siteOf) || undefined;
+}
+
+/** Host labels and path words of a sign-in page's address (auth.wikimedia.org, /login, Special:UserLogin, /oauth2/authorize). */
+const SIGN_IN_HOST = /^(auth|login|signin|sso|accounts?|id|idp|passport)$/i;
+const SIGN_IN_PATH = /(^|[/_.:=-])(log-?in|sign-?in|sign_in|userlogin|auth|oauth2?|authori[sz]e|sso|saml2?|openid|cas)($|[/.;])/i;
+
+/** Does `url` look like a sign-in page? Its first host label, or a word of its path. */
+export function signInAddress(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { return false; }
+  const first = parsed.hostname.split('.')[0] ?? '';
+  return SIGN_IN_HOST.test(first) || SIGN_IN_PATH.test(parsed.pathname);
+}
+
+/** Where it came from, in words: "wikipedia.org’s sign-in goes there." when a redirect from `from` took it to a
+ * sign-in page (`signIn`), else "wikipedia.org leads there."; `to` names the place instead of "there". */
+export function cameFromWords(from, signIn, to = 'there') {
+  return signIn ? `${from}’s sign-in goes ${to === 'there' ? 'there' : `through ${to}`}.` : `${from} leads ${to === 'there' ? 'there' : `to ${to}`}.`;
+}
+
 // ── single sign-on ────────────────────────────────────────────────────────
 /** Query parameters a sign-in page passes the sign-in request on in (Google's `continue`, GitHub's `return_to`). */
 const NESTED = ['continue', 'return_to', 'returnTo', 'next', 'followup', 'ReturnUrl', 'returnUrl'];

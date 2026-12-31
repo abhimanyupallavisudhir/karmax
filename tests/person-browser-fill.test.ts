@@ -92,7 +92,7 @@ describe.each(storeBackends)('fill_credential in a person’s own browser ($name
     const browsers = new Map<string, any>();
     const browser = (userId: string, credentials = true, characters = true) => {
       const connection = { id: `c-${userId}`, kind: 'extension', userId, grantId: `g-${userId}`, device: { id: `d-${userId}`, browser: 'Chrome', version: characters ? '1.8.0' : credentials ? '1.3.0' : '1.2.0' },
-        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, characters, pending: new Map(), alive: true, lastHeard: Date.now(),
+        pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials, characters, focused: true, pending: new Map(), alive: true, lastHeard: Date.now(),
         connectedAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
       browsers.set(userId, connection);
       return connection;

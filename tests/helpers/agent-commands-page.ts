@@ -9,7 +9,7 @@ import * as driver from '../../browser-extension/driver.js';
 import { agentCommands } from '../../browser-extension/lib/commands.js';
 
 export const TAB = 1;
-const EVENTS = ['Page.fileChooserOpened', 'Page.frameStoppedLoading', 'Page.frameStartedLoading', 'Page.loadEventFired', 'Page.windowOpen',
+const EVENTS = ['Page.fileChooserOpened', 'Page.frameNavigated', 'Page.frameStoppedLoading', 'Page.frameStartedLoading', 'Page.loadEventFired', 'Page.windowOpen',
   'Page.javascriptDialogOpening', 'Page.javascriptDialogClosed', 'Page.downloadWillBegin', 'Fetch.requestPaused', 'Input.dragIntercepted'];
 
 export interface CommandsPage {
@@ -18,6 +18,14 @@ export interface CommandsPage {
   policy: Record<string, unknown>;
   /** The host's large files (tavya's browser on a person's computer: src/relay/transfers.mjs); none, as in the extension, by default. */
   files?: { receive(files: unknown[], asked: unknown): Promise<unknown>; path(file: unknown, asked: unknown): Promise<string> };
+  /** Hosts (with their port) this browser holds sign-in data for: they ask the person first (none by default). */
+  signedInto?: string[];
+  /** The extension's way to open a held page's link for the person (none, as in tavya's browser on a computer, by default). */
+  openForPerson?: (url: string) => Promise<void>;
+  /** The task's Status in tavya, as tavya sends it with each command (a held page's link). */
+  status?: string;
+  /** What the host does on each new policy (lib/commands.js resumeHeld). */
+  resumeHeld(): Promise<number[]>;
   /** Serve `html` (with `head` first) at a new address and open it in the tab; the snapshot of it. */
   open(html: string, head?: string): Promise<string>;
   /** Serve a response at `path` (for links and downloads). */
@@ -56,7 +64,8 @@ export async function commandsPage(): Promise<CommandsPage> {
       await page.goto(`${origin}${at}`);
       return (await self.run('take_snapshot')).snapshot as string;
     },
-    run: (name, args = {}) => commands.run({ name, args, task }),
+    run: (name, args = {}) => commands.run({ name, args, task: { ...task, ...(self.status ? { status: self.status } : {}) } }),
+    resumeHeld: () => commands.resumeHeld(),
     // The driver goes back to chrome.debugger for the next test file in this worker (it shares the module).
     async close() { driver.useDebugger(undefined); driver.tabs.clear(); await browser.close(); server.close(); },
   };
@@ -67,9 +76,11 @@ export async function commandsPage(): Promise<CommandsPage> {
     cdp: driver,
     settings: async () => ({ policy: self.policy, consoleHosts: [], server: 'https://tavya.test' }),
     stopped: async () => false,
+    signedIn: async (url: string) => (self.signedInto ?? []).includes(new URL(url).host),
+    get openForPerson() { return self.openForPerson; },
     record: async () => {},
     pages: {
-      open: async () => ({ tabId: TAB, pageId: 1 }),
+      open: async () => { await driver.attach(TAB); return { tabId: TAB, pageId: 1 }; },
       get: async () => { await driver.attach(TAB); return { tabId: TAB, pageId: 1 }; },
       list: async () => [{ tabId: TAB, pageId: 1, selected: true }],
       close: async () => {},

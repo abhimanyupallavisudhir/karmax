@@ -1,4 +1,5 @@
 import type { Store } from '../store/db.js';
+import { siteCameWords, type SiteCame } from '../domain/site-came.js';
 import { possessive } from '../domain/personal-items.js';
 import { PermissionRequests, type PermissionRequest } from './permission-requests.js';
 import { AuthorizationRequests, type AuthorizationRequest } from './authorization-requests.js';
@@ -105,7 +106,10 @@ export async function taskRequests(store: Store, organizationId: string, taskId:
     // and words a notification may show when its title names the login by a label with digits (NATWEST 9352).
     const site = request.kind === 'site' && request.addSite ? request.addSite : undefined;
     const siteWords = site && !lean ? { line: siteRequestLine(site, item?.domains),
-      ...(alertTitle(item, site, title) ? { alertTitle: alertTitle(item, site, title) } : {}) } : {};
+      ...(alertTitle(item, site, title) ? { alertTitle: alertTitle(item, site, title) } : {}) }
+      // A site of the person's Chrome reached from another (wiki features/simple-permissions § Where it came from): where, under
+      // the question, and both on a notification, the question first ("…as you? wikipedia.org’s sign-in goes there.").
+      : request.site?.came ? siteCameAsk(title, request.site.came) : {};
     await push({ kind: 'credential', id: request.id, title, ...siteWords,
       ...(request.why ? { why: request.why } : {}), ...(fill ? { fill } : {}),
       state: request.status === 'pending' ? (request.dismissed ? 'closed' : 'open') : request.status === 'withdrawn' ? 'closed' : 'done',
@@ -332,7 +336,8 @@ export async function personalRequestTitle(store: Pick<Store, 'taskPersonUserId'
     owner: (await store.userDisplayName(owner)) ?? 'a member', label, what: type === 'login' || type === 'account' ? type : undefined, mode, ownTask: person === owner });
 }
 
-/** A site request's question, to its owner (wiki features/simple-permissions): one site, an SSO into one, or the whole Chrome. */
+/** A site request's question, to its owner (wiki features/simple-permissions): one site, an SSO into one, or the whole Chrome.
+ * Where its page came from is the ask's line (siteCameAsk), never in its question. */
 export async function siteRequestTitle(store: Pick<Store, 'taskPersonUserId' | 'userDisplayName'>, request: Pick<CredentialAccessRequest, 'taskId' | 'site'>): Promise<string> {
   const { site, reason, from } = request.site!;
   if (site === '*') {
@@ -341,6 +346,14 @@ export async function siteRequestTitle(store: Pick<Store, 'taskPersonUserId' | '
   }
   if (reason === 'app') return `Let agents use ${from ?? site.replace(/^app:/, '')} as you?`;
   return reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with your ${from}` : ''}?` : `Let agents use ${site} as you?`;
+}
+
+/** A site request's origin as its ask shows it: `line` under the question ("wikipedia.org’s sign-in goes there."), and the two
+ * together as its notification's title when they may stand there verbatim (else the question alone, cut to nothing). */
+export function siteCameAsk(title: string, came: SiteCame): { line: string; alertTitle?: string } {
+  const line = siteCameWords(came);
+  const alert = `${title} ${line}`;
+  return { line, ...(verbatimLine(alert, ASK_TITLE_MAX) ? { alertTitle: alert } : {}) };
 }
 
 /** The owners of the people's accounts a connection request asks for. */

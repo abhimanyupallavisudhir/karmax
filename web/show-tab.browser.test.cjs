@@ -62,7 +62,9 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       if (attachments) messages[1].attachments = attachments;
       const view = { taskId: 't', stage: 'do', status: 'waiting', waitingFor: waiting.waitingFor, workflow: 'software-dev', messages,
         todos: { items: todos, reviewsForYou: [] }, actions: [{ name: 'followUp', label: 'Send', enabled: true }] };
+      // SHOW_TAB_SCHEME=dark: the screenshots in the dark look.
       const context = await browser.newContext({ serviceWorkers: 'block', viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+        ...(process.env.SHOW_TAB_SCHEME ? { colorScheme: process.env.SHOW_TAB_SCHEME } : {}),
         ...(phone ? { userAgent, isMobile: true, hasTouch: true } : {}) });
       const sent = [];
       const viewed = [];
@@ -113,11 +115,12 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       return { context, page, errors, sent, viewed, said, tabViews, reads };
     };
     /** The live view opened on that page, then closes. */
-    const liveView = async (page, viewed, n) => {
+    const liveView = async (page, viewed, n, shot) => {
       const dialog = page.locator('dialog.tab-view');
       await dialog.locator('img.tab-view-image:not([hidden])').waitFor();
       assert.equal((await dialog.locator('.tab-view-title').innerText()).trim(), 'Create your Trello account');
       assert.equal(viewed.at(-1).page, n);
+      if (shot) await page.screenshot({ path: shot });
       await dialog.locator('.tab-view-close').click();
       await page.waitForFunction(() => !document.querySelector('dialog.tab-view'));
     };
@@ -163,7 +166,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       await link.hover();
       assert.equal(await link.getAttribute('title'), 'Create your Trello account · trello.com — in Chrome on macOS');
       await link.click();
-      await liveView(page, viewed, 2);
+      await liveView(page, viewed, 2, shots && `${shots}/link-opened-desktop.png`);
       assert.deepEqual(sent, [{ task: 't', page: 2 }]);
       assert.equal(page.url(), before, 'the link does not navigate');
       assert.equal(context.pages().length, 1, 'nor opens a tab');

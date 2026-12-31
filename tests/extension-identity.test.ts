@@ -22,7 +22,28 @@ const authnRequest = (acs: string, padding = '') =>
 
 describe('lib/policy.js', () => {
   it('has the smaller API only: no sensitive categories, site rules or action rows', () => {
-    expect(Object.keys(policy).sort()).toEqual(['NOT_SIGN_IN_COOKIES', 'approxSite', 'hostOf', 'refusedSignIn', 'signInCookies', 'siteAccess', 'siteKey', 'ssoTarget']);
+    expect(Object.keys(policy).sort()).toEqual(['NOT_SIGN_IN_COOKIES', 'approxSite', 'cameFromSite', 'cameFromWords', 'hostOf', 'refusedSignIn',
+      'signInAddress', 'signInCookies', 'siteAccess', 'siteKey', 'ssoTarget']);
+  });
+
+  it('where a held page came from (#1887): a bare site only, never an address; a sign-in page by its address; the words', () => {
+    expect(policy.cameFromSite('wikipedia.org')).toBe('wikipedia.org');
+    expect(policy.cameFromSite(' EN.Wikipedia.ORG ')).toBe('wikipedia.org');
+    expect(policy.cameFromSite('localhost:8787')).toBe('localhost:8787');
+    for (const value of ['wikipedia.org/wiki/Secret', 'https://wikipedia.org', 'wikipedia.org?q=1', 'wikipedia.org#x', 'ada:pw@wikipedia.org',
+      'wiki pedia.org', '', '.', 'a..b', 42, undefined, null, {}, 'x'.repeat(254)]) expect(policy.cameFromSite(value), String(value)).toBeUndefined();
+    for (const url of ['https://auth.wikimedia.org/enwiki/wiki/Special:UserLogin?returnto=Main_Page', 'https://login.microsoftonline.com/common',
+      'https://accounts.google.com/v3/signin/identifier', 'https://github.com/login', 'https://example.com/oauth2/authorize?x=1',
+      'https://example.com/users/sign_in', 'https://example.com/account/log-in'])
+      expect(policy.signInAddress(url), url).toBe(true);
+    for (const url of ['https://wikimedia.org/', 'https://example.com/authors/ada', 'https://example.com/blog/login-tips-2026', 'https://www.example.com/',
+      'https://example.com/?next=/login', 'https://example.com/w/index.php?title=Special:UserLogin', 'not a url'])
+      expect(policy.signInAddress(url), url).toBe(false);
+    // Only the address's first host label and its path count, never its query.
+    expect(policy.cameFromWords('wikipedia.org', true)).toBe('wikipedia.org’s sign-in goes there.');
+    expect(policy.cameFromWords('wikipedia.org', false)).toBe('wikipedia.org leads there.');
+    expect(policy.cameFromWords('wikipedia.org', true, 'wikimedia.org')).toBe('wikipedia.org’s sign-in goes through wikimedia.org.');
+    expect(policy.cameFromWords('wikipedia.org', false, 'wikimedia.org')).toBe('wikipedia.org leads to wikimedia.org.');
   });
 
   it('siteAccess: about:blank and web pages; never tavya; a lent key allows, a blocked one blocks; identity checks; an old policy asks', () => {
@@ -111,12 +132,16 @@ const GOOGLE_SSO = authorize('https://accounts.google.com/o/oauth2/v2/auth', 'ht
 
 interface Page { url: string; history: string[] }
 /** A browser with tabs that load (every main-frame navigation paused for commands.js, as Fetch does) and nothing else. */
-function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string[]; relay?: boolean; signedIn?: (url: string) => Promise<boolean> }) {
+function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string[]; relay?: boolean; signedIn?: (url: string) => Promise<boolean>;
+  openForPerson?: (url: string) => Promise<void> }) {
   const settings = { policy: options.policy, consoleHosts: ['tavya.io'], server: 'https://tavya.io' };
   const pages = new Map<number, Page>();
   const owner = new Map<number, { taskId: string; pageId: number }>();
   const state = new Map<number, any>();
   const paused = new Map<string, (go: boolean) => void>();
+  const requested = new Map<string, string>();
+  /** Tabs showing tavya's held page: its address and HTML. */
+  const held = new Map<number, { url: string; body: string }>();
   const looked: string[] = [];
   const log: any[] = [];
   /** What each node is (DESCRIBE's answer) and where a click on it goes. */
@@ -124,14 +149,21 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
   const clickTo = new Map<number, string>();
   let tabs = 0, requests = 0;
   let commands: any;
-  const navigate = async (tabId: number, url: string) => {
+  const navigate = async (tabId: number, url: string, redirectedFrom?: string) => {
     const requestId = String(++requests);
     const go = await new Promise<boolean>((resolve) => {
       paused.set(requestId, resolve);
-      commands.onEvent(tabId, 'Fetch.requestPaused', { requestId, frameId: 'main', request: { url, method: 'GET' } });
+      requested.set(requestId, url);
+      held.delete(tabId);
+      // As Chrome names it: a redirect hop names the request that caused it (`redirectedRequestId`).
+      commands.onEvent(tabId, 'Fetch.requestPaused', { requestId, frameId: 'main', request: { url, method: 'GET' },
+        ...(redirectedFrom ? { redirectedRequestId: redirectedFrom } : {}) });
     });
+    // A redirect (Wikipedia's sign-in to auth.wikimedia.org): the next request, paused in turn.
+    if (go && redirects.has(url) && !held.has(tabId)) return navigate(tabId, redirects.get(url)!, requestId);
     if (go) { const page = pages.get(tabId)!; page.url = url; page.history.push(url); }
   };
+  const redirects = new Map<string, string>();
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
   const cdp = {
     tabs: state,
@@ -148,8 +180,10 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
       if (method === 'Page.navigate') await navigate(tabId, params.url);
       else if (method === 'Page.reload') await navigate(tabId, pages.get(tabId)!.url);
       else if (method === 'Page.navigateToHistoryEntry') await navigate(tabId, pages.get(tabId)!.history[params.entryId]!);
-      else if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest') {
-        paused.get(params.requestId)?.(method === 'Fetch.continueRequest');
+      else if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest' || method === 'Fetch.fulfillRequest') {
+        // tavya's held page in its place: the tab is at that address, showing tavya's page (`held`), not the site.
+        if (method === 'Fetch.fulfillRequest') held.set(tabId, { url: requested.get(params.requestId)!, body: Buffer.from(params.body, 'base64').toString('utf8') });
+        paused.get(params.requestId)?.(method !== 'Fetch.failRequest');
         paused.delete(params.requestId);
       }
       return {};
@@ -203,6 +237,7 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
     },
     taskOf: async (tabId: number) => owner.get(tabId)?.taskId,
   };
+  if (options.openForPerson) host.openForPerson = options.openForPerson;
   if (!options.relay) {
     host.signedIn = async (url: string, tabId: number) => {
       expect(typeof tabId).toBe('number');
@@ -212,9 +247,9 @@ function fakeBrowser(options: { policy: Record<string, any>; signedInto?: string
     };
   }
   commands = agentCommands(host);
-  const run = (name: string, args: Record<string, unknown> = {}, task = { id: 't1', num: 1 }) =>
+  const run = (name: string, args: Record<string, unknown> = {}, task: Record<string, unknown> = { id: 't1', num: 1 }) =>
     commands.run({ name, args, task }).then((data: unknown) => ({ ok: true as const, data }), (error: any) => ({ ok: false as const, message: String(error.message), extra: error.extra }));
-  return { run, settings, pages, owner, looked, log, described, clickTo, commands };
+  return { run, settings, pages, owner, looked, log, described, clickTo, commands, held, navigate, redirects };
 }
 
 describe('lib/commands.js: only borrowing an identity asks', () => {
@@ -236,8 +271,12 @@ describe('lib/commands.js: only borrowing an identity asks', () => {
     browser.clickTo.set(1, 'https://www.bank.example/login');
     await browser.run('take_snapshot');
     const answer = await browser.run('click', { uid: '1' });
-    expect(answer.extra).toEqual({ code: 'needs_site', site: 'bank.example', url: 'https://www.bank.example/login', acted: true, method: 'GET', reason: 'signed-in', notes: [] });
-    expect([...browser.pages.values()][0]!.url).toBe('https://news.example.org/');
+    // A link, from the page the tab shows: its site only (#1887).
+    expect(answer.extra).toEqual({ code: 'needs_site', site: 'bank.example', url: 'https://www.bank.example/login', acted: true, method: 'GET', page_id: 1, reason: 'signed-in',
+      from: 'example.org', notes: [] });
+    // The tab is held on its way: tavya's page at that address, never the bank's (nor Chrome's "blocked by Chrome").
+    expect([...browser.pages.values()][0]!.url).toBe('https://www.bank.example/login');
+    expect(browser.held.get(1)?.body).toMatch(/Waiting for your OK to let agents use bank\.example as you\./);
     // The person lends it; tavya then goes there (the click is not sent twice), and nothing asks.
     browser.settings.policy = { identity: 1, sites: { 'bank.example': LENT } };
     expect(await browser.run('navigate_page', { url: 'https://www.bank.example/login' })).toMatchObject({ ok: true, data: { url: 'https://www.bank.example/login' } });
@@ -250,7 +289,8 @@ describe('lib/commands.js: only borrowing an identity asks', () => {
     const [tabId] = [...browser.owner.keys()];
     browser.commands.onEvent(tabId, 'Fetch.requestPaused', { requestId: 'self', frameId: 'main', request: { url: 'https://bank.example/home', method: 'GET' } });
     await new Promise((resolve) => setTimeout(resolve, 10));
-    expect((await browser.run('take_snapshot')).extra).toEqual({ code: 'needs_site', site: 'bank.example', url: 'https://bank.example/home', acted: false, method: 'GET', reason: 'signed-in' });
+    expect((await browser.run('take_snapshot')).extra).toEqual({ code: 'needs_site', site: 'bank.example', url: 'https://bank.example/home', acted: false, method: 'GET', reason: 'signed-in',
+      from: 'example.org' });
     browser.settings.policy = { identity: 1, sites: { 'bank.example': LENT } };
     expect(await browser.run('take_snapshot')).toMatchObject({ ok: true, data: { url: 'https://bank.example/home', site: 'bank.example' } });
   });
@@ -315,6 +355,136 @@ describe('lib/commands.js: only borrowing an identity asks', () => {
     expect(local.settings.policy).toMatchObject({ otherSites: 'allow', identity: undefined });
     expect(sent).toEqual([{ type: 'policy-ack', version: 3 }]);
     for (const url of [GOOGLE_SSO, 'https://mail.google.com/']) expect(await local.commands.access(url, 't1', 1), url).toMatchObject({ access: 'allowed' });
+  });
+});
+
+describe('lib/commands.js: a held page, never Chrome’s “blocked by Chrome” (indike #96)', () => {
+  const LOGIN = 'https://en.wikipedia.org/wiki/Special:UserLogin';
+  const AUTH = 'https://auth.wikimedia.org/enwiki/wiki/Special:UserLogin?returnto=Main_Page';
+  const STATUS = 'https://tavya.io/acme/indike-org/tasks/96/status';
+  const TASK = { id: 't1', num: 96, status: STATUS };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+  /** Wikipedia lent, wikimedia.org not, and Chrome signed in there: its sign-in redirects to wikimedia.org. */
+  function wikipedia(opened: string[] = []) {
+    const browser = fakeBrowser({ policy: { identity: 1, sites: { 'wikipedia.org': LENT } }, signedInto: ['wikimedia.org'],
+      openForPerson: async (url) => { opened.push(url); } });
+    browser.redirects.set(LOGIN, AUTH);
+    return browser;
+  }
+
+  it('a redirect to a site not lent holds the tab on tavya’s page: it names the site and why, links to the task’s Status, and has nothing to press', async () => {
+    const browser = wikipedia();
+    const answer = await browser.run('new_page', { url: LOGIN }, TASK);
+    expect(answer.extra).toMatchObject({ code: 'needs_site', site: 'wikimedia.org', url: AUTH, acted: true, method: 'GET', page_id: 1, reason: 'signed-in' });
+    expect(browser.pages.get(1)!.url).toBe(AUTH);
+    const page = browser.held.get(1)!.body;
+    expect(page).toContain('wikimedia.org');
+    expect(page).toContain('wikipedia.org’s sign-in goes through wikimedia.org.');
+    expect(page).toContain('Waiting for your OK to let agents use wikimedia.org as you.');
+    expect(page).toContain(`href="${STATUS}"`);
+    // No control an agent driving the tab could press, and no script at all.
+    expect(page).not.toMatch(/<(button|form|input|select|textarea|script|iframe)\b|\son[a-z]+=|javascript:/i);
+    expect(page).not.toMatch(/blocked by Chrome/i);
+    // Agents cannot act on it: every action refuses until the site is lent.
+    expect((await browser.run('take_snapshot', {}, TASK)).extra).toMatchObject({ code: 'needs_site', site: 'wikimedia.org' });
+  });
+
+  it('once lent, the held tab goes on by itself (no agent command), and tavya’s own resume then does nothing twice', async () => {
+    const browser = wikipedia();
+    await browser.run('new_page', { url: LOGIN }, TASK);
+    // Not lent yet: a policy push moves nothing.
+    expect(await browser.commands.resumeHeld()).toEqual([]);
+    browser.settings.policy = { identity: 1, sites: { 'wikipedia.org': LENT, 'wikimedia.org': LENT } };
+    expect(await browser.commands.resumeHeld()).toEqual([1]);
+    await tick();
+    expect(browser.pages.get(1)!.url).toBe(AUTH);
+    expect(browser.held.has(1)).toBe(false);
+    const visits = browser.pages.get(1)!.history.length;
+    // tavya's navigate_page {resume} (a lend granted within the same call) finds it gone on already: no second load.
+    expect(await browser.run('navigate_page', { type: 'url', url: AUTH, resume: true, page_id: 1 }, TASK)).toMatchObject({ ok: true, data: { page_id: 1, url: AUTH } });
+    expect(browser.pages.get(1)!.history.length).toBe(visits);
+    expect(await browser.run('take_snapshot', {}, TASK)).toMatchObject({ ok: true, data: { site: 'wikimedia.org' } });
+  });
+
+  it('navigate_page {resume} goes on when the tab is still held (the browser had not moved it yet)', async () => {
+    const browser = wikipedia();
+    await browser.run('new_page', { url: LOGIN }, TASK);
+    browser.settings.policy = { identity: 1, sites: { 'wikipedia.org': LENT, 'wikimedia.org': LENT } };
+    expect(await browser.run('navigate_page', { type: 'url', url: AUTH, resume: true, page_id: 1 }, TASK)).toMatchObject({ ok: true, data: { url: AUTH } });
+    expect(browser.held.has(1)).toBe(false);
+    expect(await browser.commands.resumeHeld()).toEqual([]);
+  });
+
+  it('a held tab that went elsewhere since, or a form’s POST, never goes on by itself', async () => {
+    const browser = wikipedia();
+    await browser.run('new_page', { url: LOGIN }, TASK);
+    browser.commands.onEvent(1, 'Page.frameNavigated', { frame: { id: 'main', url: 'https://en.wikipedia.org/wiki/Main_Page' } });
+    browser.settings.policy = { identity: 1, sites: { 'wikipedia.org': LENT, 'wikimedia.org': LENT } };
+    expect(await browser.commands.resumeHeld()).toEqual([]);
+
+    const post = wikipedia();
+    await post.run('new_page', { url: 'https://en.wikipedia.org/' }, TASK);
+    post.commands.onEvent(1, 'Fetch.requestPaused', { requestId: 'form', frameId: 'main', request: { url: AUTH, method: 'POST' } });
+    await tick();
+    expect(post.held.get(1)?.body).toContain('wikimedia.org');
+    post.settings.policy = { identity: 1, sites: { 'wikipedia.org': LENT, 'wikimedia.org': LENT } };
+    expect(await post.commands.resumeHeld()).toEqual([]);
+  });
+
+  it('its link, followed in the tab, opens the task’s Status in a tab of the person’s; the held tab stays', async () => {
+    const opened: string[] = [];
+    const browser = wikipedia(opened);
+    await browser.run('new_page', { url: LOGIN }, TASK);
+    browser.commands.onEvent(1, 'Fetch.requestPaused', { requestId: 'link', frameId: 'main', request: { url: STATUS, method: 'GET' } });
+    await tick();
+    expect(opened).toEqual([STATUS]);
+    expect(browser.pages.get(1)!.url).toBe(AUTH);
+    expect(browser.held.has(1)).toBe(true);
+  });
+
+  it('no link without a way to open it for the person (tavya’s browser on a computer), nor off tavya’s own host', async () => {
+    const relayish = fakeBrowser({ policy: { identity: 1, sites: { 'wikipedia.org': LENT } }, signedInto: ['wikimedia.org'] });
+    relayish.redirects.set(LOGIN, AUTH);
+    await relayish.run('new_page', { url: LOGIN }, TASK);
+    expect(relayish.held.get(1)!.body).not.toContain('<a ');
+    const elsewhere = wikipedia();
+    await elsewhere.run('new_page', { url: LOGIN }, { ...TASK, status: 'https://evil.example/phish' });
+    expect(elsewhere.held.get(1)!.body).not.toContain('evil.example');
+  });
+
+  it('where it came from (#1887): the redirect’s site, never its address; a link names the page’s; nothing before it, nothing', async () => {
+    // Wikipedia's sign-in redirected: from the hop Fetch names (the address let through last), as a site.
+    const again = wikipedia();
+    again.redirects.set(`${LOGIN}?returnto=Secret_page`, AUTH);
+    const held = await again.run('new_page', { url: `${LOGIN}?returnto=Secret_page` }, TASK);
+    expect(held.extra).toMatchObject({ code: 'needs_site', site: 'wikimedia.org', from: 'wikipedia.org', redirect: true });
+    expect(JSON.stringify({ from: held.extra.from, redirect: held.extra.redirect })).not.toMatch(/Special|Secret|returnto|\//);
+    // Still held on the next command, it says the same.
+    expect((await again.run('take_snapshot', {}, TASK)).extra).toMatchObject({ code: 'needs_site', from: 'wikipedia.org', redirect: true });
+
+    // A page's own link or script from a lent page: from that page's site, no redirect.
+    const linked = wikipedia();
+    await linked.run('new_page', { url: 'https://en.wikipedia.org/wiki/Main_Page' }, TASK);
+    linked.commands.onEvent(1, 'Fetch.requestPaused', { requestId: 'link', frameId: 'main', request: { url: AUTH, method: 'GET' } });
+    await tick();
+    expect(linked.held.get(1)!.body).toContain('wikipedia.org leads to wikimedia.org.');
+    const refused = await linked.run('take_snapshot', {}, TASK);
+    expect(refused.extra).toMatchObject({ code: 'needs_site', site: 'wikimedia.org', from: 'wikipedia.org' });
+    expect(refused.extra.redirect).toBeUndefined();
+
+    // Straight to the site (the agent's own navigate_page, checked before anything happens): nothing came before it.
+    const direct = wikipedia();
+    expect((await direct.run('new_page', { url: AUTH }, TASK)).extra).not.toHaveProperty('from');
+  });
+
+  it('tavya itself, reached from a page, is held with its own words and no link', async () => {
+    const browser = wikipedia();
+    await browser.run('new_page', { url: 'https://en.wikipedia.org/' }, TASK);
+    browser.commands.onEvent(1, 'Fetch.requestPaused', { requestId: 'tavya', frameId: 'main', request: { url: 'https://tavya.io/somewhere', method: 'GET' } });
+    await tick();
+    const page = browser.held.get(1)!.body;
+    expect(page).toContain('Agents never use tavya itself.');
+    expect(page).not.toContain('<a ');
   });
 });
 

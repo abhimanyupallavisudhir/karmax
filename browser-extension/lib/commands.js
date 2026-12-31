@@ -7,7 +7,10 @@
 // Agents act freely. Only borrowing the person's identity asks (needs_site): a site this browser holds
 // sign-in data for (host.signedIn; tavya's own browser has none to borrow, so it never asks), or a single
 // sign-on into a site not yet lent. The person lends the site once, and tavya sends the command again.
-import { siteAccess, ssoTarget, hostOf } from './policy.js';
+// A navigation stopped on its way (a redirect, a link) leaves the tab on tavya's held page (lib/held-page.js), never
+// on Chrome's "blocked by Chrome", and goes on by itself once the site is lent (resumeHeld, on tavya's new policy).
+import { siteAccess, ssoTarget, hostOf, siteKey } from './policy.js';
+import { heldBody, HELD_HEADERS } from './held-page.js';
 
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** How long a click upload_file makes waits for the file chooser it should open. */
@@ -98,11 +101,14 @@ export function openedNote(pageId, url) {
  * - `pages`: `open(task)` → {tabId, pageId} (a tab behind the window's own: driver.js § A focused window); `get(task, pageId?)`
  *   → {tabId, pageId} of the task's own page (else refuse with code `no_page`); `list(task)` → [{tabId, pageId, selected}]; `close(tabId)`;
  * - `taskOf(tabId)`: the id of the task a tab agents drive belongs to.
+ * - `openForPerson(url)` (the extension only): open `url` (the task's Status in tavya, a held page's link) in a tab of
+ *   the person's own, outside the agents' window. Absent: a held page has no link.
  * - `files` (tavya's browser on a person's computer only: src/relay/transfers.mjs): `receive(files, {taskId})` streams
  *   large files from tavya to this computer; `path(file, {taskId, tabId})` is where one received is, for upload_file.
  * Returns `run(message)` (a command tavya sent: its answer, or a refusal thrown), `onEvent(tabId, method, params)`
- * (every CDP event of a tab it drives) and `access(url)` (may agents use this page, by the policy it holds; `check`
- * while not looked at in a tab).
+ * (every CDP event of a tab it drives), `access(url)` (may agents use this page, by the policy it holds; `check`
+ * while not looked at in a tab) and `resumeHeld()` (the host calls it on each new policy: held tabs whose site is
+ * allowed now go on).
  */
 export function agentCommands(host) {
   const cdp = host.cdp;
@@ -153,9 +159,13 @@ export function agentCommands(host) {
 
   /** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it.
    * `acted`: the command already did what it was asked (a click whose page then went there); else nothing happened.
-   * A site the person has not lent is `needs_site`: tavya asks them, lends it on a yes and sends the command again. */
-  function refusal(verdict, url, { acted = false, method } = {}) {
-    const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(verdict.reason ? { reason: verdict.reason } : {}),
+   * A site the person has not lent is `needs_site`: tavya asks them, lends it on a yes and sends the command again.
+   * `came`: a navigation held on its way there, where it came from (`from`: a site, never an address; `redirect`: a
+   * server's redirect took it there), so tavya's ask can say so (wiki features/simple-permissions § Where it came from). */
+  function refusal(verdict, url, { acted = false, method, pageId, came } = {}) {
+    const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(typeof pageId === 'number' ? { page_id: pageId } : {}),
+      ...(came?.from && came.from !== verdict.site ? { from: came.from, ...(came.redirect ? { redirect: true } : {}) } : {}),
+      ...(verdict.reason ? { reason: verdict.reason } : {}),
       ...(verdict.via ? { via: verdict.via } : {}), ...(verdict.category ? { category: verdict.category } : {}) };
     if (verdict.access === 'ask' || verdict.access === 'check') {
       const why = verdict.reason === 'sso' ? `signing in to ${verdict.site} through ${verdict.via} uses the person's identity there`
@@ -180,23 +190,84 @@ export function agentCommands(host) {
     let { url } = await cdp.location(tabId);
     const target = blocked?.url ?? url;
     const verdict = await tabAccess(tabId, target);
-    if (verdict.access !== 'allowed') throw refusal(verdict, target, { method: blocked?.method });
-    if (blocked) {
-      entry.blocked = undefined;
-      if (blocked.method === 'GET') {
-        entry.loading = true;
-        await cdp.send(tabId, 'Page.navigate', { url: blocked.url });
-        await cdp.settle(tabId);
-        // It may be stopped again on the way (a redirect to another site): asked about in turn.
-        ({ url } = await cdp.location(tabId));
-        const next = entry.blocked?.url ?? url;
-        const now = await tabAccess(tabId, next);
-        if (now.access !== 'allowed') throw refusal(now, next, { method: entry.blocked?.method });
-        return { url, site: now.site };
-      }
+    if (verdict.access !== 'allowed') throw refusal(verdict, target, { method: blocked?.method, came: blocked?.came });
+    if (blocked && await goOn(tabId)) {
+      // It may be stopped again on the way (a redirect to another site): asked about in turn.
+      ({ url } = await cdp.location(tabId));
+      const next = entry.blocked?.url ?? url;
+      const now = await tabAccess(tabId, next);
+      if (now.access !== 'allowed') throw refusal(now, next, { method: entry.blocked?.method, came: entry.blocked?.came });
+      return { url, site: now.site };
     }
     return { url, site: verdict.site };
   }
+
+  /** The navigation tavya stopped in this tab goes on (a GET: a form's POST is not sent again; it is only forgotten).
+   * True when it went. */
+  async function goOn(tabId) {
+    const entry = cdp.state(tabId);
+    const blocked = entry.blocked;
+    entry.blocked = undefined;
+    entry.held = undefined;
+    if (blocked?.method !== 'GET') return false;
+    entry.loading = true;
+    await cdp.send(tabId, 'Page.navigate', { url: blocked.url });
+    await cdp.settle(tabId);
+    return true;
+  }
+
+  /**
+   * On each policy tavya sends (a site just lent): every agents' tab held on its way to a site agents may use now goes
+   * on, without waiting for an agent's command, as it would have gone had the site been lent before. Only a GET (a
+   * form is not sent twice), and only while the tab is still held there (anywhere else it went since leaves it behind).
+   * Returns the tabs that went.
+   */
+  async function resumeHeld() {
+    const went = [];
+    for (const [tabId, entry] of cdp.tabs) {
+      const blocked = entry.blocked;
+      if (blocked?.method !== 'GET') continue;
+      const verdict = await tabAccess(tabId, blocked.url).catch(() => ({ access: 'ask' }));
+      // Decided while it looked (an agent's command took it on, or elsewhere): not this one's to move.
+      if (verdict.access !== 'allowed' || entry.blocked !== blocked) continue;
+      entry.blocked = undefined;
+      entry.held = undefined;
+      entry.loading = true;
+      went.push(tabId);
+      void Promise.resolve(cdp.attach(tabId)).then(() => cdp.send(tabId, 'Page.navigate', { url: blocked.url })).catch(() => { entry.loading = false; });
+    }
+    return went;
+  }
+
+  /**
+   * Where a navigation held in this tab came from: the site of the page that a server's redirect took on
+   * (`redirect`: Fetch names the request that caused it; its address is the last one let through in this tab),
+   * else of the page the tab shows (a link, or the page's own script). Only a site, never an address, and only a
+   * web page's: wording for tavya's ask, never a reason to lend anything.
+   */
+  async function cameFrom(tabId, entry, params) {
+    const redirect = typeof params.redirectedRequestId === 'string' && params.redirectedRequestId !== '' && typeof entry.going === 'string';
+    const before = redirect ? entry.going : (await cdp.location(tabId).catch(() => ({}))).url;
+    if (typeof before !== 'string' || !/^https?:/i.test(before)) return undefined;
+    // A site agents may use (lent, or open): judged by the policy alone (no look at sign-in data while Fetch holds the tab).
+    if ((await access(before, undefined, tabId, { quick: true }).catch(() => ({ access: 'blocked' }))).access === 'blocked') return undefined;
+    const from = siteKey(before);
+    return from ? { from, ...(redirect ? { redirect: true } : {}) } : undefined;
+  }
+
+  /** Where a held page's link goes: the task's Status in tavya (where its request is decided), on tavya's own host only,
+   * and only where the host can open it in a tab of the person's. */
+  async function heldLink(taskId) {
+    const link = taskId ? statusLinks.get(taskId) : undefined;
+    if (!link || typeof host.openForPerson !== 'function') return undefined;
+    const { consoleHosts = [], server } = await host.settings();
+    let parsed;
+    try { parsed = new URL(link); } catch { return undefined; }
+    const ours = [...consoleHosts, ...(server ? [new URL(server).host] : [])];
+    return /^https?:$/.test(parsed.protocol) && ours.includes(parsed.host) ? parsed.href : undefined;
+  }
+  /** The task's Status in tavya, by task (from the commands tavya sends: `task.status`). */
+  const statusLinks = new Map();
 
   /** After an action: where the page went, what it opened, and what tavya stopped on the way (a navigation that asks the person first). */
   async function outcome(tabId, pageId) {
@@ -211,13 +282,15 @@ export function agentCommands(host) {
     const files = entry.downloads.splice(0);
     const notes = entry.notes.splice(0);
     if (entry.blocked) {
-      const { url, method } = entry.blocked;
-      entry.blocked = undefined;
+      const { url, method, came } = entry.blocked;
       const verdict = await tabAccess(tabId, url);
+      // Still held (its tab shows tavya's held page): it goes on by itself once lent (resumeHeld), or on the next command.
       if (verdict.access !== 'allowed') {
-        const error = refusal(verdict, url, { acted: true, method });
+        const error = refusal(verdict, url, { acted: true, method, pageId, came });
         throw Object.assign(error, { extra: { ...error.extra, notes } });
       }
+      // Lent meanwhile: it goes on now.
+      await goOn(tabId);
     }
     return { ...(await pageInfo(tabId, pageId)), ...(notes.length ? { notes } : {}), ...(files.length ? { downloads: files } : {}) };
   }
@@ -296,6 +369,7 @@ export function agentCommands(host) {
   async function run({ name, args = {}, task }) {
     if (await host.stopped()) throw refuse('The person stopped agents in this browser.', { code: 'stopped' });
     if (!task?.id) throw refuse('No task', { code: 'bad_request' });
+    if (typeof task.status === 'string') statusLinks.set(task.id, task.status);
     const logged = async (site, outcomeText = 'done') => host.record({ taskId: task.id, num: task.num, site, action: name, outcome: outcomeText });
     // A dialog that opens meanwhile (a click's confirm()) holds up everything the page runs, the action's own last
     // step too: the answer comes now, naming the dialog, instead of when the command times out.
@@ -410,7 +484,14 @@ export function agentCommands(host) {
         // on to it (a GET; a form's POST is not sent again), going anywhere else leaves it behind.
         const stopped = state.blocked;
         state.blocked = undefined;
-        const resuming = type === 'reload' && stopped?.method === 'GET';
+        state.held = undefined;
+        // tavya's own `resume` (the page stopped on its way to a site just lent): it goes on, unless it already did by itself.
+        if (args.resume === true && stopped?.method !== 'GET') {
+          const result = await outcome(tabId, pageId);
+          await logged(String((await tabAccess(tabId, result.url)).site ?? ''));
+          return result;
+        }
+        const resuming = (type === 'reload' || args.resume === true) && stopped?.method === 'GET';
         if (resuming) { type = 'url'; target = stopped.url; }
         else if (type === 'url') target = String(args.url ?? '');
         else if (type === 'back' || type === 'forward') {
@@ -430,7 +511,7 @@ export function agentCommands(host) {
         // Not allowed yet: nothing happened, and the stopped navigation still waits for the person's answer.
         if (verdict.access !== 'allowed') {
           if (resuming) state.blocked = stopped;
-          throw refusal(verdict, target, resuming ? { method: stopped.method } : {});
+          throw refusal(verdict, target, resuming ? { method: stopped.method, came: stopped.came } : {});
         }
         state.loading = true;
         if (type === 'reload') await cdp.send(tabId, 'Page.reload', {});
@@ -639,10 +720,27 @@ export function agentCommands(host) {
       void (async () => {
         // The page's own navigations only (a frame is part of its page); a site with sign-in data is looked at first.
         const main = params.frameId === entry.mainFrameId;
-        const verdict = main ? await tabAccess(tabId, params.request.url).catch(() => ({ access: 'ask' })) : { access: 'allowed' };
-        if (verdict.access === 'allowed') return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
-        entry.blocked = { url: params.request.url, method: params.request.method };
-        return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
+        const url = String(params.request.url);
+        // The held page's one link, followed (by the person: agents cannot act on a held page): it opens in a tab of
+        // theirs, and this one stays held.
+        if (main && entry.held?.link && sameAddress(url, entry.held.link)) {
+          void Promise.resolve(host.openForPerson(entry.held.link)).catch(() => {});
+          return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' });
+        }
+        const verdict = main ? await tabAccess(tabId, url).catch(() => ({ access: 'ask', site: hostOf(url) })) : { access: 'allowed' };
+        if (verdict.access === 'allowed') {
+          // Where its next hop comes from, if a redirect takes it on to a site not lent.
+          if (main) entry.going = url;
+          return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+        }
+        // Held: tavya's page in its place, saying why (never Chrome's "blocked by Chrome").
+        const link = verdict.access === 'blocked' ? undefined : await heldLink(await host.taskOf(tabId)).catch(() => undefined);
+        const came = await cameFrom(tabId, entry, params);
+        entry.blocked = { url, method: params.request.method, ...(came ? { came } : {}) };
+        entry.held = { url, ...(link ? { link } : {}) };
+        return cdp.send(tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 200, responseHeaders: HELD_HEADERS,
+          body: heldBody({ ...verdict, url, ...(came ? { from: came.from, redirect: came.redirect } : {}), ...(link ? { link } : {}) }) })
+          .catch(() => cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }));
       })().catch(() => {});
     } else if (method === 'Page.windowOpen') {
       // The page itself (or a frame in it) opens a tab or window (a link to a new tab, window.open): its host claims it for the agent.
@@ -651,6 +749,11 @@ export function agentCommands(host) {
     } else if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
       // Another document in the tab (a reload too): what was filled there is gone with it.
       cdp.forgetSecrets(tabId);
+      // Anywhere but its held page: the stopped navigation is left behind (it no longer goes on by itself).
+      if (entry.blocked && typeof params.frame?.url === 'string' && !sameAddress(params.frame.url, entry.blocked.url)) {
+        entry.blocked = undefined;
+        entry.held = undefined;
+      }
     } else if (method === 'Page.frameStartedLoading' && params.frameId === entry.mainFrameId) {
       entry.loading = true;
     } else if ((method === 'Page.loadEventFired') || (method === 'Page.frameStoppedLoading' && params.frameId === entry.mainFrameId)) {
@@ -727,5 +830,14 @@ export function agentCommands(host) {
     return go();
   }
 
-  return { run, onEvent, access, checkPage };
+  return { run, onEvent, access, checkPage, resumeHeld };
+}
+
+/** The same address, its fragment aside (Chrome's request has none; the frame's may). */
+function sameAddress(a, b) {
+  try {
+    const x = new URL(a), y = new URL(b);
+    x.hash = ''; y.hash = '';
+    return x.href === y.href;
+  } catch { return false; }
 }
