@@ -123,3 +123,34 @@ export function translate(statement) {
     sql += ' RETURNING seq';
   return { sql };
 }
+
+/**
+ * A statement as a query runs it: its translation, how many statements its
+ * text holds and whether it is transaction control (both refused by query()).
+ * The same text always prepares the same way, so each is worked out once and
+ * kept: translating took a quarter of the CPU of a read sending a thousand
+ * statements (For me's counts over 150 projects, #1895), on every query of
+ * both processes. Bounded (least recently used goes); a statement longer than
+ * PREPARED_STATEMENT_MAX_CHARS (an IN list of thousands) is not kept.
+ */
+export const PREPARED_STATEMENT_LIMIT = 2000;
+const PREPARED_STATEMENT_MAX_CHARS = 8192;
+const prepared = new Map();
+
+export function prepareStatement(sql) {
+  const kept = prepared.get(sql);
+  if (kept) {
+    prepared.delete(sql);
+    prepared.set(sql, kept);
+    return kept;
+  }
+  const command = sql.replace(/^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, '');
+  const statement = Object.freeze({ ...translate(sql), statements: splitStatements(sql).length,
+    control: /^(BEGIN|COMMIT|ROLLBACK|START\s+TRANSACTION|END|ABORT|PREPARE\s+TRANSACTION)\b/i.test(command) });
+  if (sql.length > PREPARED_STATEMENT_MAX_CHARS) return statement;
+  prepared.set(sql, statement);
+  if (prepared.size > PREPARED_STATEMENT_LIMIT) prepared.delete(prepared.keys().next().value);
+  return statement;
+}
+
+export function preparedStatementCount() { return prepared.size; }

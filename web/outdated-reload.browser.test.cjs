@@ -67,6 +67,17 @@ const stamped = (file, build) => fs.readFileSync(path.join(__dirname, file), 'ut
           assert.ok(fake.sockets.length > sockets, 'the page reconnected');
           await page.clock.runFor(500);
         },
+        // A release heard out of sight: the page reloads at its own moment within the spread (#1895), not at once.
+        async reloadAfterDeploy(options) {
+          let loaded = false;
+          const load = page.waitForEvent('load', { timeout: 0 }).then(() => { loaded = true; });
+          await this.deploy(options);
+          for (let waited = 0; !loaded && waited <= 125_000; waited += 5_000) {
+            await page.clock.runFor(5_000).catch(() => { /* the page is reloading */ });
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          await load;
+        },
         async settle(ms = 65_000) { await page.clock.runFor(ms); } };
     };
     const chips = (page) => page.locator('.outdated-chip:visible');
@@ -86,7 +97,7 @@ const stamped = (file, build) => fs.readFileSync(path.join(__dirname, file), 'ut
       const before = await where();
       assert.ok(before.top > 0, 'scrolled up from the end');
       await t.hide();
-      await Promise.all([t.page.waitForEvent('load'), t.deploy()]);
+      await t.reloadAfterDeploy();
       await t.ready();
       await t.page.clock.runFor(500);
       assert.equal(t.loads(), 2, 'reloaded once');
@@ -109,7 +120,7 @@ const stamped = (file, build) => fs.readFileSync(path.join(__dirname, file), 'ut
       const t = await open('visible', { route: '' });
       await t.deploy();
       await chips(t.page).first().waitFor();
-      await t.settle();
+      await t.settle(125_000);
       assert.equal(t.loads(), 1, 'no reload under someone\'s eyes');
       assert.equal(await chips(t.page).count(), 1, 'the chip');
       await shoot(t);
@@ -171,7 +182,7 @@ const stamped = (file, build) => fs.readFileSync(path.join(__dirname, file), 'ut
     {
       const t = await open('cached');
       await t.hide();
-      await Promise.all([t.page.waitForEvent('load'), t.deploy({ build: '0123456789abcdef' })]);
+      await t.reloadAfterDeploy({ build: '0123456789abcdef' });
       await t.ready();
       await t.page.clock.runFor(500);
       assert.equal(t.loads(), 2, 'it tried once');
@@ -180,7 +191,7 @@ const stamped = (file, build) => fs.readFileSync(path.join(__dirname, file), 'ut
       await t.settle(3 * 65_000);
       assert.equal(t.loads(), 2, 'no loop');
       // A newer console still: one reload for it.
-      await Promise.all([t.page.waitForEvent('load'), t.deploy({ build: '00000000000000ff' })]);
+      await t.reloadAfterDeploy({ build: '00000000000000ff' });
       await t.ready();
       assert.equal(t.loads(), 3, 'a newer console gets its own reload');
       assert.equal(await t.page.locator('.outdated-chip').count(), 0);

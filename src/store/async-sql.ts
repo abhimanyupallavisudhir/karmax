@@ -1,7 +1,7 @@
 import { phase } from '../util/phases.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, types, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
-import { splitStatements, translate } from './postgres-sql.mjs';
+import { prepareStatement, splitStatements } from './postgres-sql.mjs';
 import { LiveWaits } from '../util/live-waits.js';
 
 /** Requests one process may have admitted to the database at once, waiting
@@ -312,12 +312,9 @@ export class AsyncPostgres {
   async result<T extends QueryResultRow = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<Pick<QueryResult<T>, 'rows' | 'rowCount'>> {
     const scope = this.transactionScope.getStore();
     if (scope && !scope.active) throw new Error('transaction is already closed: a query started inside it ran after it ended (something it started was not awaited; await it, or start it once the transaction commits: afterCommit)');
-    const statements = splitStatements(sql);
-    if (statements.length > 1) throw new Error('query() accepts one statement; use exec() for a batch');
-    const command = sql.replace(/^(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, '');
-    if (/^(BEGIN|COMMIT|ROLLBACK|START\s+TRANSACTION|END|ABORT|PREPARE\s+TRANSACTION)\b/i.test(command))
-      throw new Error('use transaction() for transaction control');
-    const translated = translate(sql);
+    const translated = prepareStatement(sql);
+    if (translated.statements > 1) throw new Error('query() accepts one statement; use exec() for a batch');
+    if (translated.control) throw new Error('use transaction() for transaction control');
     if (translated.skip) return { rows: [], rowCount: 0 };
     const execute = async () => {
       try {

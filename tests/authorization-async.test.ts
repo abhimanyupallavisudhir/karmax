@@ -42,6 +42,20 @@ describe.each(storeBackends)('authorization readers ($name)', ({ open }) => {
       expect(reads).toHaveBeenCalledTimes(1);
     }
     reads.mockRestore();
+    // Many projects in one read (For me's counts and the project list ask for all a person reaches, #1895), each as alone.
+    const third = (await store.createProject('Third', {}, org.id));
+    (await store.setProjectMembership(third.id, { kind: 'user', userId: 'team' }, 'viewer'));
+    const projects = [project, other, third, { id: 'proj_missing', organizationId: org.id }];
+    const batch = vi.spyOn(store.db, 'prepare');
+    for (const principal of ['root', 'admin', 'maintainer', 'member', 'team', 'all', 'shadow', 'unknown', '']) {
+      batch.mockClear();
+      const each = await auth.capabilitiesForProjectsAsync(principal && `user:${principal}`, projects);
+      if (principal) expect(batch).toHaveBeenCalledTimes(1);
+      for (const one of projects)
+        expect(each.get(one.id)).toEqual(await auth.capabilitiesAsync(principal && `user:${principal}`, one.id, one.organizationId));
+    }
+    expect((await auth.capabilitiesForProjectsAsync('user:member', [])).size).toBe(0);
+    batch.mockRestore();
     expect(allows(await auth.capabilitiesAsync('user:root', project.id), 'workflow:install')).toBe(true);
     expect(allows(await auth.capabilitiesAsync('user:admin', project.id), 'workflow:install')).toBe(false);
     expect(allows(await auth.capabilitiesAsync('user:maintainer', project.id), 'organization:delete')).toBe(false);

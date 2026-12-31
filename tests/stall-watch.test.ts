@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { describeStall, EventLoopStall, stallThresholdMs, SUMMARIZE, watchStalls, type StallReport, type StallWatch } from '../src/runtime/stall-watch.js';
+import { describeBusy, describeStall, EventLoopStall, stallThresholdMs, SUMMARIZE, watchStalls, type BusyReport, type StallReport, type StallWatch } from '../src/runtime/stall-watch.js';
 import { errorFingerprint } from '../src/platform/error-reports.js';
 
 let watch: StallWatch | undefined;
@@ -96,4 +96,32 @@ it('is on at a second by default, and off at 0', () => {
   expect(stallThresholdMs({ KARMAX_STALL_REPORT_MS: '2500' })).toBe(2_500);
   expect(stallThresholdMs({ KARMAX_STALL_REPORT_MS: '0' })).toBe(0);
   expect(watchStalls({ thresholdMs: 0, report: () => {} })).toBeUndefined();
+});
+
+// #1895: a deploy's new app ran at 100% CPU for a minute and every route took
+// seconds, yet its loop never stood still for 1 s, so nothing said what ran.
+// A loop kept busy (here 40 ms at a time, yielding between) is named too.
+it('names what keeps the event loop busy without ever stopping it, once per gap', async () => {
+  const busy: BusyReport[] = [];
+  watch = watchStalls({ thresholdMs: 5_000, report: () => {}, busy: { share: 0.8, forMs: 600, sampleMs: 400, gapMs: 60_000, report: (report) => busy.push(report) } });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const end = Date.now() + 3_000;
+  while (Date.now() < end && !busy.length) { holdTheLoopForATest(40); await new Promise((resolve) => setImmediate(resolve)); }
+  expect(busy).toHaveLength(1);
+  expect(busy[0]!.share).toBeGreaterThanOrEqual(0.8);
+  expect(busy[0]!.busyMs).toBeGreaterThanOrEqual(600);
+  expect(busy[0]!.samples).toBeGreaterThan(0);
+  expect(busy[0]!.top.map(({ frame }) => frame).join(' ')).toMatch(/(hold|freeze)TheLoopForATest/);
+  expect(describeBusy(busy[0]!)).toMatch(/^event loop busy \d+% for \d+(\.\d)? s: .*TheLoopForATest/);
+  // Busy again within the gap: no second report.
+  const again = Date.now() + 1_500;
+  while (Date.now() < again) { holdTheLoopForATest(40); await new Promise((resolve) => setImmediate(resolve)); }
+  expect(busy).toHaveLength(1);
+});
+
+it('never reports a loop that is mostly idle', async () => {
+  const busy: BusyReport[] = [];
+  watch = watchStalls({ thresholdMs: 5_000, report: () => {}, busy: { share: 0.8, forMs: 400, sampleMs: 200, gapMs: 60_000, report: (report) => busy.push(report) } });
+  for (let i = 0; i < 30; i++) { holdTheLoopForATest(10); await new Promise((resolve) => setTimeout(resolve, 40)); }
+  expect(busy).toEqual([]);
 });

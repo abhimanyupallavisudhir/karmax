@@ -5667,7 +5667,7 @@ export class Store {
 
   /** Internal scans do not recount the entire project for every page. Full
    * histories are opt-in; ordinary task lists/search retain compact projection. */
-  async *taskReadPages(projectId: string, options: { includeArchived?: boolean; includeConversation?: boolean;
+  async *taskReadPages(projectId: string | readonly string[], options: { includeArchived?: boolean; includeConversation?: boolean;
     /** Read only these tasks (an attempt or logical id) and drafts — a `for:` search's candidates. */
     candidateIds?: string[];
     /** Every attempt that passes the archive and candidate filters, not only
@@ -5685,16 +5685,26 @@ export class Store {
       ? ` AND (${draft} OR t.id IN (${candidates.map(() => '?').join(',')}) OR i.id IN (${candidates.map(() => '?').join(',')}))`
       : ` AND ${draft}` : '';
     const archive = this.taskArchivePredicate(options.includeArchived ?? true);
+    // Many projects are read as one (For me over every project a person
+    // reaches: one statement, not one per project, #1895), each project's
+    // tasks together, in the order the projects were given.
+    const projectIds = typeof projectId === 'string' ? [projectId] : [...projectId];
+    if (!projectIds.length) return;
+    const inProjects = projectIds.length === 1 ? 't.projectId=?' : `t.projectId IN (${projectIds.map(() => '?').join(',')})`;
     // With `attempts` the index lists attempts rather than logical tasks, in the
     // same order with each task's attempts in creation order.
-    const identities = await this.readRows<{ id: string }>(`SELECT ${options.attempts ? 't.id' : 'i.id'} FROM tasks t
+    const identities = await this.readRows<{ id: string; projectId: string }>(`SELECT ${options.attempts ? 't.id' : 'i.id'}, t.projectId FROM tasks t
       JOIN task_intents i ON i.id=t.intentId${options.attempts ? '' : ' AND i.principalAttemptId=t.id'}
-      JOIN tasks root ON root.id=i.id WHERE t.projectId=? AND ${notPullRequestSql(this.db.dialect)}${archive}${narrowed}
+      JOIN tasks root ON root.id=i.id WHERE ${inProjects} AND ${notPullRequestSql(this.db.dialect)}${archive}${narrowed}
       ORDER BY root.ord, root.createdAt, root.id${options.attempts ? ', t.attemptNumber, t.id' : ''}`,
-    [projectId, ...(candidates ?? []), ...(candidates ?? [])]);
+    [...projectIds, ...(candidates ?? []), ...(candidates ?? [])]);
+    if (projectIds.length > 1) {
+      const position = new Map(projectIds.map((id, index) => [id, index]));
+      identities.sort((a, b) => position.get(a.projectId)! - position.get(b.projectId)!);
+    }
     for (let offset = 0; offset < identities.length; offset += 200) {
       const ids = identities.slice(offset, offset + 200).map(row => row.id);
-      const page = await this.readTaskPage(projectId, { includeArchived: true },
+      const page = await this.readTaskPage(projectIds, { includeArchived: true },
         options.includeConversation ?? false, false, ids, options.attempts);
       const positions = new Map(ids.map((id, index) => [id, index]));
       const key = (task: TaskRecord) => options.attempts ? task.id : task.intentId!;
@@ -5718,16 +5728,18 @@ export class Store {
   /** A page of logical tasks, each read as its principal; or with `attempts`,
    *  the attempts `ids` names, each other than its task's principal marked
    *  `otherAttempt`. */
-  private async readTaskPage(projectId: string,
+  private async readTaskPage(projectId: string | readonly string[],
     options: { includeArchived?: boolean; limit?: number; offset?: number },
     includeConversation: boolean, includeTotal: boolean, ids?: string[], attempts = false) {
     const limit = options.limit ?? 200, offset = options.offset ?? 0;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0)
       throw new Error('limit must be 1–200 and offset must be a non-negative integer');
+    const projectIds = typeof projectId === 'string' ? [projectId] : [...projectId];
     const selection = ids ? ` AND ${attempts ? 't' : 'i'}.id IN (${ids.map(() => '?').join(',')})` : '';
+    const inProjects = projectIds.length === 1 ? 't.projectId=?' : `t.projectId IN (${projectIds.map(() => '?').join(',')})`;
     const from = `FROM tasks t JOIN task_intents i ON i.id=t.intentId${attempts ? '' : ' AND i.principalAttemptId=t.id'}
-      JOIN tasks root ON root.id=i.id WHERE t.projectId=? AND ${notPullRequestSql(this.db.dialect)}${this.taskArchivePredicate(options.includeArchived)}${selection}`;
-    const params = [projectId, ...(ids ?? [])];
+      JOIN tasks root ON root.id=i.id WHERE ${inProjects} AND ${notPullRequestSql(this.db.dialect)}${this.taskArchivePredicate(options.includeArchived)}${selection}`;
+    const params = [...projectIds, ...(ids ?? [])];
     const projection = includeConversation ? 't.*' : `t.id, t.num, t.projectId, t.listId, t.title, t.workflow,
       t.executionWorkflow, t.workflowVersion, t.params, t.createdAt, t.statusChangedAt, t.ord, t.parentTaskId,
       t.createdBy, t.createdVia, t.assignee, t.delegate, t.confirmationPolicy, t.intentId, t.attemptNumber, t.notes, t.titleManual,
@@ -7011,9 +7023,10 @@ export class Store {
    * (`payload.ask`: src/domain/permission-ask.ts): inbox id → text. */
   async inboxAsks(items: readonly InboxItem[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
-    for (const item of items) {
-      if (item.subject || !['approval-requested', 'needs-you', 'escalated', 'mentioned'].includes(item.kind)) continue;
-      const event = (await this.eventBySeq(item.taskId, item.eventSeq));
+    const asking = items.filter((item) => !item.subject && ['approval-requested', 'needs-you', 'escalated', 'mentioned'].includes(item.kind));
+    const events = await this.eventsAt(asking.map((item) => ({ taskId: item.taskId, seq: item.eventSeq })));
+    for (const item of asking) {
+      const event = events.get(Number(item.eventSeq));
       if (item.kind === 'approval-requested' || item.kind === 'needs-you') {
         // Plain, as every ask a device shows: a card's question is markdown ("Let agents use **google.com**…").
         const ask = event?.payload?.ask;
@@ -7039,9 +7052,10 @@ export class Store {
     const out = new Map<string, AlertText>();
     const headers = await this.taskHeaders(items.filter((item) => !item.subject).map((item) => item.taskId));
     const organizations = new Map<string, string | undefined>();
+    const events = await this.eventsAt(items.filter((item) => !item.subject).map((item) => ({ taskId: item.taskId, seq: item.eventSeq })));
     for (const item of items) {
       if (!organizations.has(item.organizationId)) organizations.set(item.organizationId, (await this.getOrganization(item.organizationId))?.name);
-      const event = item.subject ? undefined : (await this.eventBySeq(item.taskId, item.eventSeq));
+      const event = item.subject ? undefined : events.get(Number(item.eventSeq));
       const header = headers.get(item.taskId);
       out.set(item.id, alertText({ kind: item.kind, subject: item.subject as Record<string, unknown> | undefined,
         ...(header ? { task: { ...(header.num != null ? { num: header.num } : {}), title: header.title, ...(header.status ? { status: header.status } : {}) } } : {}),
@@ -9233,6 +9247,17 @@ export class Store {
     return (await this.readRows<any>('SELECT * FROM tags WHERE projectId = ? ORDER BY name', [projectId])).map(rowToTag);
   }
 
+  /** `listTagsAsync` of each project in one read, project after project in the order given. */
+  async listTagsForProjectsAsync(projectIds: readonly string[]): Promise<Tag[]> {
+    const tags: Tag[] = [];
+    for (let i = 0; i < projectIds.length; i += 500) {
+      const slice = projectIds.slice(i, i + 500);
+      tags.push(...(await this.readRows<any>(`SELECT * FROM tags WHERE projectId IN (${slice.map(() => '?').join(',')}) ORDER BY name`, slice)).map(rowToTag));
+    }
+    const position = new Map(projectIds.map((id, index) => [id, index]));
+    return tags.sort((a, b) => position.get(a.projectId)! - position.get(b.projectId)!);
+  }
+
   async getTag(id: string): Promise<Tag | undefined> {
     const r = (await this.db.prepare('SELECT * FROM tags WHERE id = ?').get(id)) as any;
     return r ? rowToTag(r) : undefined;
@@ -10064,6 +10089,30 @@ export class Store {
       UNION ALL SELECT 'team', CAST(teamId AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT) FROM team_memberships WHERE userId = ?
       UNION ALL SELECT 'orgMember', CAST(organizationId AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT) FROM organization_memberships WHERE userId = ?`,
     [project, principalId, `project:${project}`, `organization:${organizationId ?? ''}`, project, project, userId, userId]);
+  }
+
+  /**
+   * `capabilityInputsAsync` for many projects in one round trip: the
+   * principal's grants, teams and organizations once, and each project's
+   * organization, memberships and profiles, tagged with the project they
+   * answer (`d`). A read over every project a person reaches (For me's
+   * counts, the project list) decided each with one read: 150 projects sent
+   * 300 statements (#1895).
+   */
+  async capabilityInputsForProjectsAsync(principalId: string, projectIds: readonly string[], organizationIds: readonly string[] = []): Promise<Array<{ kind: string; a: string | null; b: string | null; c: string | null; d: string | null }>> {
+    if (!projectIds.length) return [];
+    const userId = principalId.startsWith('user:') ? principalId.slice(5) : '';
+    const ids = projectIds.map(() => '?').join(', ');
+    const scopes = [...projectIds.map((id) => `project:${id}`), ...organizationIds.map((id) => `organization:${id}`)];
+    return this.readRows(`SELECT 'organization' AS kind, CAST(id AS TEXT) AS a, CAST(COALESCE(organizationId, 'org_personal') AS TEXT) AS b, CAST(NULL AS TEXT) AS c, CAST(id AS TEXT) AS d FROM projects WHERE id IN (${ids})
+      UNION ALL SELECT 'grant', CAST(principalId AS TEXT), CAST(scopeKey AS TEXT), CAST(json AS TEXT), CAST(NULL AS TEXT) FROM principal_grants WHERE principalId = ?
+      UNION ALL SELECT 'profile', CAST(scopeKey AS TEXT), CAST(id AS TEXT), CAST(json AS TEXT), CAST(NULL AS TEXT) FROM authorization_profiles
+        WHERE scopeKey IN ('global', 'organization:org_personal', ${scopes.map(() => '?').join(', ')})
+          OR scopeKey IN (SELECT 'organization:' || COALESCE(organizationId, 'org_personal') FROM projects WHERE id IN (${ids}))
+      UNION ALL SELECT 'member', CAST(principal AS TEXT), CAST(role AS TEXT), CAST(joinedAt AS TEXT), CAST(projectId AS TEXT) FROM project_memberships WHERE projectId IN (${ids})
+      UNION ALL SELECT 'team', CAST(teamId AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT) FROM team_memberships WHERE userId = ?
+      UNION ALL SELECT 'orgMember', CAST(organizationId AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT) FROM organization_memberships WHERE userId = ?`,
+    [...projectIds, principalId, ...scopes, ...projectIds, ...projectIds, userId, userId]);
   }
 
   /**
@@ -11021,6 +11070,24 @@ export class Store {
     return ((await this.db.prepare(`SELECT * FROM events WHERE taskId = ? AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq`)
       .all(taskId, ...types)) as any[])
       .map(r => ({ seq: r.seq, type: r.type, taskId: r.taskId, ts: r.ts, payload: JSON.parse(r.payload) }));
+  }
+
+  /** `eventBySeq` of many (task, seq) pairs in one read per 500: seq → event, only where the event is that task's. */
+  async eventsAt(wanted: ReadonlyArray<{ taskId: string; seq: number }>): Promise<Map<number, KarmaxEvent & { seq: number }>> {
+    const out = new Map<number, KarmaxEvent & { seq: number }>();
+    const taskOf = new Map(wanted.filter((pair) => Number.isSafeInteger(pair.seq)).map((pair) => [Number(pair.seq), pair.taskId]));
+    const seqs = [...taskOf.keys()];
+    for (let i = 0; i < seqs.length; i += 500) {
+      const slice = seqs.slice(i, i + 500);
+      const rows = await this.readRows<{ seq: number; type: string; taskId: string; ts: number; payload: string }>(
+        `SELECT seq, type, taskId, ts, payload FROM events WHERE seq IN (${slice.map(() => '?').join(',')})`, slice);
+      for (const row of rows) {
+        const seq = Number(row.seq);
+        if (taskOf.get(seq) !== row.taskId) continue;
+        out.set(seq, { seq: row.seq, type: row.type, taskId: row.taskId, ts: row.ts, payload: JSON.parse(row.payload) });
+      }
+    }
+    return out;
   }
 
   async eventBySeq(taskId: string, seq: number): Promise<(KarmaxEvent & { seq: number }) | undefined> {

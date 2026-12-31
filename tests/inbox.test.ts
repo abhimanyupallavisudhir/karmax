@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -696,6 +696,37 @@ describe.each(storeBackends)('bulk inbox reads (UI-18) ($name)', ({ open }) => {
         .toEqual([expect.objectContaining({ id: item!.id, unread: false })]);
       expect((await f.inbox())[0]!.unread).toBe(false);
       expect(await f.store.markInboxMany('reviewer', f.organization.id, [])).toEqual([]);
+    } finally { await f.store.close(); }
+  });
+
+  // GET /api/inbox read each row's event on its own, twice (its ask, its alert): 300 statements for 150 rows (#1895).
+  it('reads the events of every row at once, each the same as alone', async () => {
+    const f = await fixture(open);
+    try {
+      for (let i = 0; i < 12; i++) {
+        const { task } = await f.other(`Ask ${i}`, { status: 'waiting', waitingFor: { kind: 'human', audience: ['user:reviewer'], detail: `Which way, ${i}?` } });
+        await f.store.appendEvent({ taskId: task.id, type: 'view.updated', ts: Date.now(),
+          payload: { stage: 'do', status: 'waiting', waitingFor: 'human', waitingDetail: `Which way, ${i}?` } });
+      }
+      await f.store.appendEvent({ taskId: f.task.id, type: 'permission.approval-requested', ts: Date.now(),
+        payload: { requestId: 'request', recipients: ['reviewer'], ask: 'Let agents use **example.org**?' } });
+      const rows = await f.inbox();
+      expect(rows.length).toBeGreaterThanOrEqual(13);
+      const alone = { asks: new Map<string, string>(), alerts: new Map<string, unknown>() };
+      for (const row of rows) {
+        for (const [id, text] of await f.store.inboxAsks([row])) alone.asks.set(id, text);
+        for (const [id, alert] of await f.store.inboxAlerts([row], 'tavya')) alone.alerts.set(id, alert);
+      }
+      const reads = vi.spyOn((f.store as any).db, 'prepare');
+      const asks = await f.store.inboxAsks(rows);
+      const alerts = await f.store.inboxAlerts(rows, 'tavya');
+      expect(reads.mock.calls.length).toBeLessThanOrEqual(6);
+      reads.mockRestore();
+      expect(asks).toEqual(alone.asks);
+      expect(alerts).toEqual(alone.alerts);
+      expect([...asks.values()]).toContain('Let agents use example.org?');
+      // A row whose event belongs to another task says nothing of that event.
+      expect(await f.store.eventsAt([{ taskId: 'task_other', seq: rows[0]!.eventSeq }])).toEqual(new Map());
     } finally { await f.store.close(); }
   });
 });

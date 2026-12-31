@@ -6946,6 +6946,7 @@ document.addEventListener('click', (event) => { if (event.target?.closest?.('[da
 /** The server serves `next`: a newer console than this page runs? Then the chip, and a reload if nobody would notice. */
 function noteConsoleRevision(next) {
   if (!consoleRevisionChanged(S.meta?.consoleRevision, next)) return false;
+  if (next !== outdatedRevision) outdatedReloadAt = Date.now() + Math.random() * OUTDATED_SPREAD_MS;
   outdatedRevision = next;
   // A form this console refused may be one the new console shows (formProblemHtml).
   if (!S.consoleOutdated) {
@@ -6968,8 +6969,16 @@ function noteConsoleRevision(next) {
 // cache) shows the chip and never reloads again for it.
 const OUTDATED_RELOAD_KEY = 'tavya:outdated-reload';
 const OUTDATED_RETRY_MS = 30_000;
+// Every open tab hears a deploy in the same second (its socket moves to the new
+// app), and a page out of sight reloaded at once: its whole page load, from
+// every tab together, kept the new app busy for minutes, and every route slow
+// for everyone (#1895). So each waits a moment of its own, at random within
+// this window: nobody sees a page out of sight reload a minute later.
+const OUTDATED_SPREAD_MS = 120_000;
 let outdatedRevision = '';
 let outdatedRetry = 0;
+// When this page may reload for `outdatedRevision` at the earliest (its moment in the spread).
+let outdatedReloadAt = 0;
 // The phone apps' web view may stay "visible" in the background: the app says it paused.
 let appPaused = false;
 // A page being left (a reload, another address) is hidden too as it goes: not by the person.
@@ -7026,6 +7035,9 @@ function conversationScrollToKeep() {
 function reloadWhenSafe() {
   clearTimeout(outdatedRetry);
   if (!outdatedRevision || !outOfSight() || outdatedReload()?.revision === outdatedRevision) return;
+  // Its moment in the spread has not come: look again then, if still out of sight.
+  const wait = outdatedReloadAt - Date.now();
+  if (wait > 0) { outdatedRetry = setTimeout(reloadWhenSafe, wait); return; }
   // Something unsent, or the server not reachable (offline, mid-deploy): look again later, while still out of sight.
   if (unsentWork() || !navigator.onLine || !S.wsOnline) { outdatedRetry = setTimeout(reloadWhenSafe, OUTDATED_RETRY_MS); return; }
   const marker = { revision: outdatedRevision, build: CONSOLE_BUILD, at: `${location.pathname}${location.search}${location.hash}`, scroll: conversationScrollToKeep() };
