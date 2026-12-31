@@ -41,6 +41,7 @@ import type { Store } from '../store/db.js';
 import type { ObjectStore } from '../store/objects.js';
 import type { AgentHistoryArchive, ArchivedHistoryFile } from '../store/agent-histories.js';
 import { openCompressed, organizationKey, sealCompressed } from '../world/chunk-store.js';
+import { concurrentMap } from '../util/concurrent-map.js';
 
 const DAY = 24 * 60 * 60_000;
 export const HISTORY_PREFIX = 'agent-histories';
@@ -51,6 +52,9 @@ export const HISTORY_USE_HOLD_MS = DAY;
 const GATEWAY_HOMES = 'gateway-homes';
 const SESSION_ID = /^[a-zA-Z0-9_-]{8,160}$/;
 const CODEX_ID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+/** File reads in flight while scanning or hashing: enough to keep the disk
+ * busy, few enough not to fill libuv's four threads for everyone else. */
+const SCAN_CONCURRENCY = 16;
 
 /** Days without a write after which a finished task's history moves to the
  * object store; 0 turns archiving off. */
@@ -185,7 +189,7 @@ export class HistoryArchive {
     await this.deps.store.pruneAgentHistoryUses(usedBefore);
     const held = await this.deps.store.heldAgentSessions(idleBefore);
     const used = await this.deps.store.agentHistoriesUsedSince(usedBefore);
-    const sessions = this.localSessions();
+    const sessions = await this.localSessions();
     const keep = (reason: string, unit: LocalSession) => {
       const entry = report.kept[reason] ??= { sessions: 0, bytes: 0 };
       entry.sessions++; entry.bytes += sizeOf(unit);
@@ -234,7 +238,7 @@ export class HistoryArchive {
     const previous = await this.deps.store.agentHistoryArchive(unit.home, unit.session);
     const id = `ah_${crypto.randomBytes(12).toString('hex')}`;
     let reused = !!previous;
-    const hashes = unit.files.map((file) => ({ ...file, sha256: fileSha256(safeJoin(home, file.path)) }));
+    const hashes = await concurrentMap(unit.files, 4, async (file) => ({ ...file, sha256: await fileSha256(safeJoin(home, file.path)) }));
     if (previous) {
       const before = new Map(previous.files.map((file) => [file.path, file]));
       reused = hashes.length === previous.files.length
@@ -284,17 +288,17 @@ export class HistoryArchive {
     try {
       replaced = await this.deps.store.commitAgentHistoryArchive(archive, usedBefore, () => moveAsideIfUnchanged(home, aside, unit));
     } catch (error) {
-      putBack(home, aside);
+      await putBack(home, aside);
       if (!reused) await this.discard(written);
       throw error;
     }
     if (replaced === false) {
-      putBack(home, aside);
+      await putBack(home, aside);
       if (!reused) await this.discard(written);
       return false;
     }
-    fs.rmSync(aside, { recursive: true, force: true });
-    removeEmptySessionDirectories(home, unit);
+    await fs.promises.rm(aside, { recursive: true, force: true });
+    await removeEmptySessionDirectories(home, unit);
     if (replaced) await this.discard(replaced.files.flatMap((file) => file.parts.map((part) => part.key)));
     return reused ? 0 : storedBytes;
   }
@@ -302,14 +306,14 @@ export class HistoryArchive {
   /** Files an interrupted archive set aside: gone for good once its record
    * committed (and was not restored since), else put back. */
   async settleSetAside(): Promise<void> {
-    for (const home of this.homes()) {
+    for (const home of await this.homes()) {
       const root = path.join(this.deps.root, home, ASIDE);
-      for (const entry of entries(root)) {
+      for (const entry of await readEntries(root)) {
         if (!entry.isDirectory()) continue;
         const archive = await this.deps.store.agentHistoryArchiveById(entry.name);
         const aside = path.join(root, entry.name);
-        if (archive && archive.home === home && archive.restoredAt === undefined) fs.rmSync(aside, { recursive: true, force: true });
-        else putBack(path.join(this.deps.root, home), aside);
+        if (archive && archive.home === home && archive.restoredAt === undefined) await fs.promises.rm(aside, { recursive: true, force: true });
+        else await putBack(path.join(this.deps.root, home), aside);
       }
     }
   }
@@ -327,25 +331,25 @@ export class HistoryArchive {
   }
 
   /** Every config home: `<root>/<home>`, `<root>/organizations/<org>/<home>`, `<root>/gateway-homes/<org>/<provider>`. */
-  private homes(): string[] {
-    const list = (relative: string) => {
-      try { return fs.readdirSync(path.join(this.deps.root, relative), { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); }
-      catch { return []; }
-    };
+  private async homes(): Promise<string[]> {
+    const list = async (relative: string) =>
+      (await readEntries(path.join(this.deps.root, relative))).filter((e) => e.isDirectory()).map((e) => e.name);
     const homes: string[] = [];
-    for (const name of list('')) {
+    for (const name of await list('')) {
       if (name === 'organizations' || name === GATEWAY_HOMES) {
-        for (const organization of list(name)) for (const home of list(path.join(name, organization)))
+        for (const organization of await list(name)) for (const home of await list(path.join(name, organization)))
           homes.push(path.join(name, organization, home));
       } else homes.push(name);
     }
     return homes;
   }
 
-  /** The sessions on the host, grouped by home and session id. */
-  localSessions(): LocalSession[] {
+  /** The sessions on the host, grouped by home and session id. Asynchronous
+   * on purpose: it runs right after a deploy, when the host's disk is busiest,
+   * and its synchronous walk held tavya.io's new app still for 2.3 s (#1897). */
+  async localSessions(): Promise<LocalSession[]> {
     const units: LocalSession[] = [];
-    for (const home of this.homes()) {
+    for (const home of await this.homes()) {
       const root = path.join(this.deps.root, home);
       const byId = new Map<string, LocalSession>();
       const unit = (provider: 'claude' | 'codex', session: string) => {
@@ -354,34 +358,38 @@ export class HistoryArchive {
         if (!found) byId.set(id, found = { home, provider, session, files: [], bases: [] });
         return found;
       };
-      const add = (into: LocalSession, file: string) => {
-        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (stat?.isFile() && !file.endsWith('.karmax-tmp'))
-          into.files.push({ path: path.relative(root, file), bytes: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
-      };
       // Claude: projects/<cwd>/<id>.jsonl and projects/<cwd>/<id>/**.
-      for (const project of entries(path.join(root, 'projects'))) {
+      const claude: Array<[LocalSession, string]> = [];
+      for (const project of await readEntries(path.join(root, 'projects'))) {
         if (!project.isDirectory()) continue;
         const directory = path.join(root, 'projects', project.name);
-        for (const entry of entries(directory)) {
+        for (const entry of await readEntries(directory)) {
           const id = entry.isFile() && entry.name.endsWith('.jsonl') ? entry.name.slice(0, -'.jsonl'.length)
             : entry.isDirectory() ? entry.name : undefined;
           if (!id || !SESSION_ID.test(id)) continue;
           const into = unit('claude', id);
-          if (entry.isFile()) add(into, path.join(directory, entry.name));
-          else for (const file of walk(path.join(directory, entry.name))) add(into, file);
+          if (entry.isFile()) claude.push([into, path.join(directory, entry.name)]);
+          else for (const file of await walkFiles(path.join(directory, entry.name))) claude.push([into, file]);
         }
       }
       // Codex: rollouts named by their thread id, active or archived.
+      const codex: Array<[LocalSession, string]> = [];
       for (const top of ['sessions', 'archived_sessions'])
-        for (const file of walk(path.join(root, top))) {
+        for (const file of await walkFiles(path.join(root, top))) {
           const id = CODEX_ID.exec(path.basename(file))?.[1];
-          if (!id) continue;
-          const into = unit('codex', id);
-          add(into, file);
-          const base = codexBase(file);
-          if (base && !into.bases.includes(base)) into.bases.push(base);
+          if (id) codex.push([unit('codex', id), file]);
         }
+      const measured = await concurrentMap([...claude, ...codex], SCAN_CONCURRENCY, async ([into, file]) => {
+        const stat = await fs.promises.lstat(file).catch(() => undefined);
+        const base = into.provider === 'codex' && stat?.isFile() ? await codexBase(file) : undefined;
+        return { into, file, stat, base };
+      });
+      // In walk order, as before: a session's files keep their order.
+      for (const { into, file, stat, base } of measured) {
+        if (stat?.isFile() && !file.endsWith('.karmax-tmp'))
+          into.files.push({ path: path.relative(root, file), bytes: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
+        if (base && !into.bases.includes(base)) into.bases.push(base);
+      }
       // A Claude session directory without its transcript is not a session to move.
       units.push(...[...byId.values()].filter((each) => each.files.length
         && (each.provider === 'codex' || each.files.some((file) => file.path.endsWith(`${each.session}.jsonl`)))));
@@ -406,56 +414,58 @@ function safeJoin(home: string, relative: string): string {
 const sizeOf = (unit: LocalSession) => unit.files.reduce((sum, file) => sum + file.bytes, 0);
 const newest = (unit: LocalSession) => Math.max(...unit.files.map((file) => file.mtimeMs));
 
-function entries(directory: string): fs.Dirent[] {
-  try { return fs.readdirSync(directory, { withFileTypes: true }); } catch { return []; }
+async function readEntries(directory: string): Promise<fs.Dirent[]> {
+  try { return await fs.promises.readdir(directory, { withFileTypes: true }); } catch { return []; }
 }
 
-function walk(directory: string): string[] {
+/** Every file under `directory`, depth first in directory order. */
+async function walkFiles(directory: string): Promise<string[]> {
   const files: string[] = [];
-  for (const entry of entries(directory)) {
+  for (const entry of await readEntries(directory)) {
     const full = path.join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...walk(full));
+    if (entry.isDirectory()) files.push(...await walkFiles(full));
     else if (entry.isFile()) files.push(full);
   }
   return files;
 }
 
-function fileSha256(file: string): string {
+async function fileSha256(file: string): Promise<string> {
   const hash = crypto.createHash('sha256');
-  const fd = fs.openSync(file, 'r');
+  const handle = await fs.promises.open(file, 'r');
   try {
     const buffer = Buffer.alloc(4 * 1024 * 1024);
-    for (let bytes; (bytes = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0;) hash.update(buffer.subarray(0, bytes));
-  } finally { fs.closeSync(fd); }
+    for (let bytes; (bytes = (await handle.read(buffer, 0, buffer.length, null)).bytesRead) > 0;) hash.update(buffer.subarray(0, bytes));
+  } finally { await handle.close(); }
   return hash.digest('hex');
 }
 
 async function* fileParts(file: string): AsyncGenerator<[number, Buffer]> {
-  const fd = fs.openSync(file, 'r');
+  const handle = await fs.promises.open(file, 'r');
   try {
     for (let n = 0; ; n++) {
       const buffer = Buffer.alloc(HISTORY_PART_BYTES);
       let filled = 0;
-      for (let bytes; filled < buffer.length && (bytes = fs.readSync(fd, buffer, filled, buffer.length - filled, null)) > 0;) filled += bytes;
+      for (let bytes; filled < buffer.length && (bytes = (await handle.read(buffer, filled, buffer.length - filled, null)).bytesRead) > 0;) filled += bytes;
       if (filled === 0 && n > 0) return;
       yield [n, buffer.subarray(0, filled)];
       if (filled < buffer.length) return;
     }
-  } finally { fs.closeSync(fd); }
+  } finally { await handle.close(); }
 }
 
 /** A Codex rollout's `history_base` thread, from its first line. */
-function codexBase(file: string): string | undefined {
-  const fd = fs.openSync(file, 'r');
+async function codexBase(file: string): Promise<string | undefined> {
+  let handle: fs.promises.FileHandle | undefined;
   try {
+    handle = await fs.promises.open(file, 'r');
     const buffer = Buffer.alloc(64 * 1024);
-    const bytes = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    const { bytesRead: bytes } = await handle.read(buffer, 0, buffer.length, 0);
     const line = buffer.subarray(0, bytes);
     const end = line.indexOf(10);
     const record = JSON.parse(line.subarray(0, end < 0 ? bytes : end).toString('utf8'));
     const base = record?.type === 'session_meta' ? record.payload?.history_base?.thread_id : undefined;
     return typeof base === 'string' && SESSION_ID.test(base) ? base : undefined;
-  } catch { return undefined; } finally { fs.closeSync(fd); }
+  } catch { return undefined; } finally { await handle?.close(); }
 }
 
 /** Where an archive sets a session's files aside until its record commits. */
@@ -477,23 +487,25 @@ function moveAsideIfUnchanged(home: string, aside: string, unit: LocalSession): 
 }
 
 /** Put set-aside files back where they were, unless a copy is there again. */
-function putBack(home: string, aside: string): void {
-  for (const file of walk(aside)) {
+async function putBack(home: string, aside: string): Promise<void> {
+  for (const file of await walkFiles(aside)) {
     const target = safeJoin(home, path.relative(aside, file));
-    if (fs.existsSync(target)) continue;
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-    fs.renameSync(file, target);
+    if (await exists(target)) continue;
+    await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+    await fs.promises.rename(file, target);
   }
-  fs.rmSync(aside, { recursive: true, force: true });
+  await fs.promises.rm(aside, { recursive: true, force: true });
 }
 
 /** A Claude session's `projects/<cwd>/<id>/` directory, once empty. */
-function removeEmptySessionDirectories(home: string, unit: LocalSession): void {
+async function removeEmptySessionDirectories(home: string, unit: LocalSession): Promise<void> {
   if (unit.provider !== 'claude') return;
   for (const file of unit.files) {
     const parts = file.path.split(/[\\/]/);
     if (parts.length <= 3) continue;
     const directory = path.join(home, ...parts.slice(0, 3));
-    if (fs.existsSync(directory) && walk(directory).length === 0) fs.rmSync(directory, { recursive: true, force: true });
+    if (await exists(directory) && (await walkFiles(directory)).length === 0) await fs.promises.rm(directory, { recursive: true, force: true });
   }
 }
+
+const exists = (target: string) => fs.promises.access(target).then(() => true, () => false);
