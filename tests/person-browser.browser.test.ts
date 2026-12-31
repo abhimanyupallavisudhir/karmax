@@ -360,14 +360,17 @@ it('an agent acts freely in its own tab group; only a site the browser is signed
 
   // 6. Lent once: the page held on its way there goes on by itself (no agent command), the agent is woken, and every
   // other task of Ada's then uses it, unasked.
-  const [, shopAgain] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
-  const [toUnion] = await turn(tool({ action: 'click', uid: shopAgain.snapshot.match(/uid=(\d+) link "My credit union"/)?.[1] }));
+  // Page 1 (held on its way to the bank, which was not lent) goes back to the shop.
+  const [, shopAgain] = await turn(`${tool({ action: 'navigate_page', url: shop, page_id: 1 })}\n${tool({ action: 'take_snapshot', page_id: 1 })}`);
+  const [toUnion] = await turn(tool({ action: 'click', page_id: 1, uid: shopAgain.snapshot.match(/uid=(\d+) link "My credit union"/)?.[1] }));
   expect(toUnion).toMatchObject({ status: 'waiting' });
-  const unionRequests = requests.filter((r) => r.includes('mycreditunion.example')).length;
+  // The page itself (not its favicon): loaded once, by the tab going on.
+  const unionLoads = () => requests.filter((r) => r === 'GET mycreditunion.example/').length;
+  const unionRequests = unionLoads();
   await answerFromForYou(home, /mycreditunion\.example/, 'Allow');
   expect((await api('GET', '/api/user/lent')).sites.map((s: any) => s.site)).toContain('mycreditunion.example');
   await expect.poll(async () => agentPage()?.title().catch(() => ''), { timeout: 15_000 }).toBe('Credit union');
-  expect(requests.filter((r) => r.includes('mycreditunion.example')).length).toBe(unionRequests + 1);
+  expect(unionLoads(), JSON.stringify(requests.filter((r) => r.includes('mycreditunion')))).toBe(unionRequests + 1);
   expect(await turn()).toEqual([]);
   const [union] = await turn(tool({ action: 'new_page', url: `http://mycreditunion.example:${sitePort}/` }));
   expect(union).toMatchObject({ status: 'done', title: 'Credit union' });
