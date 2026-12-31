@@ -20,7 +20,7 @@ async function main() {
   const paints = [];
   const view = { taskId: 'task', messages: [{ role: 'user', text: 'review' }] };
   const event = { seq: 10, type: 'agent.activity', payload: { role: 'do', kind: 'message', title: 'Findings' } };
-  const c = vm.createContext({ withStatusPending: v => v, statusClock: 0, automatic: (_name, run) => run(), requestsHeldUntil: 0, CONVERSATION_WINDOW: 100, STEP_WINDOW: 300, noteRowAskEvent: () => {}, rowAskEpoch: 0,
+  const c = vm.createContext({ withStatusPending: v => v, statusClock: 0, automatic: (_name, run) => run(), requestsHeldUntil: 0, CONVERSATION_WINDOW: 100, CONVERSATION_WINDOW_CHARS: 40000, FIRST_READ: { priority: 'high' }, LATER_READ: { priority: 'low' }, PAGE_LOAD: { sent: true, phases: {}, task: null }, taskLoadDrawn: () => {}, TASK_SLOW_MS: 8000, hostLocal: () => true, setTimeout: () => 0,  STEP_WINDOW: 300, noteRowAskEvent: () => {}, rowAskEpoch: 0,
     document: { hidden: false }, resourceReviewCache: new Map(), resourceInventoryCache: new Map(),
     S: { tasks: [], organizationId: 'org' }, term: null,
     DEFAULT_EXPLANATION_SETTINGS: {},

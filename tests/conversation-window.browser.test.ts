@@ -41,7 +41,8 @@ it('reads the newest messages of a long conversation, and earlier ones when aske
     await step('it opens on the newest 100', async () => {
       await page.goto(`${g.url}/acme/website/tasks/${num}`);
       await earlier.waitFor();
-      expect(reads).toContain(`/api/tasks/${task.id}?messages=100`);
+      // At most 100, and only as many as 40,000 characters hold (pramana#335): here, short ones, all 100.
+      expect(reads).toContain(`/api/tasks/${task.id}?messages=100&chars=40000`);
       expect(await rows()).toBe(100);
       expect((await earlier.innerText()).trim()).toBe('150 earlier messages');
       expect(await page.locator('#ck-thread [data-conversation-key="message:a249"]').count()).toBe(1);

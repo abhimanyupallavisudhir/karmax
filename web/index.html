@@ -24,6 +24,18 @@
   <body>
     <div class="action-progress" id="action-progress" role="progressbar" aria-label="Action in progress" hidden><span></span></div>
     <div id="app"></div>
+    <!-- Drawn with the page, before any script: hidden once the console draws into #app (styles.css, boot shell);
+         release-check.js says when it takes long or fails, with Try again. Never a blank page (pramana#335). -->
+    <div class="boot-shell" id="boot-shell" role="status" aria-busy="true">
+      <div class="boot-bar"><img class="boot-mark" src="/brand/icon.svg" alt="" width="22" height="22" /></div>
+      <div class="boot-rail"><img class="boot-mark" src="/brand/icon.svg" alt="" width="22" height="22" /><i></i><i></i><i></i></div>
+      <div class="boot-main">
+        <div class="boot-progress" aria-hidden="true"><span></span></div>
+        <div class="boot-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+        <span class="sr-only" id="boot-label">Loading…</span>
+        <div class="boot-note" id="boot-note" hidden><b id="boot-note-title"></b><span id="boot-note-text"></span><button class="btn primary" id="boot-retry" type="button">Try again</button></div>
+      </div>
+    </div>
     <div id="overlay-root"></div>
     <div id="modal-root"></div>
     <div class="toasts" id="toasts" role="status" aria-live="polite"></div>

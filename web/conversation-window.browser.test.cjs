@@ -44,7 +44,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await page.goto('http://console.test/org/workspace/tasks/1/checkin');
     const earlier = page.locator('#ck-thread [data-earlier-messages]');
     await earlier.waitFor();
-    assert.equal(reads[0], '/api/tasks/t?messages=100', 'the page reads the newest 100 messages');
+    assert.equal(reads[0], '/api/tasks/t?messages=100&chars=40000', 'the page reads the newest 100 messages (no more than 40,000 characters of them)');
     assert.equal(await rows(), 100);
     assert.equal(await shown('a449'), 1, 'the newest message is there');
     assert.equal(await shown('a349'), 0, 'one before the window is not');
@@ -56,7 +56,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     sockets.at(-1).send(JSON.stringify({ type: 'view.updated', taskId: 't', projectId: 'p', ts: Date.now(), payload: { stage: 'do', status: 'waiting' } }));
     await page.waitForFunction(() => true);
     await wait(400);
-    assert.match(reads[0] || '', /^\/api\/tasks\/t\?messages=100&known=/, 'the refresh names the revision it holds');
+    assert.match(reads[0] || '', /^\/api\/tasks\/t\?messages=100&chars=40000&known=/, 'the refresh names the revision it holds');
     assert.equal(await rows(), 100, 'and keeps what it shows');
 
     // Earlier: the next 200, the reader's place kept.
@@ -68,7 +68,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     });
     await earlier.click();
     await page.waitForFunction(() => document.querySelectorAll('#ck-thread [data-conversation-key^="message:"]').length === 300);
-    assert.equal(reads.at(-1), '/api/tasks/t/transcript?role=do&before=350&limit=200');
+    assert.equal(reads.at(-1), '/api/tasks/t/transcript?role=do&before=350&limit=200&chars=120000');
     const after = await page.evaluate(() => document.querySelector('#ck-thread [data-conversation-key="message:m350"]').getBoundingClientRect().top);
     assert.ok(Math.abs(after - before) < 2, `the row the reader was at stays put (${before} → ${after})`);
     assert.equal((await earlier.innerText()).trim(), '150 earlier messages');

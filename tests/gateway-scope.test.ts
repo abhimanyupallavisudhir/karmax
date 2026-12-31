@@ -490,7 +490,11 @@ describe('gateway request scope for bare-id routes', () => {
     const read = async (bearer: string) => {
       const page = await (await fetch(`${base}/api/tasks/${task.id}`, { headers: { authorization: `Bearer ${bearer}` } })).json() as any;
       const group = await (await fetch(`${base}/api/tasks/${task.id}/attempts`, { headers: { authorization: `Bearer ${bearer}` } })).json() as any;
-      return { page: page.needs, attempt: group.attempts.find((attempt: any) => attempt.id === task.id).lastView.needs };
+      const attempt = group.attempts.find((attempt: any) => attempt.id === task.id).lastView;
+      // An attempt as a list row has it: never its conversation (pramana#335), which the task's own view reads in windows.
+      expect(attempt).not.toHaveProperty('messages');
+      expect(attempt).not.toHaveProperty('transcripts');
+      return { page: page.needs, attempt: attempt.needs };
     };
     const full = await read(token);
     expect(full.page).toMatchObject({ kinds: ['permission'], open: 1 });

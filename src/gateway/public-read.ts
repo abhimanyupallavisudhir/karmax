@@ -24,7 +24,7 @@
 import type http from 'node:http';
 import type { KarmaxApi } from '../platform/api.js';
 import type { PublicView } from '../platform/public-view.js';
-import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
+import { CONVERSATION_CHARS_MAX, CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowChars, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { FileAccessError, FileNotFoundError, type FileNode, type FileSource, type OpenedFile, type ProjectFiles } from '../world/project-files.js';
 import type { PromotedArtifact } from '../domain/types.js';
 
@@ -155,16 +155,20 @@ export class PublicReads {
       if (!m[2]) {
         const size = conversationWindowSize(q.get('messages'));
         if (size === null) return this.send(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` }), true;
-        return ok(size ? windowedConversation(taskView, size, q.get('known') ?? undefined) : taskView);
+        const chars = conversationWindowChars(q.get('chars'));
+        if (chars === null) return this.send(res, 400, { error: `chars must be a whole number from 1 to ${CONVERSATION_CHARS_MAX}` }), true;
+        return ok(size ? windowedConversation(taskView, size, q.get('known') ?? undefined, chars || undefined) : taskView);
       }
       const around = q.get('around');
       const at = Number(q.get(q.has('after') ? 'after' : 'before'));
       const limit = conversationWindowSize(q.get('limit'));
       if ((around === null && (!Number.isSafeInteger(at) || at < 0)) || (around !== null && !around) || !limit)
         return this.send(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` }), true;
+      const chars = conversationWindowChars(q.get('chars'));
+      if (chars === null) return this.send(res, 400, { error: `chars must be a whole number from 1 to ${CONVERSATION_CHARS_MAX}` }), true;
       const role = q.get('role') ?? 'do';
       if (around !== null) return ok(conversationAround(taskView, role, around, limit));
-      return ok(q.has('after') ? conversationAfter(taskView, role, at, limit) : conversationSlice(taskView, role, at, limit));
+      return ok(q.has('after') ? conversationAfter(taskView, role, at, limit) : conversationSlice(taskView, role, at, limit, chars || undefined));
     }
     m = path.match(/^\/tasks\/([^/]+)\/artifacts\/([^/]+)(?:\/[^/]*)?$/);
     if (m) {

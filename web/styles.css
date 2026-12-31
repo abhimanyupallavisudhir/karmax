@@ -323,6 +323,36 @@ a { color: var(--accent); text-decoration: none; }
    Zero in a browser tab, whose own chrome is above the page. */
 :root { --inset-top: env(safe-area-inset-top, 0px); }
 #app { padding-top: var(--inset-top); }
+/* The boot shell (index.html): the console's frame, drawn with the page before
+   any script runs, until the console draws into #app (then it is hidden, so it
+   never shows over a page). Its note, Try again, is release-check.js's. */
+.boot-shell { position: fixed; inset: 0; display: grid; grid-template-columns: 232px 1fr; background: var(--paper); color: var(--ink-3); z-index: 1; }
+#app:not(:empty) ~ .boot-shell { display: none; }
+.boot-bar { display: none; }
+.boot-rail { background: var(--rail-bg); border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 12px; padding: 15px 14px; }
+.boot-mark { width: 22px; height: 22px; margin-bottom: 14px; }
+.boot-rail > i, .boot-lines > i { display: block; height: 10px; border-radius: 5px; background: var(--line); opacity: .7; }
+.boot-rail > i:nth-of-type(1) { width: 70%; } .boot-rail > i:nth-of-type(2) { width: 52%; } .boot-rail > i:nth-of-type(3) { width: 61%; }
+.boot-main { position: relative; display: flex; flex-direction: column; gap: 14px; padding: 72px 28px; max-width: 760px; width: 100%; box-sizing: border-box; margin: 0 auto; }
+.boot-lines { display: flex; flex-direction: column; gap: 14px; animation: pulse 1.6s ease-in-out infinite; }
+.boot-lines > i:nth-child(1) { width: 46%; height: 14px; } .boot-lines > i:nth-child(2) { width: 88%; } .boot-lines > i:nth-child(3) { width: 72%; }
+.boot-progress { position: fixed; inset: 0 0 auto; height: 2px; overflow: hidden; background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.boot-progress > span { display: block; width: 38%; height: 100%; background: var(--accent); animation: action-trace 1.2s cubic-bezier(.45, 0, .2, 1) infinite; }
+.boot-note { display: grid; justify-items: center; gap: 8px; margin-top: 18vh; text-align: center; }
+.boot-note[hidden] { display: none; }
+.boot-note > b { color: var(--ink); font-size: var(--fs-15); font-weight: 600; }
+.boot-note > button { margin-top: 6px; }
+.boot-shell[data-state] .boot-lines { display: none; }
+.boot-shell[data-state="failed"] .boot-progress { display: none; }
+@media (max-width: 720px) {
+  .boot-shell { grid-template-columns: 1fr; grid-template-rows: 52px 1fr; }
+  .boot-rail { display: none; }
+  .boot-bar { display: flex; align-items: center; padding: 0 12px; background: var(--rail-bg); border-bottom: 1px solid var(--line); }
+  .boot-bar .boot-mark { margin: 0 0 0 42px; }
+  .boot-main { padding: 28px 16px; }
+}
+@media (prefers-reduced-motion: reduce) { .boot-lines, .boot-progress > span { animation: none; } }
+
 /* How far the page starts below the window's top: nothing on a computer, the
    phone's bar on a phone. */
 :root { --shell-top: 0px; }

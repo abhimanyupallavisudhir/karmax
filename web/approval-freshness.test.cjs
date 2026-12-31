@@ -17,9 +17,9 @@ function page(server) {
       taskApprovalsFor: 't', taskApprovalsCount: 1 },
     taskRecord: () => ({ projectId: 'p' }), projectById: () => ({ organizationId: 'o' }), pendingCancellationView: v => v,
     renderTaskPage: () => {}, scheduleTaskPageRender: () => {}, showDraftPage: () => {},
-    CONVERSATION_WINDOW: 100, setTimeout, clearTimeout,
+    CONVERSATION_WINDOW: 100, CONVERSATION_WINDOW_CHARS: 40000, FIRST_READ: { priority: 'high' }, LATER_READ: { priority: 'low' }, PAGE_LOAD: { sent: true, phases: {}, task: null }, taskLoadDrawn: () => {}, TASK_SLOW_MS: 8000, hostLocal: () => false,  setTimeout, clearTimeout,
     // The task's view is read as a window of its conversation (taskViewUrl).
-    api: (url) => { reads.push(url.replace(/\?.*/, '')); return Promise.resolve(server(url.replace(/\?messages=\d+(?:&known=[^&]*)?$/, ''))); },
+    api: (url) => { reads.push(url.replace(/\?.*/, '')); return Promise.resolve(server(url.replace(/\?messages=\d+(?:&chars=\d+)?(?:&known=[^&]*)?$/, ''))); },
   });
   vm.runInContext(['refreshTask', 'fetchTaskView', 'taskViewUrl', 'adoptConversation', 'isSeries', 'showsTaskApprovals', 'holdUntil', 'rereadAtHoldEnd', 'ensureTaskApprovals'].map(fn).join('\n'), ctx);
   return { ctx, reads };
