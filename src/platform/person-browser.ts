@@ -473,7 +473,7 @@ export class PersonBrowser {
     const label = kind === 'computer' ? `${possessive(ownerName)} tavya browser` : `${possessive(ownerName)} browser`;
     const renewing = renewalPage && renewal!.owner === owner;
     const context: Context = { task, organizationId, person, owner, ownerName, label, input, kind, ...(renewing ? { renewing } : {}),
-      ...(project ? { project: slug(project.name), address: await this.taskAddress(task, project) } : {}) };
+      ...(project ? { project: slug(project.name), address: await this.taskAddress(task, project), status: await this.taskAddress(task, project, 'status') } : {}) };
     try {
       // The renewal's page goes nowhere else: its card covered Claude's consent page only.
       if (renewing && !internal.opensRenewal && action === 'navigate_page' && typeof input.args.url === 'string' && !renewalPageUrl(input.args.url))
@@ -569,7 +569,8 @@ export class PersonBrowser {
         await this.syncPolicy(connection);
         const sent = randomUUID();
         let result = await this.deps.hub.commandOn(connection, { taskId: task.id, ...(typeof args.page_id === 'number' ? { pageId: args.page_id } : {}),
-          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title, ...(context.project ? { project: context.project } : {}) },
+          name: command.name, args: command.args, task: { id: task.id, num: task.num, title: task.title, ...(context.project ? { project: context.project } : {}),
+            ...(context.status ? { status: context.status } : {}) },
           ...(approved ? { approved } : {}) }, COMMAND_MS, sent);
         // Its browser dropped while it ran (a silent drop the heartbeat ended, or the same browser reconnecting),
         // waited for up to RECONNECT_WAIT_MS (wiki features/person-devices § 3). A read, or a command that was never
@@ -636,7 +637,7 @@ export class PersonBrowser {
               minVersion: connection.app === 'desktop' ? DESKTOP_ORDINARY_FROM : CLI_ORDINARY_FROM }, task.id).catch(() => undefined);
           const notes = [clicked, went, refusedHere, unsure].filter(Boolean).join(' ');
           const answered = answer({ ...result.data, ...(notes ? { note: notes } : {}) }, ownerName);
-          return withTabLinks(clicked ? { ...answered, status: 'no_effect' } as BrowserAnswer : answered, context.address, command.name === 'new_page');
+          return withTabLinks(clicked ? { ...answered, status: 'no_effect' } as BrowserAnswer : answered, context.address, action === 'new_page');
         }
         let code = String(result.code ?? 'failed');
         // An older extension refuses a site of its sensitive categories as blocked: only tavya itself is.
@@ -648,7 +649,16 @@ export class PersonBrowser {
           if (!site) throw new Refused('failed', refusalText(code, result, ownerName));
           // tavya's browser on a computer opens every site (it holds no identity of the person's): one that refuses a site
           // judged it by categories of its own (an older one, tavya-error df96fe87b088163d). Nothing to borrow: its policy names the site now.
-          if (!(await this.nameRefused(connection, site))) await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined);
+          // A page held on its way there (tavya's held page in that tab; a browser from 1.9.0 says which): it goes on by itself once lent.
+          const held = result.acted === true && result.method === 'GET' && typeof result.page_id === 'number' ? result.page_id : undefined;
+          if (!(await this.nameRefused(connection, site)))
+            await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined, held);
+          // Lent now, and its page is held on the way: that page goes on (never a second tab for new_page; unless it already went by itself).
+          if (held !== undefined) {
+            if (command.name !== 'new_page' && command.name !== 'navigate_page') went = `Done; the page then went to ${site}, which ${ownerName} has lent to agents.`;
+            command = { name: 'navigate_page', args: { type: 'url', url, resume: true, page_id: held } };
+            continue;
+          }
           // Lent: refused before anything happened (opening a page, or acting on one on its way there), sent again it happens now.
           if (command.name === 'new_page' || command.name === 'navigate_page' || result.acted === false) continue;
           // Done, and its page was stopped on the way there: it goes on now (a GET; a form is not sent twice).
@@ -711,7 +721,7 @@ export class PersonBrowser {
    * used: borrowed only with a yes (wiki features/simple-permissions), asked through the one identity request
    * (Authorizer first). Lent already, or lent now: returns. Else `Waiting` (the request) or refused (declined).
    */
-  private async borrowSite(context: Context, site: string, reason: 'signed-in' | 'sso', via?: string): Promise<void> {
+  private async borrowSite(context: Context, site: string, reason: 'signed-in' | 'sso', via?: string, held?: number): Promise<void> {
     const { owner, task } = context;
     // A renewal its owner allowed covers Claude's own sites for its task.
     if (context.renewing && RENEWAL_SITES.includes(site)) { await this.grantRenewalSites(owner, task.id, [site]); return; }
@@ -724,17 +734,19 @@ export class PersonBrowser {
       throw new Refused('declined', `${context.ownerName} did not lend ${site} to agents. Continue without it, and don’t ask again unless they tell you to.`, { site });
     }
     await this.record(context, site, 'asked');
+    // The page held on its way there shows the person why (tavya's held page), and goes on by itself once lent.
+    const page = held !== undefined ? ` Page ${held} waits on its way there and goes on by itself once it is lent: don’t open it again.` : '';
     throw new Waiting(outcome.requestId, reason === 'sso'
-      ? `Signing in to ${site} with ${via ?? 'another account'} uses ${possessive(context.ownerName)} identity: asked them (or their Authorizer) to lend ${site} to agents. Pause; you are woken when they answer.`
-      : `${possessive(context.ownerName)} Chrome is signed in to ${site}: asked them (or their Authorizer) to lend it to agents. Pause; you are woken when they answer.`);
+      ? `Signing in to ${site} with ${via ?? 'another account'} uses ${possessive(context.ownerName)} identity: asked them (or their Authorizer) to lend ${site} to agents.${page} Pause; you are woken when they answer.`
+      : `${possessive(context.ownerName)} Chrome is signed in to ${site}: asked them (or their Authorizer) to lend it to agents.${page} Pause; you are woken when they answer.`);
   }
 
-  /** The task's address in the console (its pages' links add `#tab-<page>`). */
-  private async taskAddress(task: { id: string; num?: number }, project: { name: string; organizationId?: string }): Promise<string> {
+  /** The task's address in the console (its pages' links add `#tab-<page>`); `tab`: one of its tabs (its Status: a held page's link). */
+  private async taskAddress(task: { id: string; num?: number }, project: { name: string; organizationId?: string }, tab?: 'status'): Promise<string> {
     const { store } = this.deps;
     const organization = project.organizationId ? await store.getOrganization(project.organizationId).catch(() => undefined) : undefined;
     const pointer = await store.taskPointerAsync(task.id).catch(() => undefined);
-    return consoleOrigin() + taskPath(pointer ?? { id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization);
+    return consoleOrigin() + taskPath(pointer ?? { id: task.id, ...(task.num != null ? { num: task.num } : {}) }, project, organization, tab);
   }
 
   /**
@@ -1049,6 +1061,8 @@ type Context = { task: NonNullable<Awaited<ReturnType<Store['getTask']>>>; organ
   project?: string;
   /** The task's address in the console: its pages' links (withTabLinks). */
   address?: string;
+  /** The task's Status in the console, where its requests are decided: the link of a page held on its way to a site (lib/held-page.js). */
+  status?: string;
   /** The browser it runs in (once picked). */
   connection?: BrowserConnection };
 

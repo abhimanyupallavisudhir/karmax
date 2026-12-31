@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "tavya",
   "short_name": "tavya",
-  "version": "1.8.2",
+  "version": "1.9.0",
   "description": "Let your tavya agents work in your own browser, on the sites you're already signed in to, each task in a tab group of its own.",
   "homepage_url": "https://tavya.io/docs/browser-extension",
   "minimum_chrome_version": "125",

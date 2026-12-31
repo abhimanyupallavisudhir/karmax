@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.12.0
+
+**A page waiting for your OK says so.** When an agent's page in the app's browser is stopped on its way to a site agents may not use, the tab now shows a short tavya page that names the site and why, instead of Chrome's "This page has been blocked by Chrome". Once the site is open to agents, the tab goes on to where it was heading by itself.
+
 ## 1.11.1
 
 **Agents press a site's own buttons again.** Some sites build their buttons from parts (NatWest's online banking does), so the button's words sit in a separate piece the button only displays. An agent's click took those words for something covering the button and refused to press it. It now presses such a button, and still refuses one that something really covers.

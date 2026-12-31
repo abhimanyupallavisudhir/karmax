@@ -92,8 +92,12 @@ export interface PersonBrowserRouteDeps {
   renewals?: ModelLoginRenewals;
   /** Show tab: a task's pages in its person's own browser (src/platform/browser-pages.ts). */
   pages?: BrowserPages;
-  /** Whether the caller may read a task (its pages are listed only then). */
-  mayReadTask?(token: string, taskId: string): Promise<boolean>;
+  /**
+   * Whether the caller may read a task (its pages are listed only then), judged where that task is: a person's
+   * session is minted per scope, and `/api/user/browser/…` names none, so its own token holds no organization's
+   * rights (indike #96: every task outside the operator's organization was dropped). `req` is the caller's request.
+   */
+  mayReadTask?(caller: { req: http.IncomingMessage; record?: ScopedToken; token: string }, taskId: string): Promise<boolean>;
 }
 
 type Json = (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -163,7 +167,7 @@ export class PersonBrowserRoutes {
    * checked by src/domain/tab-input.ts) and painted frames (`ack`) to their browser. A browser too old to be driven
    * sends a picture every few seconds instead (`view`, saying so); an offline one is asked again until it is back.
    */
-  async tabView(ws: WebSocket, who: { userId: string; token: string; interactive: boolean; taskId: string; page?: number;
+  async tabView(ws: WebSocket, who: { userId: string; token: string; req: http.IncomingMessage; interactive: boolean; taskId: string; page?: number;
     maxWidth?: number; maxHeight?: number }): Promise<void> {
     const { pages, hub, store } = this.deps;
     const send = (message: Record<string, unknown>) => { if (ws.readyState === 1) ws.send(JSON.stringify(message)); };
@@ -191,7 +195,7 @@ export class PersonBrowserRoutes {
         if (allowed) hub.viewInput(viewId, events.slice(0, allowed));
       } else if (message.type === 'ack' && Number.isInteger(message.seq)) hub.viewAck(viewId, message.seq as number);
     });
-    const readable = !this.deps.mayReadTask || await this.deps.mayReadTask(who.token, taskId).catch(() => false);
+    const readable = !this.deps.mayReadTask || await this.deps.mayReadTask({ req: who.req, token: who.token }, taskId).catch(() => false);
     if (!readable) { send({ type: 'view', shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }); ws.close(1000); return; }
     const first = await pages.view(userId, taskId, page, { last: true });
     if (!open) return;
@@ -467,7 +471,7 @@ export class PersonBrowserRoutes {
         const pages = this.deps.pages;
         if (!themself) return json(res, 403, { error: 'Only the person can see or show the tabs open in their browser.' }), true;
         if (!pages) return json(res, 404, { error: 'not found' }), true;
-        const readable = async (taskId: string) => !this.deps.mayReadTask || await this.deps.mayReadTask(ctx.token, taskId).catch(() => false);
+        const readable = async (taskId: string) => !this.deps.mayReadTask || await this.deps.mayReadTask({ req, record: ctx.record, token: ctx.token }, taskId).catch(() => false);
         if (p === '/api/user/browser/pages') {
           if (method !== 'GET') return json(res, 405, { error: 'GET /api/user/browser/pages' }), true;
           const tasks: Record<string, unknown> = {};

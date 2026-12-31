@@ -3,6 +3,14 @@
 Each release's section here becomes its GitHub release's notes (`cli-v<version>`).
 Patch releases without a section carry fixes only.
 
+## 1.22.0
+
+**A page waiting for your OK says so.** When an agent's page in tavya's
+browser is stopped on its way to a site agents may not use, the tab now shows
+a short tavya page that names the site and why, instead of Chrome's "This page
+has been blocked by Chrome". Once the site is open to agents, the tab goes on
+to where it was heading by itself.
+
 ## 1.21.0
 
 **`tavya task finish`.** The button that ends a task's Review is now called
