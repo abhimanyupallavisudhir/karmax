@@ -84,7 +84,7 @@ beforeEach(async () => {
   sent = [];
   respond = onPage('https://www.onlinebanking.natwest.com');
   const connection = { id: 'c-owner', kind: 'extension', userId: 'owner', grantId: 'g-owner', device: { id: 'd-owner', browser: 'Chrome', version: '1.8.1' },
-    pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials: true, characters: true, pending: new Map(), alive: true,
+    pages: new Set<string>(), attached: new Map(), learned: new Set<string>(), decides: true, credentials: true, characters: true, focused: true, pending: new Map(), alive: true,
     lastHeard: Date.now(), connectedAt: Date.now(), policy: { version: 0, json: '', acked: 0, waiters: [] }, ws: { readyState: 1 } };
   Object.assign((gateway as any).browserHub, {
     pick: () => connection, online: () => [connection], whenOnline: async () => false, policyHeld: async () => true,

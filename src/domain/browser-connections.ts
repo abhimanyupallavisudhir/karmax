@@ -29,6 +29,8 @@ export interface BrowserEvent {
   /** "Chrome on macOS". */
   browser: string;
   version: string;
+  /** online: the extension's own ID (which copy: the store's, the first listing's, the zip's), when its hello said it (copies released after 2026-12-30). */
+  extension?: string;
   /** closed: the WebSocket close code. */
   code?: number;
   closer?: BrowserCloser;
@@ -84,7 +86,7 @@ export function browserCloseOf(code: number, words: string, endedBy?: string): {
 /** The gateway's log line for a connect or a close (ids only). */
 export function browserLogLine(event: BrowserEvent, userId: string): string {
   const who = `user ${userId} browser ${event.grant} profile ${event.device || '-'} (${event.browser || '?'} ${event.version || '?'})`;
-  if (event.event === 'online') return `[browser] connected: ${who}`;
+  if (event.event === 'online') return `[browser] connected: ${who}${event.extension ? ` extension ${event.extension}` : ''}`;
   const by = event.closer === 'tavya' ? `tavya (${event.reason})` : event.closer === 'network'
     ? 'the connection (ended without a close: network, VPN, sleep)' : `the extension${event.reason ? ` (${event.reason})` : ''}`;
   return `[browser] closed: ${who} code ${event.code ?? '-'} by ${by}; ${Math.max(0, event.at - (event.heard ?? event.at))} ms since last heard, up ${event.up ?? 0} s`;

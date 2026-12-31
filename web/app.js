@@ -11188,7 +11188,7 @@ async function actOnRowStep(taskId, stepId, ignoring) {
   return true;
 }
 /** A step's how as a tooltip: its words, without markdown. */
-function plainStepHow(how) { return String(how).replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
+function plainStepHow(how) { return String(how).replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`]+/g, '').replace(/\s+/g, ' ').trim(); }
 // One row per task draws everything it asks of the reader: the requests they
 // decide, the agent's quick question, its Review and, after them, its steps.
 // A question asked while a card is open hides neither (pramana#292).
@@ -41853,6 +41853,17 @@ function browserHistoryRows(history) {
     return `<tr><td class="setting-muted">${esc(when(e.at))}</td><td title="${esc(e.browser || '')}">${esc(e.kind === 'computer' ? 'tavya’s browser' : e.browser || 'Browser')}</td><td title="${esc(detail)}">${esc(browserHistoryWhat(e))}${e.count > 1 ? ` ×${e.count}` : ''}</td></tr>`;
   }).join('');
 }
+// A browser too old for agents' input (wiki features/person-devices § Outdated browsers): a chip whose tip says why and
+// what to do (its person's step), and the step's own button (the Chrome Web Store) or command to copy.
+function browserOutdatedHtml(b) {
+  const o = b.outdated;
+  if (!o) return '';
+  const tip = `Agents’ clicks may not register in ${b.version || 'this version'}: they need ${o.minimum} or later. ${plainStepHow(o.how)}`;
+  const action = o.link?.url && o.link.url.startsWith('https://')
+    ? `<a class="btn sm primary" href="${esc(o.link.url)}" target="_blank" rel="noopener" data-browser-update>${esc(o.link.label || 'Update')} ↗</a>`
+    : o.command ? `<button type="button" class="btn sm" data-browser-copy="${esc(o.command)}" title="${esc(`Copy: ${o.command}`)}" aria-label="Copy the update command">${ICON.copy} Update</button>` : '';
+  return `<span class="browser-outdated"><span class="chip failed">Outdated</span>${policyTip(tip)}${action}</span>`;
+}
 async function hydratePersonalBrowser(card) {
   const box = card.querySelector('.personal-browser');
   if (!box) return;
@@ -41868,7 +41879,7 @@ async function hydratePersonalBrowser(card) {
   // tavya's browser on a computer (`tavya relay`) is named so, its Chrome beside; its window stops it, so it has no sign-out here.
   const browsers = view.browsers.map((b) => `<div class="setting-row personal-row browser-row">
       <span class="setting-label"><span class="presence-dot${b.online ? ' on' : ''}" title="${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}"></span><span class="personal-what"><span class="personal-name">${esc(b.kind === 'computer' ? 'tavya’s browser' : b.browser)}</span><span class="personal-sites setting-muted" title="${esc([b.online ? 'Connected' : `Last seen ${fmtAgo(b.lastSeenAt)}`, b.kind === 'computer' ? b.browser : '', b.version].filter(Boolean).join(' · '))}">${b.online ? 'Connected' : `Last seen ${esc(fmtAgo(b.lastSeenAt))}`}${b.kind === 'computer' ? ` · ${esc(b.browser)}` : ''}${b.version ? ` · ${esc(b.version)}` : ''}</span></span></span>
-      <span class="setting-value"></span>
+      <span class="setting-value">${browserOutdatedHtml(b)}</span>
       <span class="setting-actions">${b.kind === 'computer' ? policyTip('A Chrome window of its own that tavya relay opens on your computer for your agents. Close it to stop it.')
         : `<button type="button" class="icon-btn" data-browser-signout="${esc(b.id)}" aria-label="Sign ${esc(b.browser)} out" title="Sign this browser out of tavya">${trashIcon()}</button>`}</span>
     </div>`).join('');
@@ -41903,6 +41914,8 @@ async function hydratePersonalBrowser(card) {
       value: String(view.signIns.length), body: signIns }) : '')
     + foldRow({ key: 'activity', cls: 'browser-log', name: `Activity ${policyTip('Which task used which site and what it did there. Never what the pages said.')}`, body: log || '<div class="queue-empty">Nothing yet.</div>' })
     + (view.history?.length ? foldRow({ key: 'history', cls: 'relay-history browser-history', name: 'Connection', body: `<table class="relay-history-table"><thead><tr><th>When</th><th>Browser</th><th>What</th></tr></thead><tbody>${browserHistoryRows(view.history)}</tbody></table>` }) : ''));
+  box.querySelectorAll('[data-browser-copy]').forEach((button) => button.addEventListener('click', () =>
+    copyToClipboard(button.dataset.browserCopy || '').then(() => toast('Copied: run it in a terminal'), () => toast('Could not copy', true))));
   box.querySelectorAll('[data-browser-signout]').forEach((button) => button.addEventListener('click', () =>
     send(`/api/user/browser/devices/${encodeURIComponent(button.dataset.browserSignout)}`, { method: 'DELETE' }, 'Signed out')));
   box.querySelectorAll(`select[${attr}][data-sharing]`).forEach((select) => select.addEventListener('change', () =>
@@ -43347,8 +43360,10 @@ function inboxRowLabel(item) {
   }
   // A person's one step for their browser or computer (wiki features/person-devices § The ask): how many tasks wait on it.
   if (item.subject?.kind === 'device') {
-    const n = (item.subject.tasks || []).length || 1;
-    return `${n} task${n === 1 ? '' : 's'} waiting`;
+    const n = (item.subject.tasks || []).length;
+    // An outdated browser's own step (wiki features/person-devices § Outdated browsers) needs no task to wait on it.
+    if (!n && item.subject.standing) return 'Outdated';
+    return `${n || 1} task${n === 1 || !n ? '' : 's'} waiting`;
   }
   if (item.subject?.kind === 'billing') return `Payment failed — pay by ${new Date(item.subject.graceEndsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
   if (item.subject?.kind === 'storage') return item.subject.stage === 'deleted'
@@ -43410,7 +43425,8 @@ function deviceStepHtml(item) {
   const step = item.subject || {};
   const kind = ['browser', 'computer-browser', 'screen'].includes(step.device) ? step.device : 'computer';
   const install = (kind === 'browser' || kind === 'screen') && step.cause === 'never'
-    ? `<a class="btn sm primary" href="/download${kind === 'browser' ? '#in-your-browser' : ''}" target="_blank" rel="noopener" data-device-install>Install ↗</a>` : '';
+    ? `<a class="btn sm primary" href="/download${kind === 'browser' ? '#in-your-browser' : ''}" target="_blank" rel="noopener" data-device-install>Install ↗</a>`
+    : step.link?.url && step.link.url.startsWith('https://') ? `<a class="btn sm primary" href="${esc(step.link.url)}" target="_blank" rel="noopener" data-device-link>${esc(step.link.label || 'Open')} ↗</a>` : '';
   return `<div class="row-ask row-steps device-step" data-device-step="${kind}">
     <div class="row-decision">
       ${step.command ? `<span class="row-ask-q device-cmd"><code>${esc(step.command)}</code><button type="button" class="btn sm copy-cmd" data-cmd="${esc(step.command)}" data-copy-icon="1" title="Copy" aria-label="Copy command">${ICON.copy}</button></span>` : ''}
@@ -45531,7 +45547,8 @@ function inboxItemRoute(item) {
   // A device step opens the first task waiting on it (its wait says what for).
   if (item?.subject?.kind === 'device') {
     const first = (item.subject.tasks || []).find((t) => t.projectId && projectById(t.projectId));
-    return first ? taskUrl(first.id, first) : null;
+    // An outdated browser's own step: its row in Profile → Browser & computer.
+    return first ? taskUrl(first.id, first) : item.subject.standing ? `${profileRoute()}#browser` : null;
   }
   const project = item?.task && projectById(item.task.projectId);
   if (!project) return null;

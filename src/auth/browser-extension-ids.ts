@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { STORE_EXTENSION_IDS } from '../domain/extension-ids.js';
 
 /**
  * The tavya browser extension's IDs (wiki features/browser-extension § Sign-in):
@@ -15,16 +16,8 @@ export function extensionIdFromKey(publicKeyBase64: string): string {
   return [...hex].map((digit) => String.fromCharCode(97 + parseInt(digit, 16))).join('');
 }
 
-/**
- * The listed copies' IDs (wiki ops/chrome-web-store): the store assigns one when the item is first uploaded.
- * `chrome` is the listing tavya.io links to (publisher tavya, under the owner's Google account, since
- * 2026-12-27); `chromeLegacy` is the first listing, unavailable since about 2026-12-21, whose installed
- * copies still sign in.
- */
-export const STORE_EXTENSION_IDS = {
-  chrome: 'bpldfmjddhjgnpkhceagkkcnlpkgnjpg',
-  chromeLegacy: 'mhonfehplnhlolcnadgcpiablgmdiclc',
-} as const;
+/** The listed copies' IDs (wiki ops/chrome-web-store): src/domain/extension-ids.ts. */
+export { STORE_EXTENSION_IDS };
 
 let bundled: string | undefined | null = null;
 export function bundledExtensionId(): string | undefined {

@@ -11,6 +11,13 @@ export const PERSON_BROWSER_ACTIONS = ['list_pages', 'new_page', 'navigate_page'
   'fill', 'fill_form', 'type_text', 'press_key', 'handle_dialog', 'evaluate_script', 'take_screenshot', 'list_console_messages', 'wait_for', 'upload_file', 'ask_person'] as const;
 /** Actions a browser before #1786 does not know (it refuses them as unknown): an older browser's refusal says to update. */
 export const PERSON_BROWSER_NEWER_ACTIONS: readonly string[] = ['select_page', 'hover', 'drag', 'fill_form', 'press_key', 'handle_dialog', 'evaluate_script'];
+/**
+ * Agents' input to a page (a click, typing, a fill, a key, a drag, a file): refused in a browser too old for it
+ * (src/domain/person-devices.ts AGENT_INPUT_CAPABILITY), where it may not register. Reading, navigating, a dialog's
+ * answer and a script run as well in any browser. fill_credential (and fill_payment_card, which writes through it) is tavya's own.
+ */
+export const PERSON_BROWSER_INPUT_ACTIONS: readonly string[] = ['click', 'hover', 'drag', 'fill', 'fill_form', 'type_text', 'press_key', 'upload_file',
+  'fill_credential'];
 /** Answered by tavya itself, never sent to the extension. */
 export const PERSON_BROWSER_SERVER_ACTIONS: readonly string[] = ['ask_person'];
 
@@ -39,6 +46,8 @@ export const PERSON_BROWSER_DESCRIPTION =
   + 'ask_person {why, browser?}: their browser (or with browser: "computer", tavya’s browser on their computer) is not connected (never set up, closed) or too old for what a refusal said, and the work needs it: asks them once with one step they see '
   + '(install, update or open it, with the exact account to sign in as), shared by every task waiting on it; it ticks itself (an update only once the updated one connects) and this task resumes by itself, so end your turn then. '
   + 'Its answer\'s online says whether that browser is connected at all; outdated (with its version) that it is, but too old. '
+  + 'An outdated browser (too old for agents\' input: its answers say so) reads and navigates, but refuses clicks, typing and fills, which may not register there: '
+  + 'its person already has a step to update it, and the refusal wakes this task once an updated one connects. Use their other browser if it is current and the work needs nothing only that one has (their sign-in there); else wait (pause), never click blind. '
   + 'Ask with it at once when a refusal says the browser is not there and you cannot do the work another way; never ask them in a message, and never give them a generic instruction instead of the step. '
   + 'To type a saved login (username, password, one-time code, key, a PIN or memorable word, some of its characters) never use fill: call fill_credential {item_id|domain, field, uid, page_id?, positions?} — the value never reaches you. '
   + 'You act freely: no action asks. Only using their identity asks, once per site: a site their own Chrome is signed in to, or signing in to a site with their Google, GitHub or other account, '

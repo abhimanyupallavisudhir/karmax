@@ -226,7 +226,10 @@ async function connect(now = false) {
       const map = await agents();
       // `policy.identity`: agents act freely; it asks (needs_site) before a site it holds sign-in data for, or a single
       // sign-on into one, unless the person lent it.
+      // `extension`: which copy it is (the store's updates itself; the first listing's and the unpacked zip's never do), so
+      // tavya can tell an outdated one's person how to move (wiki features/person-devices § Outdated browsers).
       ws.send(JSON.stringify({ type: 'hello', device: { id: await deviceId(), browser: browserName(), version: VERSION }, policy: { identity: 1 },
+        extension: { id: chrome.runtime.id },
         // `credentials`: it types vault values tavya sends (fill_credential), checking the field's own frame first.
         // `receipts`: it keeps what each command did, and says so when asked (`result-of`) after a drop.
         // `reveal`: it brings a task's tab to the front when its person asks from tavya (Show tab), and says when one closes (`page-closed`).

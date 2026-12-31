@@ -11,7 +11,9 @@
 import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 
-export interface BrowserDevice { id: string; browser: string; version: string }
+export interface BrowserDevice { id: string; browser: string; version: string;
+  /** The extension's own ID (its hello's `extension.id`; copies before 2026-12-31 never said): which copy it is (src/domain/extension-ids.ts). */
+  extensionId?: string }
 /**
  * Which browser of the person: their own Chrome through the tavya extension (`extension`), or tavya's
  * browser on their computer, started by `tavya relay` (`computer`; src/relay/local-browser.mjs). Decided
@@ -140,7 +142,9 @@ export class BrowserHub<K extends string = BrowserKind> {
       if (message.type === 'hello') {
         clearTimeout(hello);
         const device = message.device ?? {};
-        connection.device = { id: String(device.id ?? '').slice(0, 64), browser: String(device.browser ?? '').slice(0, 80), version: String(device.version ?? '').slice(0, 20) };
+        const extensionId = String(message.extension?.id ?? '');
+        connection.device = { id: String(device.id ?? '').slice(0, 64), browser: String(device.browser ?? '').slice(0, 80), version: String(device.version ?? '').slice(0, 20),
+          ...(/^[a-p]{32}$/.test(extensionId) ? { extensionId } : {}) };
         connection.credentials = Number(message.capabilities?.credentials) >= 1;
         connection.receipts = Number(message.capabilities?.receipts) >= 1;
         connection.reveal = Number(message.capabilities?.reveal) >= 1;
@@ -265,12 +269,16 @@ export class BrowserHub<K extends string = BrowserKind> {
     return version;
   }
 
-  /** The browser of this kind a task's command goes to: the one holding its page, else one with its pages, else the newest. */
+  /**
+   * The browser of this kind a task's command goes to: the one holding its page, else one with its pages, else the
+   * newest that agents may give input to (an outdated copy left installed beside the store's: wiki features/person-devices
+   * § Outdated browsers), else the newest.
+   */
   pick(userId: string, taskId: string, pageId?: number, kind: K = 'extension' as K): BrowserConnection<K> | undefined {
     const connections = this.online(userId, kind);
     const holder = pageId !== undefined ? connections.find((c) => c.pages.has(`${taskId}:${pageId}`)) : undefined;
     const ownPages = connections.find((c) => [...c.pages].some((page) => page.startsWith(`${taskId}:`)));
-    return holder ?? ownPages ?? connections[0];
+    return holder ?? ownPages ?? connections.find((c) => c.focused) ?? connections[0];
   }
 
   /** Every connected browser of a person of this kind (default their extensions; `any`: every kind), newest first. */

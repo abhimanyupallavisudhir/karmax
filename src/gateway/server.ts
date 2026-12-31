@@ -80,7 +80,7 @@ import { settleActionCards } from '../platform/simple-permissions-migration.js';
 import { SignInHandovers, type TaskComputer } from '../platform/sign-in-handover.js';
 import { BrowserHub } from './browser-hub.js';
 import { BrowserPages } from '../platform/browser-pages.js';
-import { PersonBrowser, browserCapabilities } from '../platform/person-browser.js';
+import { PersonBrowser, deviceSeenOf } from '../platform/person-browser.js';
 import { PersonDevices } from '../platform/person-devices.js';
 import type { DeviceKind } from '../domain/person-devices.js';
 import { publicModelFetch, publicUrl } from '../mcp/connections/http.js';
@@ -1580,14 +1580,13 @@ export class Gateway {
     this.personDevices = new PersonDevices({ store: deps.store,
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve(),
       // A step a task is parked on closed: it looks again (core.pendingRelayAsk) and goes on.
-      nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); } });
+      nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); },
+      // An outdated browser's step closes once every outdated browser it names is signed out.
+      grantLive: async (grantId) => !!(await this.appGrants.get(grantId)) });
     if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
-    this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, capabilities: browserCapabilities(c), ...(c.device.browser ? { label: c.device.browser } : {}) })));
+    this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined).map(deviceSeenOf));
     // tavya's browser on the person's computer (`tavya relay` opens it): a browser socket of the CLI's sign-in.
-    this.personDevices.setPresence('computer-browser', (user) => this.browserHub.online(user, 'computer').filter((c) => c.helloAt !== undefined)
-      .map((c) => ({ user, kind: 'computer-browser' as const, version: c.device.version, capabilities: browserCapabilities(c),
-        ...(c.device.browser ? { label: c.device.browser } : {}), ...(c.app ? { app: c.app } : {}) })));
+    this.personDevices.setPresence('computer-browser', (user) => this.browserHub.online(user, 'computer').filter((c) => c.helloAt !== undefined).map(deviceSeenOf));
     this.personBrowser = new PersonBrowser({ store: deps.store, hub: this.browserHub, consoleHosts: hosts, devices: this.personDevices,
       // A site of the person's own Chrome: the one identity request (wiki features/simple-permissions), routed Authorizer first.
       borrow: async (input) => {
