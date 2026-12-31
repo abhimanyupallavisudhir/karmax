@@ -18597,7 +18597,19 @@ async function resolveReviewThumbnail(v, index, src = reviewActionSource(v)) {
 // unchanged row across renders, so a tile remembers the copy it shows and
 // loads again once its file was attached again. `root`: where the tiles are;
 // `src`: whose actions they are (the Review's, else a Status item's).
+// A video tile a redraw replaced is let go of: a detached <video> keeps its
+// stream open until it is collected (the store holds the file open meanwhile).
+const thumbnailVideos = new Set();
+function releaseDetachedThumbnails() {
+  for (const video of thumbnailVideos) {
+    if (video.isConnected) continue;
+    thumbnailVideos.delete(video);
+    video.removeAttribute('src');
+    video.load();
+  }
+}
 function loadReviewThumbnails(v, root = document.getElementById('review-actions'), src = reviewActionSource(v)) {
+  releaseDetachedThumbnails();
   root?.querySelectorAll('[data-thumb]').forEach((slot) => {
     const index = Number(slot.closest('[data-idx]')?.dataset.idx);
     const shows = src.actions()[index]?.artifact || 'unsaved';
@@ -18607,7 +18619,7 @@ function loadReviewThumbnails(v, root = document.getElementById('review-actions'
       if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
       slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
-      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
+      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; thumbnailVideos.add(media); }
       else { media.alt = ''; media.loading = 'lazy'; media.decoding = 'async'; media.src = r.url; }
       media.addEventListener('error', () => media.remove(), { once: true });
       slot.prepend(media);
@@ -33753,6 +33765,7 @@ function galleryMarkdownImages(item) {
 
 // Fill image and video tiles as they come into view.
 function loadArtifactThumbnails(grid, items) {
+  releaseDetachedThumbnails();
   const slots = [...grid.querySelectorAll('.review-tile-media[data-thumb]:not([data-thumbed])')];
   const fill = (slot) => {
     slot.dataset.thumbed = '1';
@@ -33763,7 +33776,7 @@ function loadArtifactThumbnails(grid, items) {
     resolveGalleryArtifact(item, { thumbnail: true }).then((r) => {
       if (!slot.isConnected || !r?.url) return;
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
-      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
+      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; thumbnailVideos.add(media); }
       else { media.alt = ''; media.decoding = 'async'; media.src = r.url; }
       media.addEventListener('error', () => { media.remove(); plain(); }, { once: true });
       slot.prepend(media);
