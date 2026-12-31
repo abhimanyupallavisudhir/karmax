@@ -259,7 +259,7 @@ import { BRAND } from '../domain/brand.js';
 import { ERROR_EVENT_TYPE, errorFingerprint, reportError, taskFailure } from '../platform/error-reports.js';
 import { isCapacityEscalation, isComputerChoiceEscalation, isDelegationWithdrawal, isOutOfDiskEscalation, isProviderOutageEscalation } from '../domain/escalation.js';
 import { onceEnvNotice, screenEnvironment, skippedEnvNotice, type SkippedEnv } from '../util/work-env.js';
-import { FORK_BRIEFED_TITLES, FORK_REPLAY_MAX_CHARS, SESSION_RENEWED_TITLES, forkBriefingText, keepsNotes, longRunningOn, notesAgent, rolloverReason, type ForkBriefReason } from '../domain/long-running.js';
+import { FORK_BRIEFED_TITLES, FORK_REPLAY_MAX_CHARS, HANDED_BOUND_TITLES, HANDED_MAX_CHARS, HANDED_TAIL_CHARS, REFUSED_TAIL_CHARS, SESSION_RENEWED_TITLES, boundHanded, forkBriefingText, handedBriefingText, type HandedBoundReason, keepsNotes, longRunningOn, notesAgent, rolloverReason, type ForkBriefReason } from '../domain/long-running.js';
 import { NOTES_MARKER, addCost, addUsage, briefingFor, longRunningToldKey, notesNoticeKey, sessionModeNote, notesPinFor, pinNotes, pinnedNotes, planLongRunningTurn, readMeter, recordMeter, statusText } from './long-running.js';
 import { deviceWaitDetail } from '../domain/person-devices.js';
 import { askDismissalsKey, readAskDismissals, waitSignature } from '../domain/task-asks.js';
@@ -5997,29 +5997,73 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
           pinnedText ??= notesPin.section(await notesPin.read());
           turnInput.systemPrompt = withNotes(turnInput.systemPrompt, pinnedText);
         }
+        // Every session that starts this turn — fresh, or a fork — is handed a
+        // bounded conversation (wiki features/long-running § Every session starts
+        // bounded): a Reviewer's or Responder's (each starts afresh), an agent's
+        // first turn when called in, a main agent's whose session was lost or
+        // refused, a fork's own messages after its briefing. Past the bound it
+        // reads the task's prompt, Status card and its last exchanges, then the
+        // newest messages word for word (tavya-error b5ad914ef9411687: a
+        // Reviewer was handed its task's 601 messages, 2.3M characters, after
+        // its fork's briefing, and the provider refused it). A resumed session
+        // is the harness's own to keep (it compacts; long-running mode renews it).
+        const startsSession = !turnInput.session || !!turnInput.fork;
+        const turnRef = { role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
+          ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) };
+        const boundHandedConversation = async (reason: HandedBoundReason, limits: { max: number; tail: number }, extra: Record<string, unknown> = {}) => {
+          const from = turnInput.briefing !== undefined ? Math.min(Math.max(turnInput.deliveredMessages ?? 0, 0), turnInput.messages.length) : 0;
+          const bound = boundHanded(turnInput.messages, from, { ...limits, extra: turnInput.briefing?.length ?? 0 });
+          if (!bound) return false;
+          // A long-running session's own briefing has the Status card already; a fork's has its source's.
+          const status = turnInput.briefing !== undefined && turnInput.briefing !== forkBriefing ? undefined
+            : statusText(await store.todoRows(args.taskId).catch(() => []));
+          const text = handedBriefingText({ messages: turnInput.messages, from, bound, reason, key: sharedConversation ? speaker : MAIN_AGENT,
+            ...(status !== undefined ? { status } : {}) });
+          if (bound.last) turnInput.messages = [...turnInput.messages.slice(0, -1), bound.last];
+          turnInput.briefing = turnInput.briefing !== undefined ? `${turnInput.briefing}\n\n${text}` : text;
+          turnInput.deliveredMessages = bound.tailStart;
+          const kept = turnInput.messages.length - bound.tailStart;
+          (await record(args.taskId, 'session.bounded', { role: args.role, ...(sharedConversation ? { participant: speaker } : {}), reason,
+            messages: bound.messages, chars: bound.chars, kept, briefingChars: turnInput.briefing.length, ...extra }));
+          (await record(args.taskId, 'agent.activity', { id: 'session-bounded', kind: 'status', phase: 'completed', title: HANDED_BOUND_TITLES[reason],
+            detail: `It reads the newest ${kept} of ${bound.messages} messages (about ${Math.round(bound.chars / 1000)}k characters in all), after the task's prompt, Status card and its last exchanges; it can read the rest with read_history.`,
+            ...turnRef }));
+          return true;
+        };
+        // What it was handed before any cut: a refused attempt starts again from it.
+        const uncut = { messages: turnInput.messages, briefing: turnInput.briefing, deliveredMessages: turnInput.deliveredMessages };
+        if (startsSession) await boundHandedConversation('too-large', { max: HANDED_MAX_CHARS, tail: HANDED_TAIL_CHARS });
         try {
           result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
         } catch (error) {
-          // A fork whose source session or conversation the provider refuses
-          // (larger than the model's context, or than it accepts) starts once
-          // more, at once, from that agent's memory instead of stopping its task
-          // for a person (#1802: "Prompt is too long"). Refused again, it fails
-          // as any refused session does.
-          if (!briefFork || turnInput.briefing !== undefined || signal?.aborted
-            || !isUnsendableSession(error instanceof Error ? error.message : String(error))) throw error;
-          // Only this task's own messages follow the briefing: never the replayed source.
-          turnInput.messages = turnInput.messages.slice(Math.max(0, turnInput.messages.length - ownView.length));
-          turnInput.session = undefined;
-          turnInput.fork = false;
-          turnInput.deliveredMessages = 0;
-          turnInput.briefing = await briefFork('refused');
+          // A session that started this turn and whose conversation the provider
+          // refuses (larger than the model's context, or than it accepts: tokens
+          // are not characters) starts once more, at once, instead of stopping its
+          // task for a person: a fork from its source agent's memory (#1802), and
+          // any session from the newest part of its own conversation, cut tighter.
+          // Refused again — or with nothing left to leave out — it fails as any
+          // refused session does.
+          const refusal = error instanceof Error ? error.message : String(error);
+          if (!startsSession || signal?.aborted || !isUnsendableSession(refusal)) throw error;
+          Object.assign(turnInput, uncut);
+          let retried = false;
+          if (briefFork && forkBriefing === undefined) {
+            // Only this task's own messages follow the briefing: never the replayed source.
+            turnInput.messages = turnInput.messages.slice(Math.max(0, turnInput.messages.length - ownView.length));
+            turnInput.session = undefined;
+            turnInput.fork = false;
+            turnInput.deliveredMessages = 0;
+            forkBriefing = turnInput.briefing = await briefFork('refused');
+            retried = true;
+            (await record(args.taskId, 'session.forked', { from: spec?.resumeFrom, role: args.role, native: false, briefed: 'refused',
+              briefingChars: turnInput.briefing.length, retried: true, refusal: refusal.slice(0, 300) }));
+            (await record(args.taskId, 'agent.activity', { id: 'fork-briefed', kind: 'status', phase: 'completed', title: FORK_BRIEFED_TITLES.refused,
+              detail: `${refusal.slice(0, 300)} — it starts again from the source agent's working memory, Status card and last exchanges.`, ...turnRef }));
+          }
+          if (await boundHandedConversation('refused', { max: 0, tail: REFUSED_TAIL_CHARS },
+            { retried: true, refusal: refusal.slice(0, 300) })) retried = true;
+          if (!retried) throw error;
           finalActivity = undefined;
-          (await record(args.taskId, 'session.forked', { from: spec?.resumeFrom, role: args.role, native: false, briefed: 'refused',
-            briefingChars: turnInput.briefing.length, retried: true, refusal: (error instanceof Error ? error.message : String(error)).slice(0, 300) }));
-          (await record(args.taskId, 'agent.activity', { id: 'fork-briefed', kind: 'status', phase: 'completed', title: FORK_BRIEFED_TITLES.refused,
-            detail: `${(error instanceof Error ? error.message : String(error)).slice(0, 300)} — it starts again from the source agent's working memory, Status card and last exchanges.`,
-            role: args.role, ...(sharedConversation ? { participant: speaker } : {}), attempt: activityAttempt, workflowRunId,
-            ...((args.agentTurnId ?? legacyAgentTurnId) ? { turnId: args.agentTurnId ?? legacyAgentTurnId } : {}) }));
           result = await runRuntimeTurn({ version: KARMAX_RUNTIME_PROTOCOL, input: turnInput }, turnDeps);
         }
         if (priorUsage) result = { ...result, usage: addUsage(priorUsage, result.usage) };
