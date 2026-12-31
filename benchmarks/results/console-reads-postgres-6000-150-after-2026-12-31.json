@@ -1,0 +1,164 @@
+{
+  "store": "postgres",
+  "runs": 8,
+  "fixture": {
+    "tasks": 6000,
+    "projects": 150,
+    "live": 200,
+    "asks": 60,
+    "buildMs": 92354
+  },
+  "pageCpuMs": 301,
+  "routes": {
+    "session": {
+      "p50": 3.2,
+      "p95": 3.8,
+      "cpu": 2.9,
+      "bytes": 442
+    },
+    "meta": {
+      "p50": 1.4,
+      "p95": 1.6,
+      "cpu": 1.2,
+      "bytes": 4357
+    },
+    "launch": {
+      "p50": 1.1,
+      "p95": 2.5,
+      "cpu": 1.4,
+      "bytes": 3942
+    },
+    "installation": {
+      "p50": 3.8,
+      "p95": 4.1,
+      "cpu": 3.2,
+      "bytes": 19
+    },
+    "organizations": {
+      "p50": 5.5,
+      "p95": 7.4,
+      "cpu": 4.6,
+      "bytes": 190
+    },
+    "projects": {
+      "p50": 16.7,
+      "p95": 18.8,
+      "cpu": 21.4,
+      "bytes": 21681
+    },
+    "schema": {
+      "p50": 5.3,
+      "p95": 7,
+      "cpu": 4.9,
+      "bytes": 17957
+    },
+    "contributions": {
+      "p50": 5,
+      "p95": 5.6,
+      "cpu": 5,
+      "bytes": 7736
+    },
+    "world providers": {
+      "p50": 4.1,
+      "p95": 6,
+      "cpu": 3.8,
+      "bytes": 2
+    },
+    "onboarding": {
+      "p50": 11,
+      "p95": 12.7,
+      "cpu": 8.4,
+      "bytes": 395
+    },
+    "inbox": {
+      "p50": 28.1,
+      "p95": 30.7,
+      "cpu": 15.3,
+      "bytes": 129912
+    },
+    "avatars": {
+      "p50": 12.2,
+      "p95": 14.3,
+      "cpu": 6.1,
+      "bytes": 88
+    },
+    "for-me counts": {
+      "p50": 61.2,
+      "p95": 63.1,
+      "cpu": 38.9,
+      "bytes": 2900
+    },
+    "org list (for:me)": {
+      "p50": 65,
+      "p95": 81,
+      "cpu": 61.4,
+      "bytes": 762029
+    },
+    "project tasks": {
+      "p50": 30.2,
+      "p95": 31.7,
+      "cpu": 16.4,
+      "bytes": 535853
+    },
+    "task view": {
+      "p50": 32.7,
+      "p95": 33.7,
+      "cpu": 18.4,
+      "bytes": 60357
+    },
+    "events": {
+      "p50": 11.3,
+      "p95": 12.9,
+      "cpu": 8.9,
+      "bytes": 346
+    },
+    "widgets": {
+      "p50": 9.9,
+      "p95": 10.9,
+      "cpu": 7.9,
+      "bytes": 118
+    },
+    "sessions": {
+      "p50": 11.4,
+      "p95": 13,
+      "cpu": 8.6,
+      "bytes": 2
+    },
+    "attempts": {
+      "p50": 27.7,
+      "p95": 28.8,
+      "cpu": 22,
+      "bytes": 5901
+    },
+    "status": {
+      "p50": 20.9,
+      "p95": 21.6,
+      "cpu": 17.4,
+      "bytes": 17751
+    },
+    "connections": {
+      "p50": 12.1,
+      "p95": 14,
+      "cpu": 9.2,
+      "bytes": 2
+    },
+    "models": {
+      "p50": 4.7,
+      "p95": 6.4,
+      "cpu": 5.3,
+      "bytes": 916
+    },
+    "defaults": {
+      "p50": 9.9,
+      "p95": 11.4,
+      "cpu": 8.2,
+      "bytes": 2043
+    }
+  },
+  "herd": {
+    "consoles": 20,
+    "lastMs": 4981,
+    "p95Ms": 4880,
+    "cpuMs": 6400
+  }
+}

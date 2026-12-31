@@ -7050,8 +7050,10 @@ export class Gateway {
         if (authRecord?.projectIds?.length) return answer(projects.filter((x) => authRecord!.projectIds!.includes(x.id)));
         // An organization-scoped token discovers its own tenant's projects only.
         if (authRecord?.organizationId) return answer(projects.filter((x) => (x.organizationId ?? 'org_personal') === authRecord!.organizationId));
-        if (session.userId && this.deps.authorization)
-          return answer(await __asyncCollections.filter(projects, async (x) => allows((await this.personCaps(session, x.id, x.organizationId)), 'project:read')));
+        if (session.userId && this.deps.authorization) {
+          const caps = await this.personCapsForProjects(session, projects);
+          return answer(projects.filter((x) => allows(caps.get(x.id) ?? [], 'project:read')));
+        }
         // Identity-backed deployments never legitimately reach here: a session
         // that cannot be attributed to a user or a scoped token sees nothing.
         // The bare return is single-user legacy mode (no identity service).
@@ -18542,14 +18544,19 @@ export class Gateway {
         : await store.listProjects(); // installation-wide authority
     }
     const out: Project[] = [];
-    for (const project of projects) {
+    const inScope = organizationId ? projects.filter((project) => (project.organizationId ?? 'org_personal') === organizationId) : projects;
+    // A person's projects decided from one read, each organization's sign-in rule once (#1895).
+    const personCaps = member ? await this.personCapsForProjects(session,
+      inScope.map((project) => ({ id: project.id, organizationId: project.organizationId ?? 'org_personal' }))) : undefined;
+    const admits = new Map<string, Promise<boolean>>();
+    for (const project of inScope) {
       if (res.destroyed) break;
       const projectOrganization = project.organizationId ?? 'org_personal';
-      if (organizationId && projectOrganization !== organizationId) continue;
       if (member) {
-        const caps = await this.personCaps(session, project.id, projectOrganization);
-        if (!allows(caps, 'project:read') || !allows(caps, 'task:read')
-          || !(await this.ssoAdmits(member, session.email, projectOrganization))) continue;
+        const caps = personCaps!.get(project.id) ?? [];
+        if (!allows(caps, 'project:read') || !allows(caps, 'task:read')) continue;
+        if (!admits.has(projectOrganization)) admits.set(projectOrganization, this.ssoAdmits(member, session.email, projectOrganization));
+        if (!(await admits.get(projectOrganization))) continue;
       } else {
         const scope = { projectId: project.id, organizationId: projectOrganization };
         if (!(await this.authz.check(session.apiToken, 'project:read', scope)).ok
@@ -18708,6 +18715,16 @@ export class Gateway {
    * shortcut that authorizes a person directly (rather than through their
    * route-scoped token) goes through here, so a limited token stays limited.
    */
+  /** `personCaps` in each of many projects: one read of their authorization, unless an app's grant caps the session. */
+  private async personCapsForProjects(session: Pick<Session, 'userId' | 'appGrant'>,
+    projects: ReadonlyArray<{ id: string; organizationId?: string }>): Promise<Map<string, Capability[]>> {
+    if (!session.userId || !this.deps.authorization) return new Map(projects.map((project) => [project.id, []]));
+    if (!session.appGrant?.ceiling) return this.deps.authorization.capabilitiesForProjectsAsync(`user:${session.userId}`, projects);
+    const out = new Map<string, Capability[]>();
+    for (const project of projects) out.set(project.id, await this.personCaps(session, project.id, project.organizationId));
+    return out;
+  }
+
   private async personCaps(session: Pick<Session, 'userId' | 'appGrant'>, projectId?: string, organizationId?: string): Promise<Capability[]> {
     if (!session.userId || !this.deps.authorization) return [];
     const ceiling = session.appGrant?.ceiling;

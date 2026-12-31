@@ -535,7 +535,30 @@ export class AuthorizationService {
    * another person's team, is made on its own. */
   async capabilitiesAsync(principalId: string, projectId?: string, organizationId?: string): Promise<Capability[]> {
     if (!principalId) return [];
-    const rows = await this.store.capabilityInputsAsync(principalId, projectId, organizationId);
+    return this.capabilitiesFrom(principalId, projectId, organizationId, await this.store.capabilityInputsAsync(principalId, projectId, organizationId));
+  }
+
+  /** `capabilitiesAsync` in each of many projects (its own organization, else
+   *  the one given), from one read of all their inputs. */
+  async capabilitiesForProjectsAsync(principalId: string, projects: ReadonlyArray<{ id: string; organizationId?: string }>): Promise<Map<string, Capability[]>> {
+    const out = new Map<string, Capability[]>();
+    if (!principalId) { for (const project of projects) out.set(project.id, []); return out; }
+    if (!projects.length) return out;
+    const organizations = [...new Set(projects.map((project) => project.organizationId).filter((id): id is string => !!id))];
+    const rows = [];
+    // In slices, so a person reaching thousands of projects still sends bounded statements.
+    for (let i = 0; i < projects.length; i += 500)
+      rows.push(...await this.store.capabilityInputsForProjectsAsync(principalId, projects.slice(i, i + 500).map((project) => project.id), organizations));
+    const shared = rows.filter((row) => row.kind === 'grant' || row.kind === 'profile' || row.kind === 'team' || row.kind === 'orgMember');
+    const own = new Map<string, typeof rows>();
+    for (const row of rows) if ((row.kind === 'organization' || row.kind === 'member') && row.d) (own.get(row.d) ?? own.set(row.d, []).get(row.d)!).push(row);
+    for (const project of projects)
+      if (!out.has(project.id)) out.set(project.id, await this.capabilitiesFrom(principalId, project.id, project.organizationId, [...(own.get(project.id) ?? []), ...shared]));
+    return out;
+  }
+
+  private async capabilitiesFrom(principalId: string, projectId: string | undefined, organizationId: string | undefined,
+    rows: ReadonlyArray<{ kind: string; a: string | null; b: string | null; c: string | null }>): Promise<Capability[]> {
     const userId = principalId.startsWith('user:') ? principalId.slice(5) : undefined;
     const projectOrganization = rows.find((row) => row.kind === 'organization')?.b ?? undefined;
     const profileScopes = new Set(['global', ...(projectId ? [projectScope(projectId)] : []),

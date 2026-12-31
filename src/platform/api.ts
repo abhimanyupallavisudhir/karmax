@@ -4614,6 +4614,22 @@ export class KarmaxApi {
     return allows(await this.personCapabilities(principal.userId, project).catch(() => []), 'task:edit');
   }
 
+  /** `mayActOnTasks` over many projects, from one read of their authorization (and one membership read per organization). */
+  private async projectsPersonMayActOn(principalId: string, projects: Project[]): Promise<Set<string>> {
+    const principal = principalRefOf(principalId);
+    if (principal?.kind !== 'user' || !this.deps.authorization) return new Set(projects.map((project) => project.id));
+    const memberOf = new Map<string, boolean>();
+    const members: Array<{ id: string; organizationId: string }> = [];
+    for (const project of projects) {
+      const organizationId = project.organizationId ?? 'org_personal';
+      if (!memberOf.has(organizationId))
+        memberOf.set(organizationId, !!(await this.deps.store.organizationMembership(organizationId, principal.userId).catch(() => undefined)));
+      if (memberOf.get(organizationId)) members.push({ id: project.id, organizationId });
+    }
+    const caps = await this.deps.authorization.capabilitiesForProjectsAsync(principalId, members).catch(() => new Map<string, Capability[]>());
+    return new Set(members.filter((project) => allows(caps.get(project.id) ?? [], 'task:edit')).map((project) => project.id));
+  }
+
   /** Whether `token`'s holder may act on a project's tasks (task:edit): else lists show them only that a task needs someone. */
   async mayActOnProjectTasks(token: string, projectId: string): Promise<boolean> {
     return (await this.checkTool(token, 'task:edit', { projectId })).ok;
@@ -13075,15 +13091,17 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const candidates = attentionCandidates(q, ctx);
     // A CEO is for everyone: read it even when nothing in it waits on them.
     for (const id of ctx.ceos) candidates?.add(id);
+    // Every project in one read (in slices), not one per project: a person reaching 150 projects sent
+    // 1,200 statements for For me's counts, 0.5 s on an idle database (#1895).
     const tasks: TaskRecord[] = [];
-    const tags: Tag[] = [];
-    for (const project of projects) {
-      for await (const page of this.deps.store.taskReadPages(project.id, {
+    const projectIds = projects.map((project) => project.id);
+    for (let i = 0; i < projectIds.length; i += 500) {
+      for await (const page of this.deps.store.taskReadPages(projectIds.slice(i, i + 500), {
         includeArchived: !activeOnly, includeConversation: needsConversation, attempts: true,
         ...(candidates ? { candidateIds: [...candidates] } : {}),
       })) tasks.push(...page);
-      tags.push(...(await this.deps.store.listTagsAsync(project.id)));
     }
+    const tags: Tag[] = await this.deps.store.listTagsForProjectsAsync(projectIds);
     // A run nests under its series only while that series is live. The read may
     // have skipped the series (archived, or outside the candidates): look those up.
     const read = new Set(tasks.map((task) => task.id));
@@ -13101,8 +13119,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const needs = await this.deps.store.taskNeedsIn({ projectIds: projects.map((project) => project.id) }).catch(() => new Map<string, TaskNeeds>());
     if (needs.size) {
       // Which kinds of request a task waits on is for whoever may act on it; a reader sees only that it needs someone.
-      const reader = new Set<string>();
-      for (const project of projects) if (!(await this.mayActOnTasks(principalId, project))) reader.add(project.id);
+      const mayAct = await this.projectsPersonMayActOn(principalId, projects);
+      const reader = new Set(projects.filter((project) => !mayAct.has(project.id)).map((project) => project.id));
       const projectOf = new Map(result.tasks.map((task) => [task.id, task.projectId]));
       const shown = Object.fromEntries([...needs].filter(([taskId]) => listed.has(taskId))
         .map(([taskId, need]) => [taskId, reader.has(projectOf.get(taskId) ?? '') ? coarseNeeds(need) : need]));
