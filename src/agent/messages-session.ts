@@ -317,7 +317,8 @@ export function messagesConversation(input: Pick<TurnInput, 'session' | 'fork' |
   if (stored && input.fork) {
     const fork = stored.fork();
     fork.closeOpenToolCalls();
-    return { session: add(fork, input.messages) };
+    // A fork handed only the newest part of its own conversation reads its briefing first.
+    return { session: add(fork, input.briefing !== undefined ? briefed(input) : input.messages) };
   }
   // Long-running mode replaces a session itself, at 120k and after an upkeep
   // step in it (wiki features/long-running): that step must read the session

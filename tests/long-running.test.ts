@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   IDLE_ROLL_CONTEXT_TOKENS, LONG_RUNNING_GUIDE, PROMPT_CACHE_TTL_MS, WRITE_NOTES_NOW, longRunningSwitchedText, longRunningGuide, notesPath, notesAgent, notesPageAgent, keepsNotes, firstCall, exchangeWith, ROLL_CONTEXT_TOKENS, ROLL_TURNS, briefingText, clipped, fromPerson, longRunningOn,
-  meterText, NOTES_PRUNE_CHARS, FORK_BRIEFED_TITLES, FORK_PROMPT_CHARS, FORK_REPLAY_MAX_CHARS, forkBriefingText, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
+  meterText, NOTES_PRUNE_CHARS, HANDED_MAX_CHARS, HANDED_TAIL_CHARS, boundHanded, handedBriefingText, FORK_BRIEFED_TITLES, FORK_PROMPT_CHARS, FORK_REPLAY_MAX_CHARS, forkBriefingText, notesSizeText, notesPageContent, pageBodyOf, recentExchanges, rolloverReason, SESSION_RENEWED_TITLES, upkeepText, type SessionMeter,
 } from '../src/domain/long-running.js';
 import { addUsage, planLongRunningTurn, recordMeter, statusText, readMeter, notesWrittenKey, notesNoticeKey, longRunningToldKey, sessionModeNote } from '../src/activities/long-running.js';
 import { conversationFor } from '../src/domain/participants.js';
@@ -125,6 +125,55 @@ describe('what a fresh session is handed', () => {
     expect(brief(42_500).split('\n')[0]).toMatch(/tool output\. Your working memory is 42k of 64k characters: drop finished threads and their detail \(search_history finds them\)\.\)$/);
     expect(brief(10_000)).not.toContain('Your working memory is');
     expect(brief()).not.toContain('Your working memory is');
+  });
+});
+
+describe('a session that starts on a long conversation (tavya-error b5ad914ef9411687)', () => {
+  const long = (pairs: number, size: number): Message[] => [
+    msg('m0', 'user', 'Build the site.'),
+    ...Array.from({ length: pairs }, (_, i) => [
+      msg(`u${i}`, 'user', `Ann: note ${i}\n${'n'.repeat(size)}`, { author: 'user:ann', authorLabel: 'Ann' }),
+      msg(`a${i}`, 'agent', `done ${i}\n${'d'.repeat(size)}`),
+    ]).flat(),
+  ];
+  it('is handed all of a conversation within the bound', () => {
+    expect(boundHanded(long(10, 1_000), 0, { max: HANDED_MAX_CHARS, tail: HANDED_TAIL_CHARS })).toBeUndefined();
+    // A briefing ahead counts: the same messages after a large one pass the bound.
+    expect(boundHanded(long(10, 1_000), 0, { max: 30_000, tail: 10_000, extra: 20_000 })).toMatchObject({ messages: 21 });
+  });
+  it('past the bound, the newest messages within the tail, the rest briefed: its prompt, Status card, last exchanges', () => {
+    const messages = long(300, 1_200); // ~720k characters
+    const bound = boundHanded(messages, 0, { max: HANDED_MAX_CHARS, tail: HANDED_TAIL_CHARS })!;
+    expect(bound.messages).toBe(601);
+    expect(bound.chars).toBeGreaterThan(HANDED_MAX_CHARS);
+    const kept = messages.slice(bound.tailStart);
+    expect(kept.reduce((sum, m) => sum + m.text.length, 0)).toBeLessThanOrEqual(HANDED_TAIL_CHARS);
+    expect(kept.at(-1)!.id).toBe('a299');
+    expect(bound.last).toBeUndefined();
+    const text = handedBriefingText({ messages, from: 0, bound, reason: 'too-large', status: '- [working] Map: bigger' });
+    expect(text.split('\n')[0]).toBe(`(tavya: this conversation is too large to hand you whole (601 messages, about ${Math.round(bound.chars / 1000)}k characters), so you get its newest ${kept.length} messages word for word, after the task's prompt, its Status card and your last exchanges before them below. search_history and read_history find any of the rest: every message, step and tool output.)`);
+    expect(text).toContain("## The task's prompt\nBuild the site.");
+    expect(text).toContain('## The task\'s Status card\n- [working] Map: bigger');
+    // Its last exchanges are the ones just before what it reads, never what it reads again.
+    const lastLeft = messages[bound.tailStart - 1]!;
+    expect(text).toContain(lastLeft.text.split('\n')[0]!.replace(/^Ann: /, ''));
+    expect(text).not.toContain(kept[0]!.text.split('\n')[0]!);
+    expect(text.length).toBeLessThan(40_000);
+    expect(text).toMatch(/## The newest messages\nThe messages below this one: answer what is asked there\.$/);
+  });
+  it('after a briefing, only what follows it is weighed and cut; a newest message larger than the tail is clipped', () => {
+    const messages = long(3, 50_000);
+    const bound = boundHanded(messages, 3, { max: 0, tail: 40_000, extra: 25_000 })!;
+    expect(bound).toMatchObject({ tailStart: 6, messages: 4 });
+    expect(bound.last!.text.length).toBeLessThan(41_000);
+    expect(bound.last!.text).toContain('read_history(around: "m:a2")');
+    const text = handedBriefingText({ messages, from: 3, bound, reason: 'refused' });
+    expect(text).toMatch(/^\(tavya: the model's provider refused this conversation as too large \(4 messages, about 225k characters\), so you get its newest message word for word \(the newest one clipped\), after your last exchanges before them below\./);
+    expect(text).not.toContain("## The task's prompt");
+    expect(text).not.toContain('Status card');
+  });
+  it('leaves nothing out when everything after the cut fits the tail', () => {
+    expect(boundHanded(long(2, 1_000), 0, { max: 0, tail: 40_000 })).toBeUndefined();
   });
 });
 

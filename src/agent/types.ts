@@ -172,9 +172,11 @@ export interface TurnInput {
    * failed it, with nothing finished since (so-arena#6): an OpenCode turn
    * stops at its first provider failure at this size instead of retrying it. */
   stuckContext?: number;
-  /** A fresh session's memory (long-running mode, wiki features/long-running):
-   *  sent first, then only the messages after `deliveredMessages` — the old
-   *  session held the rest. Set only with no `session`. */
+  /** A starting session's memory (wiki features/long-running): sent first,
+   *  then only the messages after `deliveredMessages`. A long-running fresh
+   *  session's (the old session held the rest), a briefed fork's, or that of a
+   *  session handed only the newest part of a long conversation (§ Every
+   *  session starts bounded). Set only with no `session`, or with `fork`. */
   briefing?: string;
   /** The task is in long-running mode: its sessions are replaced at a turn
    *  boundary by the mode's own rules (src/activities/long-running.ts), so an

@@ -300,17 +300,104 @@ export function briefingText(input: BriefingInput): string {
 }
 
 /**
+ * The most conversation text a session that starts this turn is handed (wiki
+ * features/long-running § Every session starts bounded). About 80k tokens:
+ * well inside a 200k window with the system prompt and the work.
+ *
  * A fork of another task's agent (a forked Responder or Reviewer, fork_agent,
  * a task whose agent resumes from another's) that cannot take that agent's
  * session or whole conversation as they are starts the way the agent's own
- * next fresh session would (wiki features/long-running § Forks): from its
- * memory. Its whole conversation replayed as text is bounded by this; past it
- * (or whenever its source works in long-running mode, whose memory is not its
- * transcript) the fork is briefed instead (#1802: a Responder forked from the
- * CEO replayed 2,199 messages and was refused, "Prompt is too long"). About
- * 80k tokens: well inside a 200k window with the system prompt and the work.
+ * next fresh session would (§ Forks): from its memory. Its whole conversation
+ * replayed as text is bounded by this; past it (or whenever its source works
+ * in long-running mode, whose memory is not its transcript) the fork is
+ * briefed instead (#1802: a Responder forked from the CEO replayed 2,199
+ * messages and was refused, "Prompt is too long").
+ *
+ * And whatever a starting session is handed after that — its own task's
+ * conversation, after a fork's briefing or none — is held to it too
+ * (`boundHanded`; tavya-error b5ad914ef9411687: a Reviewer, briefed from its
+ * source, was then handed its own task's 601 messages, 2.3M characters).
  */
-export const FORK_REPLAY_MAX_CHARS = 320_000;
+export const HANDED_MAX_CHARS = 320_000;
+export const FORK_REPLAY_MAX_CHARS = HANDED_MAX_CHARS;
+/** Past the bound, the newest messages a starting session still reads word for word. */
+export const HANDED_TAIL_CHARS = 160_000;
+/** …and after the provider refused what it was handed anyway (tokens are not
+ *  characters: scripts that take more tokens per character, pictures). */
+export const REFUSED_TAIL_CHARS = 40_000;
+
+/** Why a starting session is handed only the newest part of its conversation. */
+export type HandedBoundReason = 'too-large' | 'refused';
+
+/** The activity row a bounded session shows (one line). */
+export const HANDED_BOUND_TITLES: Record<HandedBoundReason, string> = {
+  'too-large': 'Started from the newest part of the conversation: all of it is too large to hand over',
+  refused: "Started again from the newest part of the conversation: the provider refused all of it as too large",
+};
+
+export interface HandedBound {
+  /** Where the newest messages it is handed whole begin (`deliveredMessages`). */
+  tailStart: number;
+  /** The newest message, clipped: alone it is larger than the tail. */
+  last?: Message;
+  /** What it would have been handed: messages after `from`, characters with what precedes them. */
+  messages: number;
+  chars: number;
+}
+
+/**
+ * What of `messages[from..]` a session that starts this turn is handed, when
+ * all of it (with `extra` characters ahead of it: a briefing) passes `max`:
+ * the newest messages within `tail` characters, at least the newest one
+ * (clipped if alone it passes `tail`). Undefined: it is handed all of it, or
+ * there is nothing to leave out.
+ */
+export function boundHanded(messages: readonly Message[], from: number, limits: { max: number; tail: number; extra?: number }): HandedBound | undefined {
+  const start = Math.min(Math.max(from, 0), messages.length);
+  const count = messages.length - start;
+  if (!count) return undefined;
+  const chars = messages.slice(start).reduce((sum, message) => sum + message.text.length, limits.extra ?? 0);
+  if (chars <= limits.max) return undefined;
+  let tailStart = messages.length - 1;
+  let used = messages[tailStart]!.text.length;
+  while (tailStart > start && used + messages[tailStart - 1]!.text.length <= limits.tail) used += messages[--tailStart]!.text.length;
+  const newest = messages[messages.length - 1]!;
+  const last = newest.text.length > limits.tail ? { ...newest, text: clipped(newest.text, limits.tail, `m:${newest.id}`) } : undefined;
+  if (tailStart === start && !last) return undefined;
+  return { tailStart, ...(last ? { last } : {}), messages: count, chars };
+}
+
+/**
+ * The first message (or, after a briefing, the next part of it) of a session
+ * handed only the newest part of its conversation: the task's prompt when
+ * that is left out, its Status card (unless a briefing ahead has it), the
+ * agent's last exchanges among what is left out, word for word; the newest
+ * messages follow.
+ */
+export function handedBriefingText(input: { messages: readonly Message[]; from: number; bound: HandedBound; reason: HandedBoundReason;
+  status?: string; key?: string }): string {
+  const key = input.key ?? MAIN_AGENT;
+  const start = Math.min(Math.max(input.from, 0), input.messages.length);
+  const left = input.messages.slice(start, input.bound.tailStart);
+  const kept = input.messages.length - input.bound.tailStart;
+  const labelOf = participantLabels([key, ...conversationAgentKeys(input.messages)]);
+  // The task's own prompt, unless it is among what the session reads.
+  const prompt = input.messages.slice(input.bound.tailStart).some((message) => message.id === 'm0') ? undefined
+    : [...left].reverse().find((message) => message.id === 'm0');
+  const recent = recentExchanges(left, left.length, key);
+  const why = input.reason === 'refused' ? "the model's provider refused this conversation as too large" : 'this conversation is too large to hand you whole';
+  const parts = [prompt ? "the task's prompt" : '', input.status !== undefined ? 'its Status card' : '', recent.length ? 'your last exchanges before them' : ''].filter(Boolean);
+  const newest = kept === 1 ? 'its newest message' : `its newest ${kept} messages`;
+  return [
+    `(${BRAND}: ${why} (${input.bound.messages} messages, about ${Math.round(input.bound.chars / 1000)}k characters), `
+      + `so you get ${newest} word for word${input.bound.last ? ' (the newest one clipped)' : ''}${parts.length ? `, after ${parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]} below` : ''}. `
+      + 'search_history and read_history find any of the rest: every message, step and tool output.)',
+    prompt ? `## The task's prompt\n${clipped(prompt.text, FORK_PROMPT_CHARS, 'm:m0')}` : '',
+    input.status !== undefined ? `## The task's Status card\n${input.status.trim() || '(empty)'}` : '',
+    recent.length ? `## Your last exchanges before them, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS, labelOf)).join('\n\n')}` : '',
+    `## The newest ${kept === 1 ? 'message' : 'messages'}\nThe ${kept === 1 ? 'message' : 'messages'} below this one: answer what is asked there.`,
+  ].filter(Boolean).join('\n\n');
+}
 /** The most a fork's briefing quotes of its source task's prompt (its role). */
 export const FORK_PROMPT_CHARS = 8_000;
 
