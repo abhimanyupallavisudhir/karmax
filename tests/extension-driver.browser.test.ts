@@ -211,6 +211,61 @@ it('never presses what covers an element: the click is refused, naming what is o
   expect(await presses()).toEqual([]);
 });
 
+// tavya-error ea68dfa11ab29cda: NatWest's login buttons are web components, <ibank-button> with a shadow
+// <button><slot></slot></button>, their words the host's own light children (<span>Continue</span>) the slot shows in
+// the button. The press's hit test found the span, which is not a DOM descendant of the shadow button, only shown in
+// it: the click was refused as "span “Continue” is over button". A press on slotted content goes through its slot
+// (its event path), so it reaches the button, in an open shadow root or a closed one; what a slot outside the button
+// shows over it still covers it.
+const COMPONENTS = `<style>body{margin:0} ibank-button, x-closed, x-overlaid{display:inline-block;margin:20px}</style>
+  <script>
+    window.presses = [];
+    const define = (name, mode, html) => customElements.define(name, class extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode });
+        root.innerHTML = html;
+        root.querySelector('button')?.addEventListener('click', () => window.presses.push(this.id));
+      }
+    });
+    define('ibank-button', 'open', '<button style="padding:12px 40px"><span style="position:absolute;width:1px;height:1px;overflow:hidden"></span><slot></slot></button>');
+    define('ibank-link', 'open', '<a href="#next"><slot></slot></a>');
+    define('x-closed', 'closed', '<button style="padding:12px 40px"><slot></slot></button>');
+    define('x-overlaid', 'open', '<button style="padding:12px 40px">Go</button><slot name="over"></slot>');
+  </script>
+  <ibank-button id="continue"><span>Continue</span></ibank-button>
+  <ibank-link><ibank-button id="nested"><span><b>Log in</b></span></ibank-button></ibank-link>
+  <x-closed id="closed"><span>Next</span></x-closed>`;
+const OVERLAID = `<x-overlaid id="overlaid"><div slot="over" style="position:fixed;inset:0;background:rgba(0,0,0,.4)">Please wait</div></x-overlaid>`;
+
+/** The <button> in the shadow root of `#id` (a closed one too: the test reaches it through CDP, as the snapshot does). */
+async function shadowButton(id: string): Promise<number> {
+  const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+  const find = (at: any, inHost: boolean): number | undefined => {
+    if (inHost && at.nodeName === 'BUTTON') return at.backendNodeId;
+    const host = at.attributes?.includes('id') && at.attributes[at.attributes.indexOf('id') + 1] === id;
+    for (const child of [...(at.shadowRoots ?? []), ...(at.children ?? [])]) {
+      const found = find(child, inHost || (host && (at.shadowRoots ?? []).includes(child)));
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const found = find(root, false);
+  if (!found) throw new Error(`no shadow button in #${id}`);
+  return found;
+}
+
+it('presses a web component’s button on its own slotted words, in an open or a closed shadow root, never through what a slot shows over it', async () => {
+  await load(COMPONENTS);
+  await driver.click(TAB, await shadowButton('continue'));
+  await driver.click(TAB, await shadowButton('nested'));
+  await driver.click(TAB, await shadowButton('closed'));
+  expect(await presses()).toEqual(['continue', 'nested', 'closed']);
+  await page.evaluate((html) => { (globalThis as any).presses = []; (globalThis as any).document.body.insertAdjacentHTML('beforeend', html); }, OVERLAID);
+  await expect(driver.click(TAB, await shadowButton('overlaid'))).rejects.toThrow(/div “Please wait” is over it/);
+  expect(await presses()).toEqual([]);
+});
+
 it('never presses outside the window: an element with no visible part is refused, nothing pressed', async () => {
   await load(`<input type="checkbox" id="lost" style="position:absolute;left:-9999px;width:1px;height:1px">
     <script>window.presses = []; document.addEventListener('mousedown', (e) => window.presses.push(e.target.id || e.target.tagName), true);</script>`);

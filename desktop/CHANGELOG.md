@@ -2,6 +2,10 @@
 
 Each release's notes, in the words of what you see. The release on GitHub (and tavya.io/download) shows the section for its version: desktop.yml refuses to release a version that has none here.
 
+## 1.11.1
+
+**Agents press a site's own buttons again.** Some sites build their buttons from parts (NatWest's online banking does), so the button's words sit in a separate piece the button only displays. An agent's click took those words for something covering the button and refused to press it. It now presses such a button, and still refuses one that something really covers.
+
 ## 1.11.0
 
 **Agents sign in to your desktop apps without seeing the password.** When an agent uses your screen and needs to sign in to an app (Zoom, a VPN client…), tavya types the saved login from your vault itself: the password goes from tavya to this app and is typed into the app's password field, never through the agent. It is typed only into the app the login is for (its own site, such as zoom.us for Zoom, or the app named in the login's sites), only into a real password field, and never into a browser, a terminal or tavya. Afterwards the field stays covered in what the agent sees, and copying out of that window is refused for ten minutes.

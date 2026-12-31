@@ -98,6 +98,13 @@ const PAGES: Record<string, string> = {
     <button onclick="document.title = 'Created: ' + document.getElementById('spam').checked">Create filter</button></div>
     <script>document.addEventListener('mousedown', (e) => { if (!panel.contains(e.target)) { panel.remove(); document.title = 'Closed'; } }, true);</script>`,
   'blocked.example/': '<!doctype html><title>Blocked</title><h1>never loads</h1>',
+  // tavya-error ea68dfa11ab29cda: NatWest's login step 2, reduced. Its Continue is a web component, a shadow <button> whose
+  // words are the host's own <span>, shown in it through a <slot>.
+  'mybank.example/login': `<!doctype html><title>Login step 2</title><label>PIN <input aria-label="PIN"></label>
+    <ibank-button id="continue"><span>Continue</span></ibank-button>
+    <script>customElements.define('ibank-button', class extends HTMLElement { constructor() { super();
+      this.attachShadow({ mode: 'open' }).innerHTML = '<button style="padding:12px 40px"><span style="position:absolute;width:1px;height:1px;overflow:hidden"></span><slot></slot></button>';
+      this.shadowRoot.querySelector('button').addEventListener('click', () => { document.title = 'Signed in'; }); } });</script>`,
   'mybank.example/': '<!doctype html><title>Bank</title><h1>Your accounts</h1>',
   // What a site's own script sees of the browser: Google's sign-in refuses one whose navigator.webdriver is true. In the
   // page, another site's frame (its own process), a popup it opens and a worker (which has no navigator.webdriver at all).
@@ -578,6 +585,20 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     expect(await personBrowser(token, { action: 'fill', uid: spam, value: 'true', page_id: opened.page_id })).toMatchObject({ status: 'done' });
     expect(await personBrowser(token, { action: 'click', uid: create, page_id: opened.page_id })).toMatchObject({ status: 'done', reached: true });
     await until(async () => JSON.stringify(await personBrowser(token, { action: 'list_pages' })).includes('Created: true'), 5_000, 'the filter');
+  });
+
+  it('presses a bank’s Continue whose words a web component shows through its slot, instead of refusing it as covered', async () => {
+    const own = await task(ABHI, 'Sign in to the bank');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://mybank.example:${sitePort}/login` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const snapshot = await personBrowser(token, { action: 'take_snapshot', page_id: opened.page_id });
+    const button = uidOf(snapshot.snapshot, /button "Continue"/);
+    expect(button, snapshot.snapshot).toBeTruthy();
+    const pressed = await personBrowser(token, { action: 'click', uid: button, page_id: opened.page_id });
+    expect(pressed, JSON.stringify(pressed)).toMatchObject({ status: 'done', reached: true, title: 'Signed in' });
+    expect(pressed.pressed).toBeUndefined();
+    expect(pressed.landed_on).toBeUndefined();
   });
 
   // tavya-error 1e384b0e56bc63fa (#1519): Google's payment form is a frame of another site, so a process of its own that
