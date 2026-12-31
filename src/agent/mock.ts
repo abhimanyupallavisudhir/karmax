@@ -100,7 +100,16 @@ import { claudeCodeExecutableOption } from './provider-cli.js';
  *
  * KARMAX_MOCK_CONTEXT_CHARS=<n>: a context window — a turn that would send
  * more than n characters (as messagesToDeliver sends them) is refused with
- * "Prompt is too long", as Anthropic refuses an oversized prompt.
+ * "Prompt is too long", as Anthropic refuses an oversized prompt. The adapter
+ * reports it as the model's window (n / 4 tokens) and every session's size.
+ * KARMAX_MOCK_SESSION_GROWS=1: a resumed session holds everything it was ever
+ * sent and said, as a harness that never compacts (an OpenCode model of no
+ * known window): past the window its next request is refused.
+ * KARMAX_MOCK_COMPACTS=1 with it: the harness compacts at 80% of the window
+ * (to a fifth of it), as Claude Code does. `mockContextLog` records each turn.
+ * KARMAX_MOCK_REPORTED_CONTEXT_CHARS=<n>: the window the adapter reports, when
+ * it differs from where the provider refuses (a catalogue that promises more
+ * than a script of denser tokens gets): tavya's budget follows this one.
  *
  * Scripted demos: KARMAX_MOCK_SCRIPT names a JSON file of `{ "match": <regex>,
  * "directives": <text>, "role"?: <role> }`; the directives of every entry whose
@@ -201,8 +210,23 @@ async function inputLost(): Promise<Error> {
   } finally { stop.abort(); }
 }
 
+/** What each mock session holds (characters), under KARMAX_MOCK_SESSION_GROWS. */
+const heldBySession = new Map<string, number>();
+/** Every mock turn's context, for tests: whether it started a session, what it
+ *  sent and what its session then held (characters), and whether it was refused. */
+export const mockContextLog: Array<{ task?: string; role: string; started: boolean; sent: number; held: number; refused: boolean; first: string }> = [];
+const mockWindow = () => Number(process.env.KARMAX_MOCK_CONTEXT_CHARS) || 0;
+/** The window the mock reports (characters): KARMAX_MOCK_REPORTED_CONTEXT_CHARS, else the one it refuses past. */
+const reportedWindow = () => Number(process.env.KARMAX_MOCK_REPORTED_CONTEXT_CHARS) || mockWindow();
+
 export class MockAdapter implements AgentAdapter {
   readonly provider = 'mock' as const;
+
+  /** The test's window, in tokens (four characters each); unset, a 1M-token
+   *  window (Claude's largest), so a test that sets none is never bounded. */
+  contextWindow(): number {
+    return reportedWindow() ? Math.floor(reportedWindow() / 4) : 1_000_000;
+  }
 
   /** A task without a computer: the same directives, with only tavya's own
    * tools (a `@run` meets the world's refusal). */
@@ -227,9 +251,19 @@ export class MockAdapter implements AgentAdapter {
     // fresh session or a fork, a briefing then what is new, only the new
     // messages to a resumed one). A larger prompt is refused as Anthropic
     // refuses it (#1802).
-    const window = Number(process.env.KARMAX_MOCK_CONTEXT_CHARS) || 0;
-    const sent = window ? messagesToDeliver(input).reduce((sum, message) => sum + message.text.length, 0) : 0;
-    if (window && sent > window) throw providerErrorFromMessage('mock', `invalid_request: Prompt is too long: ${Math.ceil(sent / 4)} tokens > ${Math.floor(window / 4)} maximum`);
+    const window = mockWindow();
+    const delivered = messagesToDeliver(input);
+    const sent = window ? delivered.reduce((sum, message) => sum + message.text.length, 0) : 0;
+    const grows = process.env.KARMAX_MOCK_SESSION_GROWS === '1';
+    const started = !input.session || !!input.fork;
+    const before = grows && !started ? heldBySession.get(session) ?? 0 : 0;
+    const logged = { ...(input.agent ? { task: input.agent.split(':')[0] } : {}), role: input.role, started, sent, held: before + sent, refused: false,
+      first: delivered[0]?.text.slice(0, 200) ?? '' };
+    mockContextLog.push(logged);
+    if (window && before + sent > window) {
+      logged.refused = true;
+      throw providerErrorFromMessage('mock', `invalid_request: Prompt is too long: ${Math.ceil((before + sent) / 4)} tokens > ${Math.floor(window / 4)} maximum`);
+    }
 
     // Hermetic regression hook for the Resolve boundary: the original Do failure
     // is carried into the Resolve system prompt, letting a test prove that a
@@ -799,6 +833,14 @@ done < unresolved
       if (input.role === 'do') ctx.openPr?.();
     }
     ctx.emitActivity({ id: `message-${deliveredIndex}`, kind: 'message', phase: 'completed', title: reply });
+    if (window && !context) {
+      // What the session holds now, as a harness reports it after a turn.
+      let held = before + sent + reply.length;
+      let compacted = false;
+      if (grows && process.env.KARMAX_MOCK_COMPACTS === '1' && held > window * 0.8) { held = Math.floor(window / 5); compacted = true; }
+      if (grows) heldBySession.set(session, held);
+      context = { tokens: Math.ceil(held / 4), window: Math.floor(reportedWindow() / 4), ...(compacted ? { compacted } : {}) };
+    }
     return {
       termination: { kind: 'success', status: 'mock.completed' },
       session,

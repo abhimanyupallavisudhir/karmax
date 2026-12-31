@@ -789,6 +789,8 @@ export class CodexAdapter implements AgentAdapter {
           if (!bySubagent(params)) {
             const last = Number(params.tokenUsage.last?.inputTokens);
             if (Number.isFinite(last) && last > 0) sessionContext.tokens = last;
+            const window = Number(params.tokenUsage.modelContextWindow);
+            if (Number.isFinite(window) && window > 0) sessionContext.window = window;
           }
           void notificationTrace?.mark('provider.usage', round);
           break;
@@ -1189,7 +1191,7 @@ export class CodexAdapter implements AgentAdapter {
       output: finalText,
       delivered: deliveredIndex,
       usage: reportedUsage.total(),
-      ...(sessionContext.tokens || sessionContext.compacted ? { context: sessionContext } : {}),
+      ...(sessionContext.tokens || sessionContext.compacted || sessionContext.window ? { context: sessionContext } : {}),
     };
   }
 

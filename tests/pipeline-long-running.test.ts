@@ -229,20 +229,20 @@ describe('software-dev: long-running mode', () => {
     }
   }, 180_000);
 
-  it('a session lost with no warning (refused) starts fresh from its Notes and a briefing, with no upkeep step', async () => {
+  it('a session refused mid-turn goes on at once, in the same turn, in a fresh session from its Notes and a briefing, with no upkeep step', async () => {
     const { taskId, handle } = await start('long-running-lost',
       '@tool update_notes {"content": "- Ann (rule): Bo reviews every post; nothing goes out on a Friday.", "base_revision": ""}\n@pause :: input -- Next?', { longRunning: true });
     try {
       await expect.poll(() => asks(handle), { timeout: 30_000, interval: 100 }).toBe('waiting/human');
-      // The provider refuses the session it holds: the stage runs again on a fresh one.
+      // The provider refuses the session it holds: the turn goes on at once in a fresh one (#1899).
       await say(handle, 'u-1', 'post it Friday?\n@overflow\n@instructed Bo reviews every post\n@heard\n@heardlast\n@pause :: input -- Next?');
       await expect.poll(async () => (await agentSaid(handle)).some((text) => text.includes('heard last:')), { timeout: 30_000, interval: 100 }).toBe(true);
       const said = (await agentSaid(handle)).find((text) => text.includes('heard last:'))!;
       expect(said).toContain('instructed: Bo reviews every post');
-      // Its first message is the briefing: fresh session 2, the last one lost.
-      expect(said).toMatch(/heard: user: \(tavya: this is fresh session 2 of this long-running task — your last session could not be resumed/);
+      // Its first message is the briefing: fresh session 2, the last one refused.
+      expect(said).toMatch(/heard: user: \(tavya: this is fresh session 2 of this long-running task — the model's provider refused your last session as larger than its context window/);
       expect((await h.store.eventsOfType(taskId, 'session.renewed')).map((event: any) => event.payload))
-        .toEqual([expect.objectContaining({ reason: 'lost', upkeep: false })]);
+        .toEqual([expect.objectContaining({ reason: 'refused', upkeep: false })]);
       expect(await h.store.eventsOfType(taskId, 'session.upkeep')).toHaveLength(0);
     } finally {
       await handle.signal('cancel');

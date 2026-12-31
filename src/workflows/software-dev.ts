@@ -3515,10 +3515,14 @@ async function softwareDevImpl(
           }
           // A Do session the provider refuses (larger than the model's context or
           // than it accepts, or holding content it cannot read: isUnsendableSession)
-          // fails the same way on every retry and follow-up (legibench3#18). Run
-          // the stage once more on a fresh session, which rebuilds its context from
-          // the task's transcript and a fork's source, as after a login change. If
-          // that is refused too, only a person can narrow the work: no Resolve turn.
+          // fails the same way on every retry and follow-up (legibench3#18). The
+          // turn activity itself renews any refused session at once, handing it
+          // less each time down to the newest message alone (wiki
+          // features/long-running § A conversation never outgrows the model), so
+          // this is reached only when even that was refused. Run the stage once
+          // more on a fresh session, as after a login change; refused again, the
+          // model cannot take this task's newest message: no Resolve turn, and the
+          // person is told the one thing that helps.
           if (failureHasType(err, 'agent-context') && stageName === 'do'
             && patched('software-dev-context-overflow-fresh-session-v1')) {
             if (!freshContext && session) {
@@ -3531,7 +3535,7 @@ async function softwareDevImpl(
               continue;
             }
             cause = 'task';
-            lastError = `${describeError(err)} — the model's provider refuses this conversation even in a fresh session; send a narrower follow-up or start a new task`;
+            lastError = `${describeError(err)} — tavya started fresh, shortened sessions down to the newest message alone, and this model refused each: choose a model with a larger context window`;
             error = lastError;
             break;
           }

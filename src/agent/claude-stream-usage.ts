@@ -29,8 +29,19 @@ export class ClaudeStreamUsage {
   /** Claude Code compacted the session (its own summary replaced the history). */
   private compactedSeen = false;
 
+  /** The main model's context window, from a result's modelUsage. */
+  private window?: number;
+
   observe(frame: any): void {
     const agent = String(frame?.parent_tool_use_id ?? '');
+    if (frame?.type === 'result' && frame.modelUsage && typeof frame.modelUsage === 'object') {
+      const main = this.mainRequest ? this.requests.get(this.mainRequest)?.model : undefined;
+      const entries = Object.entries(frame.modelUsage as Record<string, { contextWindow?: unknown }>);
+      const entry = entries.find(([model]) => model === main) ?? entries.sort(([, a], [, b]) => Number(b?.contextWindow) - Number(a?.contextWindow))[0];
+      const window = Number(entry?.[1]?.contextWindow);
+      if (Number.isFinite(window) && window > 0) this.window = window;
+      return;
+    }
     if (frame?.type === 'system' && (frame.subtype === 'compact_boundary' || (frame.subtype === 'status' && frame.status === 'compacting'))) {
       this.compactedSeen = true;
       return;
@@ -77,7 +88,7 @@ export class ClaudeStreamUsage {
     const request = this.mainRequest ? this.requests.get(this.mainRequest) : undefined;
     const tokens = request ? request.inputTokens + request.cacheReadTokens + request.cacheWriteTokens : undefined;
     if (!tokens && !this.compactedSeen) return undefined;
-    return { ...(tokens ? { tokens } : {}), ...(this.compactedSeen ? { compacted: true } : {}) };
+    return { ...(tokens ? { tokens } : {}), ...(this.compactedSeen ? { compacted: true } : {}), ...(this.window ? { window: this.window } : {}) };
   }
 
   private add(id: string, usage: any, model?: unknown): void {

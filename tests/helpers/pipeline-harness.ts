@@ -50,6 +50,7 @@ export async function bootPipelineHarness(gates: PipelineGates): Promise<Harness
   // that result so Temporal retries the activity after the worker comes back.
   const adapter: AgentAdapter = {
     provider: 'mock',
+    contextWindow: () => mock.contextWindow(),
     async runTurn(input, ctx) {
       if (input.role === 'merge' && gates.gatedAttemptIds.has(input.world.handle.id)) await gates.attemptMergeGate;
       const latestUser = input.messages.filter((message) => message.role === 'user').at(-1);

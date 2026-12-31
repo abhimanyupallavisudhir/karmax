@@ -6475,7 +6475,7 @@ function plainTaskError(text) {
     : priced ? `${priced[1][0].toUpperCase()}${priced[1].slice(1)} would cost up to ${priced[2]}; ${priced[3]} of ${siteName()} credits is left.`
     : storageFull(body) ? 'Your organization’s storage is full. Free some space, or add a 100 GB pack in Plan & billing.'
     : /context window|prompt is too long|maximum context length/i.test(body)
-    ? 'The conversation grew too long for the AI model. Send a shorter message, or start a new task.'
+    ? `${siteName()} started a fresh, shortened session and this AI model still refused it. Choose a model with a larger context window.`
     : /safety rejection|content policy|flagged/i.test(body) ? 'The AI provider declined this request. Rephrase it and try again.'
     : /No usable \S+ credential|has no usable .* credential/i.test(body) ? 'No AI account is available to run this task. Ask an admin to connect one in organization settings.'
     : /insufficient_quota|credit balance|requires more credits|insufficient credits|billing\/quota unavailable/i.test(body) ? 'The AI account is out of credit. Top it up at its provider, or add another account.'

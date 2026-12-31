@@ -779,7 +779,20 @@ export function isUnsendableSession(message: string): boolean {
   return unsendableReason(String(message ?? '')) !== undefined;
 }
 
-const CONTEXT_OVERFLOW = /prompt is too long|context[_ ]length[_ ]exceeded|maximum context length|exceeds the (?:model'?s )?context window|ran out of room in the model'?s context window/i;
+/** A refusal over the pictures a session holds (their bytes or their number). */
+export function isImageRefusal(message: string): boolean {
+  return unsendableReason(String(message ?? '')) === 'too-large' && /image/i.test(String(message ?? ''));
+}
+
+// Each provider's words for "larger than the model's window": Anthropic ("prompt is
+// too long", "input length and `max_tokens` exceed context limit"), Claude Code
+// when its own compaction cannot fit ("Conversation too long"), OpenAI and
+// OpenRouter ("context_length_exceeded", "maximum context length", "exceeds the
+// context window"), Codex ("ran out of room…"), Gemini ("input token count …
+// exceeds the maximum number of tokens allowed"), xAI ("maximum prompt length"),
+// Moonshot/Kimi ("exceeded model token limit"), Groq ("reduce the length of the
+// messages"). Never a rate limit's "tokens per minute".
+const CONTEXT_OVERFLOW = /prompt is too long|conversation too long|context[_ ]length[_ ]exceeded|maximum context length|exceeds? (?:the )?(?:model'?s )?context (?:window|limit)|ran out of room in the model'?s context window|input token count[^.]{0,40}exceeds the maximum|maximum prompt length is|exceeded model token limit|reduce the length of the messages/i;
 const REQUEST_TOO_LARGE = /payload[_ ]too[_ ]large|request[_ ]too[_ ]large|request entity too large|request exceeds the maximum size|image content cannot exceed|image exceeds \d+(?:\.\d+)? ?[KMG]i?B maximum|too many images/i;
 const CONTENT_REFUSED = /request contains an invalid argument|PDF specified (?:was|is) not valid|could not process image|unable to process input image|does not represent a valid image|uploaded an unsupported image/i;
 

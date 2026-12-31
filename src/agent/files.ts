@@ -151,3 +151,71 @@ function uniqueFiles(files: FileRef[]): FileRef[] {
     return true;
   });
 }
+
+/** Where a message too long to send inline is put, whole (spillLongMessages). */
+export const WORLD_MESSAGE_DIR = '.karmax-injection/messages';
+
+/** A message's file in the world (its id made a file name). */
+export function worldMessageRelative(message: Pick<Message, 'id'>): string {
+  return path.posix.join(WORLD_MESSAGE_DIR, `${sanitizeAttachmentName(message.id) || 'message'}.md`);
+}
+
+/**
+ * The messages a turn hands its model, none of them more than `max` characters
+ * inline (wiki features/long-running § One input larger than the model takes):
+ * a longer one — a pasted document, a huge log, a long report — is written
+ * whole into the world and sent as its start and end with that file's path,
+ * which the agent reads in parts with its own tools. A task without a computer
+ * has no world to write to: the rest is one read_history away. Only messages
+ * from `from` on are sent this turn (what a resumed session has not read), so
+ * only they are touched; the conversation itself keeps every word.
+ */
+export async function spillLongMessages(world: World, messages: Message[], max: number, from = 0): Promise<{ messages: Message[]; spilled: string[] }> {
+  const start = Math.max(0, Math.min(from, messages.length));
+  const long = messages.slice(start).filter((message) => message.text.length > max);
+  if (!long.length || max <= 0) return { messages, spilled: [] };
+  const writable = !isComputerlessWorld(world) && !!world.writeFileBuffer;
+  if (writable) await world.exec('bash', ['-lc', "exclude=$(git rev-parse --git-path info/exclude 2>/dev/null) && mkdir -p \"$(dirname \"$exclude\")\" && { grep -qxF '.karmax-injection/' \"$exclude\" 2>/dev/null || printf '%s\\n' '.karmax-injection/' >> \"$exclude\"; } || true"])
+    .catch(() => undefined);
+  const replaced = new Map<string, string>();
+  for (const message of long) {
+    const relative = worldMessageRelative(message);
+    let where: string | undefined;
+    if (writable) {
+      try {
+        await world.writeFileBuffer!(relative, Buffer.from(message.text, 'utf8'));
+        where = path.posix.join(world.handle.root, relative);
+      } catch { /* Not written: it is still one read_history away. */ }
+    }
+    const note = where
+      ? `the whole message (${message.text.length} characters) is in ${where}: read it in parts with your tools`
+      : `the whole message (${message.text.length} characters) is one read_history(around: "m:${message.id}") away`;
+    const room = Math.max(0, max - note.length - 20);
+    const head = Math.floor(room * 0.75), tail = room - head;
+    replaced.set(message.id, `${message.text.slice(0, head)}\n[… ${note} …]\n${tail ? message.text.slice(-tail) : ''}`);
+  }
+  return {
+    messages: messages.map((message, index) => index >= start && replaced.has(message.id) ? { ...message, text: replaced.get(message.id)! } : message),
+    spilled: [...replaced.keys()],
+  };
+}
+
+/**
+ * The messages with their pictures put in the world as files instead of sent
+ * to the model (after a provider refused their bytes or their number): each
+ * message names where its pictures are, and the agent views one only if it
+ * needs it. Other attachments are left as they were.
+ */
+export async function imagesAsFiles(world: World, messages: Message[]): Promise<Message[]> {
+  const extension = (mediaType: string) => mediaType.split('/')[1]?.replace('jpeg', 'jpg') || 'img';
+  const pictures = messages.map((message) => message.images?.length
+    ? { ...message, images: undefined, files: message.images.map((image) => ({ id: image.id, name: `picture-${image.id.slice(0, 12)}.${extension(image.mediaType)}`,
+      mediaType: image.mediaType, bytes: image.bytes })) }
+    : { ...message, files: undefined });
+  const placed = await materializeFileAttachments(world, pictures);
+  return placed.map((message, index) => {
+    const { images: _images, files: _files, ...rest } = message;
+    const original = messages[index]!;
+    return { ...rest, ...(original.files ? { files: original.files } : {}) };
+  });
+}

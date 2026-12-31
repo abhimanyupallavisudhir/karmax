@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { Harness } from './helpers/harness.js';
 import { TASK_QUEUE } from '../src/temporal/config.js';
 import { bootPipelineHarness, pipelineGates, stopPipelineHarness, input, view } from './helpers/pipeline-harness.js';
-import { HANDED_MAX_CHARS } from '../src/domain/long-running.js';
+import { contextBudget } from '../src/domain/context-budget.js';
 import type { Message } from '../src/domain/types.js';
 
 /**
@@ -21,14 +21,19 @@ import type { Message } from '../src/domain/types.js';
  * fresh session the provider refuses anyway starts once more, at once, from a
  * tighter cut instead of stopping the task.
  *
- * The mock model has a context window here (KARMAX_MOCK_CONTEXT_CHARS).
+ * The mock model has a context window here (KARMAX_MOCK_CONTEXT_CHARS), and
+ * the bound follows it (`contextBudget`): 350k characters (87.5k tokens) hand
+ * a starting session at most 140k, and send no message over 28k inline.
  */
 describe('a session that starts on a long conversation is handed a bounded one (real Temporal + git, mock agent)', () => {
   let h: Harness;
   const gates = pipelineGates();
   beforeAll(async () => { h = await bootPipelineHarness(gates); }, 60_000);
+  const WINDOW = 350_000;
+  const budget = contextBudget(WINDOW / 4);
   afterAll(async () => {
     delete process.env.KARMAX_MOCK_CONTEXT_CHARS;
+    delete process.env.KARMAX_MOCK_REPORTED_CONTEXT_CHARS;
     await stopPipelineHarness(h, gates);
   });
 
@@ -67,21 +72,21 @@ describe('a session that starts on a long conversation is handed a bounded one (
   const stoppedForAPerson = async (taskId: string) => (await h.store.eventsOfType(taskId, 'view.updated')).filter((e: any) => e.payload?.waitingReason === 'error');
 
   it("a Reviewer of a conversation larger than the bound reads its newest part and the task's memory, and never fails on its size", async () => {
-    // Under the window, a resumed agent reads each note; the whole conversation (4 × 100k) is over it.
-    process.env.KARMAX_MOCK_CONTEXT_CHARS = String(HANDED_MAX_CHARS + 30_000);
+    // A resumed agent reads each note (under the inline cap); the whole conversation (8 × 25k) is over the bound.
+    process.env.KARMAX_MOCK_CONTEXT_CHARS = String(WINDOW);
     const t = await tasks('fresh-bound-reviewer');
     const handle = await start(t, {});
     try {
-      await grow(handle, 4, 100_000);
+      await grow(handle, 8, 25_000);
       await expect.poll(async () => (await reviewerSaid(handle)).length, { timeout: 60_000 }).toBeGreaterThanOrEqual(1);
       const [heard] = await reviewerSaid(handle);
       expect(heard).toMatch(/^heard: user: \(tavya: this conversation is too large to hand you whole \(\d+ messages, about \d+k characters\)/);
-      expect(heard).toContain("Ann: Ann's note 3");
+      expect(heard).toContain("Ann: Ann's note 7");
       expect(heard).not.toContain("Ann's note 0");
       expect(heard).toContain('Ann: Ship it.');
       expect(await bounded(t.task.id)).toEqual([expect.objectContaining({ role: 'confirm', reason: 'too-large' })]);
       const [cut] = await bounded(t.task.id);
-      expect(cut.chars).toBeGreaterThan(HANDED_MAX_CHARS);
+      expect(cut.chars).toBeGreaterThan(budget.handedMax);
       expect(cut.kept).toBeLessThan(cut.messages);
       expect(await failures(t.task.id)).toEqual([]);
       expect(await stoppedForAPerson(t.task.id)).toEqual([]);
@@ -92,7 +97,7 @@ describe('a session that starts on a long conversation is handed a bounded one (
   }, 240_000);
 
   it('a Reviewer forked from a long-running creator (#45): the creator is briefed, and the task\'s own long conversation is bounded too', async () => {
-    process.env.KARMAX_MOCK_CONTEXT_CHARS = String(HANDED_MAX_CHARS + 30_000);
+    process.env.KARMAX_MOCK_CONTEXT_CHARS = String(WINDOW);
     const creator: Message[] = [
       { id: 'm0', role: 'user', text: 'Coordinate the site.', ts: 1 },
       { id: 'u0', role: 'user', author: 'user:ann', authorLabel: 'Ann', ts: 2, text: 'Ann: make the map bigger.' },
@@ -101,12 +106,12 @@ describe('a session that starts on a long conversation is handed a bounded one (
     const t = await tasks('fresh-bound-forked-reviewer', { longRunning: true, messages: creator });
     const handle = await start(t, { resumeFrom: { taskId: t.source!.id, role: 'do' }, live: true });
     try {
-      await grow(handle, 4, 100_000);
+      await grow(handle, 8, 25_000);
       await expect.poll(async () => (await reviewerSaid(handle)).length, { timeout: 60_000 }).toBeGreaterThanOrEqual(1);
       const [heard] = await reviewerSaid(handle);
       // One first message: the creator's memory, then what is left out of this task's own conversation.
       expect(heard).toMatch(new RegExp(`^heard: user: \\(tavya: you are a fork of task #${t.source!.num}'s Agent, and it works in long-running mode`));
-      expect(heard).toContain("Ann: Ann's note 3");
+      expect(heard).toContain("Ann: Ann's note 7");
       expect(heard).not.toContain("Ann's note 0");
       expect((await h.store.eventsOfType(t.task.id, 'session.forked')).map((e: any) => e.payload))
         .toEqual([expect.objectContaining({ briefed: 'long-running', native: false })]);
@@ -120,8 +125,10 @@ describe('a session that starts on a long conversation is handed a bounded one (
   }, 240_000);
 
   it('a fresh session the provider refuses (under the bound, over its window) starts again at once from a tighter cut', async () => {
-    // 5 × 30k: under the bound, over this model's window.
+    // 5 × 30k: under the bound of the window the catalogue promises (1M
+    // tokens), over the window the model really has (25k tokens).
     process.env.KARMAX_MOCK_CONTEXT_CHARS = '100000';
+    process.env.KARMAX_MOCK_REPORTED_CONTEXT_CHARS = '4000000';
     const t = await tasks('fresh-bound-refused');
     const handle = await start(t, {});
     try {
@@ -139,6 +146,7 @@ describe('a session that starts on a long conversation is handed a bounded one (
       expect(await stoppedForAPerson(t.task.id)).toEqual([]);
       expect((await handle.result()).stage).toBe('done');
     } finally {
+      delete process.env.KARMAX_MOCK_REPORTED_CONTEXT_CHARS;
       await handle.signal('cancel').catch(() => undefined);
     }
   }, 240_000);

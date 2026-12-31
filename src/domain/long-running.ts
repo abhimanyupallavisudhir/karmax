@@ -88,6 +88,12 @@ export function pageBodyOf(content: string): string {
  * summary, carries the work on; and every request of a resumed turn rereads
  * the whole session, so cost per turn grows with it. */
 export const ROLL_CONTEXT_TOKENS = 120_000;
+/** …or, for a model whose window is smaller than 200k, at three fifths of it:
+ *  the same place relative to where its harness would compact (a 128k model
+ *  rolls at about 77k, not at 120k, 94% of its window). */
+export function rollContextTokens(windowTokens: number | undefined): number {
+  return windowTokens && windowTokens > 0 ? Math.min(ROLL_CONTEXT_TOKENS, Math.floor(windowTokens * 0.6)) : ROLL_CONTEXT_TOKENS;
+}
 /** After the prompt cache has expired, resuming rereads the whole session at
  * full price: a session at least this large is replaced instead. Smaller ones
  * cost less to resume than an upkeep step plus a briefing. */
@@ -134,6 +140,8 @@ export interface SessionMeter {
   startedAt: number;
   /** The harness compacted it during a turn (Claude Code's own summary). */
   compacted?: boolean;
+  /** The model's context window as the harness reported it (tokens). */
+  window?: number;
   /** Turns it has run. */
   turns: number;
   /** Which fresh session of the task this is (1 = its first). */
@@ -145,19 +153,20 @@ export type RolloverReason = 'size' | 'idle' | 'compacted';
  *  the mode; or the session it had could not be resumed: refused, or made on
  *  another login and not carried over (a Claude Code transcript is; a Codex
  *  thread is not). */
-export type RenewalReason = RolloverReason | 'switched' | 'lost';
+export type RenewalReason = RolloverReason | 'switched' | 'lost' | 'refused';
 
 /** Should the turn about to start replace `session` with a fresh one? Only
  *  ever at a turn boundary (the caller never asks mid-turn). No meter for this
  *  session (written before this mode, or by another harness) keeps it. */
-export function rolloverReason(meter: SessionMeter | undefined, session: string | undefined, now: number): RolloverReason | undefined {
+export function rolloverReason(meter: SessionMeter | undefined, session: string | undefined, now: number,
+  windowTokens?: number): RolloverReason | undefined {
   if (!session || !meter || meter.session !== session) return undefined;
   if (meter.compacted) return 'compacted';
   const tokens = meter.contextTokens;
   const idle = now - meter.endedAt >= PROMPT_CACHE_TTL_MS;
   // A harness that reports no size (OpenCode over ACP may not): its turns stand in.
   if (tokens === undefined) return meter.turns >= ROLL_TURNS ? 'size' : idle && meter.turns >= IDLE_ROLL_TURNS ? 'idle' : undefined;
-  if (tokens >= ROLL_CONTEXT_TOKENS) return 'size';
+  if (tokens >= rollContextTokens(meter.window ?? windowTokens)) return 'size';
   if (tokens >= IDLE_ROLL_CONTEXT_TOKENS && idle) return 'idle';
   return undefined;
 }
@@ -196,15 +205,16 @@ export function exchangeWith(message: Message, key: string = MAIN_AGENT): boolea
 /** The last exchanges of agent `key` before `boundary` (the messages the old
  *  session already held), word for word: its own replies and what was said
  *  to it (`exchangeWith`), the last few of them. Oldest first. */
-export function recentExchanges(messages: Message[], boundary: number, key: string = MAIN_AGENT): Message[] {
+export function recentExchanges(messages: readonly Message[], boundary: number, key: string = MAIN_AGENT,
+  maxChars: number = RECENT_EXCHANGE_CHARS): Message[] {
   const before = messages.slice(0, Math.max(0, Math.min(boundary, messages.length)));
   const kept: Message[] = [];
   let chars = 0;
   for (let index = before.length - 1; index >= 0 && kept.length < RECENT_EXCHANGE_MESSAGES; index--) {
     const message = before[index]!;
     if (!exchangeWith(message, key)) continue;
-    const size = Math.min(message.text.length, RECENT_MESSAGE_CHARS);
-    if (kept.length && chars + size > RECENT_EXCHANGE_CHARS) break;
+    const size = Math.min(message.text.length, RECENT_MESSAGE_CHARS, maxChars);
+    if (kept.length && chars + size > maxChars) break;
     kept.unshift(message);
     chars += size;
   }
@@ -267,6 +277,7 @@ export const SESSION_RENEWED_TITLES: Record<RenewalReason, string> = {
   compacted: 'New session — the last one was compacted',
   switched: 'New session',
   lost: 'New session — the last one could not be resumed',
+  refused: "New session — the last one outgrew the model's context window",
 };
 
 const REASONS: Record<BriefingInput['reason'], string> = {
@@ -275,6 +286,7 @@ const REASONS: Record<BriefingInput['reason'], string> = {
   compacted: 'your last session was compacted',
   switched: 'this task was just switched to long-running mode',
   lost: 'your last session could not be resumed (it was refused, or could not move to the login this turn runs on)',
+  refused: "the model's provider refused your last session as larger than its context window, so this turn goes on in a fresh one (the work in the world is as you left it)",
 };
 
 /** The first message of a fresh session: its memory. Followed by the messages
@@ -371,12 +383,16 @@ export function boundHanded(messages: readonly Message[], from: number, limits: 
  * The first message (or, after a briefing, the next part of it) of a session
  * handed only the newest part of its conversation: the task's prompt when
  * that is left out, its Status card (unless a briefing ahead has it), the
- * agent's last exchanges among what is left out, word for word; the newest
- * messages follow.
+ * agent's last exchanges among what is left out, word for word, and an
+ * outline of everything else left out (`conversationDigest`); the newest
+ * messages follow. At most `max` characters (default: as many as the parts'
+ * own caps allow): each part is held to its share, so the whole is bounded by
+ * construction, whatever the Status card or the conversation hold.
  */
 export function handedBriefingText(input: { messages: readonly Message[]; from: number; bound: HandedBound; reason: HandedBoundReason;
-  status?: string; key?: string }): string {
+  status?: string; key?: string; max?: number }): string {
   const key = input.key ?? MAIN_AGENT;
+  const max = input.max ?? HANDED_BRIEFING_CHARS;
   const start = Math.min(Math.max(input.from, 0), input.messages.length);
   const left = input.messages.slice(start, input.bound.tailStart);
   const kept = input.messages.length - input.bound.tailStart;
@@ -384,20 +400,97 @@ export function handedBriefingText(input: { messages: readonly Message[]; from: 
   // The task's own prompt, unless it is among what the session reads.
   const prompt = input.messages.slice(input.bound.tailStart).some((message) => message.id === 'm0') ? undefined
     : [...left].reverse().find((message) => message.id === 'm0');
-  const recent = recentExchanges(left, left.length, key);
+  const promptChars = Math.min(FORK_PROMPT_CHARS, Math.floor(max * 0.15));
+  const statusChars = Math.min(STATUS_BRIEFING_CHARS, Math.floor(max * 0.25));
+  const recentChars = Math.min(RECENT_EXCHANGE_CHARS, Math.floor(max * 0.3));
+  const digestChars = Math.min(DIGEST_CHARS, Math.floor(max * 0.2));
+  const recent = recentExchanges(left, left.length, key, recentChars);
+  const outlined = left.filter((message) => message.id !== 'm0' && !recent.includes(message));
+  const digest = conversationDigest(outlined, digestChars, labelOf);
   const why = input.reason === 'refused' ? "the model's provider refused this conversation as too large" : 'this conversation is too large to hand you whole';
-  const parts = [prompt ? "the task's prompt" : '', input.status !== undefined ? 'its Status card' : '', recent.length ? 'your last exchanges before them' : ''].filter(Boolean);
+  const parts = [prompt ? "the task's prompt" : '', input.status !== undefined ? 'its Status card' : '', digest ? 'an outline of the rest' : '',
+    recent.length ? 'your last exchanges before them' : ''].filter(Boolean);
   const newest = kept === 1 ? 'its newest message' : `its newest ${kept} messages`;
   return [
     `(${BRAND}: ${why} (${input.bound.messages} messages, about ${Math.round(input.bound.chars / 1000)}k characters), `
       + `so you get ${newest} word for word${input.bound.last ? ' (the newest one clipped)' : ''}${parts.length ? `, after ${parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]} below` : ''}. `
       + 'search_history and read_history find any of the rest: every message, step and tool output.)',
-    prompt ? `## The task's prompt\n${clipped(prompt.text, FORK_PROMPT_CHARS, 'm:m0')}` : '',
-    input.status !== undefined ? `## The task's Status card\n${input.status.trim() || '(empty)'}` : '',
-    recent.length ? `## Your last exchanges before them, word for word\n${recent.map((message) => quote(message, RECENT_MESSAGE_CHARS, labelOf)).join('\n\n')}` : '',
+    prompt ? `## The task's prompt\n${clipped(prompt.text, promptChars, 'm:m0')}` : '',
+    input.status !== undefined ? `## The task's Status card\n${clippedNote(input.status.trim() || '(empty)', statusChars, 'update_status with no items reads the whole card')}` : '',
+    digest ? `## Outline of the earlier conversation (each message's first words; read_history(around: "m:<id>") reads one whole)\n${digest}` : '',
+    recent.length ? `## Your last exchanges before them, word for word\n${recent.map((message) => quote(message, Math.min(RECENT_MESSAGE_CHARS, recentChars), labelOf)).join('\n\n')}` : '',
     `## The newest ${kept === 1 ? 'message' : 'messages'}\nThe ${kept === 1 ? 'message' : 'messages'} below this one: answer what is asked there.`,
   ].filter(Boolean).join('\n\n');
 }
+
+/** The most a handed briefing takes when nothing tighter is asked (characters). */
+export const HANDED_BRIEFING_CHARS = 80_000;
+/** …of which a Status card (a co-ordinator's grows past 100k). */
+export const STATUS_BRIEFING_CHARS = 24_000;
+/** …and the outline of what is left out. */
+export const DIGEST_CHARS = 16_000;
+/** One line of the outline: a message's first words. */
+const DIGEST_LINE_CHARS = 160;
+
+/**
+ * An outline of messages a session is not handed: one line each — when, who,
+ * its id for read_history, its first words — newest kept first when they do
+ * not all fit in `max` characters, listed oldest first. Costs nothing to make
+ * (no model reads it first) and points at every message it names.
+ */
+export function conversationDigest(messages: readonly Message[], max: number, labelOf: (key: string) => string = (key) => key): string {
+  if (!messages.length || max < 200) return '';
+  const lines: string[] = [];
+  let used = 80; // the line that counts what is not listed
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    const words = wordsOf(message, labelOf).replace(/\s+/g, ' ').trim();
+    const gist = words.length > DIGEST_LINE_CHARS ? `${words.slice(0, DIGEST_LINE_CHARS)}…` : words;
+    const stamp = when(message.ts);
+    const line = `- ${stamp ? `${stamp} · ` : ''}${speaker(message, labelOf)} [m:${message.id}]: ${gist || '(no text)'}`;
+    if (used + line.length + 1 > max) break;
+    lines.unshift(line);
+    used += line.length + 1;
+  }
+  const unlisted = messages.length - lines.length;
+  return [unlisted ? `(${unlisted} earlier ${unlisted === 1 ? 'message' : 'messages'} not listed: search_history finds them.)` : '', ...lines]
+    .filter(Boolean).join('\n');
+}
+
+/** A text held to `max` characters, keeping its start and end, saying where the rest is. */
+export function clippedNote(text: string, max: number, where: string): string {
+  if (text.length <= max) return text;
+  const room = Math.max(0, max - 80);
+  const head = Math.floor(room * 0.8), tail = room - head;
+  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out: ${where} …]\n${tail ? text.slice(-tail) : ''}`;
+}
+
+/**
+ * A briefing held to `max` characters, by construction: its first paragraph
+ * whole (why the session is fresh), then each `## ` section held to an equal
+ * share of what is left, a section that needs less giving the rest to those
+ * after it. Every briefing a starting session reads goes through it (a fork's,
+ * a long-running renewal's, a handed one), so none outgrows the budget its
+ * model's window allows, whatever a Status card or working memory hold.
+ */
+export function clampBriefing(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const [head = '', ...sections] = text.split(/\n\n(?=## )/);
+  let room = Math.max(0, max - Math.min(head.length, Math.floor(max / 4)));
+  const out = [clippedNote(head, Math.floor(max / 4), 'read_history reads the conversation')];
+  sections.forEach((section, index) => {
+    const share = Math.floor(room / (sections.length - index));
+    const headingEnd = section.indexOf('\n');
+    const heading = headingEnd < 0 ? section : section.slice(0, headingEnd);
+    const body = headingEnd < 0 ? '' : section.slice(headingEnd + 1);
+    const kept = section.length <= share ? section
+      : `${heading}\n${clippedNote(body, Math.max(0, share - heading.length - 1), 'read_history, read_working_memory and update_status read it whole')}`;
+    room -= kept.length + 2;
+    out.push(kept);
+  });
+  return out.join('\n\n');
+}
+
 /** The most a fork's briefing quotes of its source task's prompt (its role). */
 export const FORK_PROMPT_CHARS = 8_000;
 

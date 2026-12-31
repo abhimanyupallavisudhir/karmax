@@ -134,6 +134,8 @@ export interface PlanArgs {
   notesChars?: number;
   /** The agent taking the turn, when one was called in (`agent-N`); absent: the main agent. */
   agent?: string;
+  /** The model's context window (tokens): a smaller one rolls earlier. */
+  windowTokens?: number;
 }
 
 /**
@@ -147,7 +149,7 @@ export interface PlanArgs {
 export async function planLongRunningTurn(store: Store, args: PlanArgs): Promise<LongRunningPlan | undefined> {
   if (!longRunningOn(args.params)) return undefined;
   const meter = await readMeter(store, args.taskId, args.speaker);
-  const reason = rolloverReason(meter, args.session, args.now);
+  const reason = rolloverReason(meter, args.session, args.now, args.windowTokens);
   const cost = await readCost(store, args.taskId);
   const meterNote = meterText(args.session && meter?.session === args.session ? meter.contextTokens : undefined, cost);
   const answered = lastAgentIndex(args.messages);
@@ -221,6 +223,7 @@ export async function recordMeter(store: Store, args: { taskId: string; speaker:
     ...(args.login ? { login: args.login } : {}),
     ...(args.context?.tokens ? { contextTokens: args.context.tokens } : {}),
     ...(args.context?.compacted ? { compacted: true } : {}),
+    ...(args.context?.window ? { window: args.context.window } : same && args.previous?.window ? { window: args.previous.window } : {}),
     turnStartedAt: args.turnStartedAt,
     endedAt: args.now,
     startedAt: same ? args.previous!.startedAt : args.turnStartedAt,

@@ -5,6 +5,7 @@ import { bootPipelineHarness, pipelineGates, stopPipelineHarness, input, view } 
 import { TaskTodos } from '../src/platform/task-todos.js';
 import { writeWikiPage, wikiRoot } from '../src/wiki/wiki.js';
 import { notesPageContent, notesPath } from '../src/domain/long-running.js';
+import { contextBudget } from '../src/domain/context-budget.js';
 import type { Message } from '../src/domain/types.js';
 
 /**
@@ -117,8 +118,28 @@ describe('a fork of an oversized conversation never fails on its size (real Temp
     }
   }, 180_000);
 
+  it("a fork whose conversation is over its model's budget is briefed from its source's memory before anything is sent", async () => {
+    // Not long-running; 100k characters, over the share of this 15k-token window a starting session is handed.
+    const t = await tasks('fork-oversized-budget', { longRunning: false, messages: conversation(50, 1_000) });
+    const created = await startCreated(t, 'Write the design.\n@pause :: input -- Approve the design?');
+    try {
+      await expect.poll(async () => said(await view(created), 'responder').length, { timeout: 60_000 }).toBeGreaterThanOrEqual(1);
+      const [answer] = said(await view(created), 'responder');
+      expect(answer.text).toMatch(new RegExp(`^heard: user: \\(tavya: you are a fork of task #${t.ceo.num}'s Agent, and its whole conversation is too large to carry over`));
+      expect(answer.text).not.toContain('Ann asks 0:');
+      expect(await forked(t.created.id)).toEqual([expect.objectContaining({ native: false, briefed: 'too-large' })]);
+      const [briefing] = await forked(t.created.id);
+      expect(briefing.briefingChars).toBeLessThanOrEqual(contextBudget(WINDOW / 4).handedMax);
+      expect(await failures(t.created.id)).toEqual([]);
+    } finally {
+      await created.signal('cancel').catch(() => undefined);
+    }
+  }, 180_000);
+
   it('a fork whose replayed conversation the provider refuses starts again, at once, from its source\'s memory instead of stopping the task', async () => {
-    // Not long-running, and under the replay bound (100k characters), but over this model's window.
+    // Not long-running, and under the replay bound of the window the model's
+    // catalogue promises (1M tokens), but over the window it really has.
+    process.env.KARMAX_MOCK_REPORTED_CONTEXT_CHARS = '4000000';
     const t = await tasks('fork-oversized-refused', { longRunning: false, messages: conversation(50, 1_000) });
     const created = await startCreated(t, 'Write the design.\n@pause :: input -- Approve the design?');
     try {
@@ -138,6 +159,7 @@ describe('a fork of an oversized conversation never fails on its size (real Temp
       expect(turnRows[1].detail).toMatch(/Prompt is too long/);
       expect((await h.store.eventsOfType(t.created.id, 'view.updated')).filter((e: any) => e.payload?.waitingReason === 'error')).toEqual([]);
     } finally {
+      delete process.env.KARMAX_MOCK_REPORTED_CONTEXT_CHARS;
       await created.signal('cancel').catch(() => undefined);
     }
   }, 180_000);
