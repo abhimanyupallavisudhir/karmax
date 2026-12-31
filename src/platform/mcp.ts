@@ -17,6 +17,7 @@ import {
 } from './platform-request.js';
 import os from 'node:os';
 import { BRAND } from '../domain/brand.js';
+import { EXPIRES_WORDS, REQUEST_EXPIRES_WORDS, URGENCY_WORDS } from '../domain/ask-loudness.js';
 import { BANK_SIGN_IN_STEPS, FILL_FIELD_HELP, FILL_POSITIONS_HELP, SITE_NOT_LISTED_NOTE } from '../domain/fill-positions.js';
 import { LIST_PAYMENTS_DESCRIPTION, REPORT_PAYMENT_FAILED_DESCRIPTION } from '../domain/payment-tools.js';
 import { publicErrorMessage } from '../domain/public-error.js';
@@ -124,7 +125,7 @@ export interface PlatformOps {
   escalateToHuman(a: { taskId?: string; audience: string[]; message: string; urgency?: Urgency; headline?: string; replaces?: string; attachments?: unknown; expiresInMinutes?: unknown; tab?: number }): Promise<unknown>;
   withdrawAsk(a: { id: string; reason?: string; task_id?: string }): Promise<unknown>;
   notify(a: { to?: string[]; message: string; urgency?: Urgency; headline?: string; agents?: AgentSpec[] }): Promise<unknown>;
-  requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency }): Promise<unknown>;
+  requestPermission(a: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency; expiresInMinutes?: unknown }): Promise<unknown>;
   requestAgentAction(a: { taskId: string; role?: string; action: 'publish_branch'; message?: string }): Promise<unknown>;
   withdrawPermissionRequest(a: { requestId: string; reason?: string }): Promise<unknown>;
   cancelAgentAction(requestId: string): Promise<unknown>;
@@ -689,19 +690,17 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'For anything an agent could answer, ask with pause (needs_input, no minutes) instead; it goes to your task\'s usual input route (a sub-task\'s parent, else its Responder). ' +
         'This pauses your task at its exact stage and ends your turn. A reply resumes you, and the answer or question you end that turn with reaches them too. ' +
         'Audience selectors: authorizer:<task id>, user:<id>, @team:<slug>, @creator, @maintainers, @admins, @superadmins, @owners, @project, or @all. ' +
-        'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' +
-        'urgency orders the human\'s inbox and decides whether their device alerts them: use high only when the ' +
-        'person is genuinely blocking progress, and critical only for something that goes wrong if it waits. ' + ASK_EVIDENCE + ' ' + ASK_ONCE,
+        'Discover valid choices with platform_request GET /api/agent/escalation-targets. ' + ASK_EVIDENCE + ' ' + ASK_ONCE,
       inputSchema: {
         // Required, but checked by the platform, whose refusal lists who can be asked.
         audience: z.array(z.string()).max(32).optional().describe('Required. Who to ask: person/team/Authorizer selectors; any of them may answer.'),
         message: z.string().trim().min(1).max(4_000),
-        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional().describe(URGENCY_WORDS),
         headline: z.string().trim().min(1).max(120).optional().describe('Optional: what a phone notification says, a short request (≤60 characters, no numbers, codes, links or contact details). Default: a fixed line such as "Reply to #12".'),
         replaces: z.string().trim().min(1).optional().describe('The id of an open question of yours this one replaces (as update_status lists it, e.g. "question:ask-7"); it is closed as Replaced.'),
         attachments: z.array(EVIDENCE_ACTION).max(20).optional().describe(ASK_ATTACHMENTS),
         tab: z.number().int().min(1).optional().describe('One of your tabs in the person\'s browser (its person_browser page_id): the question shows its Show tab button: the live page, theirs to click and type on.'),
-        expires_in_minutes: z.number().min(1).max(60).optional().describe('For what only a person can give and lapses within minutes (a one-time code, a prompt on their phone, a card\'s 3-D Secure check): how many minutes it lasts. It rings critical. A form with a field of type "code" is time-limited by itself (10 min).'),
+        expires_in_minutes: z.number().min(1).max(60).optional().describe(EXPIRES_WORDS),
       },
     },
     async (a) => wrap(async () => {
@@ -784,18 +783,21 @@ export function createPlatformMcpServer(ops: PlatformOps, options: { tools?: Rea
         'Request exact capabilities and/or additional projectIds for this task. Project expansion retains existing projects and applies the task authorization in added projects. The request appears in the task Approval requests ' +
         'and is routed to the selected tasks, people, teams, or Authorizers. ' + PERMISSION_ROUTING +
         'Routing decides who is told: anyone who holds the requested capabilities across the expanded scope may approve it, told or not; approval resumes the task ' +
-        'with a newly scoped token. Do not request wildcards. Approval requests are high urgency by default; ' +
-        'pass urgency to raise or lower how loudly the human is alerted. ' + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
+        'with a newly scoped token. Do not request wildcards. ' + REQUEST_FOR_TASK + ' ' + ASK_ONCE,
       inputSchema: {
         capabilities: z.array(z.string().trim().min(1)).max(32).optional(),
         projectIds: z.array(z.string().trim().min(1)).max(32).optional(),
         taskId: z.string().trim().min(1).optional(),
         audience: z.array(z.string().trim().min(1)).min(1).max(32).optional(),
         reason: z.string().trim().min(1).max(4_000),
-        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional(),
+        urgency: z.enum(URGENCY_LEVELS as [Urgency, ...Urgency[]]).optional().describe(URGENCY_WORDS),
+        expires_in_minutes: z.number().min(1).max(60).optional().describe(REQUEST_EXPIRES_WORDS),
       },
     },
-    async (a) => wrap(async () => (await ops.requestPermission(a))),
+    async (a) => wrap(async () => {
+      const { expires_in_minutes: expiresInMinutes, ...rest } = a;
+      return await ops.requestPermission({ ...rest, ...(expiresInMinutes !== undefined ? { expiresInMinutes } : {}) });
+    }),
   );
   server.registerTool(
     'withdraw_ask',

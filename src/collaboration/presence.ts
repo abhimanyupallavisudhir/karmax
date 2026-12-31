@@ -14,6 +14,8 @@ import { PRESENCE_IDLE_MS } from '../domain/ring-policy.js';
  */
 export class PresenceBoard {
   private pages = new Map<string, { userId: string; visible: boolean; usedAt: number }>();
+  /** When each person last used a visible page, kept after it closes (ring-policy.ts AWAKE_MS: they are up). */
+  private lastUsed = new Map<string, number>();
   constructor(private now: () => number = Date.now) {}
 
   /** A page of `userId` (one per socket) reports: shown or hidden, and whether it was just used. */
@@ -21,10 +23,16 @@ export class PresenceBoard {
     const page = this.pages.get(pageId);
     const usedAt = report.visible && report.active ? this.now() : report.visible ? page?.usedAt ?? 0 : 0;
     this.pages.set(pageId, { userId, visible: report.visible, usedAt });
+    if (report.visible && report.active) this.lastUsed.set(userId, usedAt);
   }
 
   /** The page went away (its socket closed). */
   leave(pageId: string): void { this.pages.delete(pageId); }
+
+  /** When `userId` last used a visible tavya page (undefined: not since this process started). */
+  lastActive(userId: string): number | undefined {
+    return this.lastUsed.get(userId);
+  }
 
   /** Until when `userId` counts as at a page (undefined: they are not). */
   activeUntil(userId: string): number | undefined {

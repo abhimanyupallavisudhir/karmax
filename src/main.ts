@@ -478,6 +478,7 @@ async function main() {
   const presence = new PresenceBoard();
   const pushDelivery = new PushDeliveryAdapter({ store, keys: pushKeys, native: nativePush, desktop: desktopPush, publicUrl: process.env.KARMAX_PUBLIC_URL,
     presence: (userId) => presence.activeUntil(userId),
+    lastActive: (userId) => presence.lastActive(userId),
     signInLive: (signIn, userId) => tokens.identitySessionLive(signIn, userId),
     siteName: async () => siteNameOf((await store.getSettings('global', 'appearance'))),
     log: (line) => console.warn(`[push] ${line}`) });

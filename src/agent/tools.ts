@@ -16,6 +16,7 @@ export type StringToolHandlers = Record<string, (args: any) => Promise<string>>;
 import { continuedReply } from '../domain/forks.js';
 import { applicableSubTaskActions, reviewedBy } from '../domain/sub-task-responses.js';
 import { askMinutes, askTimeLimit, assertMessageForms } from '../domain/message-forms.js';
+import { EXPIRES_WORDS, REQUEST_EXPIRES_WORDS, URGENCY_WORDS, loudnessFloor, withFloor } from '../domain/ask-loudness.js';
 import { readWorldFilePrefix } from '../world/file-prefix.js';
 import { writeWorldStream } from '../world/stream-to-world.js';
 import { GENERATION_REFERENCE_MAX_BYTES, GENERATION_REQUEST_MAX_BYTES } from '../domain/generation-limits.js';
@@ -163,16 +164,14 @@ const ASK_ATTACHMENT_SCHEMA = {
 const URGENCY_PARAMETER = {
   type: 'string',
   enum: URGENCY_LEVELS,
-  description: 'How loudly to ask. It orders the human\'s inbox and decides '
-    + 'whether their device alerts them. Approval requests default to high; reserve critical for something that '
-    + 'goes wrong if it waits.',
+  description: URGENCY_WORDS,
 } as const;
 
 /** A time-limited ask (wiki features/time-limited-asks): it goes to the task's person at once, ringing critical.
  * Kept short: pause and escalate_to_human count against Antigravity's tool budget (ANTIGRAVITY_TOOL_BYTES). */
 const EXPIRES_PARAMETER = {
   type: 'number',
-  description: 'One-time code or phone prompt: minutes until it lapses (1–60); rings this task\'s person at once, critical. A "code" form field implies 10.',
+  description: EXPIRES_WORDS,
 } as const;
 
 /** What a ringing notification may say instead of a fixed template (src/domain/alert-text.ts scrubs it). */
@@ -509,6 +508,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         card_name: { type: 'string', description: 'Name of the card to use (or its last four digits). Follow the user’s instructions and the card’s note.' },
         merchant: { type: 'string', description: 'The checkout’s domain, e.g. shop.example.com (or its https URL); nothing else.' },
         why: { type: 'string', description: 'Why this purchase is needed (shown to the human).' },
+        expires_in_minutes: { type: 'number', description: REQUEST_EXPIRES_WORDS },
       },
       required: ['amount', 'why'],
     },
@@ -1242,7 +1242,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           maxLength: 4_000,
           description: 'The concrete question or decision the human needs to answer.',
         },
-        urgency: URGENCY_PARAMETER,
+        urgency: { ...URGENCY_PARAMETER, description: 'As on pause.' },
         headline: HEADLINE_PARAMETER,
         expires_in_minutes: { type: 'number', description: 'As on pause.' },
         attachments: { type: 'array', description: ASK_ATTACHMENTS, items: ASK_ATTACHMENT_SCHEMA },
@@ -1267,7 +1267,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       properties: {
         to: { type: 'array', items: { type: 'string' }, maxItems: 32 },
         message: { type: 'string', minLength: 1, maxLength: 4_000 },
-        urgency: URGENCY_PARAMETER,
+        urgency: { ...URGENCY_PARAMETER, description: 'How loudly: it orders their inbox and decides whether their devices alert them.' },
         headline: HEADLINE_PARAMETER,
         agents: NEW_AGENTS_PARAMETER,
       },
@@ -1344,6 +1344,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: 'Why the task needs these capabilities (shown to the human).',
         },
         urgency: URGENCY_PARAMETER,
+        expires_in_minutes: { type: 'number', description: REQUEST_EXPIRES_WORDS },
       },
       required: ['reason'],
     },
@@ -1741,8 +1742,9 @@ export function platformToolHandlers(
     // (#1519: a sub-task's code went to its parent agent, which passed it on at normal and it lapsed).
     if (args?.expires_in_minutes !== undefined && !askMinutes(args.expires_in_minutes)) throw new Error('expires_in_minutes must be a number of minutes, 1 to 60');
     const minutes = askTimeLimit(message, args?.expires_in_minutes);
-    if (minutes) {
-      urgency = 'critical';
+    const floor = loudnessFloor({ ask: 'other', timeLimited: !!minutes });
+    if (floor) {
+      urgency = withFloor(urgency ?? 'normal', floor);
       // Its person ("@creator", following the chain of tasks that created it), when it has one.
       if (!audience) {
         const targets = ctx.platformRequest
@@ -2065,6 +2067,7 @@ export function platformToolHandlers(
         cardId: args?.card_id ? String(args.card_id) : undefined,
         merchant: args?.merchant ? String(args.merchant) : undefined,
         why: args?.why ? String(args.why) : undefined,
+        ...(args?.expires_in_minutes !== undefined ? { expiresInMinutes: Number(args.expires_in_minutes) } : {}),
       });
       return JSON.stringify(r);
     },
@@ -2659,6 +2662,7 @@ export function platformToolHandlers(
         audience: Array.isArray(args?.audience) ? args.audience.map(String) : [],
         reason: String(args?.reason ?? ''),
         ...(args?.urgency ? { urgency: String(args.urgency) } : {}),
+        ...(args?.expires_in_minutes !== undefined ? { expiresInMinutes: args.expires_in_minutes } : {}),
       }));
     },
     async withdraw_permission_request(args) {

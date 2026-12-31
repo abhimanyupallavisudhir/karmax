@@ -1,4 +1,5 @@
 import { urgencyRank, type Urgency } from './types.js';
+import type { FloorReason } from './ask-loudness.js';
 
 /**
  * Whether a queued push rings now, later or never (wiki features/push-and-voice
@@ -7,7 +8,13 @@ import { urgencyRank, type Urgency } from './types.js';
  * person now and is not already in front of them:
  *
  *  - **critical** rings at once, unless the person already read it (it was on
- *    their screen). Nothing below holds it.
+ *    their screen). Nothing below holds it — except what is critical by
+ *    tavya's floor alone (`floor`, wiki features/ask-loudness), not by its
+ *    asker and not a code: it waits while the person is active on a tavya page
+ *    (the page alerts in place, with its answers), and a page lent in a live
+ *    flow or a device step (rules 2–3) waits through their quiet hours unless
+ *    they were at a tavya page in the last {@link AWAKE_MS}: a lapsed sign-in or
+ *    checkout can be done again in the morning (the CEO's rule, 2026-12-31).
  *  - **anything else** (high, and the levels a person opted in to):
  *    1. read meanwhile (seen on a page): never rings;
  *    2. waits {@link RING_GRACE_MS} after it was queued, so what is answered,
@@ -31,6 +38,8 @@ export const RINGS_PER_DAY = 6;
 export const RING_DAY_MS = 24 * 3_600_000;
 /** Local hours [start, end) in which only critical rings. */
 export const QUIET_HOURS = { start: 22, end: 8 } as const;
+/** At a tavya page this recently, a person is up: a floor-raised critical of rules 2–3 rings in their quiet hours. */
+export const AWAKE_MS = 30 * 60_000;
 
 export type RingDecision =
   | { ring: true; renotify: boolean }
@@ -52,13 +61,28 @@ export interface RingInput {
   ringsToday: number;
   /** The last notification this tag showed on their devices: a louder one alerts again. */
   last?: { urgency: Urgency };
+  /** Critical by tavya's floor alone, and why (InboxItem.floor): how such a critical may wait. */
+  floor?: FloorReason;
+  /** When they last used a tavya page (PresenceBoard.lastActive), if this process saw it. */
+  lastActiveAt?: number;
 }
 
 export function ringDecision(input: RingInput): RingDecision {
   const { now } = input;
   if (!input.unread) return { drop: 'read' };
   const louder = !input.last || urgencyRank(input.urgency) > urgencyRank(input.last.urgency);
-  if (input.urgency === 'critical') return { ring: true, renotify: true };
+  if (input.urgency === 'critical') {
+    const floor = input.floor;
+    // A code (time-limited) and an asker's own critical ring at once; the floor's others wait for a page in use.
+    if (floor && floor !== 'time-limited' && input.activeUntil && input.activeUntil > now)
+      return { hold: Math.min(input.activeUntil, now + PRESENCE_RECHECK_MS), why: 'presence' };
+    if (floor === 'live-flow' || floor === 'device-step') {
+      const awake = input.lastActiveAt !== undefined && now - input.lastActiveAt < AWAKE_MS;
+      const quietEnd = !awake && input.quiet?.on && input.quiet.timeZone ? quietHoursEnd(now, input.quiet.timeZone) : undefined;
+      if (quietEnd) return { hold: quietEnd, why: 'quiet' };
+    }
+    return { ring: true, renotify: true };
+  }
   if (now < input.queuedAt + RING_GRACE_MS) return { hold: input.queuedAt + RING_GRACE_MS, why: 'grace' };
   if (input.activeUntil && input.activeUntil > now) return { hold: Math.min(input.activeUntil, now + PRESENCE_RECHECK_MS), why: 'presence' };
   const quietEnd = input.quiet?.on && input.quiet.timeZone ? quietHoursEnd(now, input.quiet.timeZone) : undefined;

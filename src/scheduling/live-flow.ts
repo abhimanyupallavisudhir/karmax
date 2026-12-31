@@ -76,12 +76,26 @@ export const personDeviceUseKey = (taskId: string) => `person-device:used:${task
 export const letThroughKey = (taskId: string) => `scheduling:let-through:${taskId}`;
 export interface LetThrough { turnId: string; reason: LiveFlowReason; at: number }
 
-/** The person's device ran something for `taskId` (a browser command, relay traffic, a device step that woke it). */
-export async function markPersonDeviceUse(store: { kvSet(k: string, v: string): Promise<void> | void }, taskId: string,
+/**
+ * The person's device ran something for `taskId` (a browser command, relay traffic, a device step that woke it).
+ * The identity requests the task has open now lapse with its flow, so they rise to critical, ringing once
+ * (Store.raiseToFloor; wiki features/ask-loudness): looked at when the device is first used, then at most once a
+ * {@link DEVICE_WINDOW_MS}, after the use is recorded (asks raised since are lifted where they are raised).
+ */
+export async function markPersonDeviceUse(store: { kvSet(k: string, v: string): Promise<void> | void; kvGet?(k: string): Promise<string | undefined> | string | undefined;
+  raiseToFloor?(taskId: string, at: number, live: LiveFlowReason): Promise<number> }, taskId: string,
   kind: PersonDeviceKind, at = Date.now()): Promise<void> {
   if (!taskId) return;
   await store.kvSet(personDeviceUseKey(taskId), JSON.stringify({ at, kind }));
+  if (!store.raiseToFloor || !store.kvGet) return;
+  const raised = Number(await store.kvGet(floorRaisedKey(taskId)));
+  if (Number.isFinite(raised) && raised > 0 && raised + DEVICE_WINDOW_MS > at) return;
+  await store.kvSet(floorRaisedKey(taskId), String(at));
+  await store.raiseToFloor(taskId, at, 'device').catch((error) => console.warn(`[asks] could not raise ${taskId}'s asks to their floor:`, (error as Error)?.message ?? error));
 }
+
+/** When a task's open asks were last lifted for its device use (markPersonDeviceUse). */
+export const floorRaisedKey = (taskId: string) => `ask-floor:device:${taskId}`;
 
 export function readDeviceUse(raw: string | undefined): LiveFlowFacts['device'] {
   if (!raw) return undefined;

@@ -1580,7 +1580,13 @@ export class Gateway {
     this.personDevices = new PersonDevices({ store: deps.store,
       wake: (taskId, text) => noticeApi && 'deviceNotice' in noticeApi ? noticeApi.deviceNotice(taskId, text) : Promise.resolve(),
       // A step a task is parked on closed: it looks again (core.pendingRelayAsk) and goes on.
-      nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); } });
+      nudge: async (taskId) => { if (deps.api && 'connectionsChanged' in deps.api) await deps.api.connectionsChanged(taskId); },
+      // A step that holds a task in a live flow rings critical (wiki features/ask-loudness, rule 3).
+      liveFlow: async (taskId) => {
+        const [{ liveFlowFacts }, { liveFlow }] = await Promise.all([import('../platform/live-flow-facts.js'), import('../scheduling/live-flow.js')]);
+        const now = Date.now();
+        return liveFlow(await liveFlowFacts(deps.store as import('../store/db.js').Store, taskId, now), now)?.reason;
+      } });
     if (deps.api && 'setPersonDevices' in deps.api) deps.api.setPersonDevices(this.personDevices);
     this.personDevices.setPresence('browser', (user) => this.browserHub.online(user).filter((c) => c.helloAt !== undefined)
       .map((c) => ({ user, kind: 'browser' as const, version: c.device.version, capabilities: browserCapabilities(c), ...(c.device.browser ? { label: c.device.browser } : {}) })));
@@ -10220,6 +10226,7 @@ export class Gateway {
             audience: Array.isArray(b.audience) ? b.audience.map(String) : [],
             reason: String(b.reason ?? ''),
             ...(b.urgency ? { urgency: normalizeUrgency(b.urgency) } : {}),
+            ...(b.expiresInMinutes !== undefined ? { expiresInMinutes: b.expiresInMinutes } : {}),
           }));
         } catch (error) {
           return this.json(res, 400, { error: error instanceof Error ? error.message : String(error) });

@@ -1,4 +1,6 @@
 import { getDomain } from 'tldts';
+import { askDeadlineKey } from '../domain/ask-loudness.js';
+import { askMinutes } from '../domain/message-forms.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { MAIN_AGENT, participantLabel, taskAgentKeys } from '../domain/participants.js';
 import { allows, attenuate } from '../platform/capabilities.js';
@@ -1024,6 +1026,8 @@ export interface SpendArgs {
   why?: string;
   cardId?: string;
   cardName?: string;
+  /** What lapses if it waits, in minutes (wiki features/ask-loudness, rule 4): a request it raises rings critical while it lasts. */
+  expiresInMinutes?: number;
 }
 export interface SpendResult extends SpendDecision {
   cardId?: string;
@@ -1522,6 +1526,17 @@ export class BudgetService {
    * authorization reservations consumed by its real-time webhook; local grants
    * settle immediately. */
   async request(ctx: SpendCtx, args: SpendArgs): Promise<SpendResult> {
+    if (args.expiresInMinutes !== undefined && !askMinutes(args.expiresInMinutes))
+      return { status: 'denied', reason: 'expires_in_minutes must be a number of minutes, 1 to 60' };
+    const result = await this.requestPayment(ctx, args);
+    // Its deadline, kept beside the request: whoever is asked to decide it is rung critical while it lasts.
+    const minutes = askMinutes(args.expiresInMinutes);
+    if (minutes && result.requestId && (result.status === 'needs_approval' || result.status === 'needs_funding'))
+      await this.store.kvSet(askDeadlineKey(result.requestId), JSON.stringify({ minutes, at: Date.now() }));
+    return result;
+  }
+
+  private async requestPayment(ctx: SpendCtx, args: SpendArgs): Promise<SpendResult> {
     if (!Number.isSafeInteger(args.amount) || args.amount <= 0)
       return { status: 'denied', reason: 'amount must be a positive whole number in the smallest unit of the card currency' };
     // A merchant is where the card is typed: its checkout's domain, never prose

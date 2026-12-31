@@ -235,7 +235,7 @@ import { credentialFill } from '../domain/credential-fill.js';
 import { messageAnchor, taskPath } from '../domain/console-links.js';
 import { canonicalSelectors, documentedSelector } from '../domain/authorizer.js';
 import { headlineOf } from '../domain/alert-text.js';
-import { louder, passedLoudness } from '../domain/ask-loudness.js';
+import { askDeadlineKey, louder, loudnessFloor, passedLoudness, withFloor } from '../domain/ask-loudness.js';
 import { MODEL_LOGIN_EVENT_SOURCE, modelLoginEventKey } from '../domain/model-login-sign-in.js';
 import { modelLoginHandle } from '../autonomy/model-logins.js';
 
@@ -9275,7 +9275,8 @@ export class KarmaxApi {
     if (args.expiresInMinutes !== undefined && args.expiresInMinutes !== null && !askMinutes(args.expiresInMinutes))
       throw new ValidationError('expires_in_minutes must be a number of minutes, 1 to 60');
     // What only a person can give and lapses within minutes (a one-time code): it rings critical, whatever the agent said.
-    if (askTimeLimit(args.message, args.expiresInMinutes)) args = { ...args, urgency: 'critical' };
+    const floor = loudnessFloor({ ask: 'other', timeLimited: !!askTimeLimit(args.message, args.expiresInMinutes) });
+    if (floor) args = { ...args, urgency: withFloor(args.urgency ?? DEFAULT_URGENCY.escalated, floor) };
     // The question it replaces: checked first, closed (as of now, so it points at this one)
     // once this one is valid, before the escalation stops the asking agent's turn and its
     // token with it: nothing after asking may still need it (#1494: #1456's `replaces` at
@@ -10450,7 +10451,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
    * every capability it grants. */
   async requestPermission(
     token: string,
-    args: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency },
+    args: { capabilities?: string[]; projectIds?: string[]; taskId?: string; audience?: string[]; reason: string; urgency?: Urgency;
+      /** What lapses if it waits, in minutes (rule 4 of wiki features/ask-loudness): it rings critical while it lasts. */
+      expiresInMinutes?: unknown },
   ): Promise<{ status: 'granted' | 'needs_approval'; requestId?: string; capabilities: string[]; projectIds?: string[]; audience?: string[];
     /** Everyone who could grant it, nearest first. */
     canGrant?: string[];
@@ -10458,6 +10461,8 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
     approvedAutomatically?: boolean }> {
     const caller = (await this.require(token, 'request_permission'));
     args = { ...args, audience: canonicalSelectors(args.audience) };
+    if (args.expiresInMinutes !== undefined && args.expiresInMinutes !== null && !askMinutes(args.expiresInMinutes))
+      throw new ValidationError('expires_in_minutes must be a number of minutes, 1 to 60');
     if (args.taskId) return this.requestHeldAuthorization(token, args.taskId, args);
     if (caller.taskId === '*') throw new Error('this endpoint requires a task-agent token');
     const task = (await this.deps.store.getTask(caller.taskId));
@@ -10559,6 +10564,9 @@ Read the task (get_task, get_conversation) and judge whether ${ownerName} would 
       // once, as them, and tells nobody; if it cannot (they lost it meanwhile), it
       // waits for them like any request.
       const autoUser = routed?.auto && this.autoApprovesPermission(request.capabilities) ? routed.auto : undefined;
+      // Its deadline, read by every raise of it (the inbox's floor): critical while it lasts.
+      const minutes = askMinutes(args.expiresInMinutes);
+      if (minutes) await this.deps.store.kvSet(askDeadlineKey(request.id), JSON.stringify({ minutes, at: Date.now() }));
       const announce = async () => {
         const event = {
           taskId: task.id,

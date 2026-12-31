@@ -171,6 +171,8 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
     signInLive?: (signIn: string, userId: string) => Promise<boolean>;
     /** Until when a person counts as at a tavya page (PresenceBoard.activeUntil): their devices wait. */
     presence?: (userId: string) => number | undefined;
+    /** When a person last used a tavya page (PresenceBoard.lastActive): up, so a floor-raised critical rings at night. */
+    lastActive?: (userId: string) => number | undefined;
     now?: () => number;
   }) {}
 
@@ -215,11 +217,14 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
       const preferences = await store.getDeliveryPreferences(inbox.userId, inbox.organizationId);
       const timeZone = await store.userTimeZone(inbox.userId);
       // At a tavya page in any of the accounts: the page shows it (one person).
-      const activeUntil = Math.max(0, ...[inbox.userId, ...linked.map((account) => account.userId)].map((userId) => this.options.presence?.(userId) ?? 0));
+      const people = [inbox.userId, ...linked.map((account) => account.userId)];
+      const activeUntil = Math.max(0, ...people.map((userId) => this.options.presence?.(userId) ?? 0));
+      const lastActiveAt = Math.max(0, ...people.map((userId) => this.options.lastActive?.(userId) ?? 0));
       const decision = ringDecision({ urgency: inbox.urgency, queuedAt: envelope.queuedAt ?? now, now, unread: inbox.unread,
         ...(activeUntil ? { activeUntil } : {}), quiet: { on: preferences.quietHours !== false, ...(timeZone ? { timeZone } : {}) },
         ringsToday: inbox.urgency === 'critical' ? 0 : await store.pushRingsSince(inbox.userId, now - RING_DAY_MS),
-        ...(last ? { last: { urgency: last.urgency } } : {}) });
+        ...(last ? { last: { urgency: last.urgency } } : {}), ...(inbox.floor ? { floor: inbox.floor } : {}),
+        ...(lastActiveAt ? { lastActiveAt } : {}) });
       if ('hold' in decision) throw new DeliveryHeld(decision.hold, decision.why);
       if ('drop' in decision) {
         this.options.log?.(`not rung for ${inbox.id}: ${decision.drop === 'read' ? 'already read' : 'over the day\'s rings'}`);
