@@ -654,3 +654,7 @@ against the fake API, a phone and a laptop profile, real camera photos (12 to 10
 resident memory sampled every 10 ms. `benchmarks/console-memory-report.mjs` turns its runs and the memory-capped ones (the
 same in `docker run --memory`, counting OOM kills) into [console-memory-2026-12-30.md](console-memory-2026-12-30.md)
 (chart: [svg](console-memory-2026-12-30.svg), [png](console-memory-2026-12-30.png); runs: [json](console-memory-2026-12-30.json)).
+
+## Console reads under load (console-reads-*)
+
+`benchmarks/console-reads.ts` (task #1895) runs every read an open console makes, on the real hosted gateway and PostgreSQL, one at a time and as a herd of consoles loading at once. `--queries` counts statements per read, and `--profile <read>` shows where CPU goes. Results and before/after: [console-reads-2026-12-31.md](console-reads-2026-12-31.md).

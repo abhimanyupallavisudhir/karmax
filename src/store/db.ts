@@ -5693,14 +5693,15 @@ export class Store {
     const inProjects = projectIds.length === 1 ? 't.projectId=?' : `t.projectId IN (${projectIds.map(() => '?').join(',')})`;
     // With `attempts` the index lists attempts rather than logical tasks, in the
     // same order with each task's attempts in creation order.
-    const identities = await this.readRows<{ id: string; projectId: string }>(`SELECT ${options.attempts ? 't.id' : 'i.id'}, t.projectId FROM tasks t
+    const several = projectIds.length > 1;
+    const identities = await this.readRows<{ id: string; projectId?: string }>(`SELECT ${options.attempts ? 't.id' : 'i.id'}${several ? ', t.projectId' : ''} FROM tasks t
       JOIN task_intents i ON i.id=t.intentId${options.attempts ? '' : ' AND i.principalAttemptId=t.id'}
       JOIN tasks root ON root.id=i.id WHERE ${inProjects} AND ${notPullRequestSql(this.db.dialect)}${archive}${narrowed}
       ORDER BY root.ord, root.createdAt, root.id${options.attempts ? ', t.attemptNumber, t.id' : ''}`,
     [...projectIds, ...(candidates ?? []), ...(candidates ?? [])]);
-    if (projectIds.length > 1) {
+    if (several) {
       const position = new Map(projectIds.map((id, index) => [id, index]));
-      identities.sort((a, b) => position.get(a.projectId)! - position.get(b.projectId)!);
+      identities.sort((a, b) => position.get(a.projectId!)! - position.get(b.projectId!)!);
     }
     for (let offset = 0; offset < identities.length; offset += 200) {
       const ids = identities.slice(offset, offset + 200).map(row => row.id);
