@@ -281,7 +281,7 @@ import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { answerReport, EmptyAnswerError, EmptyReportError, errorReporter, reportAnswerNotice, reportError, reportFromPerson, reportReceipt, reportsOfKey,
   ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
-import { readPageTimings } from '../domain/page-timings.js';
+import { fromPhone, readPageTimings } from '../domain/page-timings.js';
 import { BROWSER_REPORTS_MAX_BYTES, BROWSER_REPORTS_PATH, consoleOrigins, readCrashReports, reportCrashes, type CrashReport } from '../platform/browser-crashes.js';
 import { errorReportSettings, reportStatus, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
@@ -4564,7 +4564,8 @@ export class Gateway {
       // How long this page took to draw, once per load (src/domain/page-timings.ts):
       // counted beside the routes' own times, kind `page`. 204 whatever it held.
       if (p === '/api/console/timings' && method === 'POST') {
-        const timings = readPageTimings(await this.body(req));
+        const timings = readPageTimings(await this.body(req), { phone: fromPhone({ userAgent: String(req.headers['user-agent'] ?? ''),
+          uaMobile: String(req.headers['sec-ch-ua-mobile'] ?? '') }) });
         if (typeof timings === 'string') return this.json(res, 400, { error: timings });
         if (this.pageTimingAdmission.admit(actorPrincipal(callerIdentity.actor)))
           for (const phase of timings.phases) this.routeLatency.record(phase.route, 'page', phase.status, phase.ms);

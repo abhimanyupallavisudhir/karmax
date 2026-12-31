@@ -288,6 +288,9 @@ describe('through the gateway', () => {
         expect((await timings({ phases: { shell: 180, task: 640, conversation: 655 } })).status).toBe(204);
         expect((await timings({ phases: { shell: 300, task: 9_000 }, failed: 'task' })).status).toBe(204);
         expect((await timings({ phases: { shell: 30_000 }, left: 'shell' })).status).toBe(204);
+        expect((await fetch(`${running.url}/api/console/timings`, { method: 'POST', headers: { authorization: `Bearer ${other}`,
+          'content-type': 'application/json', 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) Mobile/15E148 Safari/604.1' },
+          body: JSON.stringify({ phases: { shell: 8_500, task: 9_300 } }) })).status).toBe(204);
         expect((await timings({ phases: { shell: 'soon' } })).status).toBe(400);
         expect((await timings({ phases: { secrets: 5 } })).status).toBe(400);
         expect((await fetch(`${running.url}/api/console/timings`, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -300,6 +303,9 @@ describe('through the gateway', () => {
         expect(byRoute['load shell']).toMatchObject({ kind: 'page', count: 3, errors: 0, aborted: 1 });
         expect(byRoute['load task']).toMatchObject({ count: 2, errors: 1 });
         expect(byRoute['load task conversation']).toMatchObject({ count: 1, errors: 0 });
+        // A phone's load is counted apart (by its User-Agent), not with the laptops'.
+        expect(byRoute['load shell · phone']).toMatchObject({ kind: 'page', count: 1, errors: 0, aborted: 0 });
+        expect(byRoute['load task · phone']).toMatchObject({ kind: 'page', count: 1 });
         expect((await call(reader, '/api/metrics/latency?kind=pages')).status).toBe(400);
       } finally { await running.close(); }
     } finally {
