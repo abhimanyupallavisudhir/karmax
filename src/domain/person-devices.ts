@@ -326,13 +326,13 @@ export function deviceStepText(args: { kind: DeviceKind; cause: DeviceCause; nam
   app?: RelayApp; appVersion?: string;
   /** Their CLI relay runs as a service (`tavya relay --install`): an update restarts the service, not a terminal's relay. */
   service?: boolean;
-  /** The extension's copy: one not the store's never updates, so the step is the move to the store's. */
+  /** The extension's copy, when a browser was seen: one not the store's never updates, so the step is the move to the store's. Unknown: Update. */
   copy?: ExtensionCopy }): DeviceStepText {
   const who = args.name ? `**${args.name}**${args.severalAccounts && args.email ? ` (${args.email})` : ''}` : 'your tavya account';
   if (args.kind === 'browser') {
     if (args.cause === 'never') return { title: 'Install the tavya extension',
       how: `Add it to Chrome from [tavya.io/download](/download#in-your-browser), then click its icon and sign in as ${who}.` };
-    if (args.cause === 'too-old' && args.copy !== 'store') return extensionMove(args, who);
+    if (args.cause === 'too-old' && args.copy === 'other') return extensionMove(args, who);
     if (args.cause === 'too-old') return { title: 'Update the tavya extension',
       how: `It runs ${args.version || 'an older version'}; this needs ${args.minVersion ?? 'a newer one'}. Chrome updates it by itself within hours; `
         + 'to update now, open chrome://extensions, turn on Developer mode and click **Update**.' };

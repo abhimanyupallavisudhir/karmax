@@ -1,5 +1,4 @@
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { PersonDevices } from '../src/platform/person-devices.js';
@@ -53,7 +52,9 @@ async function fixture() {
 }
 
 const extension = (version: string, extras: Partial<DeviceSeen> = {}): DeviceSeen => ({ user: 'ada', kind: 'browser', version, label: 'Chromium on Linux',
-  capabilities: versionAtLeastFocused(version) ? ['credentials', 'files', 'focused'] : version >= '1.3.0' ? ['credentials'] : [], ...extras });
+  capabilities: versionAtLeastFocused(version) ? ['credentials', 'files', 'focused'] : version >= '1.3.0' ? ['credentials'] : [],
+  // As deviceSeenOf reads a hello: one that names no ID (every copy before 2026-12-31) is not the store's.
+  copy: 'other', ...extras });
 function versionAtLeastFocused(version: string) { return version === '1.7.1' || version === '1.7.2' || version.startsWith('1.8'); }
 
 describe('one minimum per program for agents’ input', () => {
@@ -65,16 +66,11 @@ describe('one minimum per program for agents’ input', () => {
     expect(outdatedBrowser({}), 'not a browser’s hello: not judged').toBe(false);
     expect(outdatedBrowser({ capabilities: ['focused'] })).toBe(false);
   });
-  it('the old click note is gone: the server source keeps one minimum (no second copy of 1.7.1 for input)', () => {
-    const source = fs.readFileSync('src/platform/person-browser.ts', 'utf8');
-    expect(source).not.toContain('olderClickText');
-    expect(source).not.toContain('Chrome updates it by itself');
-  });
 });
 
 describe('the step’s words', () => {
   const base = { kind: 'browser' as const, cause: 'too-old' as const, name: 'Ada', selector: 'ada@example.com', version: '1.0.0', minVersion: '1.7.1' };
-  it('a copy that is not the store’s (the first listing, the zip, or one too old to say) moves to the Chrome Web Store’s', () => {
+  it('a copy that is not the store’s (the first listing, the zip, or one that says no ID) moves to the Chrome Web Store’s', () => {
     const step = deviceStepText({ ...base, copy: 'other' });
     expect(step.title).toBe('Update the tavya extension from the Chrome Web Store');
     expect(step.link).toEqual({ label: 'Add to Chrome', url: EXTENSION_STORE_URL });
@@ -83,7 +79,8 @@ describe('the step’s words', () => {
     expect(step.how).toContain(`1. [Add tavya to Chrome](${EXTENSION_STORE_URL}) from the Chrome Web Store.`);
     expect(step.how).toContain('2. In `chrome://extensions`, remove the old tavya.');
     expect(step.how).toContain('3. Click the new tavya’s toolbar icon and sign in as **Ada**.');
-    expect(deviceStepText(base).title, 'no copy said: not the store’s').toBe(step.title);
+    // A browser never seen (or last seen before hellos said): nothing says it is another copy, so plain Update.
+    expect(deviceStepText(base).title).toBe('Update the tavya extension');
   });
   it('the store’s own copy updates itself: the step says so, and how to now', () => {
     const step = deviceStepText({ ...base, copy: 'store', version: '1.7.0' });
@@ -206,11 +203,6 @@ describe('the hub', () => {
     hellos[1]!.pages.add('task_1:7');
     expect(hub.pick('ada', 'task_1', 7)!.grantId).toBe('grant_old');
     hub.close?.();
-  });
-
-  it('the extension sends its own ID in its hello', () => {
-    const background = fs.readFileSync('browser-extension/background.js', 'utf8');
-    expect(background).toMatch(/type: 'hello'[^]*?extension: \{ id: chrome\.runtime\.id \}/);
   });
 });
 

@@ -639,12 +639,14 @@ export class PersonDevices {
     const minVersion = capabilityVersion(ask.capabilities, program) ?? ask.minVersion;
     // Their CLI relay runs as a service (`tavya relay --install`): its update restarts the service.
     const relaySeen = kind === 'computer-browser' && app === 'cli' ? (this.presence.get('computer')?.(user) ?? [])[0] ?? await this.lastSeen(user, 'computer') : undefined;
+    // Which copy only a browser seen says; one never seen (or last seen before hellos said) is not told to move.
+    const copy = kind === 'browser' ? of?.copy ?? (online ?? lastSeen)?.copy : undefined;
     return deviceStepText({ kind, cause: ask.cause, selector: accountSelector({ id: self.id, ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}) },
       linked.map((a) => ({ id: a.id, ...('name' in a && a.name ? { name: a.name } : {}), ...('email' in a && a.email ? { email: a.email } : {}) }))),
       ...(self.name ? { name: self.name } : {}), ...(self.email ? { email: self.email } : {}), severalAccounts: linked.length > 0,
       ...(cliVersion ? { cliVersion } : {}), ...(version ? { version } : {}), ...(minVersion ? { minVersion } : {}),
       ...(app ? { app } : {}), ...(appVersion ? { appVersion } : {}), ...(relaySeen?.service && relaySeen.app === 'cli' ? { service: true } : {}),
-      ...(kind === 'browser' ? { copy: of?.copy ?? (online ?? lastSeen)?.copy ?? 'other' } : {}) });
+      ...(kind === 'browser' && copy ? { copy } : {}) });
   }
 
   /** Show the step: its one row for the person (rung once, when it is first shown). Whether it was newly shown. */

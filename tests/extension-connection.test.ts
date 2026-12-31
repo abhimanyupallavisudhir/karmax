@@ -127,7 +127,7 @@ describe('the extension notices a dead connection (tavya #1644)', () => {
     expect(ws.protocols).toEqual(['tavya-browser.v1', 'tva_live']);
     ws.open();
     await vi.advanceTimersByTimeAsync(0);
-    expect(ws.sent[0]).toMatchObject({ type: 'hello', device: { version: '9.9.9' }, policy: { identity: 1 } });
+    expect(ws.sent[0]).toMatchObject({ type: 'hello', device: { version: '9.9.9' }, policy: { identity: 1 }, extension: { id: 'ext' } });
     // Just opened counts as heard; it stays live only while tavya keeps talking.
     expect((await popupState()).online).toBe(true);
     ws.from({ type: 'welcome', user: { id: 'ada', name: 'Ada' }, policy: { policyVersion: 1 } });
