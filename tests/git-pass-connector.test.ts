@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { GitPassConnector } from '../src/autonomy/connectors.js';
 
 const run = (cmd: string, args: string[], options: { cwd?: string; input?: string } = {}) =>
@@ -67,6 +67,28 @@ describe('Git-backed unix pass connector', () => {
     const unreachable = connector.validateSecret(JSON.stringify({ ...config, repositoryUrl: path.join(fixture.root, 'missing.git') }));
     await expect(unreachable).rejects.toThrow(/^Password store root: cannot fetch the repository/);
     await expect(unreachable).rejects.not.toThrow(fixture.root);
+  });
+
+  it('reads the store without blocking the event loop', async () => {
+    // At a deploy the host's disk is saturated: a synchronous walk of the
+    // checkout held tavya.io's new app still for 1.8 s (#1897).
+    const fixture = encryptedRemote('');
+    const state = path.join(fixture.root, 'connector-state');
+    const connector = new GitPassConnector(() => fixture.secret, 'org_test', () => ({}), state, { allowLocalRepository: true });
+    const inState = (target: unknown) => typeof target === 'string' && target.startsWith(state) && !path.basename(target).startsWith('.git-auth-');
+    const readdir = vi.spyOn(fs, 'readdirSync');
+    const readFile = vi.spyOn(fs, 'readFileSync');
+    const stat = vi.spyOn(fs, 'statSync');
+    try {
+      const items = await connector.list();
+      expect(items.map((item) => item.externalId)).toEqual(['sites/example.com']);
+      expect(items[0]!.revision).toMatch(/^[0-9a-f]{64}$/);
+      expect(readdir.mock.calls.filter(([target]) => inState(target))).toEqual([]);
+      expect(readFile.mock.calls.filter(([target]) => inState(target))).toEqual([]);
+      expect(stat.mock.calls.filter(([target]) => inState(target))).toEqual([]);
+    } finally {
+      readdir.mockRestore(); readFile.mockRestore(); stat.mockRestore();
+    }
   });
 
   it('clones, decrypts, updates, commits and pushes a password store', async () => {
