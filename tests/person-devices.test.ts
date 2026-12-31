@@ -398,7 +398,8 @@ describe.each(storeBackends)('one step per person and device kind, shared by eve
     f.connect(chrome('ada', '1.2.0'));
     const task = await f.task();
     const asked = await devices.ask({ user: 'ada', kind: 'browser', minVersion: '1.3.0', feature: 'blind fill' }, task.id);
-    expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'too-old', title: 'Update the tavya extension', minVersion: '1.3.0' } });
+    // A copy that does not say it is the store's (none released before 2026-12-31 does) never updates: the step moves it there.
+    expect(asked).toMatchObject({ status: 'asked', ask: { cause: 'too-old', title: 'Update the tavya extension from the Chrome Web Store', minVersion: '1.3.0' } });
     await devices.online(chrome('ada', '1.2.0'));
     expect(await devices.openAsk('ada', 'browser')).toBeDefined();
     expect(await devices.online(chrome('ada', '1.3.1'))).toBe(1);

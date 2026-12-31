@@ -7129,6 +7129,8 @@ a.files-usage:hover, a.files-usage:focus-visible { background: var(--surface-2);
 /* A browser's row has no value column: its name and detail take the free width (the full detail is also its tooltip). */
 .profile-page .browser-row .setting-label { width: auto; flex: 1 1 auto; }
 .profile-page .browser-row .setting-value:empty { display: none; }
+/* An outdated browser (agents' input refused there): its chip, its tip and the step's own button, on one line. */
+.profile-page .browser-row .browser-outdated { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .profile-page .personal-what { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .profile-page .personal-name,
 .profile-page .personal-sites > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }

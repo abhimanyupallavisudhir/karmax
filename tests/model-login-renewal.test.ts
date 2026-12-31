@@ -235,7 +235,7 @@ describe.each(storeBackends)('renewing in the signer’s browser ($name)', ({ op
     // One browser per person.
     const connections = new Map<string, any>();
     const connection = (userId: string) => connections.get(userId) ?? connections.set(userId, { userId, grantId: `g-${userId}`,
-      device: { id: `d-${userId}`, browser: 'Chrome', version: '1.5.0' }, pages: new Set<string>(), attached: new Map(),
+      device: { id: `d-${userId}`, browser: 'Chrome', version: '1.5.0' }, focused: true, pages: new Set<string>(), attached: new Map(),
       policy: { version: 0, json: '' } }).get(userId);
     const hub = {
       online: (userId: string) => online.has(userId) ? [connection(userId)] : [],

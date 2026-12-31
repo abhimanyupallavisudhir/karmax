@@ -173,8 +173,9 @@ async function fixture(options: { flag?: boolean; open?: () => Promise<Store>; r
   const broadcasts: Array<{ userId: string; message: any }> = [];
   /** Sites Ada's Chrome holds sign-in data for. */
   const signedIn = new Set<string>();
+  // A current browser says it takes agents' input (`focused`); an outdated one is made by `focused: undefined`.
   const browser: any = { userId: 'ada', grantId: 'g1', kind, device: { id: 'd', browser: 'Chrome', version: options.version ?? manifest.version }, pages: new Set<string>(),
-    attached: new Map(), policy: { version: 0, json: '' } };
+    attached: new Map(), policy: { version: 0, json: '' }, focused: true };
   const opened = (url: string) => ({ ok: true as const, data: { page_id: 1, url, title: 'Page', site: getDomain(new URL(url).hostname) ?? '' } });
   const extension = (command: { name: string; args: Record<string, unknown>; approved?: any }): Reply => {
     const url = typeof command.args.url === 'string' ? command.args.url : undefined;
@@ -852,29 +853,60 @@ describe('tavya’s browser on the person’s computer', () => {
     expect(f.woke[0]!.text).toMatch(/tavya browser/);
   });
 
-  // admin-docs #12 (#1839): CLI 1.16.0 said "done" for a Finalize Order click that reached nothing (a tab behind others).
-  // A browser older than `focused` cannot say what followed a click: the agent is told to look before pressing again, and how to update.
-  it('a click in a browser too old to say what followed it: look before pressing again; an update is the person’s one step', async () => {
+  // indike #96 (2026-12-30): four clicks on Google's Continue in extension 1.0.0, each "done", none taken; the note said
+  // "Chrome updates it by itself", which a copy of the first listing or the zip never does. Input there is refused now.
+  it('an outdated browser takes no input: refused before anything is sent, the task waits for the update; reads still work and say so', async () => {
     const f = await fixture({ kind: 'computer' });
     const own = await f.task('ada');
     f.respondWith(() => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/checkout', title: 'Checkout', site: 'example.com' } }));
     Object.assign(f.browser, { app: 'cli', device: { ...f.browser.device, version: '1.16.0' }, ordinary: true, focused: undefined });
-    const answer = await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any;
-    expect(answer.status).toBe('done');
-    expect(answer.note).toBe('Ada’s tavya browser (1.16.0) does not say what followed a click, and a click in a tab behind others may do nothing there: '
-      + 'take_snapshot to see whether it took before you press it again, above all a pay, order or send button '
-      + '(the tavya CLI 1.19.0 does: person_browser {action: "ask_person", browser: "computer", why: "Update tavya"} asks them to update).');
+    for (const [action, args] of [['click', { uid: '429' }], ['fill', { uid: '3', value: 'x' }], ['type_text', { text: 'x' }], ['press_key', { key: 'Enter' }],
+      ['hover', { uid: '4' }], ['drag', { from_uid: '1', to_uid: '2' }], ['fill_form', { elements: [{ uid: '3', value: 'x' }] }]] as const) {
+      const answer = await f.run(own.id, action, { ...args, page_id: 1 }) as any;
+      expect(answer, action).toMatchObject({ status: 'refused', code: 'outdated_browser', version: '1.16.0', minimum: '1.19.0' });
+    }
+    expect(f.sent.filter((c) => c.name !== 'list_pages')).toEqual([]);
+    const refusal = (await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any).reason as string;
+    expect(refusal).toMatch(/^Refused, nothing was done: Ada’s tavya browser \(tavya CLI 1\.16\.0\) is too old for agents’ input \(it needs 1\.19\.0 or later\): a click there may not register/);
+    expect(refusal).toContain('this task is woken when an updated one connects');
+    expect(refusal).toMatch(/pause/);
+    expect(refusal).not.toMatch(/npm install|tavya relay/);
     expect(await f.devices.waitingFor(own.id)).toEqual([expect.objectContaining({ kind: 'computer-browser', capabilities: ['focused'], minVersion: '1.19.0' })]);
+    // Reading goes on, and says the browser is outdated.
+    const read = await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any;
+    expect(read.status).toBe('done');
+    expect(read.note).toBe('Ada’s tavya browser (tavya CLI 1.16.0) is outdated: agents’ clicks and typing there are refused (they may not register; 1.19.0 or later takes them). '
+      + 'Ada has a step to update it.');
     const asked = await f.run(own.id, 'ask_person', { browser: 'computer', why: 'Update tavya' }) as any;
     expect(asked).toMatchObject({ asked: true, outdated: true, version: '1.16.0' });
     expect(await f.devices.openAsk('ada', 'computer-browser')).toMatchObject({ cause: 'too-old', title: 'Update the tavya CLI', capabilities: ['focused'] });
-    // Other commands say nothing of it; a current one says what followed instead (clickFollowed).
-    expect((await f.run(own.id, 'take_snapshot', { page_id: 1 }) as any).note).toBeUndefined();
+    // Updated: its input goes through, and nothing more is said of it.
     Object.assign(f.browser, { device: { ...f.browser.device, version: '1.19.0' }, focused: true });
     f.respondWith(() => ({ ok: true, data: { page_id: 1, url: 'https://shop.example.com/done', title: 'Done', site: 'example.com', clicked: 'Pay', reached: true,
       after: { navigated: 'https://shop.example.com/done' } } }));
-    expect(await f.run(own.id, 'click', { uid: '429', page_id: 1 })).toMatchObject({ status: 'done' });
-    expect(((await f.run(own.id, 'click', { uid: '429', page_id: 1 })) as any).note).toBeUndefined();
+    const done = await f.run(own.id, 'click', { uid: '429', page_id: 1 }) as any;
+    expect(done.status).toBe('done');
+    expect(done.note).toBeUndefined();
+  });
+
+  it('indike #96: extension 1.0.0 (no ID said) refuses the click and steers to the person’s current tavya browser when it is connected', async () => {
+    const f = await fixture();
+    const own = await f.task('ada');
+    Object.assign(f.browser, { device: { id: 'd', browser: 'Chromium on Linux', version: '1.0.0' }, focused: undefined });
+    const current = { userId: 'ada', grantId: 'g2', kind: 'computer', app: 'cli', device: { id: 'c', browser: 'Chrome 150 on Linux', version: '1.21.1' }, focused: true,
+      helloAt: Date.now(), pages: new Set(), attached: new Map(), policy: { version: 0, json: '' } };
+    const online = f.hub.online;
+    f.hub.online = (userId: string, which: BrowserKind | 'any' = 'extension') => which === 'computer' ? [current] : online(userId, which);
+    const answer = await f.run(own.id, 'click', { uid: '35', page_id: 39 }) as any;
+    expect(answer).toMatchObject({ status: 'refused', code: 'outdated_browser', version: '1.0.0', minimum: '1.7.1' });
+    expect(answer.reason).toContain('Ada’s tavya extension (1.0.0) is too old for agents’ input (it needs 1.7.1 or later)');
+    expect(answer.reason).toContain('do it in tavya’s browser on their computer (browser: "computer"; Ada’s tavya browser (tavya CLI 1.21.1) is connected and current)');
+    expect(answer.reason).toContain('their sign-in to this site, e.g. their Google account');
+    expect(answer.reason).toContain('person_browser {action: "ask_person", why: "…"}');
+    expect(f.sent).toEqual([]);
+    // Without a current one elsewhere: their own browser's sign-ins are the only reason to wait; else the agent's own browser.
+    f.hub.online = online;
+    expect((await f.run(own.id, 'click', { uid: '35', page_id: 39 }) as any).reason).toContain('use your own browser (chrome-devtools) meanwhile');
   });
 
   // tavya-error 4bfde3fb1a535f1c (#1519, 2026-12-26): Google refused the browser itself after the address, whoever typed.

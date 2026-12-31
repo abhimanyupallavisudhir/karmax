@@ -30,7 +30,7 @@ import type { AgentRole } from '../domain/types.js';
 import { normalizeSharing, widensSharing } from '../domain/personal-items.js';
 import { ValidationError } from '../platform/errors.js';
 import { queryNumber } from './query-params.js';
-import { organizationSettingKey, type PersonBrowser } from '../platform/person-browser.js';
+import { organizationSettingKey, storedDevice, type PersonBrowser } from '../platform/person-browser.js';
 import { revokeSite } from '../platform/lent.js';
 import type { BrowserConnection, BrowserHub, BrowserKind } from './browser-hub.js';
 import type { AppGrant } from '../auth/app-grants.js';
@@ -251,7 +251,7 @@ export class PersonBrowserRoutes {
     const { service, store, grants } = this.deps;
     return {
       hello: async (connection: BrowserConnection) => {
-        await service.rememberDevice(connection.grantId, connection.device);
+        await service.rememberDevice(connection.grantId, storedDevice(connection));
         const name = (await store.userDisplayName(connection.userId)) ?? '';
         await service.welcome(connection, { id: connection.userId, name });
         // Kept in its history, and the tasks refused while it was away woken (not awaited: commands waiting for it go on now).
@@ -523,8 +523,9 @@ export class PersonBrowserRoutes {
       const live = online.find((connection) => connection.grantId === grant.id);
       const stored = await service.device(grant.id);
       const device = live?.device ?? stored;
+      const outdated = await service.outdatedStep(userId, 'extension', live ? storedDevice(live) : stored);
       browsers.push({ id: grant.id, browser: device?.browser || 'Browser', version: device?.version ?? '', online: !!live,
-        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.lastUsedAt ?? grant.createdAt) });
+        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.lastUsedAt ?? grant.createdAt), ...(outdated ? { outdated } : {}) });
     }
     // tavya's browser on their computers (`tavya relay`): a CLI or app sign-in that connected one. Its window stops it, not a sign-out here.
     const computers = hub.online(userId, 'computer');
@@ -533,8 +534,9 @@ export class PersonBrowserRoutes {
       const stored = await service.device(grant.id);
       if (!live && !stored) continue;
       const device = live?.device ?? stored;
+      const outdated = await service.outdatedStep(userId, 'computer', live ? storedDevice(live) : stored);
       browsers.push({ id: grant.id, kind: 'computer' as const, browser: device?.browser || 'Chrome', version: device?.version ?? '', online: !!live,
-        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.createdAt) });
+        signedInAt: grant.createdAt, lastSeenAt: live ? Date.now() : (stored?.lastSeenAt ?? grant.createdAt), ...(outdated ? { outdated } : {}) });
     }
     const people = Object.keys(settings.sharing.people ?? {});
     return { sharing: settings.sharing, browsers,
