@@ -195,11 +195,17 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       await context.close();
     }
 
-    // ── Offline: why, in one line; the button stays ──
+    // ── Offline: the viewer says where, since when, and the fix to copy (a toast said only "offline", #1893); the button stays ──
     {
-      const { context, page, errors } = await open({ shown: () => ({ shown: false, code: 'offline', reason: 'Chrome on macOS is offline.', page: 2 }) });
+      const seenAt = Date.now() - 3 * 3600_000;
+      const { context, page, errors } = await open({ shown: () => ({ shown: false, code: 'offline', reason: 'Chrome on macOS is offline.', page: 2 }),
+        viewOf: () => ({ shown: false, code: 'offline', reason: 'Chrome on macOS is offline.', page: 2, kind: 'extension', browser: 'Chrome on macOS', online: false, seenAt,
+          title: 'Create your Trello account', site: 'trello.com', fix: { title: 'Open Chrome', command: 'open -a "Google Chrome"' } }) });
       await page.locator('#ck-thread .msg-show-tab .show-tab').click();
-      await page.locator('.toast', { hasText: 'Chrome on macOS is offline.' }).waitFor();
+      const dialog = page.locator('dialog.tab-view');
+      await dialog.locator('.tab-view-message', { hasText: 'Offline: last seen 3h ago.' }).waitFor();
+      assert.equal(await dialog.locator('.tab-view-fix code').innerText(), 'open -a "Google Chrome"');
+      await dialog.locator('.tab-view-close').click();
       assert.equal(await page.locator('#ck-thread .msg-show-tab .show-tab').count(), 1);
       assert.deepEqual(errors, []);
       await context.close();
@@ -289,7 +295,9 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
     // ── An ask's `tab` (its Show tab attachment), and a link drawn away from its task's page ──
     {
       const tab = [{ kind: 'open', label: 'Create your Trello account', target: 'http://console.test/org/workspace/tasks/1#tab-2' }];
-      const { context, page, errors, sent, viewed } = await open({ attachments: tab });
+      const { context, page, errors, sent, viewed } = await open({ attachments: tab,
+        shown: (body) => body.page === 9 ? { shown: false, code: 'closed', reason: 'That tab is closed, or no longer tavya’s.', fix: { title: 'Ask the agent to open it again.' }, page: 9 }
+          : { shown: true, page: body.page, browser: 'Chrome on macOS' } });
       const chip = page.locator('#task-status a.show-tab-link').first();
       await chip.waitFor();
       // One Show tab per place: the ask's own, no second one beside it.
@@ -315,7 +323,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
       });
       await liveView(page, viewed, 2);
       assert.deepEqual(sent.slice(calls), [{ task: 't', page: 2 }]);
-      // A tab nobody has open: one line, and nothing navigates.
+      // A tab tavya no longer holds: tavya is asked (never a guess in the page), one line why and what to do; nothing navigates.
       const before = page.url();
       await page.evaluate(() => {
         const a = document.createElement('a');
@@ -324,8 +332,111 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
         document.body.appendChild(a);
         a.click();
       });
-      await page.locator('.toast', { hasText: 'isn’t open in your browser any more' }).waitFor();
+      await page.locator('.toast', { hasText: 'That tab is closed, or no longer tavya’s. Ask the agent to open it again.' }).waitFor();
+      assert.deepEqual(sent.at(-1), { task: 't', page: 9 });
       assert.equal(page.url(), before);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    // ── #1893: after #1884 the owner still "can't press the tab buttons". Every tab link and button now asks tavya, which
+    // knows why: never the page's own guess "That tab isn't open in your browser any more", never a silent nothing. ──
+    const shot = async (page, name) => { if (shots) { await page.waitForTimeout(250); await page.screenshot({ path: `${shots}/${name}.png` }); } };
+    {
+      // indike #96: the tab was dropped from what tavya holds (its old extension let go of it). The link asks, and says what is true.
+      const { context, page, errors, sent } = await open({ text: LINKED, pages: [],
+        shown: () => ({ shown: false, code: 'closed', reason: 'That tab is closed, or no longer tavya’s.', fix: { title: 'Ask the agent to open it again.' }, page: 2 }) });
+      const link = page.locator('#ck-thread .msg.agent a[href*="#tab-2"]');
+      await link.click();
+      await page.locator('.toast', { hasText: 'That tab is closed, or no longer tavya’s. Ask the agent to open it again.' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 2 }], 'tavya was asked');
+      assert.equal(new URL(page.url()).hash, '', 'nothing navigated');
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    {
+      // From the other account (Abhimanyu looking at a Niṣāda task): whose browser the tab is in, and which account to use.
+      const elsewhere = { shown: false, code: 'elsewhere', reason: 'This task’s tabs are in Niṣāda’s browser.', fix: { title: 'Sign in to tavya as Niṣāda to see them.' } };
+      const { context, page, errors, sent } = await open({ text: LINKED, pages: [], shown: () => elsewhere });
+      await page.locator('#ck-thread .msg.agent a[href*="#tab-2"]').click();
+      await page.locator('.toast', { hasText: 'This task’s tabs are in Niṣāda’s browser. Sign in to tavya as Niṣāda to see them.' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      await shot(page, 'elsewhere-desktop');
+      assert.deepEqual(errors, []);
+      await context.close();
+      // On a phone: the viewer says the same (its socket answers, and closes).
+      const phone = await open({ text: LINKED, pages: [], phone: true, userAgent: ANDROID, viewOf: () => elsewhere });
+      await phone.page.locator('#ck-thread .msg.agent a[href*="#tab-2"]').click();
+      const dialog = phone.page.locator('dialog.tab-view');
+      await dialog.locator('.tab-view-message', { hasText: 'This task’s tabs are in Niṣāda’s browser. Sign in to tavya as Niṣāda to see them.' }).waitFor();
+      // Titled as its link says, and never "your browser": it is not in this person's browser.
+      assert.equal((await dialog.locator('.tab-view-title').innerText()).trim(), 'the Trello tab');
+      assert.equal((await dialog.locator('.tab-view-where').innerText()).trim(), '');
+      await shot(phone.page, 'elsewhere-phone');
+      assert.deepEqual(phone.sent, [], 'a phone brings nothing forward');
+      assert.deepEqual(phone.errors, []);
+      await phone.context.close();
+    }
+    {
+      // Abhimanyu's own tasks: their tabs were in the 1.0.0 extension he replaced with 1.10.0 (both "Chromium on Linux").
+      // Never "Chromium on Linux is offline" while it is online: the viewer says that copy was replaced, and where the tab is.
+      const OLD = { ...TRELLO, browser: 'Chromium on Linux', online: false, gone: 'replaced', seenAt: Date.now() - 40 * 60_000 };
+      const gone = { shown: false, code: 'gone', reason: 'The tavya extension that opened it was replaced.',
+        fix: { title: 'Find it in its “#1566” tab group, or ask the agent to open it again.' }, page: 2, browser: 'Chromium on Linux' };
+      const viewOf = () => ({ ...gone, kind: 'extension', online: false, seenAt: OLD.seenAt, title: OLD.title, site: OLD.site });
+      const { context, page, errors, sent } = await open({ pages: [OLD], shown: () => gone, viewOf });
+      const chip = page.locator('#ck-thread .msg-show-tab .show-tab');
+      await chip.waitFor();
+      assert.match(await chip.getAttribute('title'), /in Chromium on Linux \(no longer connected\)$/);
+      await chip.click();
+      const dialog = page.locator('dialog.tab-view');
+      await dialog.locator('.tab-view-message', { hasText: 'The tavya extension that opened it was replaced. Find it in its “#1566” tab group, or ask the agent to open it again.' }).waitFor();
+      assert.equal((await dialog.locator('.tab-view-title').innerText()).trim(), 'Create your Trello account');
+      assert.doesNotMatch(await dialog.innerText(), /offline/i);
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      await shot(page, 'gone-desktop');
+      assert.deepEqual(errors, []);
+      await context.close();
+      const phone = await open({ pages: [OLD], phone: true, userAgent: ANDROID, viewOf });
+      await phone.page.locator('#ck-thread .msg-show-tab .show-tab').click();
+      await phone.page.locator('dialog.tab-view .tab-view-message', { hasText: 'The tavya extension that opened it was replaced.' }).waitFor();
+      await shot(phone.page, 'gone-phone');
+      assert.deepEqual(phone.errors, []);
+      await phone.context.close();
+    }
+    {
+      // A tab's address opened from outside the page (an email, a notification, a pasted link): the task opens and shows
+      // the tab; the address loses its #tab-, so a reload does not show it again.
+      const { context, page, errors, sent, viewed } = await open({ path: '/org/workspace/tasks/1#tab-2' });
+      await liveView(page, viewed, 2);
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      assert.equal(new URL(page.url()).pathname, '/org/workspace/tasks/1');
+      assert.equal(new URL(page.url()).hash, '');
+      assert.deepEqual(errors, []);
+      await context.close();
+      // On a phone too (a notification's link): the viewer opens.
+      const phone = await open({ path: '/org/workspace/tasks/1#tab-2', phone: true, userAgent: ANDROID });
+      await liveView(phone.page, phone.viewed, 2);
+      assert.deepEqual(phone.errors, []);
+      await phone.context.close();
+    }
+    {
+      // A link to another task's tab, drawn where that task's tabs are not read (none in your browser): it opens that task,
+      // which shows the tab or says why, never "isn't open any more" from a guess.
+      const { context, page, errors, sent } = await open({ pages: [], shown: () => ({ shown: false, code: 'elsewhere', reason: 'This task’s tabs are in Niṣāda’s browser.',
+        fix: { title: 'Sign in to tavya as Niṣāda to see them.' } }) });
+      await page.locator('#ck-thread .msg.agent[data-message-id="m1"]').waitFor();
+      await page.evaluate(() => {
+        history.replaceState(history.state, '', '/org/other/tasks/7');
+        const a = document.createElement('a');
+        a.href = '/org/workspace/tasks/1#tab-2';
+        a.textContent = 'the Wikipedia tab';
+        document.body.appendChild(a);
+        a.click();
+      });
+      await page.locator('.toast', { hasText: 'Sign in to tavya as Niṣāda to see them.' }).waitFor();
+      assert.deepEqual(sent, [{ task: 't', page: 2 }]);
+      assert.equal(new URL(page.url()).pathname, '/org/workspace/tasks/1');
       assert.deepEqual(errors, []);
       await context.close();
     }

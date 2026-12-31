@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Store } from '../src/store/db.js';
 import { BrowserHub, type BrowserConnection, type BrowserKind } from '../src/gateway/browser-hub.js';
-import { BrowserPages, DRIVE_VERSIONS, REVEAL_VERSIONS, noteTabLinks, resolveTaskTabLinks, tabAttachment, tabNoticeKey, taskAddress, taskTabs, updateText } from '../src/platform/browser-pages.js';
+import { BrowserPages, DRIVE_VERSIONS, REVEAL_VERSIONS, type KnownBrowser, noteTabLinks, resolveTaskTabLinks, tabAttachment, tabNoticeKey, taskAddress, taskTabs, updateText } from '../src/platform/browser-pages.js';
 import { withTabLinks } from '../src/platform/person-browser.js';
 import { PersonBrowserRoutes } from '../src/gateway/person-browser-routes.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
@@ -73,11 +73,14 @@ async function fixture({ flag = true } = {}) {
     pagesChanged: (c, taskId) => pages.remember(c, taskId), pictured: (c, taskId, pageId, png) => pages.pictured(c.userId, taskId, pageId, png) });
   const enabled = { value: true };
   /** What person devices know (the computer's name, when the browser was last connected) and the steps they give. */
-  const devices = { computer: 'manyu-ThinkPad-T480' as string | undefined, seenAt: 0, steps: [] as Array<{ kind: BrowserKind; cause: string; minVersion?: string }> };
+  const devices = { computer: 'manyu-ThinkPad-T480' as string | undefined, seenAt: 0, steps: [] as Array<{ kind: BrowserKind; cause: string; minVersion?: string }>,
+    /** The person's signed-in browsers (the gateway's grants and each one's last hello); unset: not known (as before #1893). */
+    known: undefined as KnownBrowser[] | undefined };
   pages = new BrowserPages({ store, hub, reveal: (c, taskId, pageId, ms) => hub.reveal(c, taskId, pageId, ms), organizationEnabled: async () => enabled.value,
     startView: (c, view, sink, ms) => hub.startView(c, view, sink, ms),
     capture: (c, t, page, ms) => hub.commandOn(c, { taskId: t.id, pageId: page, name: 'take_screenshot', args: { page_id: page, view: true }, task: t }, ms),
     device: async (_user, kind) => ({ ...(kind === 'computer' && devices.computer ? { computer: devices.computer } : {}), ...(devices.seenAt ? { seenAt: devices.seenAt } : {}) }),
+    browsers: async () => { if (!devices.known) throw new Error('not known'); return devices.known; },
     step: async (_user, kind, cause, minVersion) => {
       devices.steps.push({ kind, cause, ...(minVersion ? { minVersion } : {}) });
       return cause === 'too-old' ? { title: 'Update the tavya CLI', command: 'npm install -g @tavya/cli@latest && tavya relay --account ada@example.com' }
@@ -192,7 +195,7 @@ describe('Show tab: why a tab cannot be shown, in one line', () => {
     ws.reveal = () => ({ ok: true, data: { page_id: 2 } });
     // Jane's own browser holds nothing of Ada's task; and Ada's pages are never listed to Jane.
     expect(await f.pages.forPerson('jane')).toEqual({});
-    expect(await f.pages.show('jane', f.task.id)).toMatchObject({ shown: false, code: 'not_found' });
+    expect(await f.pages.show('jane', f.task.id)).toMatchObject({ shown: false, code: 'elsewhere' });
     // A task acting for Jane in Ada's browser is not Ada's to see either... unless it was pointed at Ada's browser (person: "ada").
     const janes = await f.store.createTask({ projectId: f.project.id, title: 'Jane’s', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' },
       createdBy: { kind: 'user' as const, userId: 'jane' } });
@@ -258,7 +261,8 @@ describe('Show tab’s live view: the page, or where it is and why not', () => {
     await f.hub.commandOn(connection, { taskId: f.task.id, name: 'take_screenshot', args: { page_id: 2 }, task: { id: f.task.id } }, 1000);
     expect(await f.pages.view('ada', f.task.id, 2, { last: true })).toMatchObject({ last: { image: 'data:image/png;base64,AGENTS' } });
     // Nobody else's: Jane has no last picture of Ada's page.
-    expect(await f.pages.view('jane', f.task.id, 2, { last: true })).toEqual({ shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' });
+    expect(await f.pages.view('jane', f.task.id, 2, { last: true })).toMatchObject({ shown: false, code: 'elsewhere' });
+    expect(await f.pages.view('jane', f.task.id, 2, { last: true })).not.toHaveProperty('last');
   });
 
   it('too old (CLI 1.11.1 refusing bill.com): “too old to show bill.com”, the exact update command, and the last picture', async () => {
@@ -327,6 +331,106 @@ describe('Show tab’s live view: the page, or where it is and why not', () => {
   });
 });
 
+/**
+ * #1893 (owner, 2026-12-31 04:15 UTC, after #1884 went live: "I still can't press the tab buttons"). On production no
+ * Show tab reached a browser after the fix: indike #96's tabs (Niṣāda's account) had been dropped when its 1.0.0
+ * extension, which lets go of a tab without a word, reconnected without them; Abhimanyu's own tabs were in a 1.0.0 he
+ * had just replaced with 1.10.0, both "Chromium on Linux", so a click said "Chromium on Linux is offline" while it was
+ * plainly online; and from the other account every link said "isn't open any more". Each now says what is true, and
+ * what to do.
+ */
+describe('Show tab says what is true when it cannot show the tab (#1893)', () => {
+  const at = (minutesAgo: number) => Date.now() - minutesAgo * 60_000;
+
+  it('a replaced extension (the same browser, a new copy signed in after it was last seen): “replaced”, where to find the tab, its own last-seen', async () => {
+    const f = await fixture();
+    const old = await f.connect({ device: 'old', version: '1.0.0', reveal: false });
+    await f.opened(old.connection);
+    old.ws.close();
+    // A new copy signs in after the old one was last seen (the owner's 04:14:50 → 04:15:26).
+    await f.connect({ device: 'new', version: '1.10.0', holds: [] });
+    f.devices.seenAt = Date.now();
+    f.devices.known = [{ device: 'old', kind: 'extension', browser: 'Chrome on macOS', seenAt: at(2), signedInAt: at(60 * 24) },
+      { device: 'new', kind: 'extension', browser: 'Chrome on macOS', seenAt: at(1), signedInAt: at(1) }];
+    const listed = (await f.pages.forPerson('ada'))[f.task.id];
+    expect(listed).toEqual([expect.objectContaining({ page: 2, online: false, gone: 'replaced', seenAt: expect.any(Number) })]);
+    // Its own last hello, never the new copy's ("last seen just now").
+    expect(listed![0]!.seenAt).toBeLessThan(at(1.5));
+    expect(JSON.stringify(listed)).not.toContain('"device"');
+    const said = { shown: false, code: 'gone', reason: 'The tavya extension that opened it was replaced.',
+      fix: { title: `Find it in its “#${f.task.num}” tab group, or ask the agent to open it again.` } };
+    expect(await f.pages.show('ada', f.task.id, 2)).toMatchObject(said);
+    expect(await f.pages.view('ada', f.task.id, 2)).toMatchObject(said);
+    expect(await f.pages.view('ada', f.task.id, 2, { last: true })).toMatchObject(said);
+    const { shown: _shown, ...driven } = said;
+    expect(await f.pages.drive('ada', f.task.id, 2, { frame: () => {}, ended: () => {} })).toMatchObject({ live: false, ...driven });
+  });
+
+  it('another computer’s browser that is only asleep is offline (its own last-seen), never “replaced”', async () => {
+    const f = await fixture();
+    const laptop = await f.connect({ device: 'laptop' });
+    await f.opened(laptop.connection);
+    laptop.ws.close();
+    await f.connect({ device: 'desktop', holds: [] });
+    // The desktop signed in long before the laptop was last seen; a Chrome on another system is never its replacement.
+    f.devices.known = [{ device: 'laptop', kind: 'extension', browser: 'Chrome on macOS', seenAt: at(180), signedInAt: at(10_000) },
+      { device: 'desktop', kind: 'extension', browser: 'Chrome on macOS', seenAt: at(1), signedInAt: at(20_000) }];
+    expect(await f.pages.show('ada', f.task.id, 2)).toMatchObject({ code: 'offline', reason: 'Chrome on macOS is offline.' });
+    expect((await f.pages.forPerson('ada'))[f.task.id]![0]).toMatchObject({ online: false, seenAt: expect.any(Number) });
+    expect((await f.pages.forPerson('ada'))[f.task.id]![0]).not.toHaveProperty('gone');
+    f.devices.known[1] = { ...f.devices.known[1]!, browser: 'Chrome on Windows', signedInAt: at(1) };
+    expect(await f.pages.show('ada', f.task.id, 2)).toMatchObject({ code: 'offline' });
+  });
+
+  it('a browser no sign-in connects any more: “isn’t signed in to tavya any more”', async () => {
+    const f = await fixture();
+    const gone = await f.connect({ device: 'gone' });
+    await f.opened(gone.connection);
+    gone.ws.close();
+    f.devices.known = [];
+    expect(await f.pages.show('ada', f.task.id, 2)).toMatchObject({ shown: false, code: 'gone',
+      reason: 'The browser that opened it isn’t signed in to tavya any more.' });
+  });
+
+  it('a tab tavya no longer holds is never “closed” for certain: it may still be open, out of tavya’s hands', async () => {
+    const f = await fixture();
+    const { connection } = await f.connect();
+    await f.opened(connection);
+    expect(await f.pages.show('ada', f.task.id, 9)).toMatchObject({ shown: false, code: 'closed', reason: 'That tab is closed, or no longer tavya’s.',
+      fix: { title: 'Ask the agent to open it again.' } });
+    expect(await f.pages.view('ada', f.task.id, 9)).toMatchObject({ code: 'closed', reason: 'That tab is closed, or no longer tavya’s.' });
+  });
+
+  it('the same page number in a new copy and an old one: the connected one is shown', async () => {
+    const f = await fixture();
+    const old = await f.connect({ device: 'old' });
+    await f.opened(old.connection);
+    old.ws.close();
+    const fresh = await f.connect({ device: 'new', holds: [] });
+    await f.hub.commandOn(fresh.connection, { taskId: f.task.id, name: 'new_page', args: { url: 'https://trello.com/signup' }, task: { id: f.task.id } }, 1000);
+    await vi.waitFor(async () => expect((await f.pages.forPerson('ada'))[f.task.id]).toHaveLength(2));
+    fresh.ws.reveal = () => ({ ok: true, data: { page_id: 2 } });
+    expect(await f.pages.show('ada', f.task.id, 2)).toMatchObject({ shown: true, page: 2 });
+  });
+
+  it('from another account: whose browser the tabs are in, and which account to use', async () => {
+    const f = await fixture();
+    f.store.connectUserNames(() => [{ id: 'ada', name: 'Ada', email: 'ada@example.com' }, { id: 'jane', name: 'Jane', email: 'jane@example.com' }] as never);
+    const { connection } = await f.connect();
+    await f.opened(connection);
+    const said = { code: 'elsewhere', reason: 'This task’s tabs are in Ada’s browser.', fix: { title: 'Sign in to tavya as Ada to see them.' } };
+    expect(await f.pages.show('jane', f.task.id, 2)).toMatchObject({ shown: false, ...said });
+    expect(await f.pages.view('jane', f.task.id, 2)).toMatchObject({ shown: false, ...said });
+    expect(await f.pages.drive('jane', f.task.id, 2, { frame: () => {}, ended: () => {} })).toMatchObject({ live: false, ...said });
+    // Nothing of where or what: only whose.
+    expect(Object.keys(await f.pages.show('jane', f.task.id, 2)).sort()).toEqual(['code', 'fix', 'reason', 'shown']);
+    // A task with no tab anywhere says so.
+    const other = await f.store.createTask({ projectId: f.project.id, title: 'No tabs', workflow: 'just-do', workflowVersion: '1', params: { prompt: '' },
+      createdBy: { kind: 'user' as const, userId: 'ada' } });
+    expect(await f.pages.show('jane', other.id)).toMatchObject({ code: 'not_found', reason: 'This task has no tab open in your browser.' });
+  });
+});
+
 describe('Show tab: the routes', () => {
   const call = async (routes: PersonBrowserRoutes, method: string, path: string, body: unknown, actor: Record<string, unknown>) => {
     let answer: { status: number; body: any } | undefined;
@@ -358,6 +462,13 @@ describe('Show tab: the routes', () => {
     expect(await call(routes, 'POST', '/api/user/browser/pages/show', { task: f.task.id }, me)).toMatchObject({ body: { shown: false, code: 'not_found' } });
     expect(await call(routes, 'POST', '/api/user/browser/pages/show', { task: f.task.id, page: 'x' }, me)).toMatchObject({ status: 400 });
     expect(ws.sent.filter((m) => m.type === 'reveal')).toHaveLength(1);
+    // Every click is in the audit log with what the person was told (#1893: "the button does nothing" left no trace).
+    readable.add(f.task.id);
+    expect(await call(routes, 'POST', '/api/user/browser/pages/show', { task: f.task.id, page: 9 }, me)).toMatchObject({ body: { shown: false, code: 'closed' } });
+    const shows = (await f.store.auditSince(0, 500)).filter((entry: { action: string }) => entry.action === 'person-browser.show-tab').map((entry: { detail: unknown }) =>
+      typeof entry.detail === 'string' ? JSON.parse(entry.detail) : entry.detail);
+    expect(shows).toEqual([expect.objectContaining({ taskId: f.task.id, page: 2 }), expect.objectContaining({ taskId: f.task.id, shown: false, code: 'unreadable' }),
+      expect.objectContaining({ taskId: f.task.id, page: 9, shown: false, code: 'closed' })]);
   });
 
   it('the live view: the person themself; `last=1` answers at once without asking the browser', async () => {
@@ -494,10 +605,11 @@ describe('Show tab’s live view, driven: the person uses the page from tavya', 
     await routesOf(f).tabView(console as never, { userId: 'ada', token: 't', req: {} as never, interactive: false, taskId: f.task.id, page: 2 });
     expect(console.closed).toMatchObject({ code: 4403 });
     expect(console.sent).toEqual([]);
-    // Jane is no person this task acts for: she learns nothing of Ada's tab.
+    // Jane is no person this task acts for: she learns nothing of Ada's tab but whose browser it is in (#1893).
     const jane = new ConsoleSocket();
     await routesOf(f).tabView(jane as never, { userId: 'jane', token: 't', req: {} as never, interactive: true, taskId: f.task.id, page: 2 });
-    expect(jane.sent).toEqual([expect.objectContaining({ type: 'view', shown: false, code: 'not_found' })]);
+    expect(jane.sent).toEqual([{ type: 'view', shown: false, code: 'elsewhere', reason: 'This task’s tabs are in another person’s browser.',
+      fix: { title: 'Sign in to tavya as the person it acts for to see them.' } }]);
     expect(jane.closed?.code).toBe(1000);
     // Nor anyone who may not read the task.
     const unread = new ConsoleSocket();

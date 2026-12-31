@@ -65,7 +65,7 @@ import { OAuthServer } from '../auth/oauth-server.js';
 import { OAuthRoutes, appGrantRouteCapability } from './oauth-routes.js';
 import { SmsRoutes, smsRouteCapability } from './sms-routes.js';
 import { SmsCodes } from '../platform/sms-codes.js';
-import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
+import { PersonBrowserRoutes, BROWSER_SOCKET_PATH, TAB_VIEW_SOCKET_PATH, browserKindOf, consoleHosts, personBrowserRouteCapability } from './person-browser-routes.js';
 import { PersonScreenRoutes, personScreenRouteCapability } from './person-screen-routes.js';
 import { PersonScreen } from '../platform/person-screen.js';
 import { screenIdentity } from '../platform/person-screen-identity.js';
@@ -1641,6 +1641,17 @@ export class Gateway {
         const seen = await this.personDevices.lastSeen(userId, kind === 'extension' ? 'browser' : 'computer-browser');
         const relay = kind === 'computer' ? await this.personDevices.lastSeen(userId, 'computer') : undefined;
         return { ...(relay?.label ? { computer: relay.label } : {}), ...(seen?.at ? { seenAt: seen.at } : {}) };
+      },
+      // Each of the person's signed-in browsers (extension and tavya's browser): its device, its last hello, when it signed in.
+      browsers: async (userId) => {
+        const out: Array<{ device: string; kind: 'extension' | 'computer'; browser?: string; seenAt?: number; signedInAt?: number }> = [];
+        for (const grant of await this.appGrants.list(userId)) {
+          const kind = browserKindOf(grant);
+          if (kind !== 'extension' && kind !== 'computer') continue;
+          const device = await this.personBrowser.device(grant.id);
+          if (device?.id) out.push({ device: device.id, kind, ...(device.browser ? { browser: device.browser } : {}), ...(device.lastSeenAt ? { seenAt: device.lastSeenAt } : {}), signedInAt: grant.createdAt });
+        }
+        return out;
       },
       // The person's own step: open that browser again, or update it (the exact command for their account, as every device step says).
       step: async (userId, kind, cause, minVersion) => {
