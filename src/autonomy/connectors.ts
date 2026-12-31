@@ -30,6 +30,26 @@ function encryptedRevision(file: string): string {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
+async function encryptedRevisionAsync(file: string): Promise<string> {
+  return createHash('sha256').update(await fs.promises.readFile(file)).digest('hex');
+}
+
+/** Map with at most `limit` calls in flight: a store of thousands of entries
+ *  must neither block the event loop (sync reads) nor queue every file read on
+ *  libuv's four threads at once. Order is kept. */
+async function mapLimited<T, U>(items: readonly T[], limit: number, fn: (item: T) => Promise<U>): Promise<U[]> {
+  const out: U[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
 /**
  * External password-store connectors (wiki plans/PLAN-passwords §9). The karmax vault
  * is the runtime source of truth; a connector is a **selective mirror**, not a
@@ -1001,7 +1021,7 @@ class GitPassStoreConnector implements CredentialConnector {
 
   async verify(): Promise<NonNullable<ConnectorInfo['checks']>[number]> {
     return this.inRepository(async (connection, checkout, store, env) => {
-      const entries = this.entries(store);
+      const entries = await this.entries(store);
       const entry = connection.validationEntry || entries[0];
       if (entry && !entries.includes(entry)) throw new Error('Selected verification entry was not found');
       let encryption = false;
@@ -1026,19 +1046,19 @@ class GitPassStoreConnector implements CredentialConnector {
 
   async list(): Promise<ExternalItem[]> {
     return this.inRepository(async (_connection, _checkout, store, _env) =>
-      this.entries(store).map((entry) => this.metadata(store, entry)));
+      mapLimited(await this.entries(store), 16, (entry) => this.metadata(store, entry)));
   }
 
   async pull(externalIds: string[]): Promise<PullResult> {
     return this.inRepository(async (connection, _checkout, store, _env) => {
-      const available = new Set(this.entries(store));
+      const available = new Set(await this.entries(store));
       return this.withKeyContext(connection, async (gpgHome) => {
         const items: ExternalSecretItem[] = [];
         const failures: PullResult['failures'] = [];
         for (const externalId of externalIds) {
           if (!available.has(externalId)) continue;
           try {
-            const metadata = this.metadata(store, externalId);
+            const metadata = await this.metadata(store, externalId);
             const body = await this.decrypt(gpgHome, connection, this.entryFile(store, externalId));
             const parsed = parsePassItem(body);
             items.push({ ...metadata, ...passExternal(metadata, parsed), fields: Object.keys(parsed.secrets) as VaultFieldName[] });
@@ -1057,7 +1077,7 @@ class GitPassStoreConnector implements CredentialConnector {
 
   async updateSecrets(externalId: string, values: Partial<Record<ItemFieldKey, string>>, expectedRevision?: string): Promise<void> {
     await this.inRepository(async (connection, checkout, store, env) => {
-      if (!this.entries(store).includes(externalId)) throw new Error(`pass entry "${externalId}" was not found`);
+      if (!(await this.entries(store)).includes(externalId)) throw new Error(`pass entry "${externalId}" was not found`);
       await this.withKeyContext(connection, async (gpgHome) => {
         const file = this.entryFile(store, externalId);
         const body = await this.decrypt(gpgHome, connection, file);
@@ -1168,7 +1188,7 @@ class GitPassStoreConnector implements CredentialConnector {
           env: { ...(await this.gitEnv(connection)), ...(repositoryCredential?.env ?? {}) },
         });
         await this.refresh(connection, checkout, env);
-        const store = this.findStore(checkout, connection.storePath);
+        const store = await this.findStore(checkout, connection.storePath);
         // Keep transport credentials alive through asynchronous encryption and push.
         return await work(connection, checkout, store, env);
       } finally {
@@ -1213,7 +1233,7 @@ class GitPassStoreConnector implements CredentialConnector {
     if (pulled.code !== 0) throw new Error(`could not update password-store repository: ${pulled.stderr || pulled.stdout}`);
   }
 
-  private findStore(checkout: string, configured?: string): string {
+  private async findStore(checkout: string, configured?: string): Promise<string> {
     if (configured) {
       const candidate = path.resolve(checkout, configured);
       const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
@@ -1232,7 +1252,7 @@ class GitPassStoreConnector implements CredentialConnector {
     while (queue.length) {
       const dir = queue.shift()!;
       if (++visited > 10_000) throw new Error('password-store repository contains too many directories to scan safely');
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
         if (entry.name === '.git' || entry.isSymbolicLink()) continue;
         const child = path.join(dir, entry.name);
         if (entry.isFile() && entry.name === this.format().recipients) return dir;
@@ -1242,12 +1262,14 @@ class GitPassStoreConnector implements CredentialConnector {
     throw new Error('no password store was found (set the path containing .gpg-id or .age-recipients)');
   }
 
-  private entries(store: string): string[] {
+  // Asynchronous on purpose: at a deploy the host's disk is saturated, and this
+  // walk, run synchronously, held the new app's event loop for 1.8 s (#1897).
+  private async entries(store: string): Promise<string[]> {
     const files: string[] = [];
     const queue = [store];
     while (queue.length) {
       const dir = queue.shift()!;
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
         if (entry.name === '.git' || entry.isSymbolicLink()) continue;
         const child = path.join(dir, entry.name);
         if (entry.isDirectory()) queue.push(child);
@@ -1258,10 +1280,11 @@ class GitPassStoreConnector implements CredentialConnector {
     return files.map((file) => path.relative(store, file).slice(0, -this.format().extension.length).split(path.sep).join('/')).sort();
   }
 
-  private metadata(store: string, externalId: string): ExternalItem {
+  private async metadata(store: string, externalId: string): Promise<ExternalItem> {
     const { domain, username } = passEntryMetadata(externalId);
     const slash = externalId.lastIndexOf('/');
-    const stat = fs.statSync(this.entryFile(store, externalId));
+    const file = this.entryFile(store, externalId);
+    const stat = await fs.promises.stat(file);
     return {
       externalId,
       type: passPathType(externalId),
@@ -1271,7 +1294,7 @@ class GitPassStoreConnector implements CredentialConnector {
       ...(username ? { username } : {}),
       fields: itemFieldsFor(passPathType(externalId)),
       changedAt: stat.mtimeMs,
-      revision: encryptedRevision(this.entryFile(store, externalId)),
+      revision: await encryptedRevisionAsync(file),
     };
   }
 
