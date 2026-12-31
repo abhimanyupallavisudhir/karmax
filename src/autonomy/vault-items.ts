@@ -2,6 +2,7 @@ import type { World } from '../world/types.js';
 import { participantAuthorization } from '../platform/agent-authority.js';
 import { delegatingAncestors } from '../platform/delegation.js';
 import type { TaskRecord } from '../domain/types.js';
+import type { SiteCame } from '../domain/site-came.js';
 import { MAIN_AGENT } from '../domain/participants.js';
 import { decayVaultUsage, type VaultUsage, type VaultSelectionUsage } from '../util/vault-usage.js';
 import crypto from 'node:crypto';
@@ -295,8 +296,10 @@ export interface CredentialAccessRequest {
   /** A person's identity in a browser or app of theirs (wiki features/simple-permissions): a site of their Chrome (`signed-in`), a sign-in
    * into a site through another (`sso`, `from` the account's site), or an app on their computer (`app`: site `app:<app id>`, `from` its name).
    * A yes lends it to every task acting for them until they revoke it (src/platform/lent.ts). `personOnly`: only its owner lends it, in their
-   * browser — never their Authorizer (the Terminal, wiki features/person-computer-use); `note` is tavya's line on the ask saying why. */
-  site?: { site: string; reason: 'signed-in' | 'sso' | 'app'; from?: string; personOnly?: true; note?: string };
+   * browser — never their Authorizer (the Terminal, wiki features/person-computer-use); `note` is tavya's line on the ask saying why.
+   * `came`: a page held on its way to `site` came from the site `from` (one agents may use; `signIn`: a redirect to a sign-in page),
+   * so the ask says so ("…? wikipedia.org’s sign-in goes there."). Wording only: the lend is `site` alone, and never an address. */
+  site?: { site: string; reason: 'signed-in' | 'sso' | 'app'; from?: string; personOnly?: true; note?: string; came?: SiteCame };
   /** How the task's Authorizer field routed it (wiki features/task-authorizer). */
   authorizerRoute?: import('../domain/task-authorizer.js').AuthorizerRoute;
   /** The task's agent that asked (`do`, `responder`, `agent-3`…), when one did:
@@ -2111,6 +2114,8 @@ export class VaultItems {
         requestId: req.id, status: 'approval-needed', mode: req.mode, kind: req.kind ?? 'access',
         ...(req.itemId ? { itemId: req.itemId } : {}), ...(item?.type ? { itemType: item.type } : {}), ...(req.domain ? { domain: req.domain } : {}),
         ...(req.name ? { name: req.name } : {}), ...(req.site ? { site: req.site.site } : {}), ...(req.addSite ? { addSite: req.addSite } : {}),
+        // Where its page came from (a site, wording only): the ask's notification says so, and the asks can be counted by it.
+        ...(req.site?.came ? { from: req.site.came.from, ...(req.site.came.signIn ? { signIn: true } : {}) } : {}),
         ...(req.why ? { why: req.why } : {}), ...(req.asksAgain ? { asksAgain: req.asksAgain } : {}), ...(urgency ? { urgency } : {}),
         ...(req.audience ? { audience: req.audience } : {}), ...(req.via ? { via: req.via } : {}),
       } }));

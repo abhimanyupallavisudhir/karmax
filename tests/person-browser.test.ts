@@ -23,6 +23,8 @@ import { extensionFiles, storeFiles, zip } from '../src/gateway/extension-downlo
 import { PERSON_BROWSER_ACTIONS, PERSON_BROWSER_SERVER_ACTIONS } from '../src/domain/person-browser-tool.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 import { getDomain } from 'tldts';
+import { taskRequests } from '../src/platform/task-asks.js';
+import { alertText } from '../src/domain/alert-text.js';
 
 /**
  * Agents in a person's own browser (wiki features/browser-extension, features/simple-permissions), below the browser:
@@ -362,6 +364,66 @@ describe('borrowing Ada’s identity in her own Chrome (one request, Authorizer 
     expect(await f.run(again.id, 'new_page', { url: LOGIN })).toMatchObject({ status: 'done', page_id: 3, url: AUTH });
     expect(f.sent.slice(before).map((c) => [c.name, c.args])).toEqual([['new_page', { url: LOGIN }],
       ['navigate_page', { type: 'url', url: AUTH, resume: true, page_id: 3 }]]);
+  });
+
+  it('a page held on its way from a site agents use: the one ask names where it came from, by site only (#1887)', async () => {
+    const f = await fixture();
+    const LOGIN = 'https://en.wikipedia.org/w/index.php?title=Special:UserLogin&returnto=Main+Page';
+    const AUTH = 'https://auth.wikimedia.org/enwiki/wiki/Special:UserLogin?returnto=Main+Page';
+    const held = (extra: Record<string, unknown>) => () => ({ ok: false as const, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: AUTH,
+      acted: true, method: 'GET', page_id: 3, reason: 'signed-in', ...extra });
+    // The ask as every place shows it: its question, the line under it, and a notification's title.
+    const ask = async (taskId: string) => {
+      const record: any = (await taskRequests(f.store, f.org, taskId)).find((r) => r.kind === 'credential' && r.state === 'open');
+      return [record.title, record.line, record.alertTitle];
+    };
+
+    // Extension 1.10.0: Wikipedia's sign-in redirected to auth.wikimedia.org (a sign-in page): the ask says so.
+    f.respondWith(held({ from: 'wikipedia.org', redirect: true }));
+    const own = await f.task('ada');
+    const waiting = await f.run(own.id, 'new_page', { url: LOGIN });
+    expect(waiting).toMatchObject({ status: 'waiting' });
+    expect(String((waiting as any).reason)).toContain('signed in to wikimedia.org (the page went there from wikipedia.org)');
+    expect((await f.requests())[0]?.site).toEqual({ site: 'wikimedia.org', reason: 'signed-in', came: { from: 'wikipedia.org', signIn: true } });
+    expect(await ask(own.id)).toEqual(['Let agents use wikimedia.org as you?', 'wikipedia.org’s sign-in goes there.',
+      'Let agents use wikimedia.org as you? wikipedia.org’s sign-in goes there.']);
+    // The notification's words and the event (counted by #1887's follow-up): the site it came from, never an address.
+    const event = (await f.store.eventsSince(own.id, 0)).find((e) => e.type === 'credential.approval-requested')!;
+    expect(event.payload).toMatchObject({ site: 'wikimedia.org', from: 'wikipedia.org', signIn: true });
+    expect(JSON.stringify(event.payload)).not.toMatch(/index\.php|UserLogin|returnto/);
+    expect(alertText({ kind: 'approval-requested', task: { num: 12, title: 'Edit' }, event: { type: event.type, payload: event.payload as any } }).title)
+      .toBe('Lend wikimedia.org to #12 (wikipedia.org’s sign-in)');
+    // Still one site lent: the yes lends wikimedia.org alone.
+    await f.decide(own.id, 'always');
+    expect(await siteLent(f.store, 'ada', 'wikimedia.org')).toBe(true);
+    expect(await siteLent(f.store, 'ada', 'wikipedia.org')).toBe(false);
+    await revokeSite(f.store, 'ada', 'wikimedia.org');
+    await f.service.pushPolicies('ada');
+
+    // A link (no redirect), or a redirect to a page that is no sign-in: it only came from there.
+    const link = await f.task('ada');
+    f.respondWith(held({ from: 'wikipedia.org' }));
+    await f.run(link.id, 'click', { uid: '4' });
+    expect(await ask(link.id)).toEqual(['Let agents use wikimedia.org as you?', 'wikipedia.org leads there.',
+      'Let agents use wikimedia.org as you? wikipedia.org leads there.']);
+
+    // An old browser sends no `from`: today's words.
+    for (const extra of [{}, { from: 'wikimedia.org', redirect: true }, // nor the site itself
+      // never an address: a path, a query, a scheme or credentials are dropped, not trimmed
+      { from: 'wikipedia.org/wiki/Secret_page', redirect: true }, { from: 'https://en.wikipedia.org/w/index.php?title=Special:UserLogin' },
+      { from: 'wikipedia.org?q=private' }, { from: 'ada:pw@wikipedia.org' }, { from: 'wikipedia.org#frag' }, { from: 42 }]) {
+      const task = await f.task('ada');
+      f.respondWith(held(extra));
+      await f.run(task.id, 'new_page', { url: LOGIN });
+      const request = (await f.vault.requests({ taskId: task.id }))[0]!;
+      expect(request.site).toEqual({ site: 'wikimedia.org', reason: 'signed-in' });
+      expect(await ask(task.id)).toEqual(['Let agents use wikimedia.org as you?', undefined, undefined]);
+    }
+    // A host is keyed as a site (en.wikipedia.org → wikipedia.org), as the console names sites.
+    const sub = await f.task('ada');
+    f.respondWith(held({ from: 'EN.Wikipedia.org', redirect: true }));
+    await f.run(sub.id, 'new_page', { url: LOGIN });
+    expect((await f.vault.requests({ taskId: sub.id }))[0]!.site?.came).toEqual({ from: 'wikipedia.org', signIn: true });
   });
 
   it('a no is not asked again in that task; Revoke takes a yes back for every task', async () => {

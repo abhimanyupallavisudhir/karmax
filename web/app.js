@@ -40377,7 +40377,7 @@ function credentialRequestRows(requests, items, { historyLimit = 5, showEmpty = 
             ${request.itemId || request.site ? '' : '<span class="chip approval-needed">Not in vault</span>'}
             ${request.dismissed ? ignoredChip() : ''}${avatarDecisionHtml(request.avatarDecision)}
           </div>
-          ${request.kind === 'site' && request.line ? `<div class="approval-request-${request.line.startsWith('⚠') ? 'warn' : 'help'}">${esc(request.line)}</div>` : ''}
+          ${(request.kind === 'site' || request.site?.came) && request.line ? `<div class="approval-request-${request.line.startsWith('⚠') ? 'warn' : 'help'}">${esc(request.line)}</div>` : ''}
           ${requestReasonLine(request, request.why, inTask)}
           ${request.site?.note ? `<div class="approval-request-warn caution">${esc(request.site.note)}</div>` : ''}
           ${request.asksAgain ? `<div class="approval-request-help">Asked again: ${esc(request.asksAgain)}</div>` : ''}

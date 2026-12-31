@@ -41,9 +41,12 @@ describe('a held page in a real Chromium', () => {
     at.openForPerson = async (url) => { opened.push(url); };
     const site = new URL(other).host;
     const refused = await at.run('new_page', { url: `${at.origin}/start` }).catch((error) => error);
-    expect(refused.extra).toMatchObject({ code: 'needs_site', site, acted: true, method: 'GET', page_id: 1, reason: 'signed-in' });
+    // Where it came from (#1887): Chrome names the redirect's request, so the site it came from is the lent one, never its address.
+    const from = new URL(at.origin).host;
+    expect(refused.extra).toMatchObject({ code: 'needs_site', site, acted: true, method: 'GET', page_id: 1, reason: 'signed-in', from, redirect: true });
     expect(at.page.url()).toBe(`${other}/login?returnto=Main_Page`);
     const text = await at.page.evaluate(() => (globalThis as any).document.body.innerText);
+    expect(text).toContain(`${from}’s sign-in goes through ${site}.`);
     expect(text).toContain(`Waiting for your OK to let agents use ${site} as you.`);
     expect(text).not.toMatch(/blocked by Chrome|ERR_BLOCKED_BY_CLIENT/i);
     expect(await at.page.evaluate(() => (globalThis as any).document.querySelectorAll('button, form, input, script').length)).toBe(0);
@@ -66,6 +69,22 @@ describe('a held page in a real Chromium', () => {
     await until(async () => (await heading()) === 'Log in here');
     await at.page.waitForLoadState('load');
     expect(await at.run('take_snapshot')).toMatchObject({ page_id: 1, url: `${other}/login?returnto=Main_Page`, site });
+  });
+
+  it('a link from a lent page: the held page says where it came from, no sign-in claimed (#1887)', async () => {
+    at.serve('/page', (res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(`<!doctype html><title>Page</title><a href="${other}/docs/start?secret=1">Docs</a>`); });
+    const site = new URL(other).host;
+    const from = new URL(at.origin).host;
+    await at.run('new_page', { url: `${at.origin}/page` });
+    const snapshot = await at.run('take_snapshot');
+    const uid = /uid=(\S+) link "Docs"/.exec(String(snapshot.snapshot))?.[1];
+    expect(uid).toBeTruthy();
+    const refused = await at.run('click', { uid }).catch((error) => error);
+    expect(refused.extra).toMatchObject({ code: 'needs_site', site, acted: true, from });
+    expect(refused.extra.redirect).toBeUndefined();
+    const text = await at.page.evaluate(() => (globalThis as any).document.body.innerText);
+    expect(text).toContain(`${from} leads to ${site}.`);
+    expect(text).not.toContain('sign-in');
   });
 
   it('a site the person keeps from agents: held with no link, and agents cannot act on it', async () => {

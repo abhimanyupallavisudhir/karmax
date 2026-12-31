@@ -218,7 +218,7 @@ import type { RepositoryFiles } from '../store/project-environment.js';
 import { AuthorizationGrantError, ORGANIZATION_GRANT_CEILING, type AuthorizationService } from '../platform/authorization.js';
 import { ORGANIZATION_OWNER_CAPABILITY, PROJECT_OWNER_CAPABILITY, operatorOutside, ownerAuthority, type OwnerPower } from '../platform/owner-authority.js';
 import { ownerOnlyText, personalAvatar, personalDecider, setPersonalAvatar } from '../platform/personal-owner.js';
-import { offeredOwners, personalRequestTitle, siteRequestTitle } from '../platform/task-asks.js';
+import { offeredOwners, personalRequestTitle, siteCameAsk, siteRequestTitle } from '../platform/task-asks.js';
 import { isVaultItemId, siteRequestLine, unnamedVaultItem, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
 import { DEFAULT_SHARING, normalizeSharing, widensSharing, type OwnerView } from '../domain/personal-items.js';
 import { appDisplayName } from '../domain/app-catalogue.js';
@@ -2317,7 +2317,9 @@ export class Gateway {
       const { site } = request.site;
       const ask = await siteRequestTitle(this.deps.store, request);
       const words = { owner: { userId: request.ownerUserId, name: await name(request.ownerUserId) },
-        ...(requester ? { requester: { userId: requester, name: await name(requester) } } : {}), ask, label: site === '*' ? 'Chrome' : request.site.reason === 'app' ? request.site.from ?? site : site };
+        ...(requester ? { requester: { userId: requester, name: await name(requester) } } : {}), ask, label: site === '*' ? 'Chrome' : request.site.reason === 'app' ? request.site.from ?? site : site,
+        // Where its page came from, under the question (wiki features/simple-permissions § Where it came from).
+        ...(request.site.came ? { line: siteCameAsk(ask, request.site.came).line } : {}) };
       return { ...(await withDecisionMaker(this.deps.store, request)), ...words, task: taskRef };
     }
     const requester = personal?.ownerUserId ? await this.deps.store.taskPersonUserId(task.id) : undefined;
