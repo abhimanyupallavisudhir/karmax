@@ -65,6 +65,8 @@ const TAB_VIEW_BUFFER_BYTES = 4 * 1024 * 1024;
 const TAB_VIEW_PICTURE_MS = 2_500;
 /** An offline browser, or one that ended its view (a drop), is asked again this often. */
 const TAB_VIEW_RETRY_MS = 4_000;
+/** A view that cannot become the tab by waiting: its tab is gone, or not this person's (the socket closes). */
+const FINAL = new Set<string>(['closed', 'not_found', 'elsewhere']);
 export const BROWSER_PROTOCOL = 'tavya-browser.v1';
 
 /** Route → capability, for the gateway's table. */
@@ -178,6 +180,7 @@ export class PersonBrowserRoutes {
     let viewId: string | undefined;
     let timer: NodeJS.Timeout | undefined;
     let audited = false;
+    let told = false;
     const budget = inputBudget();
     ws.on('close', () => {
       open = false;
@@ -200,7 +203,11 @@ export class PersonBrowserRoutes {
     const first = await pages.view(userId, taskId, page, { last: true });
     if (!open) return;
     send({ type: 'view', ...first });
-    if (!first.shown && (first.code === 'closed' || first.code === 'not_found')) { ws.close(1000); return; }
+    if (!first.shown && FINAL.has(first.code)) {
+      await store.appendAudit({ principalId: `user:${userId}`, action: 'person-browser.drive-tab', detail: { owner: userId, taskId, page: first.page ?? page, live: false, code: first.code } }).catch(() => undefined);
+      ws.close(1000);
+      return;
+    }
     const later = (fn: () => Promise<void>, ms: number) => { clearTimeout(timer); if (open) timer = setTimeout(() => void fn().catch(() => undefined), ms); };
     /** Pictures, for a browser that cannot be driven. */
     const pictures = async (note: { reason: string; fix?: unknown; detail?: string }) => {
@@ -209,7 +216,7 @@ export class PersonBrowserRoutes {
       if (!open) return;
       // Each picture says it is only one, and what to update (its `note`).
       send({ type: 'view', ...answer, ...(answer.shown ? { note } : {}) });
-      if (!answer.shown && (answer.code === 'closed' || answer.code === 'not_found')) { ws.close(1000); return; }
+      if (!answer.shown && FINAL.has(answer.code)) { ws.close(1000); return; }
       later(() => pictures(note), TAB_VIEW_PICTURE_MS);
     };
     const begin = async () => {
@@ -242,9 +249,14 @@ export class PersonBrowserRoutes {
         return;
       }
       const { live: _live, ...said } = answer;
+      // Once per view, what the person was told instead of the tab (a phone's Show tab sends no POST: this is its trace).
+      if (!told) {
+        told = true;
+        await store.appendAudit({ principalId: `user:${userId}`, action: 'person-browser.drive-tab', detail: { owner: userId, taskId, page: answer.page ?? page, live: false, code: answer.code } }).catch(() => undefined);
+      }
       if (answer.code === 'update') return void await pictures({ reason: answer.reason, ...(answer.fix ? { fix: answer.fix } : {}), ...(answer.detail ? { detail: answer.detail } : {}) });
       send({ type: 'view', shown: false, ...said });
-      if (answer.code === 'closed' || answer.code === 'not_found') { ws.close(1000); return; }
+      if (FINAL.has(answer.code)) { ws.close(1000); return; }
       later(begin, TAB_VIEW_RETRY_MS);
     };
     await begin();
@@ -501,9 +513,13 @@ export class PersonBrowserRoutes {
         const taskId = typeof b?.task === 'string' ? b.task : '';
         const page = b?.page === undefined || b?.page === null ? undefined : Number(b.page);
         if (!taskId || (page !== undefined && !Number.isInteger(page))) return json(res, 400, { error: 'task (its id) and page (a number, optional)' }), true;
-        if (!(await readable(taskId))) return json(res, 200, { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }), true;
+        if (!(await readable(taskId))) {
+          await audit('show-tab', { taskId, page, shown: false, code: 'unreadable' });
+          return json(res, 200, { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' }), true;
+        }
         const answer = await pages.show(userId, taskId, page);
-        if (answer.shown) await audit('show-tab', { taskId, page: answer.page });
+        // Every click, shown or not: what a person was told is what a later "the button does nothing" needs (#1893).
+        await audit('show-tab', { taskId, page: answer.page ?? page, ...(answer.shown ? {} : { shown: false, code: answer.code }) });
         return json(res, 200, answer), true;
       }
       if (p === '/api/user/browser/log') {

@@ -23,6 +23,7 @@ import { findFreePortFrom } from '../src/util/ports.js';
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { bundledExtensionId } from '../src/auth/browser-extension-ids.js';
 import { newId } from '../src/util/id.js';
+import { organizationScope, projectScope } from '../src/platform/authorization.js';
 import manifest from '../browser-extension/manifest.json' with { type: 'json' };
 
 const EXTENSION = path.resolve('browser-extension');
@@ -282,7 +283,7 @@ it('an agent acts freely in its own tab group; only a site the browser is signed
   expect(await inExtension<any>(`chrome.tabs.get(${agentTabs[0].id})`)).toMatchObject({ active: true });
   expect(await inExtension<any>(`chrome.tabGroups.get(${groups[0].id})`)).toMatchObject({ collapsed: false });
   expect((await inExtension<any>('chrome.windows.getLastFocused()')).id).toBe(agentTabs[0].windowId);
-  expect(await api('POST', '/api/user/browser/pages/show', { task: task.id, page: 9 })).toMatchObject({ shown: false, code: 'closed', reason: 'That tab was closed.' });
+  expect(await api('POST', '/api/user/browser/pages/show', { task: task.id, page: 9 })).toMatchObject({ shown: false, code: 'closed', reason: 'That tab is closed, or no longer tavya’s.' });
   // The popup's chip is that task's Show tab too.
   {
     const page = await popup();
@@ -702,6 +703,122 @@ it('an agent gives a file of its world to a "Select file" button whose input is 
   expect(button, snap.snapshot).toBeTruthy();
   const [uploaded] = await turn(['@write dist/extension.zip :: the packaged extension', call({ action: 'upload_file', uid: button, file_path: 'dist/extension.zip' })].join('\n'));
   expect(uploaded, JSON.stringify(uploaded)).toMatchObject({ status: 'done', uploaded: 'extension.zip', via: 'chooser', title: 'Got extension.zip: the packaged extension' });
+  await h.client.workflow.getHandle(task.id).cancel();
+}, 240_000);
+
+/**
+ * #1893 (owner, 2026-12-31, after #1884 went live: "I still can't press the tab buttons"), in the person's real console
+ * with the real extension: the agent's tab link brings the tab forward; the tab's address opened from outside (an
+ * email, a notification) does too; from another account the link says whose browser the tab is in (on a phone too);
+ * and once the extension is replaced (the owner swapped his 1.0.0 for 1.10.0), the old copy's tab says so, and where
+ * to find it, never "offline" while the browser is plainly online.
+ */
+it('Show tab from the console: a tab link, a #tab- address, another account, and a replaced extension (#1893)', async () => {
+  const repo = await h.makeRepo(newId('tabs'));
+  const project = await h.store.createProject('Tabs', { repos: [repo], worldProvider: 'worktree', defaultBase: 'main', defaultTarget: 'main' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId }, 'owner');
+  const shop = `http://shop.example:${sitePort}/`;
+  const task = await api('POST', `/api/projects/${project.id}/tasks`, { title: 'Show me the tab', workflow: 'software-dev',
+    params: { 'agent:do': { provider: 'mock' }, prompt: `@tool person_browser ${JSON.stringify({ action: 'new_page', url: shop })}\n@pause 60` } });
+  const view = async () => h.client.workflow.getHandle(task.id).query<any>('view');
+  const replies = async () => (await view()).messages.filter((m: any) => m.role === 'agent' || m.role === 'assistant').map((m: any) => String(m.text));
+  await expect.poll(async () => (await replies()).join('\n'), { timeout: 90_000 }).toMatch(/"page_id":1/);
+  const slug = (text: string) => text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  const organization = (await h.store.getOrganization(project.organizationId ?? 'org_personal'))!;
+  const num = (await h.store.getTask(task.id))!.num;
+  const address = `/${organization.slug || slug(organization.name)}/${slug(project.name)}/tasks/${num}`;
+  // The agent links its tab as person_browser told it to.
+  const before = (await replies()).length;
+  await h.client.workflow.getHandle(task.id).signal('followUp', { id: newId('f'), role: 'user', ts: Date.now(),
+    text: `@say Please check [the shop tab](${address}#tab-1) for me.\n@pause 60` });
+  await expect.poll(async () => (await replies()).length, { timeout: 90_000 }).toBeGreaterThan(before);
+  const groups = await inExtension<any[]>('chrome.tabGroups.query({})');
+  const group = groups.find((g) => g.title === `tabs #${num}`)!;
+  expect(group, JSON.stringify(groups)).toBeTruthy();
+  const [tab] = await inExtension<any[]>(`chrome.tabs.query({ groupId: ${group.id} })`);
+  const mine = await context.newPage();
+  await mine.goto(`http://mine.example:${sitePort}/`);
+  const toBack = async () => { await mine.bringToFront(); await inExtension(`chrome.tabGroups.update(${group.id}, { collapsed: true })`); };
+
+  // 1. The link in the agent's message: the tab comes to the front in the browser, and shows live in tavya.
+  const page = await context.newPage();
+  await page.goto(`${url}${address}`);
+  const link = page.locator('#ck-thread .msg.agent a[href$="#tab-1"]', { hasText: 'the shop tab' });
+  await link.waitFor({ timeout: 20_000 });
+  await toBack();
+  await link.click();
+  await expect.poll(async () => (await inExtension<any>(`chrome.tabs.get(${tab.id})`)).active).toBe(true);
+  expect(await inExtension<any>(`chrome.tabGroups.get(${group.id})`)).toMatchObject({ collapsed: false });
+  const dialog = page.locator('dialog.tab-view');
+  await dialog.locator('.tab-view-live:not([hidden])').waitFor({ timeout: 20_000 });
+  expect((await dialog.locator('.tab-view-title').innerText()).trim()).toBe('Shop');
+  await shot(page, 'show-tab-1893-link-live');
+  await dialog.locator('.tab-view-close').click();
+
+  // 2. The tab's address opened from outside the page (an email, a notification): the task opens and shows the tab.
+  await toBack();
+  await page.goto(`${url}${address}#tab-1`);
+  await expect.poll(async () => (await inExtension<any>(`chrome.tabs.get(${tab.id})`)).active, { timeout: 20_000 }).toBe(true);
+  await dialog.waitFor();
+  expect(new URL(page.url()).hash).toBe('');
+  await dialog.locator('.tab-view-close').click();
+
+  // 3. Another account (the owner's second one) on a phone: whose browser the tab is in, and which account to use.
+  const jane = await identity.createUser({ name: 'Jane', email: 'jane@example.test', password: 'correct horse battery staple 3' });
+  const org = project.organizationId ?? 'org_personal';
+  await h.store.setOrganizationMembership(org, jane.id, 'member');
+  await h.authorization.grant('system:test', { principalId: `user:${jane.id}`, scopeKey: organizationScope(org), profileId: 'viewer' });
+  await h.store.setProjectMembership(project.id, { kind: 'user', userId: jane.id }, 'developer');
+  await h.authorization.grant('system:test', { principalId: `user:${jane.id}`, scopeKey: projectScope(project.id), profileId: 'developer' });
+  const signIn = await fetch(`${url}/api/auth/sign-in/email`, { method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'jane@example.test', password: 'correct horse battery staple 3' }) });
+  expect(signIn.status).toBe(200);
+  const janeCookie = signIn.headers.getSetCookie().map((c) => c.split(';')[0]!);
+  const other = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined, args: ['--no-sandbox'] });
+  try {
+    const phone = await other.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+      userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36' });
+    await phone.addCookies(janeCookie.map((pair) => { const [name, ...rest] = pair.split('='); return { name: name!, value: rest.join('='), url }; }));
+    const theirs = await phone.newPage();
+    await theirs.goto(`${url}${address}`);
+    await theirs.locator('#ck-thread .msg.agent a[href$="#tab-1"]', { hasText: 'the shop tab' }).click({ timeout: 20_000 });
+    await theirs.locator('dialog.tab-view .tab-view-message', { hasText: 'This task’s tabs are in Ada’s browser. Sign in to tavya as Ada to see them.' }).waitFor({ timeout: 15_000 });
+    expect((await theirs.locator('dialog.tab-view .tab-view-title').innerText()).trim()).toBe('the shop tab');
+    expect((await theirs.locator('dialog.tab-view .tab-view-where').innerText()).trim()).toBe('');
+    await shot(theirs, 'show-tab-1893-other-account-phone');
+  } finally { await other.close(); }
+
+  // 4. The extension replaced (a new copy, signed in again): the old copy's tab is nobody's now. Said, never "offline".
+  // As a fresh install starts: no sign-in, a new device id, no tabs of its own; the old copy's socket goes (its sign-in is not revoked).
+  await inExtension(`(async () => { await chrome.storage.local.clear(); await chrome.storage.session.clear(); })()`);
+  for (const connection of (gateway.gateway as any).browserHub.online(userId, 'extension')) connection.ws.close(1001, 'removed');
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.filter((b: any) => b.online).length, { timeout: 15_000 }).toBe(0);
+  {
+    const popupPage = await popup();
+    await popupPage.locator('.server summary').click();
+    await popupPage.locator('#server').fill(url);
+    const consent = context.waitForEvent('page');
+    await popupPage.locator('#sign-in').click();
+    const window = await consent;
+    await window.locator('#consent-allow').click();
+    await popupPage.locator('#stop').waitFor({ state: 'visible' });
+    await popupPage.close();
+  }
+  await expect.poll(async () => (await api('GET', '/api/user/browser')).browsers.filter((b: any) => b.online).length, { timeout: 15_000 }).toBe(1);
+  const listed = (await api('GET', '/api/user/browser/pages')).tasks[task.id];
+  expect(listed).toEqual([expect.objectContaining({ page: 1, online: false, gone: 'replaced' })]);
+  await page.goto(`${url}${address}`);
+  await page.locator('#ck-thread .msg.agent a[href$="#tab-1"]', { hasText: 'the shop tab' }).click({ timeout: 20_000 });
+  const told = dialog.locator('.tab-view-message', { hasText: 'The tavya extension that opened it was replaced.' });
+  await told.waitFor({ timeout: 15_000 });
+  expect(await told.innerText()).toContain(`Find it in its “#${num}” tab group, or ask the agent to open it again.`);
+  expect(await dialog.innerText()).not.toMatch(/offline/i);
+  // The tab itself is still there, in its group: the person can find it.
+  expect(await inExtension<any>(`chrome.tabs.get(${tab.id})`)).toMatchObject({ groupId: group.id });
+  await shot(page, 'show-tab-1893-replaced');
+  await dialog.locator('.tab-view-close').click();
+  await page.close();
+  await mine.close();
   await h.client.workflow.getHandle(task.id).cancel();
 }, 240_000);
 

@@ -48,6 +48,11 @@ async function boot() {
     taskQueue: 'test', staticDir: 'web', bus: new KarmaxBus(), contributions: new ContributionRegistry(),
     overlays: new Overlays(), agentInfo: { provider: 'mock', reason: 'show tab verification' } });
   const server = await gateway.listen(await findFreePortFrom(nextPort += 10));
+  // Ada's tavya browser on her ThinkPad: a CLI sign-in whose browser said hello (what a kept page's device is).
+  const grants = (gateway as any).appGrants;
+  const thinkpad = await grants.create({ userId: 'ada', kind: 'cli', clientId: 'tavya-cli', name: 'laptop', createdBy: { kind: 'user' } });
+  await store.kvSet(`person-browser:device:${thinkpad.id}`, JSON.stringify({ id: 'thinkpad', browser: 'Chrome 150 on Linux', version: '1.22.1', capabilities: ['reveal'],
+    app: 'cli', lastSeenAt: Date.now() - 3_600_000 }));
   cleanups.push(async () => { await server.close(); await store.close(); });
   await setRolloutStage(store, 'person-browser', 'on');
   /** An organization Ada owns, a project in it, and a task of hers with a tab left open in tavya's browser on her computer. */
@@ -74,7 +79,7 @@ async function boot() {
     ws.on('close', (code, reason) => resolve({ closed: code, reason: String(reason) }));
     ws.on('error', reject);
   });
-  return { store, place, as, view };
+  return { store, place, as, view, grants, thinkpad };
 }
 
 describe('Show tab through the gateway: a person sees their tasks’ open tabs from every organization they belong to', () => {
@@ -91,6 +96,20 @@ describe('Show tab through the gateway: a person sees their tasks’ open tabs f
     // Its browser is not connected: said as such, never "not open any more".
     expect((await as('ada')('/api/user/browser/pages/show', { task: nisada.task.id, page: 2 })).body).toMatchObject({ shown: false, code: 'offline' });
     expect(await view('ada', nisada.task.id, 2)).toMatchObject({ type: 'view', code: 'offline', page: 2 });
+  });
+
+  it('a browser signed out since (its sign-in revoked): “isn’t signed in to tavya any more”, with its own last-seen (#1893)', async () => {
+    const { place, as, view, grants, thinkpad } = await boot();
+    const nisada = await place('Niṣāda', 'indike.org', 2);
+    // Its own last hello (an hour ago), never another browser's.
+    expect((await as('ada')('/api/user/browser/pages')).body.tasks[nisada.task.id]).toEqual([expect.objectContaining({ online: false,
+      seenAt: expect.any(Number) })]);
+    expect((await as('ada')('/api/user/browser/pages')).body.tasks[nisada.task.id][0].seenAt).toBeLessThan(Date.now() - 3_000_000);
+    await grants.revoke(thinkpad.id, 'ada');
+    expect((await as('ada')('/api/user/browser/pages')).body.tasks[nisada.task.id]).toEqual([expect.objectContaining({ online: false, gone: 'signed-out' })]);
+    const said = { code: 'gone', reason: 'The browser that opened it isn’t signed in to tavya any more.', fix: { title: 'Ask the agent to open it again.' } };
+    expect((await as('ada')('/api/user/browser/pages/show', { task: nisada.task.id, page: 2 })).body).toMatchObject({ shown: false, ...said });
+    expect(await view('ada', nisada.task.id, 2)).toMatchObject({ type: 'view', page: 2, ...said });
   });
 
   it('still lists nothing of a task the person may not read', async () => {

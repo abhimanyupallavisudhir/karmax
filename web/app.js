@@ -1040,6 +1040,7 @@ function renderRouteLoadingPage(title, label = 'Loading…') {
 
 async function applyRoute() {
   adoptOriginParam();
+  adoptTabAddress();
   const routeEpoch = S.routeEpoch = (S.routeEpoch || 0) + 1;
   dropStaleAutoTip();
   const routePath = location.pathname;
@@ -1320,6 +1321,7 @@ async function applyRoute() {
   if (taskId) {
     S.taskRef = { ...taskRef, at: currentPath() };
     const pinned = !!taskRef.attempt;
+    showTabFromAddress(taskId);
     if (S.selected !== taskId) return openTask(taskId, r.taskTab, pinned);
     S.viewingAttempt = pinned ? taskId : null;
     S.taskTab = r.taskTab; // the bare address is the default view (renderTaskPage picks it)
@@ -40988,7 +40990,7 @@ function onPhone() {
 function showTabPageName(page) { return page.title || page.site || `Page ${page.page}`; }
 function showTabTip(page) {
   const what = [page.title, page.site].filter(Boolean).join(' · ') || 'This task’s page';
-  return `${what} — in ${tabViewPlace(page)}${page.online ? '' : ' (offline)'}`;
+  return `${what} — in ${tabViewPlace(page)}${page.online ? '' : page.gone ? ' (no longer connected)' : ' (offline)'}`;
 }
 /** Show tab for a task's pages in the reader's browser ('' without any). */
 function showTabHtml(taskId) {
@@ -41038,20 +41040,24 @@ function showTabLinkTarget(link) {
  * others (Linux and Wayland let no program raise its own), and on a phone the computer is elsewhere. Or say in
  * one line why it cannot be.
  */
-async function showTab(taskId, page) {
+async function showTab(taskId, page, hint = {}) {
+  if (S.publicView || !S.user) { toast('Sign in to see this tab.', true); return; }
   const pages = S.browserPages?.[taskId] || [];
-  const known = pages.find((candidate) => candidate.page === page) || (page ? undefined : pages[0]);
+  // What the page knows of it; else what its link says (its words are the tab's title until tavya answers).
+  const known = pages.find((candidate) => candidate.page === page && candidate.online) || pages.find((candidate) => candidate.page === page) || (page ? undefined : pages[0])
+    || (hint.title ? { title: hint.title } : undefined);
   if (onPhone()) { openTabView(taskId, page ?? known?.page, known); return; }
   try {
     const answer = await api('/api/user/browser/pages/show', { method: 'POST', body: JSON.stringify({ task: taskId, ...(page ? { page } : {}) }) });
     // Brought forward there, and live here; a browser too old to bring it forward still paints it.
     // Also in front there when its desktop allowed it; else the viewer names the window (or tab group) to switch to.
-    if (answer?.shown || ['update', 'no_answer'].includes(answer?.code)) {
+    // A browser that is offline or gone opens the viewer too: where the tab is, since when, the fix to copy, its last picture.
+    if (answer?.shown || TAB_VIEWABLE.includes(answer?.code)) {
       openTabView(taskId, answer.page ?? page, { ...known, browser: answer.browser || known?.browser,
         ...(answer.raised !== undefined ? { raised: answer.raised } : {}), ...(answer.window ? { window: answer.window } : {}), ...(answer.group ? { group: answer.group } : {}) });
       return;
     }
-    toast(answer?.reason || 'That tab can’t be shown now.', true);
+    toast(tabAnswerText(answer), true);
     // A closed tab is not offered again.
     if (['closed', 'not_found'].includes(answer?.code) && S.browserPages?.[taskId]) {
       const left = answer.code === 'closed' && answer.page !== undefined ? S.browserPages[taskId].filter((candidate) => candidate.page !== answer.page) : [];
@@ -41059,6 +41065,30 @@ async function showTab(taskId, page) {
       repaintShowTabs();
     }
   } catch (error) { toast(plainError(error), true); }
+}
+/** Answers the viewer explains better than a toast (it shows where the tab is, its last picture and the fix). */
+const TAB_VIEWABLE = ['update', 'no_answer', 'offline', 'gone'];
+/** A refusal in one line: why, then what to do. */
+function tabAnswerText(answer) {
+  const reason = answer?.reason || 'That tab can’t be shown now.';
+  const fix = answer?.fix?.title ? ` ${answer.fix.title.replace(/[^.]$/, '$&.')}` : '';
+  return `${reason}${fix}`;
+}
+/**
+ * A tab's own address (`<task address>#tab-<page>`) opened from outside this page (an email, a notification, a pasted
+ * link, another account's window): kept as the route opens, and its task shows the tab once it does. The address then
+ * loses its #tab-, so a reload or Back does not show it again.
+ */
+function adoptTabAddress() {
+  const asked = /^#tab-(\d+)$/.exec(location.hash || '');
+  if (!asked) return;
+  S.tabFromAddress = { page: Number(asked[1]), at: Date.now() };
+  history.replaceState(history.state, '', currentPath());
+}
+function showTabFromAddress(taskId) {
+  const asked = S.tabFromAddress;
+  S.tabFromAddress = null;
+  if (asked && Date.now() - asked.at < 30_000) void showTab(taskId, asked.page);
 }
 /** What an answer says of where its page is (the rest is the picture or why there is none). */
 const TAB_VIEW_WHERE = ['page', 'browser', 'kind', 'computer', 'title', 'site', 'online', 'seenAt'];
@@ -41348,6 +41378,8 @@ function openTabView(taskId, page, known = {}) {
     if (answer?.code === 'pending') { if (!answered) say(waiting()); return; }
     say(tabViewReason(where, answer?.code, answer?.reason) || 'That tab can’t be shown now.', { fix: answer?.fix, tip: answer?.detail });
     if (answer?.code === 'closed') figure.hidden = true;
+    // Not in this person's browser at all (another account's, or none): no "your browser" line under it.
+    if (['elsewhere', 'not_found'].includes(answer?.code)) dialog.querySelector('.tab-view-where').textContent = '';
   };
   const waiting = () => (where.online === false ? tabViewReason(where, 'offline') : `Asking ${tabViewComputer(where)} for the page…`);
   const width = () => Math.round(Math.min(1600, Math.max(320, (dialog.clientWidth || innerWidth) * (globalThis.devicePixelRatio || 1))));
@@ -41376,7 +41408,7 @@ function openTabView(taskId, page, known = {}) {
       if (data.type === 'view') {
         usable(false);
         view(data);
-        if (['closed', 'not_found'].includes(data.code)) final = true;
+        if (['closed', 'not_found', 'elsewhere'].includes(data.code)) final = true;
       }
     };
     ws.onclose = (event) => {
@@ -41426,19 +41458,21 @@ globalThis.document?.addEventListener('click', (event) => {
   if (target?.closest('details.show-tab-menu > summary')) { event.stopPropagation(); return; }
   const link = target?.closest('a[href*="#tab-"]');
   if (!link || event.metaKey || event.ctrlKey || event.shiftKey) return;
-  const open = (linked) => linked && S.browserPages?.[linked.taskId]?.some((page) => page.page === linked.page);
-  const linked = showTabLinkTarget(link);
-  if (open(linked)) { event.preventDefault(); event.stopPropagation(); void showTab(linked.taskId, linked.page); return; }
-  // A tab not read yet (or since closed): read them, then show it or say it is gone; never a link to nowhere.
   let url;
   try { url = new URL(link.getAttribute('href') || '', location.href); } catch { return; }
-  if (url.origin !== location.origin || !/^#tab-\d+$/.test(url.hash) || S.publicView) return;
+  if (url.origin !== location.origin || !/^#tab-\d+$/.test(url.hash)) return;
+  // Never a link to nowhere: the tab is shown, or the server says why not (whose browser it is in, closed, offline, gone).
   event.preventDefault();
   event.stopPropagation();
+  if (S.publicView || !S.user) { toast('Sign in to see this tab.', true); return; }
+  const said = { title: (link.textContent || '').trim().slice(0, 120) };
+  const linked = showTabLinkTarget(link);
+  if (linked) { void showTab(linked.taskId, linked.page, said); return; }
+  // Another task's tab, not read yet: read them; else open that task, which shows the tab as it opens (its address keeps #tab-).
   void loadBrowserPages().then(() => {
     const known = showTabLinkTarget(link);
-    if (open(known)) void showTab(known.taskId, known.page);
-    else toast('That tab isn’t open in your browser any more.', true);
+    if (known) void showTab(known.taskId, known.page, said);
+    else void go(`${url.pathname}${url.search}${url.hash}`);
   });
 }, true);
 // Its menu sits over the list it is in (fixed, as a row's menu).

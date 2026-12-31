@@ -81,6 +81,8 @@ global.S = {
 };
 
 global.adoptOriginParam = () => {}; // a task page's ?back= (task-origin.browser.test.cjs)
+global.adoptTabAddress = () => {}; // a #tab- address (show-tab.browser.test.cjs)
+global.showTabFromAddress = () => {};
 eval(extractFn('applyRoute'));
 eval(extractFn('applyHomeRoute'));
 eval(extractFn('applyListRoute'));

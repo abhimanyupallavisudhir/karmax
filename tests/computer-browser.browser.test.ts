@@ -1248,6 +1248,38 @@ describeIf('tavya’s browser on the person’s computer, end to end', () => {
     await until(() => computers(ABHI).length === 1, 40_000, 'it to open again');
     expect(await personBrowser(token, { action: 'list_pages' })).toMatchObject({ status: 'done' });
   });
+
+  it('a new tavya browser in its place (the CLI signed in again, a new profile): the old one’s tab says so, never “offline” (#1893)', async () => {
+    const own = await task(ABHI, 'Hand me the tab');
+    const token = await agentToken(own.id, ABHI);
+    const opened = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+    expect(opened).toMatchObject({ status: 'done' });
+    const page = Number(opened.page_id);
+    expect(await showTab().show(ABHI, own.id, page)).toMatchObject({ shown: true });
+    // The person reinstalls: another sign-in, another profile (its own device), started after the old one stopped.
+    await stopRelay();
+    await until(() => computers(ABHI).length === 0, 15_000, 'the old one to stop');
+    const previous = config;
+    config = path.join(directory, 'config-reinstalled');
+    signedIn(config, [{ id: ABHI, token: await cliGrant(ABHI) }]);
+    try {
+      startRelay();
+      await until(() => computers(ABHI).length === 1, 40_000, 'the new one to connect');
+      const said = { code: 'gone', reason: 'The tavya browser that opened it was replaced.', fix: { title: 'Ask the agent to open it again.' } };
+      expect(((await showTab().forPerson(ABHI)) as Record<string, any[]>)[own.id]).toEqual([expect.objectContaining({ page, online: false, gone: 'replaced' })]);
+      expect(await showTab().show(ABHI, own.id, page)).toMatchObject({ shown: false, ...said });
+      expect(await view(own.id, page)).toMatchObject({ shown: false, online: false, ...said });
+      // Its agent opens it again in the new one: shown as ever.
+      const again = await personBrowser(token, { action: 'new_page', url: `http://shop.example:${sitePort}/` });
+      expect(again).toMatchObject({ status: 'done' });
+      expect(await showTab().show(ABHI, own.id, Number(again.page_id))).toMatchObject({ shown: true });
+    } finally {
+      await stopRelay();
+      config = previous;
+      startRelay();
+      await until(() => computers(ABHI).length === 1, 40_000, 'it to open again');
+    }
+  });
 });
 
 /**

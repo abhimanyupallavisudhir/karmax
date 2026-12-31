@@ -52,11 +52,21 @@ export interface ShownPage {
   computer?: string;
   /** Not connected: when its browser was last connected (the person's "seen 2 h ago"). */
   seenAt?: number;
+  /**
+   * Its browser will not come back: another copy of tavya's extension (or tavya's browser) signed in after it was last
+   * seen (`replaced`: the person reinstalled or switched copies, owner 2026-12-31), or no sign-in connects it any more
+   * (`signed-out`). The tab may still be open there, but nothing of tavya's holds it now.
+   */
+  gone?: 'replaced' | 'signed-out';
 }
+/** A page as the browsers report it: with the device holding it (never sent to the console). */
+type HeldPage = ShownPage & { device: string };
+/** One of the person's signed-in browsers, as the gateway knows it (their sign-ins and each one's last hello). */
+export interface KnownBrowser { device: string; kind: BrowserKind; browser?: string; seenAt?: number; signedInAt?: number }
 
 /** Why a page could not be shown, in one line for the person; `code` for the console. */
 export type ShowAnswer = { shown: true; page: number; browser: string; raised?: boolean; window?: string; group?: string }
-  | { shown: false; code: 'not_found' | 'closed' | 'offline' | 'update' | 'no_answer' | 'unavailable'; reason: string; page?: number; browser?: string };
+  | { shown: false; code: 'not_found' | 'elsewhere' | 'closed' | 'offline' | 'gone' | 'update' | 'no_answer' | 'unavailable'; reason: string; fix?: ViewFix; page?: number; browser?: string };
 /**
  * A live look at a page (Show tab's viewer, on any device): its picture now, or why there is none — always with where
  * the page is (which browser on which computer, its title and site, whether that browser is connected and when it last
@@ -105,6 +115,8 @@ export interface BrowserPagesDeps {
   organizationEnabled(organizationId: string): Promise<boolean>;
   /** The computer a browser of this kind runs on (its relay's name) and when it was last connected (person devices). */
   device?(userId: string, kind: BrowserKind): Promise<{ computer?: string; seenAt?: number }>;
+  /** The person's signed-in browsers, each with its device, when it was last seen and when it signed in: which browser a kept page's is, and whether another took its place. */
+  browsers?(userId: string): Promise<KnownBrowser[]>;
   /** The person's own step for that browser (its exact command for their account): opening it, or updating it. */
   step?(userId: string, kind: BrowserKind, cause: 'offline' | 'too-old', minVersion?: string): Promise<ViewFix | undefined>;
 }
@@ -183,7 +195,7 @@ export class BrowserPages {
     const devices = this.devices(userId);
     for (const taskId of taskIds) {
       if (taskId.startsWith('tavya-') || !(await this.actsFor(userId, taskId))) continue;
-      const pages = await this.placed(this.pagesOf(online, kept.get(taskId) ?? [], taskId), devices);
+      const pages = await this.placed(userId, this.pagesOf(online, kept.get(taskId) ?? [], taskId), devices);
       if (pages.length) out[taskId] = pages;
     }
     return out;
@@ -192,7 +204,7 @@ export class BrowserPages {
   /** One task's pages in the person's browsers (empty when it does not act for them). */
   async ofTask(userId: string, taskId: string): Promise<ShownPage[]> {
     if (!(await this.actsFor(userId, taskId))) return [];
-    return this.placed(this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
+    return this.pages(userId, taskId);
   }
 
   /** Each browser kind's computer and last connection, read once per call (person devices' last seen). */
@@ -204,11 +216,32 @@ export class BrowserPages {
     };
   }
 
-  /** Pages with the computer they are on, and, for a browser not connected, when it last was. */
-  private async placed(pages: ShownPage[], devices: (kind: BrowserKind) => Promise<{ computer?: string; seenAt?: number }>): Promise<ShownPage[]> {
-    return Promise.all(pages.map(async (page) => {
+  /** One task's pages in the person's browsers, placed (its computer; for a browser not connected, when it last was and whether it is gone). */
+  private async pages(userId: string, taskId: string): Promise<ShownPage[]> {
+    return this.placed(userId, this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
+  }
+
+  /**
+   * Pages with the computer they are on, and, for a browser not connected, when that very browser was last connected
+   * and whether it is gone. Two copies of the extension can share a name ("Chromium on Linux": the owner replaced his
+   * 1.0.0 with 1.10.0, 2026-12-31): an old one's page is never "offline, last seen just now" because the new one is.
+   */
+  private async placed(userId: string, pages: HeldPage[], devices: (kind: BrowserKind) => Promise<{ computer?: string; seenAt?: number }>): Promise<ShownPage[]> {
+    const known = pages.some((page) => !page.online) && this.deps.browsers ? await this.deps.browsers(userId).catch(() => undefined) : undefined;
+    const online = new Set(this.deps.hub.online(userId, 'any').map((connection) => connection.device.id));
+    return Promise.all(pages.map(async ({ device, ...page }): Promise<ShownPage> => {
       const { computer, seenAt } = await devices(page.kind);
-      return { ...page, ...(computer ? { computer } : {}), ...(!page.online && seenAt ? { seenAt } : {}) };
+      const placed: ShownPage = { ...page, ...(computer ? { computer } : {}) };
+      if (page.online) return placed;
+      if (!known) return { ...placed, ...(seenAt ? { seenAt } : {}) };
+      const own = known.find((browser) => browser.device === device);
+      // Another copy in its place: the same kind, connected now, and (the extension) the same browser by name; a person's
+      // other computer's Chrome on another system is not this one's replacement.
+      const others = known.filter((browser) => browser.kind === page.kind && browser.device !== device && online.has(browser.device)
+        && (page.kind !== 'extension' || !browser.browser || browser.browser === page.browser));
+      if (!own) return { ...placed, gone: others.length ? 'replaced' : 'signed-out' };
+      const replaced = own.seenAt !== undefined && others.some((browser) => (browser.signedInAt ?? 0) > own.seenAt!);
+      return { ...placed, ...(own.seenAt ? { seenAt: own.seenAt } : {}), ...(replaced ? { gone: 'replaced' as const } : {}) };
     }));
   }
 
@@ -217,11 +250,12 @@ export class BrowserPages {
    * its window focused, its tab active, its group expanded. When it cannot be, why — in one line.
    */
   async show(userId: string, taskId: string, page?: number): Promise<ShowAnswer> {
-    if (!(await this.actsFor(userId, taskId))) return { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
-    const pages = this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId);
-    const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
-    if (!wanted) return { shown: false, code: 'closed', reason: page === undefined || !pages.length ? 'This task has no tab open in your browser any more.' : 'That tab was closed.' };
+    if (!(await this.actsFor(userId, taskId))) return { shown: false, ...await this.notTheirs(userId, taskId) };
+    const pages = await this.pages(userId, taskId);
+    const wanted = pick(pages, page);
+    if (!wanted) return { shown: false, ...unheld(pages, page) };
     const said = { page: wanted.page, browser: wanted.browser };
+    if (wanted.gone) return { shown: false, ...await this.goneSaid(wanted, taskId), ...said };
     if (!wanted.online) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
     const connection = this.deps.hub.online(userId, wanted.kind).find((candidate) => candidate.pages.has(`${taskId}:${wanted.page}`));
     if (!connection) return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
@@ -233,7 +267,7 @@ export class BrowserPages {
       ...(typeof result.data.group === 'string' && result.data.group ? { group: result.data.group.slice(0, 60) } : {}) };
     if (result.code === 'no_page') {
       await this.remember(connection, taskId);
-      return { shown: false, code: 'closed', reason: 'That tab was closed.', ...said };
+      return { shown: false, code: 'closed', reason: 'That tab was closed.', fix: AGAIN, ...said };
     }
     if (result.code === 'offline') return { shown: false, code: 'offline', reason: `${wanted.browser} is offline.`, ...said };
     return { shown: false, code: 'no_answer', reason: `${wanted.browser} didn’t answer. Try again.`, ...said };
@@ -248,10 +282,11 @@ export class BrowserPages {
    * once, without asking the browser (the viewer's first paint, while the live picture is on its way).
    */
   async view(userId: string, taskId: string, page?: number, opts: { last?: boolean } = {}): Promise<ViewAnswer> {
-    if (!this.deps.capture || !(await this.actsFor(userId, taskId))) return { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
-    const pages = await this.placed(this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
-    const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
-    if (!wanted) return { shown: false, code: 'closed', reason: 'That tab was closed.' };
+    if (!this.deps.capture) return { shown: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
+    if (!(await this.actsFor(userId, taskId))) return { shown: false, ...await this.notTheirs(userId, taskId) };
+    const pages = await this.pages(userId, taskId);
+    const wanted = pick(pages, page);
+    if (!wanted) return { shown: false, ...unheld(pages, page) };
     const where: ViewWhere = { page: wanted.page, browser: wanted.browser, kind: wanted.kind, online: wanted.online,
       ...(wanted.computer ? { computer: wanted.computer } : {}), ...(wanted.title ? { title: wanted.title } : {}), ...(wanted.site ? { site: wanted.site } : {}),
       ...(wanted.seenAt ? { seenAt: wanted.seenAt } : {}) };
@@ -264,6 +299,7 @@ export class BrowserPages {
       const fix = await this.deps.step?.(userId, wanted.kind, 'offline').catch(() => undefined);
       return without('offline', `${capital(place)} is offline.`, fix ? { fix } : {});
     };
+    if (!connection && wanted.gone) { const { code, reason, fix } = await this.goneSaid(wanted, taskId); return without(code, reason, { fix }); }
     if (!connection) return offline();
     if (opts.last) return without('pending', `Asking ${computerOf(wanted)} for the page…`);
     const task = await this.deps.store.getTask(taskId);
@@ -273,7 +309,7 @@ export class BrowserPages {
       if (result.code === 'no_page') {
         this.pictures.delete(`${userId}:${taskId}:${wanted.page}`);
         await this.remember(connection, taskId);
-        return { ...where, shown: false, code: 'closed', reason: 'That tab was closed.' };
+        return { ...where, shown: false, code: 'closed', reason: 'That tab was closed.', fix: AGAIN };
       }
       if (result.code === 'offline') return offline();
       const site = typeof result.site === 'string' && result.site ? result.site : wanted.site;
@@ -306,15 +342,17 @@ export class BrowserPages {
    */
   async drive(userId: string, taskId: string, page: number | undefined, sink: ViewSink,
     opts: { maxWidth?: number; maxHeight?: number; quality?: number } = {}): Promise<DriveAnswer> {
-    if (!this.deps.startView || !(await this.actsFor(userId, taskId))) return { live: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
-    const pages = await this.placed(this.pagesOf(this.deps.hub.online(userId, 'any'), await this.read(keptKey(userId, taskId)), taskId), this.devices(userId));
-    const wanted = page === undefined ? pages[0] : pages.find((candidate) => candidate.page === page);
-    if (!wanted) return { live: false, code: 'closed', reason: 'That tab was closed.' };
+    if (!this.deps.startView) return { live: false, code: 'not_found', reason: 'This task has no tab open in your browser.' };
+    if (!(await this.actsFor(userId, taskId))) return { live: false, ...await this.notTheirs(userId, taskId) };
+    const pages = await this.pages(userId, taskId);
+    const wanted = pick(pages, page);
+    if (!wanted) return { live: false, ...unheld(pages, page) };
     const where: ViewWhere = { page: wanted.page, browser: wanted.browser, kind: wanted.kind, online: wanted.online,
       ...(wanted.computer ? { computer: wanted.computer } : {}), ...(wanted.title ? { title: wanted.title } : {}), ...(wanted.site ? { site: wanted.site } : {}),
       ...(wanted.seenAt ? { seenAt: wanted.seenAt } : {}) };
     const place = placeOf(wanted);
     const connection = wanted.online ? this.deps.hub.online(userId, wanted.kind).find((candidate) => candidate.pages.has(`${taskId}:${wanted.page}`)) : undefined;
+    if (!connection && wanted.gone) return { ...where, live: false, ...await this.goneSaid(wanted, taskId) };
     if (!connection) {
       const fix = await this.deps.step?.(userId, wanted.kind, 'offline').catch(() => undefined);
       return { ...where, live: false, code: 'offline', reason: `${capital(place)} is offline.`, ...(fix ? { fix } : {}) };
@@ -332,7 +370,7 @@ export class BrowserPages {
     if (result.ok) return { ...where, live: true, view: id, width: Number(result.data.width) || 0, height: Number(result.data.height) || 0 };
     if (result.code === 'no_page') {
       await this.remember(connection, taskId);
-      return { ...where, live: false, code: 'closed', reason: 'That tab was closed.' };
+      return { ...where, live: false, code: 'closed', reason: 'That tab was closed.', fix: AGAIN };
     }
     if (result.code === 'offline') return { ...where, live: false, code: 'offline', reason: `${capital(place)} is offline.` };
     return { ...where, live: false, code: 'no_answer', reason: `No answer from ${computerOf(wanted)}: it may be asleep or locked.`,
@@ -356,23 +394,55 @@ export class BrowserPages {
       && await this.deps.organizationEnabled(organizationId);
   }
 
+  /**
+   * Why a task's tabs are not this person's to see, in one line: they are in another person's browser (the task acts
+   * for them: the owner's second account looking at a task of his first, 2026-12-31), named so the person knows which
+   * account to use; else that there is none. Only said to someone who may read the task (the routes check that first),
+   * who sees its person on it anyway.
+   */
+  private async notTheirs(userId: string, taskId: string): Promise<{ code: 'not_found' | 'elsewhere'; reason: string; fix?: ViewFix }> {
+    const none = { code: 'not_found' as const, reason: 'This task has no tab open in your browser.' };
+    const { store } = this.deps;
+    if (!(await store.getTask(taskId).catch(() => undefined))) return none;
+    const person = await store.taskPersonUserId(taskId).catch(() => undefined);
+    const owner = (await store.kvGet(taskOwnerKey(taskId)).catch(() => undefined)) ?? person;
+    if (userId === owner || userId === person) return none;
+    for (const holder of new Set([owner, person].filter((id): id is string => !!id))) {
+      if (!(await this.read(keptKey(holder, taskId))).some((page) => Date.now() - page.at < KEPT_MS)) continue;
+      const name = await store.userDisplayName(holder).catch(() => undefined);
+      if (!name) return { code: 'elsewhere', reason: 'This task’s tabs are in another person’s browser.', fix: { title: 'Sign in to tavya as the person it acts for to see them.' } };
+      return { code: 'elsewhere', reason: `This task’s tabs are in ${name}’s browser.`, fix: { title: `Sign in to tavya as ${name} to see them.` } };
+    }
+    return none;
+  }
+
+  /** A page whose browser will not come back (another copy signed in after it, or it is signed out): why, and what to do. */
+  private async goneSaid(page: ShownPage, taskId: string): Promise<{ code: 'gone'; reason: string; fix: ViewFix }> {
+    const extension = page.kind === 'extension';
+    const reason = page.gone === 'replaced' ? `The ${extension ? 'tavya extension' : 'tavya browser'} that opened it was replaced.`
+      : 'The browser that opened it isn’t signed in to tavya any more.';
+    const num = extension ? (await this.deps.store.getTask(taskId).catch(() => undefined))?.num : undefined;
+    // Its tab group is titled "<project> #<number>" (1.0.0: "tavya #<number>"): the tab may well still be open in it.
+    return { code: 'gone', reason, fix: { title: num != null ? `Find it in its “#${num}” tab group, or ask the agent to open it again.` : AGAIN.title } };
+  }
+
   /** A connected browser's pages of a task, as the hub knows them. */
-  private livePages(connection: BrowserConnection, taskId: string): ShownPage[] {
-    const out: ShownPage[] = [];
+  private livePages(connection: BrowserConnection, taskId: string): HeldPage[] {
+    const out: HeldPage[] = [];
     for (const key of connection.pages) {
       if (!key.startsWith(`${taskId}:`)) continue;
       const page = Number(key.slice(taskId.length + 1));
       if (!Number.isFinite(page)) continue;
       const info = connection.pageInfo.get(key);
       const site = info?.url && /^https?:/i.test(info.url) ? siteFromUrl(info.url) : '';
-      out.push({ page, kind: connection.kind, browser: browserLabel(connection), online: true, at: info?.at ?? connection.connectedAt,
+      out.push({ page, kind: connection.kind, device: connection.device.id, browser: browserLabel(connection), online: true, at: info?.at ?? connection.connectedAt,
         ...(info?.title ? { title: info.title } : {}), ...(site ? { site } : {}) });
     }
     return out;
   }
 
   /** Connected browsers' pages, then what was kept of browsers not connected now (what a connected one held is its own word). */
-  private pagesOf(online: BrowserConnection[], kept: Kept[], taskId: string): ShownPage[] {
+  private pagesOf(online: BrowserConnection[], kept: Kept[], taskId: string): HeldPage[] {
     const live = online.flatMap((connection) => this.livePages(connection, taskId).map((page) => {
       // What a command saw before tavya restarted (the hub forgets): the kept title, until the next command.
       const before = kept.find((k) => k.device === connection.device.id && k.page === page.page);
@@ -381,7 +451,7 @@ export class BrowserPages {
     }));
     const devices = new Set(online.map((connection) => connection.device.id));
     const away = kept.filter((page) => !devices.has(page.device) && Date.now() - page.at < KEPT_MS)
-      .map((page): ShownPage => ({ page: page.page, kind: page.kind, browser: page.browser, online: false, at: page.at,
+      .map((page): HeldPage => ({ page: page.page, kind: page.kind, device: page.device, browser: page.browser, online: false, at: page.at,
         ...(page.title ? { title: page.title } : {}), ...(page.site ? { site: page.site } : {}) }));
     return [...live, ...away].sort((a, b) => b.at - a.at).slice(0, MAX_PAGES);
   }
@@ -394,6 +464,28 @@ function parse(raw: string | undefined): Kept[] {
     const value = raw ? JSON.parse(raw) : [];
     return Array.isArray(value) ? value.filter((page) => page && typeof page.page === 'number' && typeof page.device === 'string') : [];
   } catch { return []; }
+}
+
+/** What the person can do about a tab nothing of tavya's holds any more. */
+const AGAIN: ViewFix = { title: 'Ask the agent to open it again.' };
+
+/**
+ * The page a click names (else the one used last). Two browsers can hold the same number for a task (a new copy of
+ * the extension numbers its tabs from 1 again): the connected one's is the one the person can see.
+ */
+function pick(pages: ShownPage[], page: number | undefined): ShownPage | undefined {
+  if (page === undefined) return pages[0];
+  return pages.find((candidate) => candidate.page === page && candidate.online) ?? pages.find((candidate) => candidate.page === page);
+}
+
+/**
+ * A page nothing of tavya's holds (its browser said it closed, or never listed it again: tavya's extension 1.0.0 lets
+ * go of a tab that leaves its group without a word, and a reconnect then drops it). The tab may still be open: never
+ * "was closed" for certain.
+ */
+function unheld(pages: ShownPage[], page: number | undefined): { code: 'closed'; reason: string; fix?: ViewFix } {
+  if (page === undefined || !pages.length) return { code: 'closed', reason: 'This task has no tab open in your browser any more.' };
+  return { code: 'closed', reason: 'That tab is closed, or no longer tavya’s.', fix: AGAIN };
 }
 
 /** The browser as its person knows it: what it said in its hello ("Chrome on macOS"), else its kind. */
