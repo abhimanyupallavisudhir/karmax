@@ -294,6 +294,8 @@ async function onMessage(ws, data) {
   }
   if (message.type === 'welcome' || message.type === 'policy') {
     await setLocal({ user: message.user ?? (await local('user')).user, policy: message.policy, consoleHosts: message.consoleHosts ?? [] });
+    // A tab held on its way to a site just lent goes on by itself (lib/commands.js resumeHeld).
+    void commands.resumeHeld().catch(() => {});
     return badge();
   }
   if (message.type === 'reveal') {
@@ -444,8 +446,20 @@ const commands = agentCommands({
     },
   },
   taskOf: async (tabId) => (await agents()).tabs[tabId]?.taskId,
+  openForPerson,
 });
 const { access, run } = commands;
+
+/** A held page's link (the task's Status in tavya): in a window of the person's own, never the agents' (whose tabs
+ *  agents drive, and where tavya is closed to them). */
+async function openForPerson(url) {
+  const { windowId: agentsWindow } = await agents();
+  const theirs = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter((window) => window.id !== agentsWindow && !window.incognito);
+  const window = theirs.find((candidate) => candidate.focused) ?? theirs[0];
+  if (!window) return void await chrome.windows.create({ url, focused: true });
+  await chrome.tabs.create({ windowId: window.id, url, active: true });
+  await chrome.windows.update(window.id, { focused: true }).catch(() => {});
+}
 // Show tab's live view (lib/live-view.js): the tab's frames to tavya, its person's input to the tab.
 const views = liveViews({ cdp, pages: { get: page, show: (tabId) => chrome.tabs.update(tabId, { active: true }).then(() => undefined, () => undefined),
   unhide: async (tabId) => {

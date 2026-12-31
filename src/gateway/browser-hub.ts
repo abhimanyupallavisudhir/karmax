@@ -344,6 +344,10 @@ export class BrowserHub<K extends string = BrowserKind> {
         ...(typeof page.url === 'string' ? { url: page.url } : before?.url ? { url: before.url } : {}), at: Date.now() });
     };
     if (data) seen(data);
+    // A page held on its way to a site (a refusal naming its page: the tab stays open on tavya's held page) is the task's too.
+    const refused = result.ok ? undefined : result;
+    const held = typeof refused?.page_id === 'number' ? refused.page_id : undefined;
+    if (held !== undefined) seen({ page_id: held, ...(typeof refused?.url === 'string' ? { url: refused.url } : {}) });
     if (data && command.name === 'take_screenshot' && typeof data.png === 'string' && typeof data.page_id === 'number'
       && (command.args as { full_page?: unknown } | undefined)?.full_page !== true) {
       try { this.events.pictured?.(connection, command.taskId, data.page_id, data.png); } catch (error) { console.warn('[browser] picture not kept:', (error as Error)?.message ?? error); }
@@ -354,7 +358,7 @@ export class BrowserHub<K extends string = BrowserKind> {
       for (const page of data.pages as Array<{ page_id?: number }>) seen(page);
       for (const page of connection.pageInfo.keys()) if (!connection.pages.has(page)) connection.pageInfo.delete(page);
     }
-    if (data && (typeof data.page_id === 'number' || typeof data.closed === 'number' || Array.isArray(data.pages)))
+    if (held !== undefined || (data && (typeof data.page_id === 'number' || typeof data.closed === 'number' || Array.isArray(data.pages))))
       this.pagesChanged(connection, command.taskId);
     return result;
   }

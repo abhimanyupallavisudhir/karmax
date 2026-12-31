@@ -332,6 +332,38 @@ describe('borrowing Ada’s identity in her own Chrome (one request, Authorizer 
     expect(await f.run((await f.task('ada')).id, 'new_page', { url: sso })).toMatchObject({ status: 'done' });
     expect(await f.requests()).toHaveLength(1);
   });
+  it('a page held on its way to a site (indike #96): the agent hears it goes on by itself; lent, that page goes on, never a second tab', async () => {
+    const f = await fixture();
+    const LOGIN = 'https://en.wikipedia.org/wiki/Special:UserLogin';
+    const AUTH = 'https://auth.wikimedia.org/enwiki/wiki/Special:UserLogin';
+    const tasks: any[] = [];
+    // Her extension (1.9.0): Wikipedia's sign-in redirects to wikimedia.org, held on tavya's page in page 3.
+    f.respondWith((command: any) => {
+      tasks.push(command.task);
+      const lent = JSON.parse(f.browser.policy.json || '{}').sites?.['wikimedia.org']?.access === 'allowed';
+      if (command.name === 'new_page' && !lent)
+        return { ok: false, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: AUTH, acted: true, method: 'GET', page_id: 3, reason: 'signed-in' };
+      return { ok: true, data: { page_id: 3, url: AUTH, title: 'Log in', site: 'wikimedia.org' } };
+    });
+    const own = await f.task('ada');
+    const waiting = await f.run(own.id, 'new_page', { url: LOGIN });
+    expect(waiting).toMatchObject({ status: 'waiting' });
+    expect(String((waiting as any).reason)).toMatch(/Page 3 waits on its way there and goes on by itself once it is lent: don’t open it again\./);
+    // The held page's link: the task's Status in tavya, sent with every command.
+    expect(tasks[0]).toMatchObject({ id: own.id, status: expect.stringMatching(new RegExp(`/tasks/${own.num}/status$`)) });
+
+    // Lent already when the browser still held it (Approve all I hold, or a policy it had not had yet): page 3 goes on.
+    const again = await f.task('ada');
+    await lendSite(f.store, 'ada', 'wikimedia.org', 'user:ada');
+    f.respondWith((command: any) => command.name === 'new_page'
+      ? { ok: false, error: 'asks', code: 'needs_site', site: 'wikimedia.org', url: AUTH, acted: true, method: 'GET', page_id: 3, reason: 'signed-in' }
+      : { ok: true, data: { page_id: 3, url: AUTH, title: 'Log in', site: 'wikimedia.org' } });
+    const before = f.sent.length;
+    expect(await f.run(again.id, 'new_page', { url: LOGIN })).toMatchObject({ status: 'done', page_id: 3, url: AUTH });
+    expect(f.sent.slice(before).map((c) => [c.name, c.args])).toEqual([['new_page', { url: LOGIN }],
+      ['navigate_page', { type: 'url', url: AUTH, resume: true, page_id: 3 }]]);
+  });
+
   it('a no is not asked again in that task; Revoke takes a yes back for every task', async () => {
     const f = await fixture();
     f.signedIn.add('x.com');

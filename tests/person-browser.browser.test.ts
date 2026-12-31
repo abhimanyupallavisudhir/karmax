@@ -53,7 +53,7 @@ const PAGES: Record<string, string> = {
     <button onclick="document.title='Added'">Add to cart</button>
     <form action="/order" method="post"><input type="hidden" name="method" value="card"><input type="hidden" name="action" value="buy"><button>Place order</button></form>
     <a href="http://news.example:PORT/">Partner</a> <a href="http://mybank.example:PORT/">My bank</a>
-    <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
+    <a href="http://mycreditunion.example:PORT/">My credit union</a> <a href="/invoice.bin" download>Invoice</a> <a href="/terms" target="_blank">Terms</a>
     <label>Note <input id="note" aria-label="Note"></label>`,
   'shop.example/order': '<!doctype html><title>Ordered</title><h1>Order placed</h1>',
   'shop.example/terms': '<!doctype html><title>Terms</title><h1>Terms</h1>',
@@ -337,7 +337,17 @@ it('an agent acts freely in its own tab group; only a site the browser is signed
   const [toBank] = await turn(tool({ action: 'click', uid: back.snapshot.match(/uid=(\d+) link "My bank"/)?.[1] }));
   expect(toBank).toMatchObject({ status: 'waiting' });
   expect(toBank.reason).toMatch(/Ada’s Chrome is signed in to mybank\.example/);
+  expect(toBank.reason).toMatch(/Page 1 waits on its way there and goes on by itself once it is lent/);
   expect(requests.filter((r) => r.includes('mybank.example'))).toEqual([]);
+  // Its tab shows tavya's held page, never Chrome's "blocked by Chrome" (indike #96): the site, why, and the task's Status.
+  const agentPage = () => context.pages().find((page) => page.url().includes(':' + sitePort) && /mybank|mycreditunion/.test(page.url()));
+  await expect.poll(async () => (await agentPage()?.locator('body').innerText().catch(() => '')) ?? '').toContain('Waiting for your OK to let agents use mybank.example as you.');
+  expect(await agentPage()!.locator('a').getAttribute('href')).toMatch(new RegExp(`/tasks/${task.num}/status$`));
+  expect(await agentPage()!.locator('button, form, input, script').count()).toBe(0);
+  if (SHOTS) for (const scheme of ['light', 'dark'] as const) {
+    await agentPage()!.emulateMedia({ colorScheme: scheme });
+    await agentPage()!.screenshot({ path: path.join(SHOTS, `held-page-extension-${scheme}.png`) });
+  }
   expect((await siteAsks()).map((r: any) => [r.site.site, r.status])).toEqual([['mybank.example', 'pending']]);
   await consoleShot('status-lend-site');
   await answerFromForYou(home, /mybank\.example/, 'Deny', 'for-you-lend-site');
@@ -348,11 +358,16 @@ it('an agent acts freely in its own tab group; only a site the browser is signed
   expect((await siteAsks()).length).toBe(1);
   expect(requests.filter((r) => r.includes('mybank.example'))).toEqual([]);
 
-  // 6. Lent once: the agent is woken, repeats its call, and it happens; every other task of Ada's then uses it, unasked.
-  const [toUnion] = await turn(tool({ action: 'new_page', url: `http://mycreditunion.example:${sitePort}/` }));
+  // 6. Lent once: the page held on its way there goes on by itself (no agent command), the agent is woken, and every
+  // other task of Ada's then uses it, unasked.
+  const [, shopAgain] = await turn(`${tool({ action: 'navigate_page', url: shop })}\n${tool({ action: 'take_snapshot' })}`);
+  const [toUnion] = await turn(tool({ action: 'click', uid: shopAgain.snapshot.match(/uid=(\d+) link "My credit union"/)?.[1] }));
   expect(toUnion).toMatchObject({ status: 'waiting' });
+  const unionRequests = requests.filter((r) => r.includes('mycreditunion.example')).length;
   await answerFromForYou(home, /mycreditunion\.example/, 'Allow');
   expect((await api('GET', '/api/user/lent')).sites.map((s: any) => s.site)).toContain('mycreditunion.example');
+  await expect.poll(async () => agentPage()?.title().catch(() => ''), { timeout: 15_000 }).toBe('Credit union');
+  expect(requests.filter((r) => r.includes('mycreditunion.example')).length).toBe(unionRequests + 1);
   expect(await turn()).toEqual([]);
   const [union] = await turn(tool({ action: 'new_page', url: `http://mycreditunion.example:${sitePort}/` }));
   expect(union).toMatchObject({ status: 'done', title: 'Credit union' });

@@ -759,6 +759,8 @@ export class LocalBrowser {
       this.settings = { policy, consoleHosts: message.consoleHosts ?? this.settings.consoleHosts, server: this.server };
       this.stopped = !!message.policy?.stopped;
       if (message.policy?.policyVersion !== undefined) this.send(ws, { type: 'policy-ack', version: message.policy.policyVersion });
+      // A tab held on its way to a site open to agents now goes on (lib/commands.js resumeHeld).
+      void this.commands?.resumeHeld().catch(() => {});
       return;
     }
     if (message.type === 'reveal') {

@@ -1651,9 +1651,10 @@ export class Gateway {
       } });
     this.personBrowserRoutes = routes = new PersonBrowserRoutes({ store: deps.store, grants: this.appGrants, service: this.personBrowser, hub: this.browserHub, consoleHosts: hosts,
       handovers: this.handovers, ...(renewals ? { renewals } : {}), pages: browserPages,
-      mayReadTask: async (token, taskId) => {
-        const task = await deps.store.taskMetadata(taskId);
-        return !!task && !!deps.api && 'engine' in deps.api && deps.api.engine.can(token, 'task:read', { projectId: task.projectId, taskId });
+      // As opening the task would judge the caller: their session minted for that task's own project (any organization of theirs).
+      mayReadTask: async ({ req, record, token }, taskId) => {
+        const caller = record ?? await deps.tokens.verify(token);
+        return !!caller && !!(await this.taskScopedToken(req, caller, taskId));
       } });
     // Computer use on a person's own screen (wiki features/person-computer-use): the tavya app's screen socket, a hub of its own.
     let screenRoutes: PersonScreenRoutes | undefined;
@@ -1788,7 +1789,7 @@ export class Gateway {
       try { const n = queryNumber(url.searchParams, name, { integer: false }); return n !== undefined && n >= 200 ? Math.min(4000, Math.round(n)) : undefined; } catch { return undefined; }
     };
     const maxWidth = size('w'), maxHeight = size('h');
-    await this.personBrowserRoutes.tabView(ws, { userId, token: auth.apiToken, interactive: identity.actor.kind === 'interactive-human',
+    await this.personBrowserRoutes.tabView(ws, { userId, token: auth.apiToken, req, interactive: identity.actor.kind === 'interactive-human',
       taskId: url.searchParams.get('task') ?? '', ...(page === undefined ? {} : { page }),
       ...(maxWidth ? { maxWidth } : {}), ...(maxHeight ? { maxHeight } : {}) });
   }
@@ -16543,7 +16544,10 @@ export class Gateway {
     const what = site === '*' ? 'their Chrome' : app ?? site;
     const brand = await this.siteName;
     const text = (approved: boolean) => `[${brand} ${app ? 'screen' : 'browser'} decision]\n\n` + (approved
-      ? `${ownerName} lent ${what} to agents acting for your person.${decidedBy} Repeat your last ${app ? 'desktop' : 'person_browser'} call.`
+      ? `${ownerName} lent ${what} to agents acting for your person.${decidedBy} ${app ? 'Repeat your last desktop call.'
+        : site === '*' ? 'Repeat your last person_browser call.'
+        // A page held on its way there (tavya's held page) has gone on by itself (lib/commands.js resumeHeld).
+        : `A page of yours held on its way to ${site} goes on by itself: take_snapshot it. Otherwise repeat your last person_browser call.`}`
       : `${ownerName} did not lend ${what} to agents.${decidedBy} Don’t ask again in this task; continue without it.`);
     const settled = action === 'deny' ? [] : await vault.settleLentSite(owner, site, resolved.resolution?.by ?? `user:${owner}`);
     let resume = { resumed: false } as Awaited<ReturnType<KarmaxApi['resumeAfterCredentialDecision']>>;
