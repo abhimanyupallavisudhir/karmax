@@ -333,8 +333,8 @@ describe('Show tab’s live view: the page, or where it is and why not', () => {
 
 /**
  * #1893 (owner, 2026-12-31 04:15 UTC, after #1884 went live: "I still can't press the tab buttons"). On production no
- * Show tab reached a browser after the fix: indike #96's tabs (Niṣāda's account) had been dropped when its 1.0.0
- * extension, which lets go of a tab without a word, reconnected without them; Abhimanyu's own tabs were in a 1.0.0 he
+ * Show tab reached a browser after the fix: one task's tabs (the other account's) had been dropped when its 1.0.0
+ * extension, which lets go of a tab without a word, reconnected without them; the owner's own tabs were in a 1.0.0 they
  * had just replaced with 1.10.0, both "Chromium on Linux", so a click said "Chromium on Linux is offline" while it was
  * plainly online; and from the other account every link said "isn't open any more". Each now says what is true, and
  * what to do.
