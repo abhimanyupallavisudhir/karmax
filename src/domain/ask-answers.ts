@@ -188,6 +188,12 @@ export function notificationAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'rout
 /** The longest ask title a notification shows as its title (alert-text's own title limit). */
 export const ASK_TITLE_MAX = 80;
 
+/** The title an ask's answers stand under on a notification or the page's alert: its own words for one (`alertTitle`,
+ *  a site request's "Add onlinebanking.natwest.com to the natwest.com login?") when they may stand, else its title. */
+export function askAlertTitle(item: Pick<TodoItemView, 'title' | 'alertTitle'>): string {
+  return item.alertTitle && verbatimLine(item.alertTitle, ASK_TITLE_MAX) ? item.alertTitle : item.title;
+}
+
 /**
  * The answer sets a phone app knows before any notification arrives (iOS notification categories, which must be
  * registered ahead: KarmaxApi's console registers them at each start from this list, NOTIFICATION_CATEGORIES). Fixed

@@ -1468,7 +1468,7 @@ export class Store {
         id TEXT PRIMARY KEY, userId TEXT NOT NULL, deviceId TEXT NOT NULL, at INTEGER NOT NULL,
         inboxId TEXT, taskId TEXT, test INTEGER NOT NULL DEFAULT 0,
         service TEXT NOT NULL, status INTEGER, outcome TEXT NOT NULL, detail TEXT,
-        tag TEXT, urgency TEXT, kind TEXT, openedAt INTEGER, dismissedAt INTEGER, openedVia TEXT
+        tag TEXT, urgency TEXT, kind TEXT, openedAt INTEGER, dismissedAt INTEGER, openedVia TEXT, answers INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_push_sends_user ON push_sends(userId, at);
       CREATE INDEX IF NOT EXISTS idx_push_sends_at ON push_sends(at);
@@ -1480,7 +1480,7 @@ export class Store {
       -- Kept 30 days; erased with the person (userId is who saw it).
       CREATE TABLE IF NOT EXISTS alert_receipts (
         id TEXT PRIMARY KEY, userId TEXT NOT NULL, organizationId TEXT, inboxId TEXT NOT NULL, urgency TEXT,
-        surface TEXT NOT NULL, outcome TEXT NOT NULL, visible INTEGER, focused INTEGER, closeMs INTEGER, at INTEGER NOT NULL
+        surface TEXT NOT NULL, outcome TEXT NOT NULL, visible INTEGER, focused INTEGER, closeMs INTEGER, at INTEGER NOT NULL, buttons INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_alert_receipts_user ON alert_receipts(userId, at);
       CREATE INDEX IF NOT EXISTS idx_alert_receipts_inbox ON alert_receipts(inboxId);
@@ -2074,7 +2074,11 @@ export class Store {
     if (!ringCols.some(column => column.name === 'ask')) await this.db.exec('ALTER TABLE alert_rings ADD COLUMN ask TEXT');
     // What each push was (#1546): its notification's tag and level, a ring or the close of one, and whether it was tapped or swiped away.
     const sendCols = await this.db.prepare('PRAGMA table_info(push_sends)').all() as { name: string }[];
-    for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER'], ['openedVia', 'TEXT']] as const)
+    // How many answer buttons a notification or in-page alert put up (#1883: a shown receipt said nothing of them).
+    const receiptCols = await this.db.prepare('PRAGMA table_info(alert_receipts)').all() as { name: string }[];
+    if (!receiptCols.some(column => column.name === 'buttons')) await this.db.exec('ALTER TABLE alert_receipts ADD COLUMN buttons INTEGER');
+    // And how many answers it carried as buttons (#1883: whether a push could have shown Allow/Deny was not on record).
+    for (const [name, type] of [['tag', 'TEXT'], ['urgency', 'TEXT'], ['kind', 'TEXT'], ['openedAt', 'INTEGER'], ['dismissedAt', 'INTEGER'], ['openedVia', 'TEXT'], ['answers', 'INTEGER']] as const)
       if (!sendCols.some(column => column.name === name)) await this.db.exec(`ALTER TABLE push_sends ADD COLUMN ${name} ${type}`);
     // What a checkpoint stores, kept at write time for the quota check (task #1579; down: revertCheckpointDelta).
     await this.migrateCheckpointDelta();
@@ -7683,14 +7687,14 @@ export class Store {
 
   /** Keep what each push service answered (the push log, wiki features/push-and-voice § Push log); older than 7 days goes. */
   async recordPushSends(userId: string, sends: readonly PushSend[], about: { at: number; inboxId?: string; taskId?: string; test?: boolean;
-    tag?: string; urgency?: Urgency; kind?: PushSendKind }): Promise<void> {
+    tag?: string; urgency?: Urgency; kind?: PushSendKind; answers?: number }): Promise<void> {
     if (!sends.length) return;
     return this.db.transaction(async () => {
       (await this.db.prepare('DELETE FROM push_sends WHERE at<?').run(about.at - Store.PUSH_LOG_MS));
       for (const send of sends) (await this.db.prepare(`INSERT INTO push_sends (id, userId, deviceId, at, inboxId, taskId, test, service, status, outcome, detail,
-        tag, urgency, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(send.id ?? newId('pushsend'), userId, send.deviceId, about.at,
+        tag, urgency, kind, answers) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(send.id ?? newId('pushsend'), userId, send.deviceId, about.at,
           about.inboxId ?? null, about.taskId ?? null, about.test ? 1 : 0, send.service, send.status ?? null, send.outcome, send.detail ?? null,
-          about.tag ?? null, about.urgency ?? null, about.kind ?? (about.test ? 'test' : 'ring')));
+          about.tag ?? null, about.urgency ?? null, about.kind ?? (about.test ? 'test' : 'ring'), about.answers ?? null));
     });
   }
 
@@ -7741,10 +7745,10 @@ export class Store {
       for (const receipt of receipts) {
         const ask = await about(receipt.inboxId);
         if (!ask) continue;
-        (await this.db.prepare(`INSERT INTO alert_receipts (id, userId, organizationId, inboxId, urgency, surface, outcome, visible, focused, closeMs, at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(newId('receipt'), userId, ask.organizationId ?? null, receipt.inboxId, ask.urgency ?? null,
+        (await this.db.prepare(`INSERT INTO alert_receipts (id, userId, organizationId, inboxId, urgency, surface, outcome, visible, focused, closeMs, at, buttons)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(newId('receipt'), userId, ask.organizationId ?? null, receipt.inboxId, ask.urgency ?? null,
           receipt.surface, receipt.outcome, receipt.visible == null ? null : receipt.visible ? 1 : 0, receipt.focused == null ? null : receipt.focused ? 1 : 0,
-          receipt.closeMs ?? null, at));
+          receipt.closeMs ?? null, at, receipt.buttons ?? null));
         recorded++;
       }
     });
@@ -7952,14 +7956,14 @@ export class Store {
     const rows = (await this.db.prepare(`SELECT * FROM push_sends WHERE userId=? AND at>=?${opts.deviceId ? ' AND deviceId=?' : ''} ORDER BY at DESC, id DESC LIMIT ?`)
       .all(userId, Date.now() - Store.PUSH_LOG_MS, ...(opts.deviceId ? [opts.deviceId] : []), Math.max(1, Math.min(opts.limit ?? 50, 500)))) as
       Array<Record<'id' | 'deviceId' | 'at' | 'service' | 'outcome' | 'status' | 'detail' | 'inboxId' | 'taskId' | 'test'
-        | 'tag' | 'urgency' | 'kind' | 'openedAt' | 'openedVia' | 'dismissedAt', string | number | null>>;
+        | 'tag' | 'urgency' | 'kind' | 'openedAt' | 'openedVia' | 'dismissedAt' | 'answers', string | number | null>>;
     return rows.map((row) => ({ id: String(row.id), deviceId: String(row.deviceId), at: Number(row.at), service: String(row.service), outcome: String(row.outcome) as PushSend['outcome'],
       ...(row.status != null ? { status: Number(row.status) } : {}), ...(row.detail ? { detail: String(row.detail) } : {}),
       ...(row.inboxId ? { inboxId: String(row.inboxId) } : {}), ...(row.taskId ? { taskId: String(row.taskId) } : {}),
       ...(Number(row.test) ? { test: true } : {}), ...(row.tag ? { tag: String(row.tag) } : {}),
       ...(row.urgency ? { urgency: normalizeUrgency(row.urgency) } : {}), ...(row.kind ? { kind: String(row.kind) as PushSendKind } : {}),
       ...(row.openedAt != null ? { openedAt: Number(row.openedAt) } : {}), ...(row.openedVia ? { openedVia: String(row.openedVia) as PushOpenedVia } : {}),
-      ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}) }));
+      ...(row.dismissedAt != null ? { dismissedAt: Number(row.dismissedAt) } : {}), ...(row.answers != null ? { answers: Number(row.answers) } : {}) }));
   }
 
   /** Each of a person's devices with its last alert (the push log): a ring or a test, never a close. */
@@ -16553,7 +16557,7 @@ function rowToAlertReceipt(row: Record<string, unknown>): AlertReceipt {
     surface: String(row.surface) as AlertReceipt['surface'], outcome: String(row.outcome) as AlertReceipt['outcome'],
     ...(row.organizationId ? { organizationId: String(row.organizationId) } : {}), ...(row.urgency ? { urgency: String(row.urgency) } : {}),
     ...(row.visible != null ? { visible: Boolean(Number(row.visible)) } : {}), ...(row.focused != null ? { focused: Boolean(Number(row.focused)) } : {}),
-    ...(row.closeMs != null ? { closeMs: Number(row.closeMs) } : {}) };
+    ...(row.closeMs != null ? { closeMs: Number(row.closeMs) } : {}), ...(row.buttons != null ? { buttons: Number(row.buttons) } : {}) };
 }
 
 function rowToInbox(r: any): InboxItem {

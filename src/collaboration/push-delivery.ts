@@ -117,6 +117,16 @@ export function pushAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>> | u
 }
 
 /**
+ * What the page's own alert offers of an ask (#1883, GET /api/inbox/:id/answers): exactly what its notification
+ * carries (pushAnswers), with the ask's own title when a grant stands under it.
+ */
+export function pageAlertAnswers(answers: ReadonlyArray<Omit<AskAnswer, 'route'>> | undefined, item: string, itemTitle?: string):
+  { item?: string; title?: string; answers: NonNullable<PushMessage['answers']>; whole?: true; unlock?: true } {
+  const { said, answers: offered = [], ...rest } = pushAnswers(answers, item, itemTitle);
+  return { ...rest, answers: offered, ...(said ? { title: said } : {}) };
+}
+
+/**
  * What a linked account's device shows for this ask (#1596): only what to do and
  * whose ask it is, and the task's link marked with that account (`?as=`), which a
  * page signed in to another account answers with "open it in that account's window".
@@ -399,7 +409,9 @@ export class PushDeliveryAdapter implements DeliveryAdapter {
       }
     }));
     const at = this.options.now?.() ?? Date.now();
-    await store.recordPushSends(userId, sends, { ...about, at }).catch((error) =>
+    // How many answers it carried as buttons (none: it only opens), so a person's "no buttons" is answered from the log.
+    const answers = 'close' in push ? undefined : push.answers?.length ?? 0;
+    await store.recordPushSends(userId, sends, { ...about, at, ...(answers !== undefined ? { answers } : {}) }).catch((error) =>
       this.options.log?.(`push log not written: ${error instanceof Error ? error.message : String(error)}`));
     if (about.kind === 'ring' && !about.test && !('close' in push) && push.tag !== CATCH_UP_TAG) await this.remember(userId, push, about, at);
     return sends;

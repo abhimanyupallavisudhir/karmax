@@ -430,6 +430,8 @@ export interface PushSendRecord extends Omit<PushSend, 'kind' | 'label'> {
   /** Who reported the tap first: the service worker, or the page it opened (`?push=`; the phone and desktop apps too). */
   openedVia?: PushOpenedVia;
   dismissedAt?: number;
+  /** How many answers it carried as buttons (a ring; a device shows those that fit, src/domain/ask-answers.ts). */
+  answers?: number;
 }
 export const PUSH_OPENED_VIA = ['worker', 'page'] as const;
 export type PushOpenedVia = typeof PUSH_OPENED_VIA[number];

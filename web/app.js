@@ -45287,6 +45287,7 @@ function announceInbox(items, here = new Set()) {
   const prefs = notifyPrefs();
   let sounded = false;
   const receipts = [];
+  const drawn = [];
   const state = pageAlertState();
   for (const item of [...items].sort((a, b) => urgencyRank(b.urgency) - urgencyRank(a.urgency))) {
     // A reply that asks nothing is news: the bell and For me list it, nothing shows or sounds.
@@ -45294,8 +45295,10 @@ function announceInbox(items, here = new Set()) {
     const behaviour = prefs[item.urgency] || prefs.normal;
     if (behaviour.visual || (notifyLevel(item) && (state.visible || here.has(item.id)))) {
       if (here.has(item.id)) alertsHere.add(item.id);
-      showVisualNotification(item);
-      receipts.push({ inboxId: item.id, surface: 'in-app', outcome: 'shown', ...state });
+      // Reported once its answers are drawn, with how many buttons it put up (#1883).
+      drawn.push(Promise.resolve(showVisualNotification(item)).then((buttons) =>
+        ({ inboxId: item.id, surface: 'in-app', outcome: 'shown', ...state, ...(Number.isInteger(buttons) ? { buttons } : {}) }),
+      () => ({ inboxId: item.id, surface: 'in-app', outcome: 'shown', ...state })));
     }
     // One sound per batch. `items` is urgency-ordered, so the first level that
     // asks for a sound is the loudest one that arrived — five asks landing
@@ -45305,7 +45308,9 @@ function announceInbox(items, here = new Set()) {
       receipts.push({ inboxId: item.id, surface: 'sound', outcome: playNotificationSound(item.urgency) ? 'shown' : 'failed', ...state });
     }
   }
-  alertReceipts(receipts);
+  // One report per arrival, once the alerts' answers are drawn.
+  if (drawn.length) Promise.all(drawn).then((shown) => alertReceipts([...shown, ...receipts]));
+  else alertReceipts(receipts);
 }
 // An ask at one of the person's Notify levels: the server says so on each row (GET /api/inbox);
 // a linked account's asks are its high and critical ones, which ring here by design (#1596).
@@ -45349,7 +45354,14 @@ function resyncPushNotifications() {
 }
 // The row may have been replaced by a refresh since the alert was shown.
 const liveInboxItem = (item) => S.inbox.find((candidate) => candidate.id === item.id) || item;
-function showVisualNotification(item) {
+// The page's own alert for an ask (#1673: while a tavya page is in sight it stands in for the held ring). It
+// offers the very answers a notification of the ask does (#1883; wiki features/push-and-voice § Answers in a
+// notification): the server's one list, read as the person (GET /api/inbox/:id/answers → notificationAnswers:
+// nothing that needs words, never Pay, a grant only under its ask's own title, which then becomes the alert's title),
+// given through the call a notification's button makes (POST /api/inbox/:id/answer, surface in-app). No unlock
+// rule: it is the person's own open page, as their list row is. Resolves to how many answer buttons it put up.
+// `offered`: answers already known (the task's next ask, which takes an answered one's place).
+function showVisualNotification(item, offered) {
   let region = document.getElementById('notification-alerts');
   if (!region) {
     region = document.createElement('div');
@@ -45358,7 +45370,6 @@ function showVisualNotification(item) {
     document.body.append(region);
   }
   const old = [...region.children].find((node) => node.dataset.id === item.id);
-  old?.remove();
   const alert = document.createElement('div');
   alert.className = 'notification-alert';
   alert.dataset.id = item.id;
@@ -45375,9 +45386,73 @@ function showVisualNotification(item) {
     openInboxItem(liveInboxItem(item));
   };
   alert.firstElementChild.onauxclick = (event) => { if (event.button === 1) openedElsewhere(); };
-  alert.lastElementChild.onclick = () => alert.remove();
-  region.prepend(alert);
+  alert.children[1].onclick = () => alert.remove();
+  // In the place of the one it replaces (the same ask asked again, or the next ask after an answer).
+  if (old) old.replaceWith(alert); else region.prepend(alert);
   while (region.children.length > 5) region.lastElementChild.remove();
+  return Promise.resolve(offered ?? alertAnswers(item)).then((answers) => alert.isConnected ? drawAlertAnswers(alert, item, answers) : 0, () => 0);
+}
+// Which inbox rows a notification answers (KarmaxApi.inboxAnswers' kinds): an ask of the person's own, not a notice.
+const ALERT_ANSWER_KINDS = new Set(['approval-requested', 'needs-you', 'escalated', 'review-requested']);
+function alertAnswers(item) {
+  if (item.linked || item.subject || !item.actionable || !ALERT_ANSWER_KINDS.has(item.kind) || S.publicView || String(item.id).startsWith('test-local-'))
+    return Promise.resolve(undefined);
+  return api(`/api/inbox/${encodeURIComponent(item.id)}/answers`).catch(() => undefined);
+}
+// An alert's answers, as its list row draws them (primary first and marked); pressed, the others wait, and then:
+// answered, the alert goes and the task's next ask takes its place; answered elsewhere already, it says so and goes;
+// anything else, it says it didn't go through and a click opens the task. Returns how many buttons it drew.
+function drawAlertAnswers(alert, item, offered) {
+  const answers = Array.isArray(offered?.answers) ? offered.answers.filter((answer) => answer && typeof answer.id === 'string' && typeof answer.label === 'string') : [];
+  // A grant stands under what it grants: the ask's own title (the server sends it only when it may stand as it is),
+  // the task under it, as on its notification; the task's next ask, in its notification's words.
+  if (typeof offered?.title === 'string' && offered.title) {
+    alert.querySelector('.notification-open strong').textContent = offered.title;
+    const task = item.task?.num != null ? `#${item.task.num} · ${item.task.title || ''}` : item.task?.title || '';
+    const under = typeof offered.body === 'string' && offered.body ? offered.body : task;
+    if (under) alert.querySelector('.notification-open span').textContent = `${item.urgency} · ${under}`;
+  }
+  if (!answers.length) return 0;
+  const box = document.createElement('div');
+  box.className = 'notification-answers';
+  box.innerHTML = answers.map((answer) => `<button type="button" class="btn sm${answer.primary ? ' primary' : ''}" data-alert-answer="${esc(answer.id)}">${esc(answer.label)}</button>`).join('');
+  alert.append(box);
+  alert.classList.add('has-answers');
+  const settle = (text, warn) => {
+    box.innerHTML = `<span class="notification-answered${warn ? ' warn' : ''}" role="status">${esc(text)}</span>`;
+  };
+  box.querySelectorAll('[data-alert-answer]').forEach((button) => button.addEventListener('click', async () => {
+    box.querySelectorAll('button').forEach((other) => { other.disabled = true; });
+    alert.classList.add('answering');
+    const feedback = beginActionFeedback(button);
+    let ok = false;
+    try {
+      const result = await api(`/api/inbox/${encodeURIComponent(item.id)}/answer`, { method: 'POST',
+        body: JSON.stringify({ answer: button.dataset.alertAnswer, ...(offered.item ? { item: offered.item } : {}), surface: 'in-app' }) });
+      ok = true;
+      if (result?.outcome === 'answered') {
+        toast(answeredText(result));
+        const next = result.next && typeof result.next === 'object' && typeof result.next.ask === 'string' ? result.next : undefined;
+        // The task's next ask of theirs, in this one's place, with its own answers; else it goes.
+        // (Its title is the next ask's notification's: drawAlertAnswers puts it up.)
+        if (next) showVisualNotification({ ...(S.inbox.find((row) => row.id === next.ask) || item), id: next.ask }, next);
+        if (!next || next.ask !== item.id) alert.remove();
+        loadInbox().catch(() => {});
+        return;
+      }
+      settle('Already answered');
+      setTimeout(() => alert.remove(), 4000);
+      loadInbox().catch(() => {});
+    } catch (error) {
+      // Its click still opens the task, where it can be answered.
+      settle('Didn\u2019t go through', true);
+      box.firstElementChild.title = plainError(error);
+    } finally {
+      alert.classList.remove('answering');
+      finishActionFeedback(feedback, ok);
+    }
+  }));
+  return answers.length;
 }
 function notificationSoundPrefs() {
   let stored;

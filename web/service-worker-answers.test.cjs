@@ -48,6 +48,8 @@ test('a desktop browser shows the answers that fit, best first', async () => {
   await w.push(ASK);
   assert.deepEqual(buttons(w.shown[0]), ['allow:Allow', 'deny:Deny']);
   assert.equal(w.shown[0].data.item, 'credential:vreq_1');
+  // Its shown receipt says how many buttons it put up (#1883).
+  assert.equal(w.calls.find((call) => call.url === '/api/inbox/receipts').body.receipts[0].buttons, 2);
   const wide = worker({ maxActions: 4 });
   await wide.push(ASK);
   assert.deepEqual(buttons(wide.shown[0]), ['allow:Allow', 'deny:Deny', 'always:Always']);
@@ -57,6 +59,7 @@ test('a phone\'s browser shows no grant (no unlock before a button), a refusal-o
   const phone = worker({ userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131 Mobile' });
   await phone.push(ASK);
   assert.deepEqual(buttons(phone.shown[0]), []);
+  assert.equal(phone.calls.find((call) => call.url === '/api/inbox/receipts').body.receipts[0].buttons, 0);
   await phone.push({ ...ASK, unlock: undefined, answers: [{ id: 'done', label: 'Done', primary: true }] });
   assert.deepEqual(buttons(phone.shown[1]), ['done:Done']);
 });

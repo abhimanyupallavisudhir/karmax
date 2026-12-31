@@ -120,7 +120,8 @@
     "visible": {"notnull":false,"default":false,"type":"INTEGER"},
     "focused": {"notnull":false,"default":false,"type":"INTEGER"},
     "closeMs": {"notnull":false,"default":false,"type":"INTEGER"},
-    "at": {"notnull":true,"default":false,"type":"INTEGER"}
+    "at": {"notnull":true,"default":false,"type":"INTEGER"},
+    "buttons": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(id)"],
    "checks": []
@@ -1645,7 +1646,8 @@
     "kind": {"notnull":false,"default":false,"type":"TEXT"},
     "openedAt": {"notnull":false,"default":false,"type":"INTEGER"},
     "dismissedAt": {"notnull":false,"default":false,"type":"INTEGER"},
-    "openedVia": {"notnull":false,"default":false,"type":"TEXT"}
+    "openedVia": {"notnull":false,"default":false,"type":"TEXT"},
+    "answers": {"notnull":false,"default":false,"type":"INTEGER"}
    },
    "unique": ["(id)"],
    "checks": []
@@ -2856,7 +2858,8 @@
     "visible": {"notnull":false,"default":false,"type":"BIGINT"},
     "focused": {"notnull":false,"default":false,"type":"BIGINT"},
     "closeMs": {"notnull":false,"default":false,"type":"BIGINT"},
-    "at": {"notnull":true,"default":false,"type":"BIGINT"}
+    "at": {"notnull":true,"default":false,"type":"BIGINT"},
+    "buttons": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
    "checks": [],
@@ -4373,7 +4376,8 @@
     "kind": {"notnull":false,"default":false,"type":"TEXT"},
     "openedAt": {"notnull":false,"default":false,"type":"BIGINT"},
     "dismissedAt": {"notnull":false,"default":false,"type":"BIGINT"},
-    "openedVia": {"notnull":false,"default":false,"type":"TEXT"}
+    "openedVia": {"notnull":false,"default":false,"type":"TEXT"},
+    "answers": {"notnull":false,"default":false,"type":"BIGINT"}
    },
    "unique": ["(id)"],
    "checks": [],

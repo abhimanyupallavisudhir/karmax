@@ -94,8 +94,9 @@ self.addEventListener('push', (event) => {
       await resync();
       return;
     }
-    const ask = await show(message);
-    if (ask) await receipt({ inboxId: ask, surface: 'push', outcome: 'shown', ...await pageState() });
+    const shown = await show(message);
+    // With how many answer buttons it put up (#1883): 0 where none fit, a phone's grant, or the push carried none.
+    if (shown.ask) await receipt({ inboxId: shown.ask, surface: 'push', outcome: 'shown', buttons: shown.buttons, ...await pageState() });
     await resync(message.tag);
   })());
 });
@@ -116,7 +117,7 @@ async function show(message, renotify = message.renotify === true) {
     requireInteraction: message.urgency === 'critical',
     renotify: !!message.tag && renotify,
   });
-  return ask;
+  return { ask, buttons: answers.length };
 }
 
 // Answers in a notification (wiki features/push-and-voice § Answers in a notification; src/domain/ask-answers.ts):

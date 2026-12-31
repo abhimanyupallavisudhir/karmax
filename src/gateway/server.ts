@@ -100,8 +100,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { validTimeZone } from '../domain/ring-policy.js';
 import { pushTag } from '../domain/alert-text.js';
-import { NOTIFICATION_CATEGORIES } from '../domain/ask-answers.js';
-import { pushMessage, type PushMessage } from '../collaboration/push-delivery.js';
+import { askAlertTitle, NOTIFICATION_CATEGORIES } from '../domain/ask-answers.js';
+import { pageAlertAnswers, pushMessage, type PushMessage } from '../collaboration/push-delivery.js';
 import type { TodoItemView, TodoList } from '../domain/todos.js';
 import { fileURLToPath } from 'node:url';
 import { WebSocket as WebSocketClient, WebSocketServer } from 'ws';
@@ -541,7 +541,8 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   // their linked accounts' asks and links. The handlers take the human subject; nothing names an organization's data.
   // A notification's answer (#1852): the handler takes the human subject and only their own inbox row; the answer
   // itself is made as them through the ask's own route, which checks it.
-  if (/^\/api\/inbox\/[^/]+\/answer$/.test(p)) return 'none';
+  // Its answers, for the page's own alert (#1883): the human subject's own row, its ask read as them.
+  if (/^\/api\/inbox\/[^/]+\/answers?$/.test(p)) return 'none';
   if (p === '/api/inbox/unalerted' || p === '/api/inbox/receipts' || p === '/api/inbox/linked' || p === '/api/user/alert-test'
     || p === '/api/user/alert-receipts' || /^\/api\/user\/account-links(?:\/[^/]+(?:\/accept)?)?$/.test(p)) return 'none';
   // Whether this account can see a console address (the apps holding several accounts ask each one, wiki
@@ -6401,9 +6402,19 @@ export class Gateway {
         const inboxId = decodeURIComponent(inboxAnswerMatch[1]!);
         const answer = await this.answerFromNotification(req, subject.userId, inboxId, String(b.answer ?? ''),
           typeof b.item === 'string' && b.item ? b.item : undefined);
+        // Where it was answered: a push's button, a page's popup (before #1673), or the page's own alert (#1883).
+        const surface = b.surface === 'popup' || b.surface === 'in-app' ? b.surface : 'push';
         if (answer.body.outcome === 'answered')
-          await store.recordAlertReceipts(subject.userId, [{ inboxId, surface: b.surface === 'popup' ? 'popup' : 'push', outcome: 'answered' }]).catch(() => 0);
+          await store.recordAlertReceipts(subject.userId, [{ inboxId, surface, outcome: 'answered' }]).catch(() => 0);
         return this.json(res, answer.status, answer.body);
+      }
+      // The answers a notification of this inbox row offers now, for the page's own alert (#1883; wiki
+      // features/push-and-voice § Answers in a notification): read as the caller, the same list and rules as their push
+      // (pushAnswers → notificationAnswers), answered through POST /api/inbox/:id/answer. {item?, title?, answers, whole?, unlock?}.
+      const inboxAnswersMatch = p.match(/^\/api\/inbox\/([^/]+)\/answers$/);
+      if (inboxAnswersMatch && method === 'GET') {
+        const subject = requireHumanSubject(callerIdentity);
+        return this.json(res, 200, await this.inboxAnswersAs(req, subject.userId, decodeURIComponent(inboxAnswersMatch[1]!)));
       }
       // The person's linked accounts' open high and critical asks (#1596): what to do, whose, and the task's link only.
       if (p === '/api/inbox/linked' && method === 'GET') {
@@ -19538,6 +19549,20 @@ export class Gateway {
     return { status: 200, body: { outcome: 'answered', ...(body.label ? { label: body.label } : {}), ...(body.agentWords ? { agentWords: true } : {}), ...(next ? { next } : {}) } };
   }
 
+  /**
+   * What a notification of one of the caller's inbox rows offers now (pushAnswers: the answers a push of it carries,
+   * a grant's under its ask's own title), read as the caller, so only their browser session is offered any; none for a
+   * notice, a row gone or someone else's, or an ask with nothing to answer in one tap.
+   */
+  private async inboxAnswersAs(req: http.IncomingMessage, userId: string, inboxId: string):
+    Promise<{ item?: string; title?: string; answers: NonNullable<PushMessage['answers']>; whole?: true; unlock?: true }> {
+    const inbox = await this.deps.store.inboxItem(userId, inboxId);
+    if (!inbox || inbox.subject || !inbox.actionable) return { answers: [] };
+    const list = await this.statusAs(req, inbox.taskId);
+    const item = list ? await this.inboxAskOf(inbox, list) : undefined;
+    return item?.inlineAnswers?.length ? pageAlertAnswers(item.inlineAnswers, item.id, askAlertTitle(item)) : { answers: [] };
+  }
+
   /** The caller's Status list of a task with its one-tap answers; undefined: not theirs to read; null: unreadable. */
   private async statusAs(req: http.IncomingMessage, taskId: string): Promise<TodoList | undefined | null> {
     const read = await this.callAs(req, 'GET', `/api/tasks/${encodeURIComponent(taskId)}/status?answers=1`, undefined);
@@ -19580,7 +19605,7 @@ export class Gateway {
     const opens = alert && item.requestId && item.requestId !== next.taskId ? { ...alert, item: item.requestId } : alert;
     return pushMessage({ inbox: next, ...(task ? { task } : {}), ...(opens ? { alert: opens } : {}) },
       { ...(organization ? { organization } : {}), ...(project ? { project } : {}), siteName: await this.siteName,
-        answers: item.inlineAnswers!, item: item.id, itemTitle: item.title });
+        answers: item.inlineAnswers!, item: item.id, itemTitle: askAlertTitle(item) });
   }
 
   /** `method target` as the caller of `req`, through this gateway's front door (as asCaller), answered to us. */
