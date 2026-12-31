@@ -279,6 +279,28 @@ describe('through the gateway', () => {
         expect(report.series.reduce((sum: number, point: { count: number }) => sum + point.count, 0)).toBe(1);
         expect((await call(reader, '/api/metrics/latency?step=soon')).status).toBe(400);
         expect((await call(reader, `/api/metrics/latency?from=0&to=${Date.now()}`)).status).toBe(400);
+
+        // How long a page took to draw in a browser (src/domain/page-timings.ts, pramana#335): kind `page`.
+        const timings = (body: unknown) => fetch(`${running.url}/api/console/timings`, { method: 'POST',
+          headers: { authorization: `Bearer ${other}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        expect(routeCapability('POST', '/api/console/timings')).toBe('none');
+        expect(JSON.stringify(PLATFORM_API_CATALOG)).toContain('POST /api/console/timings {phases');
+        expect((await timings({ phases: { shell: 180, task: 640, conversation: 655 } })).status).toBe(204);
+        expect((await timings({ phases: { shell: 300, task: 9_000 }, failed: 'task' })).status).toBe(204);
+        expect((await timings({ phases: { shell: 30_000 }, left: 'shell' })).status).toBe(204);
+        expect((await timings({ phases: { shell: 'soon' } })).status).toBe(400);
+        expect((await timings({ phases: { secrets: 5 } })).status).toBe(400);
+        expect((await fetch(`${running.url}/api/console/timings`, { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ phases: { shell: 5 } }) })).status).toBe(401);
+        await counted.flush();
+        const loads = await call(reader, `/api/metrics/latency?kind=page&from=${Date.now() - 3_600_000}`);
+        expect(loads.status).toBe(200);
+        const byRoute = Object.fromEntries(((await loads.json()) as { routes: Array<{ route: string; count: number; errors: number; aborted: number; kind: string }> })
+          .routes.map((row) => [row.route, row]));
+        expect(byRoute['load shell']).toMatchObject({ kind: 'page', count: 3, errors: 0, aborted: 1 });
+        expect(byRoute['load task']).toMatchObject({ count: 2, errors: 1 });
+        expect(byRoute['load task conversation']).toMatchObject({ count: 1, errors: 0 });
+        expect((await call(reader, '/api/metrics/latency?kind=pages')).status).toBe(400);
       } finally { await running.close(); }
     } finally {
       await store.close();

@@ -54,6 +54,7 @@ const outside = `${fence({ fields: [{ name: 'who' }], save: { method: 'POST', pa
       const sent = [];
       const { sockets } = await fakeConsole(context, { project, tasks: [task], async api(p, request) {
         if (request.method() !== 'GET') {
+          if (p === '/api/console/timings') return { ok: true }; // the page's own load timing, not a person's write
           const body = request.postDataJSON();
           sent.push({ path: p, body });
           if (p === '/api/tasks/t/signal' || p === '/api/tasks/t/messages') {

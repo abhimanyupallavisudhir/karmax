@@ -1,0 +1,782 @@
+{
+ "laptop-p50-after": {
+  "web": "/home/user/karmax/karmax/web",
+  "profile": "laptop",
+  "latency": "p50",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 60,
+   "appText": 1023,
+   "bootShell": 41,
+   "shell": 1023,
+   "taskHead": 1036,
+   "composer": 1125,
+   "conversation": 1125,
+   "conversationAll": null,
+   "errorShown": null,
+   "longestTaskMs": 138,
+   "blockingMs": 158
+  },
+  "results": [
+   {
+    "bootShell": 49,
+    "fcp": 68,
+    "appText": 1023,
+    "shell": 1023,
+    "taskHead": 1036,
+    "composer": 1125,
+    "conversation": 1125,
+    "longestTaskMs": 141,
+    "blockingMs": 165,
+    "wallMs": 1698,
+    "errors": []
+   },
+   {
+    "bootShell": 41,
+    "fcp": 60,
+    "appText": 1035,
+    "shell": 1035,
+    "taskHead": 1050,
+    "composer": 1138,
+    "conversation": 1138,
+    "longestTaskMs": 138,
+    "blockingMs": 158,
+    "wallMs": 1678,
+    "errors": []
+   },
+   {
+    "bootShell": 40,
+    "fcp": 56,
+    "appText": 1020,
+    "shell": 1020,
+    "taskHead": 1033,
+    "composer": 1120,
+    "conversation": 1120,
+    "longestTaskMs": 135,
+    "blockingMs": 153,
+    "wallMs": 1647,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 67870,
+   "events": 296683
+  }
+ },
+ "laptop-p50-before": {
+  "web": "/tmp/base/web",
+  "profile": "laptop",
+  "latency": "p50",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 1068,
+   "appText": 1042,
+   "bootShell": null,
+   "shell": 1042,
+   "taskHead": 1054,
+   "composer": 1591,
+   "conversation": 1591,
+   "conversationAll": 1591,
+   "errorShown": null,
+   "longestTaskMs": 313,
+   "blockingMs": 697
+  },
+  "results": [
+   {
+    "appText": 1054,
+    "shell": 1054,
+    "taskHead": 1066,
+    "fcp": 1080,
+    "composer": 1591,
+    "conversation": 1591,
+    "conversationAll": 1591,
+    "longestTaskMs": 305,
+    "blockingMs": 697,
+    "wallMs": 2394,
+    "errors": []
+   },
+   {
+    "appText": 1042,
+    "shell": 1042,
+    "taskHead": 1054,
+    "fcp": 1068,
+    "composer": 1621,
+    "conversation": 1621,
+    "conversationAll": 1621,
+    "longestTaskMs": 324,
+    "blockingMs": 705,
+    "wallMs": 2397,
+    "errors": []
+   },
+   {
+    "appText": 984,
+    "shell": 985,
+    "taskHead": 1001,
+    "fcp": 1016,
+    "composer": 1518,
+    "conversation": 1518,
+    "conversationAll": 1518,
+    "longestTaskMs": 313,
+    "blockingMs": 662,
+    "wallMs": 2284,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 264591,
+   "events": 296683
+  }
+ },
+ "laptop-p95-after": {
+  "web": "/home/user/karmax/karmax/web",
+  "profile": "laptop",
+  "latency": "p95",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 60,
+   "appText": 3788,
+   "bootShell": 44,
+   "shell": 3788,
+   "taskHead": 3803,
+   "composer": 4287,
+   "conversation": 4287,
+   "conversationAll": null,
+   "errorShown": null,
+   "longestTaskMs": 110,
+   "blockingMs": 130
+  },
+  "results": [
+   {
+    "bootShell": 54,
+    "fcp": 72,
+    "appText": 3793,
+    "shell": 3794,
+    "taskHead": 3807,
+    "composer": 4302,
+    "conversation": 4302,
+    "longestTaskMs": 110,
+    "blockingMs": 132,
+    "wallMs": 4844,
+    "errors": []
+   },
+   {
+    "bootShell": 41,
+    "fcp": 60,
+    "appText": 3788,
+    "shell": 3788,
+    "taskHead": 3803,
+    "composer": 4254,
+    "conversation": 4254,
+    "longestTaskMs": 91,
+    "blockingMs": 125,
+    "wallMs": 4804,
+    "errors": []
+   },
+   {
+    "bootShell": 44,
+    "fcp": 60,
+    "appText": 3780,
+    "shell": 3780,
+    "taskHead": 3789,
+    "composer": 4287,
+    "conversation": 4287,
+    "longestTaskMs": 114,
+    "blockingMs": 130,
+    "wallMs": 4828,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 67870,
+   "events": 296683
+  }
+ },
+ "laptop-p95-before": {
+  "web": "/tmp/base/web",
+  "profile": "laptop",
+  "latency": "p95",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 9016,
+   "appText": 8982,
+   "bootShell": null,
+   "shell": 8982,
+   "taskHead": 9000,
+   "composer": 10024,
+   "conversation": 10024,
+   "conversationAll": 10024,
+   "errorShown": null,
+   "longestTaskMs": 269,
+   "blockingMs": 592
+  },
+  "results": [
+   {
+    "appText": 9003,
+    "shell": 9003,
+    "taskHead": 9016,
+    "fcp": 9028,
+    "composer": 10058,
+    "conversation": 10058,
+    "conversationAll": 10058,
+    "longestTaskMs": 269,
+    "blockingMs": 595,
+    "wallMs": 10712,
+    "errors": []
+   },
+   {
+    "appText": 8982,
+    "shell": 8982,
+    "taskHead": 9000,
+    "fcp": 9016,
+    "composer": 10024,
+    "conversation": 10024,
+    "conversationAll": 10024,
+    "longestTaskMs": 263,
+    "blockingMs": 569,
+    "wallMs": 10672,
+    "errors": []
+   },
+   {
+    "appText": 8978,
+    "shell": 8978,
+    "taskHead": 8987,
+    "fcp": 9000,
+    "composer": 10017,
+    "conversation": 10017,
+    "conversationAll": 10017,
+    "longestTaskMs": 285,
+    "blockingMs": 592,
+    "wallMs": 10688,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 264591,
+   "events": 296683
+  }
+ },
+ "laptop-stall-after": {
+  "web": "/home/user/karmax/karmax/web",
+  "profile": "laptop",
+  "latency": "stall",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 104,
+   "appText": 1007,
+   "bootShell": 71,
+   "shell": 1007,
+   "taskHead": 1016,
+   "composer": 1113,
+   "conversation": 1113,
+   "conversationAll": null,
+   "errorShown": null,
+   "longestTaskMs": 105,
+   "blockingMs": 133
+  },
+  "results": [
+   {
+    "bootShell": 71,
+    "fcp": 104,
+    "appText": 1007,
+    "shell": 1007,
+    "taskHead": 1016,
+    "composer": 1113,
+    "conversation": 1113,
+    "longestTaskMs": 116,
+    "blockingMs": 138,
+    "wallMs": 1642,
+    "errors": []
+   },
+   {
+    "bootShell": 100,
+    "fcp": 112,
+    "appText": 1029,
+    "shell": 1029,
+    "taskHead": 1037,
+    "composer": 1123,
+    "conversation": 1123,
+    "longestTaskMs": 105,
+    "blockingMs": 130,
+    "wallMs": 1646,
+    "errors": []
+   },
+   {
+    "bootShell": 42,
+    "fcp": 64,
+    "appText": 971,
+    "shell": 971,
+    "taskHead": 979,
+    "composer": 1063,
+    "conversation": 1063,
+    "longestTaskMs": 103,
+    "blockingMs": 133,
+    "wallMs": 1585,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 67870,
+   "events": 296683
+  }
+ },
+ "laptop-stall-before": {
+  "web": "/tmp/base/web",
+  "profile": "laptop",
+  "latency": "stall",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 1068,
+   "appText": 1037,
+   "bootShell": null,
+   "shell": 1038,
+   "taskHead": 1052,
+   "composer": 1599,
+   "conversation": 1599,
+   "conversationAll": 1599,
+   "errorShown": null,
+   "longestTaskMs": 326,
+   "blockingMs": 696
+  },
+  "results": [
+   {
+    "appText": 1037,
+    "shell": 1038,
+    "taskHead": 1052,
+    "fcp": 1068,
+    "composer": 1623,
+    "conversation": 1623,
+    "conversationAll": 1623,
+    "longestTaskMs": 326,
+    "blockingMs": 685,
+    "wallMs": 2395,
+    "errors": []
+   },
+   {
+    "appText": 1041,
+    "shell": 1041,
+    "taskHead": 1054,
+    "fcp": 1068,
+    "composer": 1599,
+    "conversation": 1599,
+    "conversationAll": 1599,
+    "longestTaskMs": 329,
+    "blockingMs": 742,
+    "wallMs": 2434,
+    "errors": []
+   },
+   {
+    "appText": 1009,
+    "shell": 1009,
+    "taskHead": 1018,
+    "fcp": 1032,
+    "composer": 1530,
+    "conversation": 1530,
+    "conversationAll": 1530,
+    "longestTaskMs": 302,
+    "blockingMs": 696,
+    "wallMs": 2356,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 264591,
+   "events": 296683
+  }
+ },
+ "phone-p50-after": {
+  "web": "/home/user/karmax/karmax/web",
+  "profile": "phone",
+  "latency": "p50",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 2576,
+   "appText": 8552,
+   "bootShell": 410,
+   "shell": 8552,
+   "taskHead": 8585,
+   "composer": 9303,
+   "conversation": 9303,
+   "conversationAll": null,
+   "errorShown": null,
+   "longestTaskMs": 324,
+   "blockingMs": 631
+  },
+  "results": [
+   {
+    "bootShell": 414,
+    "fcp": 2576,
+    "appText": 8558,
+    "shell": 8558,
+    "taskHead": 8592,
+    "composer": 9308,
+    "conversation": 9308,
+    "longestTaskMs": 330,
+    "blockingMs": 637,
+    "wallMs": 9998,
+    "errors": []
+   },
+   {
+    "bootShell": 409,
+    "fcp": 2584,
+    "appText": 8548,
+    "shell": 8548,
+    "taskHead": 8584,
+    "composer": 9303,
+    "conversation": 9303,
+    "longestTaskMs": 324,
+    "blockingMs": 631,
+    "wallMs": 9997,
+    "errors": []
+   },
+   {
+    "bootShell": 410,
+    "fcp": 2576,
+    "appText": 8552,
+    "shell": 8552,
+    "taskHead": 8585,
+    "composer": 9289,
+    "conversation": 9289,
+    "longestTaskMs": 303,
+    "blockingMs": 601,
+    "wallMs": 10016,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 67870,
+   "events": 296683
+  }
+ },
+ "phone-p50-before": {
+  "web": "/tmp/base/web",
+  "profile": "phone",
+  "latency": "p50",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 8572,
+   "appText": 8522,
+   "bootShell": null,
+   "shell": 8522,
+   "taskHead": 8558,
+   "composer": 12463,
+   "conversation": 12463,
+   "conversationAll": 12463,
+   "errorShown": null,
+   "longestTaskMs": 1000,
+   "blockingMs": 2862
+  },
+  "results": [
+   {
+    "appText": 8537,
+    "shell": 8537,
+    "taskHead": 8576,
+    "fcp": 8592,
+    "composer": 12463,
+    "conversation": 12463,
+    "conversationAll": 12463,
+    "longestTaskMs": 1000,
+    "blockingMs": 2862,
+    "wallMs": 14530,
+    "errors": []
+   },
+   {
+    "appText": 8502,
+    "shell": 8502,
+    "taskHead": 8542,
+    "fcp": 8560,
+    "composer": 12468,
+    "conversation": 12468,
+    "conversationAll": 12468,
+    "longestTaskMs": 1062,
+    "blockingMs": 2942,
+    "wallMs": 14583,
+    "errors": []
+   },
+   {
+    "appText": 8522,
+    "shell": 8522,
+    "taskHead": 8558,
+    "fcp": 8572,
+    "composer": 12433,
+    "conversation": 12433,
+    "conversationAll": 12433,
+    "longestTaskMs": 982,
+    "blockingMs": 2801,
+    "wallMs": 14454,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 264591,
+   "events": 296683
+  }
+ },
+ "phone-p95-after": {
+  "web": "/home/user/karmax/karmax/web",
+  "profile": "phone",
+  "latency": "p95",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 2584,
+   "appText": 11148,
+   "bootShell": 408,
+   "shell": 11149,
+   "taskHead": 11183,
+   "composer": 12227,
+   "conversation": 12227,
+   "conversationAll": null,
+   "errorShown": null,
+   "longestTaskMs": 323,
+   "blockingMs": 615
+  },
+  "results": [
+   {
+    "bootShell": 417,
+    "fcp": 2584,
+    "appText": 11161,
+    "shell": 11161,
+    "taskHead": 11195,
+    "composer": 12246,
+    "conversation": 12246,
+    "longestTaskMs": 326,
+    "blockingMs": 615,
+    "wallMs": 12794,
+    "errors": []
+   },
+   {
+    "bootShell": 407,
+    "fcp": 2560,
+    "appText": 11148,
+    "shell": 11149,
+    "taskHead": 11183,
+    "composer": 12224,
+    "conversation": 12224,
+    "longestTaskMs": 320,
+    "blockingMs": 606,
+    "wallMs": 12768,
+    "errors": []
+   },
+   {
+    "bootShell": 408,
+    "fcp": 2584,
+    "appText": 11143,
+    "shell": 11143,
+    "taskHead": 11177,
+    "composer": 12227,
+    "conversation": 12227,
+    "longestTaskMs": 323,
+    "blockingMs": 616,
+    "wallMs": 12775,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 67870,
+   "events": 296683
+  }
+ },
+ "phone-p95-before": {
+  "web": "/tmp/base/web",
+  "profile": "phone",
+  "latency": "p95",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 16396,
+   "appText": 16344,
+   "bootShell": null,
+   "shell": 16344,
+   "taskHead": 16381,
+   "composer": 19577,
+   "conversation": 19577,
+   "conversationAll": 19577,
+   "errorShown": null,
+   "longestTaskMs": 920,
+   "blockingMs": 2002
+  },
+  "results": [
+   {
+    "appText": 16363,
+    "shell": 16363,
+    "taskHead": 16398,
+    "fcp": 16412,
+    "composer": 19605,
+    "conversation": 19605,
+    "conversationAll": 19605,
+    "longestTaskMs": 920,
+    "blockingMs": 2002,
+    "wallMs": 20790,
+    "errors": []
+   },
+   {
+    "appText": 16344,
+    "shell": 16344,
+    "taskHead": 16381,
+    "fcp": 16396,
+    "composer": 19577,
+    "conversation": 19577,
+    "conversationAll": 19577,
+    "longestTaskMs": 919,
+    "blockingMs": 2009,
+    "wallMs": 20758,
+    "errors": []
+   },
+   {
+    "appText": 16342,
+    "shell": 16342,
+    "taskHead": 16376,
+    "fcp": 16388,
+    "composer": 19576,
+    "conversation": 19576,
+    "conversationAll": 19576,
+    "longestTaskMs": 924,
+    "blockingMs": 2001,
+    "wallMs": 20755,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 264591,
+   "events": 296683
+  }
+ },
+ "phone-stall-after": {
+  "web": "/home/user/karmax/karmax/web",
+  "profile": "phone",
+  "latency": "stall",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 2576,
+   "appText": 8549,
+   "bootShell": 409,
+   "shell": 8550,
+   "taskHead": 8583,
+   "composer": 9288,
+   "conversation": 9288,
+   "conversationAll": null,
+   "errorShown": null,
+   "longestTaskMs": 307,
+   "blockingMs": 598
+  },
+  "results": [
+   {
+    "bootShell": 415,
+    "fcp": 2584,
+    "appText": 8549,
+    "shell": 8550,
+    "taskHead": 8583,
+    "composer": 9293,
+    "conversation": 9293,
+    "longestTaskMs": 307,
+    "blockingMs": 604,
+    "wallMs": 10025,
+    "errors": []
+   },
+   {
+    "bootShell": 409,
+    "fcp": 2568,
+    "appText": 8544,
+    "shell": 8544,
+    "taskHead": 8578,
+    "composer": 9285,
+    "conversation": 9285,
+    "longestTaskMs": 307,
+    "blockingMs": 598,
+    "wallMs": 10012,
+    "errors": []
+   },
+   {
+    "bootShell": 408,
+    "fcp": 2576,
+    "appText": 8550,
+    "shell": 8550,
+    "taskHead": 8583,
+    "composer": 9288,
+    "conversation": 9288,
+    "longestTaskMs": 309,
+    "blockingMs": 595,
+    "wallMs": 10007,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 67870,
+   "events": 296683
+  }
+ },
+ "phone-stall-before": {
+  "web": "/tmp/base/web",
+  "profile": "phone",
+  "latency": "stall",
+  "theme": "light",
+  "runs": 3,
+  "median": {
+   "fcp": 8560,
+   "appText": 8512,
+   "bootShell": null,
+   "shell": 8512,
+   "taskHead": 8547,
+   "composer": 12375,
+   "conversation": 12376,
+   "conversationAll": 12376,
+   "errorShown": null,
+   "longestTaskMs": 935,
+   "blockingMs": 2603
+  },
+  "results": [
+   {
+    "appText": 8512,
+    "shell": 8512,
+    "taskHead": 8547,
+    "fcp": 8560,
+    "composer": 12375,
+    "conversation": 12376,
+    "conversationAll": 12376,
+    "longestTaskMs": 935,
+    "blockingMs": 2603,
+    "wallMs": 14258,
+    "errors": []
+   },
+   {
+    "appText": 8516,
+    "shell": 8516,
+    "taskHead": 8554,
+    "fcp": 8568,
+    "composer": 12381,
+    "conversation": 12381,
+    "conversationAll": 12381,
+    "longestTaskMs": 941,
+    "blockingMs": 2635,
+    "wallMs": 14286,
+    "errors": []
+   },
+   {
+    "appText": 8511,
+    "shell": 8511,
+    "taskHead": 8545,
+    "fcp": 8556,
+    "composer": 12350,
+    "conversation": 12350,
+    "conversationAll": 12350,
+    "longestTaskMs": 907,
+    "blockingMs": 2513,
+    "wallMs": 14168,
+    "errors": []
+   }
+  ],
+  "bytes": {
+   "taskView": 264591,
+   "events": 296683
+  }
+ }
+}

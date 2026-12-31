@@ -7878,6 +7878,21 @@ export class KarmaxApi {
     }));
   }
 
+  /** A task's stored view (its last published snapshot, its conversation, the
+   * effective agents), as `get_task` lets the caller read it: for what a task
+   * page reads beside its view (its widgets, its agents' sessions), which needs
+   * none of what getTaskView works out per reader. Those reads rebuilt the whole
+   * view each, ~25 reads in a row, on every open (p95 ~5 s on tavya.io, pramana#335). */
+  async storedTaskView(token: string, taskId: string): Promise<(TaskView & { agents?: Record<string, AgentSpec> }) | undefined> {
+    const rec = await this.deps.store.taskMetadataAsync(taskId);
+    await this.require(token, 'get_task', { projectId: rec?.projectId, taskId });
+    const snapshot = await this.deps.store.taskSnapshotAsync(taskId);
+    if (!snapshot) return undefined;
+    const view = await this.deps.store.withPendingReviewInfoAsync(taskId, snapshot);
+    const agents = await this.readAgentSnapshot(taskId);
+    return { ...view, reviewInfo: cleanedReviewFiles(view.reviewInfo), ...(agents ? { agents } : {}) };
+  }
+
   async getTaskView(
     token: string,
     taskId: string,

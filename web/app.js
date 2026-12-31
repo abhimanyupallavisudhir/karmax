@@ -1036,6 +1036,14 @@ function renderRouteLoadingPage(title, label = 'Loading…') {
     <span class="global-search-loading">${esc(label)}</span>
   </div>`;
   syncDocumentTitle();
+  // Still here after a while: it says so, and Try again opens the address again.
+  const shown = main.firstElementChild;
+  setTimeout(() => {
+    if (main.firstElementChild !== shown || !shown.isConnected) return;
+    shown.querySelector('.global-search-loading').textContent = 'Still loading…';
+    shown.insertAdjacentHTML('beforeend', '<button class="btn sm" type="button">Try again</button>');
+    shown.lastElementChild.addEventListener('click', () => { api.pending?.clear(); applyRoute(); });
+  }, TASK_SLOW_MS);
 }
 
 async function applyRoute() {
@@ -1078,6 +1086,10 @@ async function applyRoute() {
   if (r.name === 'home') {
     const org = currentOrg();
     return go(org ? homeRoute(org, DEFAULT_LIST_QUERY) : globalRoute('insights'), { replace: true });
+  }
+  if ((r.name === 'profile' || r.name === 'installation') && S.installationRead) {
+    await S.installationRead;
+    if (S.routeEpoch !== routeEpoch) return;
   }
   if (r.name === 'profile') {
     if (r.legacy) return go(`${profileRoute()}${location.hash || ''}`, { replace: true });
@@ -1222,7 +1234,11 @@ async function applyRoute() {
     await loadCollaboration().catch(() => {});
     if (!routeIsCurrent()) return;
   }
-  await loadOrganizationRuntimeCatalog();
+  // A task page draws without the organization's catalog (its forms' fields),
+  // which can take seconds: it fills them in once it lands (pramana#335).
+  const catalog = loadOrganizationRuntimeCatalog();
+  if (r.taskKey) catalog.then(() => { if (S.selected && S.view) scheduleTaskPageRender(); });
+  else await catalog;
   if (!routeIsCurrent()) return;
   const tab = r.tab || 'tasks';
   S.wikiView = r.wikiView || '';
@@ -1247,6 +1263,18 @@ async function applyRoute() {
     S.searchResult = null;
     S.searchPending = false;
   }
+  // The first route joins the reads boot began for it (readInitialList), which
+  // may still be in flight when the shell drew (BOOT_FILL_WAIT_MS); the loading
+  // page above shows meanwhile. A task's page needs none of them (its list,
+  // Avatars, tags): it opens at once, and draws what they add as they land
+  // (pramana#335: Avatars alone took 4 s at p95).
+  const bootList = S.initialListReads === pid ? S.initialListRead : null;
+  const taskFirst = !!(bootList && (r.taskKey || r.storeKey));
+  if (taskFirst) bootList.then(() => { if (routeIsCurrent() && S.selected && S.view) { renderRail(); scheduleTaskPageRender(); } });
+  else if (bootList) {
+    await bootList;
+    if (!routeIsCurrent()) return;
+  }
   // Nothing in a public view is "for" its reader: its default list is every active task.
   const incomingListQuery = S.publicView && (r.q ?? DEFAULT_LIST_QUERY) === DEFAULT_LIST_QUERY ? ACTIVE_VIEW_QUERY : r.q ?? DEFAULT_LIST_QUERY;
   const projectOrganizationLoaded = sameProject && S.orgProjectId === pid;
@@ -1254,10 +1282,10 @@ async function applyRoute() {
   // A project with nothing in memory to paint reads everything its page needs
   // together: tasks, Avatars, tags/views and the list's search (RQ-9).
   const reads = [];
-  if (!sameProject || !S.tasks?.length) reads.push(loadTasks().catch(() => {}));
-  if (!sameProject || !S.avatarAvailability || S.avatarProjectId !== pid) reads.push(loadAvatars().catch(() => {}));
+  if (!taskFirst && (!sameProject || !S.tasks?.length)) reads.push(loadTasks().catch(() => {}));
+  if (!taskFirst && (!sameProject || !S.avatarAvailability || S.avatarProjectId !== pid)) reads.push(loadAvatars().catch(() => {}));
   let organizationRead = null, listSearch = null;
-  if (!projectOrganizationLoaded) {
+  if (!projectOrganizationLoaded && !taskFirst) {
     organizationRead = loadOrg().catch(() => false);
     if (!r.taskKey && !r.storeKey && tab === 'tasks') {
       S.search = incomingListQuery;
@@ -1290,7 +1318,7 @@ async function applyRoute() {
   // task's own reads (UI-6); the list refreshes it when shown again. First visits
   // and cross-project routes wait so they never render foreign tags.
   // Boot read them for this first route a moment ago (readInitialList).
-  const readAtBoot = S.initialListReads === pid && S.orgProjectId === pid;
+  const readAtBoot = taskFirst || (S.initialListReads === pid && S.orgProjectId === pid);
   if ((!(r.taskKey || r.storeKey) || !projectOrganizationLoaded) && !readAtBoot) await (organizationRead || loadOrg().catch(() => false));
   if (!routeIsCurrent()) return;
   if (r.storeKey) return applyStoreTaskRoute(pid, r.storeKey, routeIsCurrent);
@@ -7411,12 +7439,14 @@ async function boot() {
   // Independent reads run together; each used to wait for the one before it.
   const projects = api('/api/projects');
   projects.catch(() => {}); // awaited (and its error handled) by loadProjects below
-  const [installationInfo] = await Promise.all([
-    api('/api/settings/installation').catch(() => null),
-    loadOrganizations().catch(() => {}),
-  ]);
-  S.installationInfo = installationInfo;
-  S.installationAccess = installationInfo?.canManage === true;
+  // Whether this person runs the installation: only its own pages and links need
+  // it (they join this read), so nothing else waits for it (pramana#335: 4 s at p95).
+  const installationRead = S.installationRead = api('/api/settings/installation').catch(() => null).then((info) => {
+    S.installationInfo = info;
+    S.installationAccess = info?.canManage === true;
+    if (S.installationRead === installationRead) S.installationRead = null;
+  });
+  await loadOrganizations().catch(() => {});
   try { await loadProjects(projects); }
   catch (e) {
     // A self-registered identity is real but intentionally starts with no
@@ -7464,32 +7494,94 @@ async function boot() {
   S.heldEvents = [];
   connectWs();
   loadModelCatalog(projectScope, S.organizationId);
-  await Promise.all([
-    readInitialList(initialRoute),
+  // The first route joins these reads instead of making them again (applyProjectRoute, loadOrganizationRuntimeCatalog).
+  S.initialListRead = readInitialList(initialRoute);
+  const schemaRead = api(`/api/schema${projectScope}`).then((schema) => {
+    S.schema = schema;
+    // The boot catalog is already scoped to the selected project's organization.
+    // Mark it as such so the first route reconciliation does not immediately
+    // fetch the same catalog again before it can paint.
+    S.catalogOrganizationId = S.organizationId;
+  }).catch(() => {});
+  S.bootSchemaRead = { organizationId: S.organizationId, promise: schemaRead };
+  const filling = Promise.all([
+    S.installationRead,
+    S.initialListRead,
     loadCollaboration().catch(() => {}),
     loadInbox().catch(() => {}),
     api(`/api/contributions${projectScope}`).then((contributions) => { S.contributions = contributions; }).catch(() => {}),
-    api(`/api/schema${projectScope}`).then((schema) => {
-      S.schema = schema;
-      // The boot catalog is already scoped to the selected project's organization.
-      // Mark it as such so the first route reconciliation does not immediately
-      // fetch the same catalog again before it can paint.
-      S.catalogOrganizationId = S.organizationId;
-    }).catch(() => {}),
+    schemaRead,
     S.organizationId && api(`/api/organizations/${encodeURIComponent(S.organizationId)}/world-providers`)
       .then((connections) => { S.worldProviderConnections = connections; }).catch(() => { S.worldProviderConnections = []; }),
     refreshOnboarding(),
   ]);
+  // These fill the shell in (counts, the onboarding card, the list's rows, the
+  // fields of task forms): they get a moment's head start, so a usual boot
+  // draws once, complete; then the shell draws without them, and what they
+  // fill in paints as they land. The shell used to wait for the slowest of
+  // them, 2–8 s whenever one was slow, with nothing on the screen (pramana#335).
+  const filled = await Promise.race([filling.then(() => true), new Promise((resolve) => setTimeout(resolve, BOOT_FILL_WAIT_MS, false))]);
+  if (!filled) filling.then(bootFillLanded);
   watchWsLiveness();
   renderShell();
+  markLoad('shell');
   releaseHeldEvents();
   if (S.justVerified) { toast('✓ Email confirmed', false); S.justVerified = false; }
   installShellListeners();
   takePushOpen(); // a tapped notification's page: the tap, then the address without it
   await applyRoute(); // honor the initial URL (deep link / bookmark)
-  runSearch.bootKey = null; S.initialListReads = null; // read for this first route only
+  if (!PAGE_LOAD.task) sendLoadTimings(); // a task page reports once it drew (openTask)
+  runSearch.bootKey = null; S.initialListReads = null; S.initialListRead = null; S.bootSchemaRead = null; S.bootTaskView = null; // read for this first route only
   markConsoleReady();
   if (S.inviteWelcome) { toast(`Welcome to ${organizationById(S.inviteWelcome)?.name || 'the team'}`); S.inviteWelcome = null; }
+}
+
+// How long the shell waits for the reads that only fill it in (boot).
+const BOOT_FILL_WAIT_MS = 800;
+
+// ── Load timings
+// How long this page took to draw in this browser, reported once per load
+// (POST /api/console/timings, src/domain/page-timings.ts): the gateway times
+// only its own answers, so a page blank for minutes while each of them took
+// under two seconds was invisible to it (pramana#335). Milliseconds from the
+// navigation's start; a load in a hidden tab (the browser slows it) is not
+// counted. A phase the page was left before (closed, reloaded) is reported as
+// left, at that time; release-check.js does the same before the shell.
+const PAGE_LOAD = { phases: {}, sent: false, hidden: document.visibilityState === 'hidden', task: null };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && !PAGE_LOAD.phases.shell) PAGE_LOAD.hidden = true; });
+window.addEventListener('pagehide', () => {
+  if (PAGE_LOAD.sent || !PAGE_LOAD.phases.shell) return;
+  if (PAGE_LOAD.task) { markLoad('task'); sendLoadTimings({ left: 'task' }); }
+});
+function markLoad(phase) {
+  if (!PAGE_LOAD.sent && PAGE_LOAD.phases[phase] == null) PAGE_LOAD.phases[phase] = Math.round(performance.now());
+}
+/** `how`: { failed: phase } when the page said it couldn't load it, { left: phase } when it was left first. */
+function sendLoadTimings(how = {}) {
+  if (PAGE_LOAD.sent) return;
+  PAGE_LOAD.sent = true;
+  // A browser driven by a script (the smoke checks, the canary, an agent's
+  // browser, the test suite) is not a person waiting: not counted.
+  if (PAGE_LOAD.hidden || !PAGE_LOAD.phases.shell || navigator.webdriver) return;
+  const body = JSON.stringify({ phases: PAGE_LOAD.phases, ...how });
+  const build = typeof CONSOLE_BUILD === 'string' && !CONSOLE_BUILD.startsWith('__') ? { 'x-tavya-build': CONSOLE_BUILD } : {};
+  fetch('/api/console/timings', { method: 'POST', credentials: 'same-origin', keepalive: true, priority: 'low',
+    headers: { 'content-type': 'application/json', ...build }, body }).catch(() => {});
+}
+/** The first task page of this load drew (or said it couldn't): how long that took. */
+function taskLoadDrawn(taskId, failed) {
+  if (PAGE_LOAD.sent || PAGE_LOAD.task !== taskId) return;
+  markLoad('task');
+  if (!failed && document.querySelector('#ck-thread [data-conversation-key^="message:"]')) markLoad('conversation');
+  sendLoadTimings(failed ? { failed: 'task' } : {});
+}
+// Those reads landed after the shell drew: the open task page draws what they
+// fill in (its forms' fields, names); a list or a page with a form being typed
+// in is left alone (the list reads its own rows; a form keeps what is typed).
+function bootFillLanded() {
+  renderOnboarding();
+  syncRailNav();
+  if (S.selected && S.view) scheduleTaskPageRender();
 }
 
 // The list the URL names is read with the organization's reads above, not one
@@ -7509,6 +7601,12 @@ function readInitialList(r) {
     runSearch(); // not awaited: a slow search must not hold the shell back; the route joins it
     runSearch.bootKey = runSearch.flight?.key ?? null;
   }
+  // A task's address: its view is read now, beside the reads that fill the
+  // shell, not one round trip after the shell drew (fetchTaskView takes it).
+  S.bootTaskView = pid && r.taskKey && !r.attempt && !r.taskFile
+    ? resolveProjectTaskKey(pid, r.taskKey).then(async (id) => id && { id, view: await api(taskViewUrl(id), FIRST_READ) })
+    : null;
+  S.bootTaskView?.catch(() => {}); // its own read says so if it fails
   return Promise.all(reads.map((read) => read.catch(() => {})));
 }
 
@@ -7561,6 +7659,8 @@ async function loadProjects(request = api('/api/projects')) {
 
 async function loadOrganizationRuntimeCatalog() {
   const organizationId = S.organizationId;
+  // Boot's read of this catalog, still in flight: joined, not repeated.
+  if (organizationId && S.bootSchemaRead?.organizationId === organizationId) await S.bootSchemaRead.promise;
   if (!organizationId || S.catalogOrganizationId === organizationId) return;
   const epoch = S.catalogLoadEpoch = (S.catalogLoadEpoch || 0) + 1;
   const query = `?organizationId=${encodeURIComponent(organizationId)}`;
@@ -7600,6 +7700,7 @@ async function loadOrganizations() {
 // spans organizations and is loaded by its own callers. A failed read keeps what
 // was known about this organization and rejects, so no page reads it as empty.
 async function loadCollaboration() {
+  if (S.installationRead) await S.installationRead; // whether it may read the installation's directory
   const organizationId = S.organizationId;
   if (!organizationId) return;
   const epoch = S.collaborationLoadEpoch = (S.collaborationLoadEpoch || 0) + 1;
@@ -15156,7 +15257,9 @@ function revealSilentAsk(v, itemId) {
 // Task navigation owns the main cell immediately. The compact view normally
 // arrives quickly, but under host load the old list/task used to remain visible
 // with no acknowledgement that the click had landed.
-function renderTaskLoadingPage(rec, error, notStarted = false) {
+// A task page still loading after this long says so, with Try again (never an endless spinner).
+const TASK_SLOW_MS = 8_000;
+function renderTaskLoadingPage(rec, error, notStarted = false, slow = false) {
   const main = $('#main');
   if (!main) return;
   const title = rec?.title || 'Task';
@@ -15173,11 +15276,14 @@ function renderTaskLoadingPage(rec, error, notStarted = false) {
       ? '<div class="task-load-error"><b>Not started yet</b><button class="btn sm" id="task-load-retry">Refresh</button></div>'
       : error
       ? `<div class="task-load-error"><b>Couldn’t load this task</b><span title="${esc(error)}">${esc(plainError(error))}</span><button class="btn sm" id="task-load-retry">Try again</button></div>`
+      : slow
+      ? '<div class="task-load-error"><span class="global-search-loading">Still loading…</span><button class="btn sm" id="task-load-retry">Try again</button></div>'
       : '<span class="global-search-loading">Loading task…</span>'}</div>
   </div>`;
   syncDocumentTitle();
   $('#tp-back')?.addEventListener('click', plainClick(closeTask));
-  $('#task-load-retry')?.addEventListener('click', () => openTask(rec?.id || S.selected, S.taskTab, !!S.viewingAttempt));
+  // A fresh read: joining the one still hanging would wait on it again.
+  $('#task-load-retry')?.addEventListener('click', () => { api.pending?.clear(); openTask(rec?.id || S.selected, S.taskTab, !!S.viewingAttempt); });
 }
 
 // A task page's title: the title field, renamed in place by whoever may edit
@@ -15643,10 +15749,15 @@ function scheduleLiveBubble() {
 // and every event redrew all of it (wiki ops/performance-history). A refresh
 // names the revision it holds, and the server leaves the messages out while it
 // is current.
+// Of those, only as many of the newest as fit in CONVERSATION_WINDOW_CHARS
+// characters (at least one): a task of long messages draws its latest at once,
+// and reads the rest as the reader scrolls up (pramana#335: 54 messages of
+// 200 KB, all read and drawn before the page showed any).
 const CONVERSATION_WINDOW = 100;
+const CONVERSATION_WINDOW_CHARS = 40_000;
 const EARLIER_MESSAGES_PAGE = 200;
 function taskViewUrl(taskId, known) {
-  return `/api/tasks/${encodeURIComponent(taskId)}?messages=${CONVERSATION_WINDOW}${known ? `&known=${encodeURIComponent(known)}` : ''}`;
+  return `/api/tasks/${encodeURIComponent(taskId)}?messages=${CONVERSATION_WINDOW}&chars=${CONVERSATION_WINDOW_CHARS}${known ? `&known=${encodeURIComponent(known)}` : ''}`;
 }
 // ── conversation runs ──
 // A page holds each transcript as runs of consecutive messages: the newest
@@ -15737,12 +15848,22 @@ async function fetchTaskView(taskId, previous) {
   // When this read began: a person's change answered after it is laid over what it carries (withStatusPending).
   const read = ++statusClock;
   const known = previous?.taskId === taskId ? previous.conversationWindow?.revision : undefined;
-  const view = await api(taskViewUrl(taskId, known));
+  // Opening a task, its view goes first: what the page draws (FIRST_READ, LATER_READ).
+  // The address the page was opened at was read at boot (readInitialList): taken once.
+  const boot = previous ? null : S.bootTaskView;
+  if (boot) S.bootTaskView = null;
+  const early = boot && await boot.catch(() => null);
+  const view = early?.id === taskId ? early.view : await api(taskViewUrl(taskId, known), previous ? {} : FIRST_READ);
   if (!view) return view;
   const adopted = adoptConversation(view, previous) ?? adoptConversation(await api(taskViewUrl(taskId)), null);
   if (adopted) adopted.statusRead = read;
   return adopted;
 }
+// A phone's connection carries one read at a time in effect: opening a task,
+// its view (header, composer, newest messages) is asked for first and what
+// fills the page in after it (fetch priority; HTTP/2 and /3 honour it).
+const FIRST_READ = { priority: 'high' };
+const LATER_READ = { priority: 'low' };
 // Read more of the open conversation (`query` of GET …/transcript) into what
 // the page holds, once at a time per `key`; what it read, or undefined when the
 // page moved on meanwhile. Errors are the caller's to say.
@@ -15770,8 +15891,10 @@ function readingTranscript(v, role, key) { return !!readTranscript.pending?.has(
 async function loadEarlierMessages(role) {
   const from = heldRuns(S.view, role)[0]?.from;
   if (!from) return;
-  return readTranscript(role, `before:${from}`, `before=${from}&limit=${EARLIER_MESSAGES_PAGE}`).catch((error) => toast(error.message, true));
+  return readTranscript(role, `before:${from}`, `before=${from}&limit=${EARLIER_MESSAGES_PAGE}&chars=${EARLIER_MESSAGES_CHARS}`).catch((error) => toast(error.message, true));
 }
+// A page read further back is bounded the same way, a few screens at a time.
+const EARLIER_MESSAGES_CHARS = 120_000;
 function loadingEarlierMessages(v, role) {
   const from = heldRuns(v, role)[0]?.from;
   return !!from && readingTranscript(v, role, `before:${from}`);
@@ -15961,7 +16084,7 @@ async function refreshTaskHistory(taskId, options) {
   S.taskHistoryError = null;
   if (!quiet && S.taskTab === 'checkin') scheduleTaskPageRender();
   try {
-    const { events, ...steps } = await api(`/api/tasks/${taskId}/events?steps=${STEP_WINDOW}`);
+    const { events, ...steps } = await api(`/api/tasks/${taskId}/events?steps=${STEP_WINDOW}`, options?.later ? LATER_READ : {});
     if (S.selected !== taskId || S.taskHistoryEpoch !== epoch) return [];
     // The window replaces the steps held before it: between them there may be
     // some the page missed while it was away. Those its reader asked for stay.
@@ -16086,6 +16209,8 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
   S.view = null;
   syncTaskAddress();
   renderTaskLoadingPage(rec);
+  // The first task page of a load is timed; leaving it for another first counts nothing.
+  if (!PAGE_LOAD.sent) { if (PAGE_LOAD.task === null) PAGE_LOAD.task = taskId; else if (PAGE_LOAD.task !== taskId) PAGE_LOAD.sent = true; }
   // j/k outpaces loading: each step paints its title at once, and only the task
   // the walk settles on is fetched (UI-6).
   // Any other open (a click, Back, a superseded route) ends the walk.
@@ -16096,13 +16221,17 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     if (S.selected !== taskId || S.taskOpenEpoch !== openEpoch) return;
   }
   markTaskAsksRead(taskId);
+  setTimeout(() => {
+    if (S.selected === taskId && S.taskOpenEpoch === openEpoch && !S.view && $('#main .task-page[aria-busy="true"]'))
+      renderTaskLoadingPage(rec, null, false, true);
+  }, TASK_SLOW_MS);
   if (S.publicView && rec && !rec.lastView && taskUnstarted(rec.params)) {
     await renderPublicTriggerPage(rec);
-    return;
+    return taskLoadDrawn(taskId);
   }
   if (isSeries(rec?.params)) {
     await renderSeriesPage(rec);
-    return;
+    return taskLoadDrawn(taskId);
   }
   // A draft opens as its form at once. One waiting for its trigger only once
   // the server says it has not started: it may have since this page read it.
@@ -16153,10 +16282,13 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     const details = Promise.all([
       // The websocket keeps this window current. Older history remains durable,
       // but opening a task should have a fixed memory and response-size budget.
-      draft ? Promise.resolve([]) : refreshTaskHistory(taskId),
-      draft ? Promise.resolve([]) : api(`/api/tasks/${taskId}/widgets`).catch(() => []),
-      draft ? Promise.resolve({}) : api(`/api/tasks/${taskId}/sessions?metadata=1`).catch(() => ({})),
-      api(`/api/tasks/${taskId}/attempts`).catch(() => null),
+      draft ? Promise.resolve([]) : refreshTaskHistory(taskId, { later: true }),
+      draft ? Promise.resolve([]) : api(`/api/tasks/${taskId}/widgets`, LATER_READ).catch(() => []),
+      // Its agents' sessions feed only Fork in CLI / Fork locally, which only a
+      // console on the task's own computer offers (conversationBar); Fork reads
+      // its own. Elsewhere this read cost each open up to seconds for nothing.
+      draft || !hostLocal() ? Promise.resolve({}) : api(`/api/tasks/${taskId}/sessions?metadata=1`).catch(() => ({})),
+      api(`/api/tasks/${taskId}/attempts`, LATER_READ).catch(() => null),
       explanationsEnabled() && taskProjectId ? api(`/api/projects/${encodeURIComponent(taskProjectId)}/explanation-settings`, { stable: true }).catch(() => ({ effective: DEFAULT_EXPLANATION_SETTINGS }))
         : Promise.resolve({ effective: DEFAULT_EXPLANATION_SETTINGS }),
       draft ? Promise.resolve([]) : api(`/api/tasks/${encodeURIComponent(taskId)}/explanations`).catch(() => []),
@@ -16167,7 +16299,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     const view = await fetchTaskView(taskId, null);
     if (S.selected !== taskId || S.taskOpenEpoch !== openEpoch) return;
     // No execution yet: a draft or a task waiting for its trigger is its form.
-    if (!view) { if (!showDraftPage(taskId) && !$('#tf-page')) renderTaskLoadingPage(rec, null, true); return; }
+    if (!view) { if (!showDraftPage(taskId) && !$('#tf-page')) renderTaskLoadingPage(rec, null, true); return taskLoadDrawn(taskId); }
     noteTriggerFired(taskId);
     S.view = withStatusPending(pendingCancellationView(view, taskId));
     // The auto tab is resolved ONCE, now that the view is in hand — in the Confirm/
@@ -16177,6 +16309,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     const silent = !S.taskTab ? silentAsk(S.view) : undefined;
     if (!S.taskTab) S.taskTab = silent && !taskRailOpen() ? 'status' : defaultTaskTab(S.view);
     renderTaskPage();
+    taskLoadDrawn(taskId);
     if (silent) revealSilentAsk(S.view, silent.id);
     if (showsTaskApprovals(S.view)) ensureTaskApprovals(taskId);
 
@@ -16192,7 +16325,7 @@ async function openTask(taskId, wantTab, explicitAttempt = false) {
     showDraftPage(taskId);
   } catch (e) {
     toast(e.message, true);
-    if (S.selected === taskId && S.taskOpenEpoch === openEpoch) renderTaskLoadingPage(rec, e.message);
+    if (S.selected === taskId && S.taskOpenEpoch === openEpoch) { renderTaskLoadingPage(rec, e.message); taskLoadDrawn(taskId, !S.view); }
     return;
   }
   renderTaskPage();
@@ -16258,7 +16391,7 @@ async function refreshTask(reason = 'all') {
       // Widgets are resolved against the view (the rail's stage and changed
       // files), so every lifecycle publication re-resolves them.
       load(has(/view\.updated|review|stage|turn\.result/), `/api/tasks/${id}/widgets`),
-      load(has(/session|turn.result|stage/), `/api/tasks/${id}/sessions?metadata=1`),
+      load(hostLocal() && has(/session|turn.result|stage/), `/api/tasks/${id}/sessions?metadata=1`),
       load(has(/attempt|turn.result|merge.result/), `/api/tasks/${id}/attempts`),
       // With loaded decisions, a connection event reloads them all, connections included.
       load(has(/^connection\./) && S.taskApprovalsFor !== id, `/api/connections?${approvalQuery}`),
@@ -18464,7 +18597,19 @@ async function resolveReviewThumbnail(v, index, src = reviewActionSource(v)) {
 // unchanged row across renders, so a tile remembers the copy it shows and
 // loads again once its file was attached again. `root`: where the tiles are;
 // `src`: whose actions they are (the Review's, else a Status item's).
+// A video tile a redraw replaced is let go of: a detached <video> keeps its
+// stream open until it is collected (the store holds the file open meanwhile).
+const thumbnailVideos = new Set();
+function releaseDetachedThumbnails() {
+  for (const video of thumbnailVideos) {
+    if (video.isConnected) continue;
+    thumbnailVideos.delete(video);
+    video.removeAttribute('src');
+    video.load();
+  }
+}
 function loadReviewThumbnails(v, root = document.getElementById('review-actions'), src = reviewActionSource(v)) {
+  releaseDetachedThumbnails();
   root?.querySelectorAll('[data-thumb]').forEach((slot) => {
     const index = Number(slot.closest('[data-idx]')?.dataset.idx);
     const shows = src.actions()[index]?.artifact || 'unsaved';
@@ -18474,7 +18619,7 @@ function loadReviewThumbnails(v, root = document.getElementById('review-actions'
       if (!slot.isConnected || slot.dataset.thumbed !== shows || !r?.url) return;
       slot.querySelector('img, video')?.remove();
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
-      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
+      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; thumbnailVideos.add(media); }
       else { media.alt = ''; media.loading = 'lazy'; media.decoding = 'async'; media.src = r.url; }
       media.addEventListener('error', () => media.remove(), { once: true });
       slot.prepend(media);
@@ -33620,6 +33765,7 @@ function galleryMarkdownImages(item) {
 
 // Fill image and video tiles as they come into view.
 function loadArtifactThumbnails(grid, items) {
+  releaseDetachedThumbnails();
   const slots = [...grid.querySelectorAll('.review-tile-media[data-thumb]:not([data-thumbed])')];
   const fill = (slot) => {
     slot.dataset.thumbed = '1';
@@ -33630,7 +33776,7 @@ function loadArtifactThumbnails(grid, items) {
     resolveGalleryArtifact(item, { thumbnail: true }).then((r) => {
       if (!slot.isConnected || !r?.url) return;
       const media = document.createElement(slot.dataset.thumb === 'video' ? 'video' : 'img');
-      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; }
+      if (media.tagName === 'VIDEO') { media.muted = true; media.preload = 'metadata'; media.playsInline = true; media.src = `${r.url}#t=0.1`; thumbnailVideos.add(media); }
       else { media.alt = ''; media.decoding = 'async'; media.src = r.url; }
       media.addEventListener('error', () => { media.remove(); plain(); }, { once: true });
       slot.prepend(media);
@@ -48823,7 +48969,8 @@ function siteTrafficMarkup(data, days) {
 const LATENCY_PERIODS = [['1d', 1], ['7d', 7], ['30d', 30]];
 const LATENCY_KINDS = [['api', 'API', 'Requests the console, the CLI and agents make'],
   ['transfer', 'Transfers', 'Downloads, uploads, Git and model streams: timed to their first byte'],
-  ['web', 'Pages', 'The console’s pages and files, and the public site']];
+  ['web', 'Pages', 'The console’s pages and files, and the public site'],
+  ['page', 'Loads', 'How long pages took to draw in people’s browsers. Errors: pages that couldn’t load or were left before they drew']];
 const latencyMs = (ms) => ms == null ? '—' : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
 function latencySparkHtml(series) {
   const points = series.filter((point) => point.p95Ms != null);
@@ -51721,6 +51868,7 @@ function renderLogin() { renderAuth('signin'); }
 function renderSignup() { renderAuth('signup'); }
 
 function renderAuth(intent) {
+  PAGE_LOAD.sent = true; // the time to sign in is not the page's to draw
   document.body.classList.remove('landing-active');
   document.title = `${intent === 'signup' ? 'Create account' : 'Sign in'} · ${siteName()}`;
   window.onpopstate = () => boot();

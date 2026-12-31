@@ -1,0 +1,65 @@
+{
+  "store": "postgres",
+  "runs": 30,
+  "task": {
+    "messages": 56,
+    "chars": 142120,
+    "events": 3538
+  },
+  "routes": {
+    "view (before: newest 100)": {
+      "p50": 26.7,
+      "p95": 28.8,
+      "max": 38.7,
+      "bytes": 169397
+    },
+    "view (after: ≤40,000 chars)": {
+      "p50": 24.8,
+      "p95": 31.2,
+      "max": 32.7,
+      "bytes": 63335
+    },
+    "events?steps=300": {
+      "p50": 21.3,
+      "p95": 24.3,
+      "max": 30.1,
+      "bytes": 415766
+    },
+    "widgets": {
+      "p50": 8.5,
+      "p95": 10,
+      "max": 10,
+      "bytes": 118
+    },
+    "sessions?metadata=1": {
+      "p50": 9.8,
+      "p95": 11.3,
+      "max": 12.3,
+      "bytes": 2
+    },
+    "attempts": {
+      "p50": 13.7,
+      "p95": 16.8,
+      "max": 18.9,
+      "bytes": 1231
+    },
+    "status": {
+      "p50": 21.3,
+      "p95": 26.5,
+      "max": 27.3,
+      "bytes": 21731
+    },
+    "explanations": {
+      "p50": 7.8,
+      "p95": 9.6,
+      "max": 9.8,
+      "bytes": 2
+    },
+    "transcript (earlier)": {
+      "p50": 8.3,
+      "p95": 10.6,
+      "max": 10.9,
+      "bytes": 121865
+    }
+  }
+}

@@ -79,6 +79,7 @@ eval(extractFn('fetchTaskView'));
 eval(extractFn('taskViewUrl'));
 eval(extractFn('adoptConversation'));
 global.CONVERSATION_WINDOW = 100;
+global.CONVERSATION_WINDOW_CHARS = 40000; global.FIRST_READ = { priority: 'high' }; global.LATER_READ = { priority: 'low' }; global.PAGE_LOAD = { sent: true, phases: {}, task: null }; global.taskLoadDrawn = () => {}; global.TASK_SLOW_MS = 8000; global.hostLocal = () => false;
 // The Status card's One click overlay (not under test here).
 global.statusClock = 0;
 global.withStatusPending = (v) => v;

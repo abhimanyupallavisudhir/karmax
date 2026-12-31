@@ -127,7 +127,7 @@ import { personSessionUser, TokenAuthority, type ScopedToken } from '../platform
 import { resolveAuthorizationSummary } from '../platform/authorization-summary.js';
 import { defaultParticipant, participantAuthorization } from '../platform/agent-authority.js';
 import { compactTaskView, platformRequestPathError } from '../platform/platform-request.js';
-import { CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
+import { CONVERSATION_CHARS_MAX, CONVERSATION_WINDOW_MAX, conversationAfter, conversationAround, conversationSlice, conversationWindowChars, conversationWindowSize, windowedConversation } from '../platform/conversation-window.js';
 import { ContributionRegistry } from '../contrib/registry.js';
 import { Overlays } from '../store/overlays.js';
 import { manifest } from '../contrib/manifests.js';
@@ -281,6 +281,7 @@ import { ComputeQuoteChanged } from '../platform/computer-route.js';
 import { answerReport, EmptyAnswerError, EmptyReportError, errorReporter, reportAnswerNotice, reportError, reportFromPerson, reportReceipt, reportsOfKey,
   ReportsOffError, type ReportKind, type ReportReceipt } from '../platform/error-reports.js';
 import { readStylesheetReport, reportStylesheet } from '../platform/console-reports.js';
+import { readPageTimings } from '../domain/page-timings.js';
 import { BROWSER_REPORTS_MAX_BYTES, BROWSER_REPORTS_PATH, consoleOrigins, readCrashReports, reportCrashes, type CrashReport } from '../platform/browser-crashes.js';
 import { errorReportSettings, reportStatus, saveErrorReportSettings } from '../platform/error-fixer.js';
 import { includedAgentModel, includedModel, includedModelName, includedModelView, offeredIncludedModelName, removeIncludedModelKey, saveIncludedModel } from '../agent/included-model.js';
@@ -486,7 +487,7 @@ export function routeCapability(method: string, path: string, url?: URL): KnownC
   if (p === '/api/error-reports' && read) return 'none';
   if (/^\/api\/error-reports\/[^/]+\/answer$/.test(p) && !read) return 'none';
   // A console page's own health: its stylesheet (counted like a person's report), its cache.
-  if ((p === '/api/console-reports' || p === '/api/console/cache-reset') && !read) return 'none';
+  if ((p === '/api/console-reports' || p === '/api/console/cache-reset' || p === '/api/console/timings') && !read) return 'none';
   // A console tab's crash, as its browser reports it (src/platform/browser-crashes.ts): sent without
   // credentials, answered before any session is read, and only counted on a fixed set of bugs. This
   // exact path and method only: nothing under it, and no other method, is public.
@@ -4560,6 +4561,16 @@ export class Gateway {
           serverBuild: consoleBuild(this.deps.staticDir)?.id });
         return this.json(res, 200, { counted });
       }
+      // How long this page took to draw, once per load (src/domain/page-timings.ts):
+      // counted beside the routes' own times, kind `page`. 204 whatever it held.
+      if (p === '/api/console/timings' && method === 'POST') {
+        const timings = readPageTimings(await this.body(req));
+        if (typeof timings === 'string') return this.json(res, 400, { error: timings });
+        if (this.pageTimingAdmission.admit(actorPrincipal(callerIdentity.actor)))
+          for (const phase of timings.phases) this.routeLatency.record(phase.route, 'page', phase.status, phase.ms);
+        res.writeHead(204, { 'cache-control': 'no-store' });
+        return void res.end();
+      }
       // Forget every file this browser kept of tavya: pages it kept before
       // they were sent never-keep reopen with a stylesheet from 2026-11-30
       // and the newest script (task #1312). The console asks once per browser
@@ -6828,7 +6839,7 @@ export class Gateway {
         if (from === undefined || to === undefined) return this.json(res, 400, { error: 'from and to are epoch milliseconds or ISO times' });
         if (step === null) return this.json(res, 400, { error: 'step is a duration: 5m, 1h, 1d or milliseconds' });
         if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) return this.json(res, 400, { error: 'limit is a whole number above 0' });
-        if (kind && !['api', 'transfer', 'web', 'preview'].includes(kind)) return this.json(res, 400, { error: 'kind is api, transfer, web or preview' });
+        if (kind && !['api', 'transfer', 'web', 'preview', 'page'].includes(kind)) return this.json(res, 400, { error: 'kind is api, transfer, web, preview or page' });
         if (to - from > ROUTE_LATENCY_MAX_RANGE_MS) return this.json(res, 400, { error: 'at most 30 days are kept: ask for a shorter range' });
         try {
           return this.json(res, 200, await routeLatencyReport(store, { from, to, ...(q.get('route') ? { route: q.get('route')! } : {}),
@@ -9475,7 +9486,10 @@ export class Gateway {
         // ops/performance-history). Without it, the whole conversation.
         const size = conversationWindowSize(url.searchParams.get('messages'));
         if (size === null) return this.json(res, 400, { error: `messages must be a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
-        return this.json(res, 200, size ? windowedConversation(numbered, size, url.searchParams.get('known') ?? undefined) : numbered);
+        // `chars=N`: of those, only as many of the newest as fit in N characters (at least one).
+        const chars = conversationWindowChars(url.searchParams.get('chars'));
+        if (chars === null) return this.json(res, 400, { error: `chars must be a whole number from 1 to ${CONVERSATION_CHARS_MAX}` });
+        return this.json(res, 200, size ? windowedConversation(numbered, size, url.searchParams.get('known') ?? undefined, chars || undefined) : numbered);
       }
       // More of a transcript, for a page that read a window of it: the messages
       // `before` an index, `after` one (a gap filled downward), or `around` a
@@ -9487,16 +9501,19 @@ export class Gateway {
         const limit = conversationWindowSize(url.searchParams.get('limit'));
         if ((around === null && (at === undefined || at < 0)) || (around !== null && !around) || !limit)
           return this.json(res, 400, { error: `name a message (around) or an index (before, after), and limit a whole number from 1 to ${CONVERSATION_WINDOW_MAX}` });
+        const chars = conversationWindowChars(url.searchParams.get('chars'));
+        if (chars === null) return this.json(res, 400, { error: `chars must be a whole number from 1 to ${CONVERSATION_CHARS_MAX}` });
         // Authorized before anything is looked up: a caller who may not read the
-        // task learns nothing of it, nor of its messages.
-        const view = await api.getTaskView(token, transcriptMatch[1]!);
+        // task learns nothing of it, nor of its messages. Its messages are the
+        // stored view's: nothing else of the per-reader view is needed here.
+        const view = await api.storedTaskView(token, transcriptMatch[1]!);
         if (!view) return this.json(res, 404, { error: 'this task has no conversation yet' });
         const role = url.searchParams.get('role') ?? 'do';
         if (around !== null) {
           const window = conversationAround(view, role, around, limit);
           return window ? this.json(res, 200, window) : this.json(res, 404, { error: 'That message is not in this conversation.' });
         }
-        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at!, limit) : conversationSlice(view, role, at!, limit));
+        return this.json(res, 200, url.searchParams.has('after') ? conversationAfter(view, role, at!, limit) : conversationSlice(view, role, at!, limit, chars || undefined));
       }
       // Agent-authored review HTML is its own document under the untrusted-content
       // sandbox; as a srcdoc it would inherit the console's policy and lose its script.
@@ -9521,12 +9538,18 @@ export class Gateway {
       const attemptsMatch = p.match(/^\/api\/tasks\/([^/]+)\/attempts$/);
       if (attemptsMatch && method === 'GET') {
         const group = (await api.attemptGroup(token, attemptsMatch[1]!));
+        // Each attempt as a list row has it: never its conversation, which the
+        // task's own view reads in windows (pramana#335: its 430 KB came along on every open).
+        const withoutConversation = (view: TaskView) => {
+          const { messages: _messages, transcripts: _transcripts, ...rest } = view;
+          return rest as TaskView;
+        };
         return this.json(res, 200, group ? {
           ...group,
           attempts: (await __asyncCollections.map(group.attempts, async (attempt) => ({
             ...attempt,
             // As the reader may read its needs: a viewer learns only that it needs someone.
-            lastView: attempt.lastView ? await this.needsForReader(token, (await this.withApprovalRequests(attempt.lastView, attempt.id))!) : attempt.lastView,
+            lastView: attempt.lastView ? withoutConversation(await this.needsForReader(token, (await this.withApprovalRequests(attempt.lastView, attempt.id))!)) : attempt.lastView,
           }))),
         } : null);
       }
@@ -10882,12 +10905,14 @@ export class Gateway {
       if (sessMatch && method === 'GET') {
         const id = sessMatch[1]!;
         const metadataOnly = url.searchParams.get('metadata') === '1';
-        const t = (await store.getTask(id));
+        const t = await store.taskMetadataAsync(id);
         // Include the exact effective agent selection captured at queue time (and
         // kept current after an accepted in-flight retune). Besides powering the
         // CLI fork command, the expanded task form uses this to prefill a newly
         // selected fork with the source agent's provider/model/effort.
-        const view = await api.getTaskView(token, id).catch(liveViewUnavailable);
+        // Which sessions there are needs only the stored view; an export (no
+        // `metadata`) also needs where the world is, which the full view says.
+        const view = await (metadataOnly ? api.storedTaskView(token, id) : api.getTaskView(token, id)).catch(liveViewUnavailable);
         const agents = view?.agents;
         const transcriptRoles = (view?.transcripts ?? []).map((transcript) => transcript.role);
         // Agents called in with @ (Agent 1…) keep sessions of their own: forkable too.
@@ -10973,11 +10998,11 @@ export class Gateway {
       const widgetsMatch = p.match(/^\/api\/tasks\/([^/]+)\/widgets$/);
       if (widgetsMatch && method === 'GET') {
         const id = widgetsMatch[1]!;
-        const t = (await store.getTask(id));
-        const live = (await api.getTaskView(token, id).catch(liveViewUnavailable)) ?? t?.lastView;
-        if (!t || !live) return this.json(res, 200, []);
-        const { cleanedReviewFiles } = await import('../domain/changed-files.js');
-        const view = { ...live, reviewInfo: cleanedReviewFiles(live.reviewInfo) };
+        const t = await store.taskMetadataAsync(id);
+        // Widgets bind the view's published fields (its changed files), so the stored
+        // view is enough: never the per-reader view, rebuilt for each read (pramana#335).
+        const view = (await api.storedTaskView(token, id).catch(liveViewUnavailable)) ?? t?.lastView;
+        if (!t || !view) return this.json(res, 200, []);
         const { resolveWidgets } = await import('../contrib/widgets.js');
         const slot = (url.searchParams.get('slot') ?? 'task-detail') as any;
         const groups = this.deps.contributions
@@ -19773,18 +19798,9 @@ export class Gateway {
   /** Phrases of dictation a person may send (src/agent/transcription.ts). */
   private transcriptionAdmission?: import('../agent/transcription.js').TranscriptionAdmission;
   /** Reports a person may file: 20 an hour each. Each is one write to a counted event. */
-  private errorReportAdmission = (() => {
-    const recent = new Map<string, number[]>();
-    return { admit: (by: string): boolean => {
-      const now = Date.now();
-      const kept = (recent.get(by) ?? []).filter((at) => now - at < 3600_000);
-      if (kept.length >= 20) { recent.set(by, kept); return false; }
-      kept.push(now);
-      recent.delete(by); recent.set(by, kept);
-      if (recent.size > 5_000) recent.delete(recent.keys().next().value!);
-      return true;
-    } };
-  })();
+  private errorReportAdmission = hourlyAdmission(20);
+  /** A page reports its load once: a person opening 120 pages an hour is already far beyond any use. */
+  private pageTimingAdmission = hourlyAdmission(120);
   /** Who may follow a report: its sender, the other agents of the task that
    *  sent it and whoever can read that task, and those who can read the
    *  project reports go to. */
@@ -20338,6 +20354,20 @@ async function cleanupExpiredResourceUploads(store: Store,
     } catch { continue; } // preserve metadata so a temporarily unavailable customer bucket can be retried
     await discardResourceUpload(store, upload, objects, resources.storageLocationService());
   }
+}
+
+/** At most `limit` admissions per sender in any hour, remembering the latest 5,000 senders. */
+function hourlyAdmission(limit: number): { admit(by: string): boolean } {
+  const recent = new Map<string, number[]>();
+  return { admit: (by: string): boolean => {
+    const now = Date.now();
+    const kept = (recent.get(by) ?? []).filter((at) => now - at < 3600_000);
+    if (kept.length >= limit) { recent.set(by, kept); return false; }
+    kept.push(now);
+    recent.delete(by); recent.set(by, kept);
+    if (recent.size > 5_000) recent.delete(recent.keys().next().value!);
+    return true;
+  } };
 }
 
 /** A `from`/`to` of /api/metrics/latency: epoch ms or an ISO time. */

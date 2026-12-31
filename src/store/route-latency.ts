@@ -5,7 +5,7 @@
 //
 //   bucket      start of the 5-minute bucket (epoch ms, UTC)
 //   route       the template (`GET /api/tasks/:id`): no id, name, path or query
-//   kind        api | transfer | web | preview (src/domain/route-template.ts)
+//   kind        api | transfer | web | preview | page (src/domain/route-template.ts; page: src/domain/page-timings.ts)
 //   count       requests answered or given up in the bucket
 //   errors      answered 5xx; aborted: closed before an answer (499);
 //   rejected    answered 4xx

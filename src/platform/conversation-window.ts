@@ -9,6 +9,8 @@ import type { Message, TaskView } from '../domain/types.js';
 
 /** The most messages one read returns. */
 export const CONVERSATION_WINDOW_MAX = 1000;
+/** The most a `chars` budget may name (the console asks for far less). */
+export const CONVERSATION_CHARS_MAX = 10_000_000;
 
 type Transcript = { role: string; label: string; messages: Message[] };
 type Conversation = { messages?: Message[]; transcripts?: Transcript[] };
@@ -29,13 +31,27 @@ export type WindowedConversation<T extends Conversation> = Omit<T, 'messages' | 
   conversationWindow: ConversationWindow;
 };
 
+/** How much of a message a `chars` budget counts: what the page draws of it. */
+const messageChars = (message: Message) => (message.text?.length ?? 0) + ((message.images?.length ?? 0) + (message.files?.length ?? 0)) * 200;
+/** Where the messages before `end` (from `from` at most) start once they fit in `chars`: at least one. */
+function fitChars(all: Message[], from: number, end: number, chars: number): number {
+  let used = 0, start = end;
+  while (start > from && (start === end || used + messageChars(all[start - 1]!) <= chars)) used += messageChars(all[--start]!);
+  return start;
+}
+
 /** `view` with only the newest `size` messages of each transcript. `known`: the
- * revision the caller holds; when it is current the messages are left out. */
-export function windowedConversation<T extends Conversation>(view: T, size: number, known?: string): WindowedConversation<T> {
+ * revision the caller holds; when it is current the messages are left out.
+ * `chars`: fewer still, as many of the newest as fit in that many characters
+ * of text, and at least one, so a conversation of long messages draws its
+ * latest at once and reads the rest as the reader scrolls up (pramana#335: 54
+ * messages of 200 KB, all read and drawn before any of them showed). */
+export function windowedConversation<T extends Conversation>(view: T, size: number, known?: string, chars?: number): WindowedConversation<T> {
   const { messages = [], transcripts, ...rest } = view;
   const roles: ConversationWindow['roles'] = {};
   const tail = (role: string, all: Message[]) => {
-    const from = Math.max(0, all.length - size);
+    const newest = Math.max(0, all.length - size);
+    const from = chars ? fitChars(all, newest, all.length, chars) : newest;
     roles[role] = { from, total: all.length };
     return all.slice(from);
   };
@@ -45,7 +61,7 @@ export function windowedConversation<T extends Conversation>(view: T, size: numb
     ? { role, label, sameAsMessages: true as const }
     : { role, label, messages: tail(role, own) });
   const revision = createHash('sha256')
-    .update(JSON.stringify([size, roles, windowMessages, windowTranscripts]))
+    .update(JSON.stringify([size, chars ?? 0, roles, windowMessages, windowTranscripts]))
     .digest('base64url').slice(0, 22);
   if (known === revision) return { ...rest, conversationWindow: { revision, unchanged: true, roles } };
   return { ...rest, messages: windowMessages, ...(windowTranscripts ? { transcripts: windowTranscripts } : {}),
@@ -56,12 +72,13 @@ type Readable = Pick<TaskView, 'messages' | 'transcripts'>;
 const transcript = (view: Readable, role: string): Message[] =>
   role === 'do' ? view.messages ?? [] : view.transcripts?.find((t) => t.role === role)?.messages ?? [];
 
-/** The `limit` messages of `role`'s transcript before index `before`. */
-export function conversationSlice(view: Readable, role: string, before: number, limit: number)
+/** The `limit` messages of `role`'s transcript before index `before`; with
+ * `chars`, only as many of them as fit in that many characters (at least one). */
+export function conversationSlice(view: Readable, role: string, before: number, limit: number, chars?: number)
   : { role: string; from: number; total: number; messages: Message[] } {
   const all = transcript(view, role);
   const end = Math.max(0, Math.min(before, all.length));
-  const from = Math.max(0, end - limit);
+  const from = chars ? fitChars(all, Math.max(0, end - limit), end, chars) : Math.max(0, end - limit);
   return { role, from, total: all.length, messages: all.slice(from, end) };
 }
 
@@ -93,4 +110,12 @@ export function conversationWindowSize(raw: string | null): number | null {
   if (raw === null || raw === '') return 0;
   const size = Number(raw);
   return Number.isSafeInteger(size) && size >= 1 && size <= CONVERSATION_WINDOW_MAX ? size : null;
+}
+
+/** A `chars` query value: 0 when absent, null when it is not a whole number
+ * from 1 to CONVERSATION_CHARS_MAX. */
+export function conversationWindowChars(raw: string | null): number | null {
+  if (raw === null || raw === '') return 0;
+  const chars = Number(raw);
+  return Number.isSafeInteger(chars) && chars >= 1 && chars <= CONVERSATION_CHARS_MAX ? chars : null;
 }

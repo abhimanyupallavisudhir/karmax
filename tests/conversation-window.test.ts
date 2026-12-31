@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Message, TaskView } from '../src/domain/types.js';
-import { conversationAfter, conversationAround, conversationSlice, windowedConversation } from '../src/platform/conversation-window.js';
+import { conversationAfter, conversationAround, conversationSlice, conversationWindowChars, windowedConversation } from '../src/platform/conversation-window.js';
 import { Store } from '../src/store/db.js';
 import { TokenAuthority } from '../src/platform/tokens.js';
 import { KarmaxApi } from '../src/platform/api.js';
@@ -64,6 +64,26 @@ describe('conversation window', () => {
     expect(conversationSlice(view, 'do', 3, 50)).toEqual({ role: 'do', from: 0, total: 10, messages: messages.slice(0, 3) });
     expect(conversationSlice(view, 'resolve', 3, 2)).toEqual({ role: 'resolve', from: 1, total: 3, messages: resolve.slice(1, 3) });
     expect(conversationSlice(view, 'merge', 3, 2)).toEqual({ role: 'merge', from: 0, total: 0, messages: [] });
+  });
+
+  it('keeps only as many of the newest as fit in a budget of characters, and always the newest (pramana#335)', () => {
+    // 54 messages of 200 KB were all read and drawn before any showed: long ones come a few at a time.
+    const long = (i: number, chars: number) => ({ ...message(i), text: 'x'.repeat(chars) }) as Message;
+    const messages = [long(0, 5000), long(1, 30_000), long(2, 8000), long(3, 10_000), { ...long(4, 1000), images: [{ id: 'a', mediaType: 'image/png', bytes: 10 }] } as Message];
+    const view = { messages, transcripts: [{ role: 'do', label: 'Do agent', messages }] };
+    const windowed = windowedConversation(view, 100, undefined, 20_000);
+    expect(windowed.messages!.map((m) => m.id)).toEqual(['m2', 'm3', 'm4']); // 8000 + 10000 + 1000 + an image's 200
+    expect(windowed.conversationWindow.roles.do).toEqual({ from: 2, total: 5 });
+    // The count still bounds it, and a budget smaller than the newest message still sends that message.
+    expect(windowedConversation(view, 2, undefined, 1_000_000).messages!.map((m) => m.id)).toEqual(['m3', 'm4']);
+    expect(windowedConversation({ messages: [long(0, 90_000)] }, 100, undefined, 10).messages!.map((m) => m.id)).toEqual(['m0']);
+    // A different budget is a different window: its revision differs.
+    expect(windowed.conversationWindow.revision).not.toBe(windowedConversation(view, 100).conversationWindow.revision);
+    // Earlier messages by the same budget.
+    expect(conversationSlice(view, 'do', 3, 50, 15_000).from).toBe(2);
+    expect(conversationSlice(view, 'do', 2, 50, 10).messages.map((m) => m.id)).toEqual(['m1']);
+    expect([conversationWindowChars(null), conversationWindowChars('40000'), conversationWindowChars('0'), conversationWindowChars('1.5'),
+      conversationWindowChars('99999999')]).toEqual([0, 40_000, null, null, null]);
   });
 
   it('reads a window around one message by its id, and onward from an index: a jump never reads what lies between', () => {
@@ -143,6 +163,17 @@ describe('the task view route', () => {
     const moved = await f.get(`/api/tasks/${f.task.id}?messages=5&known=${windowed.body.conversationWindow.revision}`);
     expect(moved.body.messages.map((m: Message) => m.id)).toEqual(['m8', 'm9', 'm10', 'm11', 'm12']);
     expect(moved.body.conversationWindow.roles.do).toEqual({ from: 8, total: 13 });
+  });
+
+  it('serves a window by characters too, for the view and for earlier messages', async () => {
+    const f = await fixture();
+    const windowed = await f.get(`/api/tasks/${f.task.id}?messages=5&chars=20`);
+    expect(windowed.body.messages.map((m: Message) => m.id)).toEqual(['m10', 'm11']);
+    expect(windowed.body.conversationWindow.roles).toEqual({ do: { from: 10, total: 12 } });
+    expect((await f.get(`/api/tasks/${f.task.id}?messages=5&chars=lots`)).status).toBe(400);
+    const earlier = await f.get(`/api/tasks/${f.task.id}/transcript?role=do&before=7&limit=5&chars=18`);
+    expect(earlier.body).toEqual({ role: 'do', from: 5, total: 12, messages: f.messages.slice(5, 7) });
+    expect((await f.get(`/api/tasks/${f.task.id}/transcript?role=do&before=7&limit=5&chars=-1`)).status).toBe(400);
   });
 
   it('serves earlier messages to those who may read the task', async () => {

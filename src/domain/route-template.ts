@@ -13,7 +13,7 @@ import { ROUTE_WORDS } from './route-words.js';
  * is `:id`. A person's own names (a repository, a skill, a secret, a file)
  * never survive, and the number of templates is bounded by the routes'.
  */
-export type RouteKind = 'api' | 'transfer' | 'web' | 'preview';
+export type RouteKind = 'api' | 'transfer' | 'web' | 'preview' | 'page';
 export interface RouteTemplate { route: string; kind: RouteKind }
 
 const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS',
