@@ -6,7 +6,7 @@
 // reader scrolls up; and each load reports how long it took to draw.
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import type { Browser, Request } from 'playwright';
+import type { Browser, BrowserContext, Request } from 'playwright';
 import type { Message, TaskView } from '../src/domain/types.js';
 import { consoleRequest, hostedGateway, launchChromium, openConsole, signIn, type HostedGateway } from './helpers/browser.js';
 
@@ -55,11 +55,17 @@ function largeTask(owner: { organization: { id: string } }, context: Parameters<
   })();
 }
 
+/** A load is counted only in a browser a person uses, not one a script drives
+ *  (navigator.webdriver, as under Playwright): these tests count theirs. */
+const asAPerson = (context: BrowserContext) =>
+  context.addInitScript(() => Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false }));
+
 it('draws a large task’s header, message box and newest messages first, and earlier ones as the reader scrolls up', async () => {
   const owner = await g.owner({ name: 'Ada', email: 'ada@example.test', password: PASSWORD, organization: 'Acme' });
   const { page, errors, step, context } = await openConsole(browser, { ip: '192.0.2.81', viewport: { width: 1440, height: 900 } });
   try {
     await signIn(context, g.url, 'ada@example.test', PASSWORD);
+    await asAPerson(context);
     const { taskId, num } = await largeTask(owner, context);
     const sizes = new Map<string, number>();
     page.on('response', async (response) => {
@@ -118,6 +124,8 @@ it('is never blank: the shell shows before the console’s script arrives, and s
   const { page, step, context } = await openConsole(browser, { ip: '192.0.2.82', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     await signIn(context, g.url, 'ada@example.test', PASSWORD);
+    const reports: string[] = [];
+    page.on('request', (request) => { if (request.url().endsWith('/api/console/timings')) reports.push(request.url()); });
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     await page.route(/\/app\.js(\?|$)/, async (route) => { await held; await route.continue(); });
@@ -136,7 +144,11 @@ it('is never blank: the shell shows before the console’s script arrives, and s
     await step('and gives way to the console once it draws', async () => {
       release();
       await page.locator('.rail, .sidebar').first().waitFor();
-      await expect.poll(() => page.locator('#boot-shell').isVisible()).toBe(false);
+      await expect.poll(() => page.locator('#boot-shell').count()).toBe(0); // gone, not only hidden
+      await expect.poll(() => page.locator('#boot-shell, [role="status"][aria-busy="true"]').count()).toBe(0);
+      // A browser a script drives (navigator.webdriver) is no one waiting: no load counted.
+      await page.waitForTimeout(500);
+      expect(reports).toEqual([]);
     });
   } finally {
     await context.close();
@@ -147,6 +159,7 @@ it('says it could not load when the console’s script fails even after reloadin
   const { page, step, context } = await openConsole(browser, { ip: '192.0.2.83', viewport: { width: 1440, height: 900 } });
   try {
     await signIn(context, g.url, 'ada@example.test', PASSWORD);
+    await asAPerson(context);
     const reports: unknown[] = [];
     page.on('request', (request) => { if (request.url().endsWith('/api/console/timings')) reports.push(request.postDataJSON()); });
     await page.route(/\/app\.js(\?|$)/, (route) => route.abort());
@@ -162,7 +175,7 @@ it('says it could not load when the console’s script fails even after reloadin
       await page.unroute(/\/app\.js(\?|$)/);
       await page.locator('#boot-retry').click();
       await page.locator('.rail, .sidebar').first().waitFor();
-      await expect.poll(() => page.locator('#boot-shell').isVisible()).toBe(false);
+      await expect.poll(() => page.locator('#boot-shell').count()).toBe(0);
     });
   } finally {
     await context.close();

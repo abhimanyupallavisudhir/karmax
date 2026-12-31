@@ -7560,7 +7560,9 @@ function markLoad(phase) {
 function sendLoadTimings(how = {}) {
   if (PAGE_LOAD.sent) return;
   PAGE_LOAD.sent = true;
-  if (PAGE_LOAD.hidden || !PAGE_LOAD.phases.shell) return;
+  // A browser driven by a script (the smoke checks, the canary, an agent's
+  // browser, the test suite) is not a person waiting: not counted.
+  if (PAGE_LOAD.hidden || !PAGE_LOAD.phases.shell || navigator.webdriver) return;
   const body = JSON.stringify({ phases: PAGE_LOAD.phases, ...how });
   const build = typeof CONSOLE_BUILD === 'string' && !CONSOLE_BUILD.startsWith('__') ? { 'x-tavya-build': CONSOLE_BUILD } : {};
   fetch('/api/console/timings', { method: 'POST', credentials: 'same-origin', keepalive: true, priority: 'low',

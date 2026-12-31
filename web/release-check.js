@@ -17,7 +17,8 @@
 // page shows its boot shell (index.html). A file that still fails after the
 // reload, or a console script that throws before it draws, says "Couldn't
 // load"; a console that has not drawn after SLOW_MS says "Still loading…";
-// both with Try again. Once the console draws, the shell is hidden (styles.css).
+// both with Try again. Once the console draws, the shell is hidden (styles.css)
+// and removed.
 // Either, and a page left before it drew, is reported as a load that did not draw
 // (POST /api/console/timings, src/domain/page-timings.ts): the blank pages
 // people gave up on are counted, not only the ones that drew.
@@ -55,8 +56,10 @@
   }
 
   // One report per page, and none for a load the browser slowed in a hidden
-  // tab, or for the reload below, which is this page healing itself.
-  var reported = false, reloading = false, hiddenAt = document.visibilityState === 'hidden' ? 0 : null, skip = hiddenAt === 0;
+  // tab, for the reload below, which is this page healing itself, or for a
+  // browser driven by a script (smoke checks, the canary, tests): no one waited.
+  var reported = false, reloading = false, hiddenAt = document.visibilityState === 'hidden' ? 0 : null,
+    skip = hiddenAt === 0 || navigator.webdriver === true;
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'hidden') { if (hiddenAt === null) hiddenAt = performance.now(); }
     else if (hiddenAt !== null) skip = true;
@@ -120,5 +123,12 @@
       location.reload();
     });
     setTimeout(function () { say('slow', 'Still loading…', 'This is taking longer than usual.'); }, SLOW_MS);
+    // Once the console draws, the shell (hidden by then, styles.css) leaves the
+    // page, so nothing reads it as still loading (its role=status, aria-busy).
+    var app = document.getElementById('app'), shell = document.getElementById('boot-shell');
+    if (!app || !shell) return;
+    if (drawn()) return shell.remove();
+    var seen = new MutationObserver(function () { if (drawn()) { seen.disconnect(); shell.remove(); } });
+    seen.observe(app, { childList: true });
   });
 })();
