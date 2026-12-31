@@ -331,11 +331,13 @@ describe.each(storeBackends)('a card raised mid-turn is an ask of its own (perso
     await working(f);
     await card(f, 'el_1', 'Let agents use **google.com** in your browser?');
     const [row] = await f.inbox();
-    expect(row).toMatchObject({ kind: 'approval-requested', urgency: 'high', actionable: true, unread: true });
+    // A site lend raised from the person's own browser: its page waits there, so tavya's floor makes it critical
+    // whatever the agent asked (wiki features/ask-loudness, rule 2).
+    expect(row).toMatchObject({ kind: 'approval-requested', urgency: 'critical', floor: 'live-flow', actionable: true, unread: true });
     expect(await f.rings(row!.id)).toEqual({ push: 0 });
     // What a device shows: plain words, no markdown.
     expect((await f.store.inboxAsks([row!])).get(row!.id)).toBe('Owner’s browser asks: Let agents use google.com in your browser?');
-    expect([...(await f.store.attentionAsks('owner', f.organization.id)).entries()]).toEqual([[f.task.id, expect.objectContaining({ kinds: ['approval-requested'], urgency: 2 })]]);
+    expect([...(await f.store.attentionAsks('owner', f.organization.id)).entries()]).toEqual([[f.task.id, expect.objectContaining({ kinds: ['approval-requested'], urgency: 3 })]]);
     // The agent works on (its turn's own ticks), and the person reads it on the task's page: still theirs to answer.
     await working(f);
     await f.store.markInbox('owner', row!.id, false);
@@ -358,7 +360,7 @@ describe.each(storeBackends)('a card raised mid-turn is an ask of its own (perso
     f.advance(10_000);
     await card(f, 'el_2', 'Click **“Authorize APIs”** on **google.com** in your browser? It changes an account’s security.');
     const [second] = await f.inbox();
-    expect(second).toMatchObject({ kind: 'approval-requested', urgency: 'high', unread: true });
+    expect(second).toMatchObject({ kind: 'approval-requested', urgency: 'critical', unread: true });
     expect(second!.id).not.toBe(first!.id);
     expect(await f.rings(second!.id)).toEqual({ push: RING_FLOOR_MS - 16_000 });
     await f.deliverAll();
