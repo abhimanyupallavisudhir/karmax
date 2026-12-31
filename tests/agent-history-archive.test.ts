@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -249,8 +249,8 @@ for (const name of BACKENDS) describe(`agent history archive (${name})`, () => {
     f.setNow(NOW + 2 * DAY);
     const archive = f.archive as any;
     const local = archive.localSessions.bind(archive);
-    archive.localSessions = () => {
-      const units = local();
+    archive.localSessions = async () => {
+      const units = await local();
       fs.appendFileSync(transcript, 'x');
       fs.utimesSync(transcript, new Date(OLD), new Date(OLD));
       return units;
@@ -258,6 +258,29 @@ for (const name of BACKENDS) describe(`agent history archive (${name})`, () => {
     expect((await f.archive.run({ days: 30 })).archived.sessions).toBe(0);
     expect(fs.existsSync(transcript)).toBe(true);
     expect(await f.store.agentHistoryArchives(CLAUDE_ID)).toEqual([]);
+  });
+
+  it('scans and reads the host\'s histories without blocking the event loop', async () => {
+    // It runs right after a deploy, when the host's disk is busiest: its
+    // synchronous walk held tavya.io's new app still for 2.3 s (#1897).
+    backend = name;
+    const f = await fixture();
+    claudeSession(f);
+    codexRollout(f, CODEX_BASE);
+    codexRollout(f, CODEX_LEAF, CODEX_BASE);
+    await f.task('Finished', 'done', NOW - 40 * DAY, CLAUDE_ID);
+    const inHomes = (target: unknown) => typeof target === 'string' && target.startsWith(f.root);
+    const spies = [vi.spyOn(fs, 'readdirSync'), vi.spyOn(fs, 'lstatSync'), vi.spyOn(fs, 'openSync'), vi.spyOn(fs, 'readFileSync')];
+    try {
+      const sessions = await (f.archive as any).localSessions();
+      expect(sessions.map((unit: any) => `${unit.provider}:${unit.session}:${unit.files.length}:${unit.bases.join(',')}`).sort())
+        .toEqual([`claude:${CLAUDE_ID}:2:`, `codex:${CODEX_BASE}:1:`, `codex:${CODEX_LEAF}:1:${CODEX_BASE}`]);
+      // Hashing and uploading read the files asynchronously too.
+      expect((await f.archive.run({ days: 30 })).archived.sessions).toBe(3);
+      for (const spy of spies) expect(spy.mock.calls.filter(([target]) => inHomes(target))).toEqual([]);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 
   it('settles files an interrupted archive set aside', async () => {
