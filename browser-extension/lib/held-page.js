@@ -13,21 +13,25 @@ export const HELD_HEADERS = [
   { name: 'X-Content-Type-Options', value: 'nosniff' },
 ];
 
+import { cameFromWords, signInAddress } from './policy.js';
+
 const escape = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 /**
- * What a held page says: `{title, line, link?}`.
+ * What a held page says: `{title, line, came?, link?}`.
  * - waiting (`ask`, `check`): the site is the person's to lend (`reason` `signed-in`, or `sso` through `via`);
+ *   `came`: where it came from (`from`, a site agents may use; `redirect`: a server's redirect, to `url`), in the ask's words;
  * - blocked: tavya itself (`category: 'tavya'`), or a site the person keeps from agents.
  * `link` (the task's Status in tavya) only while waiting: a blocked site has nothing to decide.
  */
-export function heldWords({ access, site, reason, via, category, link }) {
+export function heldWords({ access, site, reason, via, category, link, from, redirect, url }) {
   const name = site || 'this site';
   if (access === 'ask' || access === 'check') {
     const line = reason === 'sso' && via
       ? `Waiting for your OK to let agents sign in to ${name} with your ${via} account.`
       : `Waiting for your OK to let agents use ${name} as you.`;
-    return { title: `Waiting for your OK · ${name}`, line, ...(link ? { link } : {}) };
+    const came = reason !== 'sso' && site && from && from !== site ? cameFromWords(from, redirect === true && signInAddress(url), name) : undefined;
+    return { title: `Waiting for your OK · ${name}`, line, ...(came ? { came } : {}), ...(link ? { link } : {}) };
   }
   if (category === 'tavya') return { title: 'Not open to agents', line: 'Agents never use tavya itself.' };
   return { title: `Not open to agents · ${name}`, line: `${name} is closed to agents.` };
@@ -48,10 +52,10 @@ body{display:grid;place-items:center;background:var(--paper);color:var(--ink);fo
 main{max-width:420px;width:100%;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:22px 24px}
 .who{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-3);margin-bottom:12px}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--mark)}
-h1{font-size:17px;font-weight:600;margin:0 0 6px}p{margin:0;color:var(--ink)}.after{color:var(--ink-3);font-size:13px;margin-top:10px}
+h1{font-size:17px;font-weight:600;margin:0 0 6px}p{margin:0;color:var(--ink)}.came{color:var(--ink-3);margin-top:2px}.after{color:var(--ink-3);font-size:13px;margin-top:10px}
 a{display:inline-block;margin-top:14px;color:var(--accent);text-decoration:none;font-weight:500}a:hover{text-decoration:underline}
 </style></head><body><main><div class="who"><span class="dot"></span>tavya</div>
-<h1>${escape(verdict.site || words.title)}</h1><p>${escape(words.line)}</p>${after ? `<p class="after">${escape(after)}</p>` : ''}${
+<h1>${escape(verdict.site || words.title)}</h1><p>${escape(words.line)}</p>${words.came ? `<p class="came">${escape(words.came)}</p>` : ''}${after ? `<p class="after">${escape(after)}</p>` : ''}${
   words.link ? `<a href="${escape(words.link)}" rel="noreferrer">Open in tavya</a>` : ''}
 </main></body></html>`;
 }

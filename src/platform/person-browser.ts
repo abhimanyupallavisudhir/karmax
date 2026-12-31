@@ -16,6 +16,7 @@ import { siteMatches } from '../domain/site-domains.js';
 import type { Store } from '../store/db.js';
 import type { BrowserConnection, BrowserHub, BrowserKind, BrowserResult } from '../gateway/browser-hub.js';
 import { siteAccess } from '../../browser-extension/lib/policy.js';
+import { siteCame, type SiteCame } from '../domain/site-came.js';
 import { normalizeSharing, possessive, sharingAllows, sharingShows, widensSharing, type PersonalSharing } from '../domain/personal-items.js';
 import { lentSites, siteLent } from './lent.js';
 import { recordOnce } from './agent-actions.js';
@@ -650,8 +651,10 @@ export class PersonBrowser {
           // judged it by categories of its own (an older one, tavya-error df96fe87b088163d). Nothing to borrow: its policy names the site now.
           // A page held on its way there (tavya's held page in that tab; a browser from 1.9.0 says which): it goes on by itself once lent.
           const held = result.acted === true && result.method === 'GET' && typeof result.page_id === 'number' ? result.page_id : undefined;
+          // Where its page came from (extension 1.10.0+: a site, wording only), so the ask can say so (wikipedia.org → wikimedia.org).
+          const came = siteCame(result, site, siteOf);
           if (!(await this.nameRefused(connection, site)))
-            await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined, held);
+            await this.borrowSite(context, site, result.reason === 'sso' ? 'sso' : 'signed-in', typeof result.via === 'string' ? result.via : undefined, held, came);
           // Lent now, and its page is held on the way: that page goes on (never a second tab for new_page; unless it already went by itself).
           if (held !== undefined) {
             if (command.name !== 'new_page' && command.name !== 'navigate_page') went = `Done; the page then went to ${site}, which ${ownerName} has lent to agents.`;
@@ -720,13 +723,13 @@ export class PersonBrowser {
    * used: borrowed only with a yes (wiki features/simple-permissions), asked through the one identity request
    * (Authorizer first). Lent already, or lent now: returns. Else `Waiting` (the request) or refused (declined).
    */
-  private async borrowSite(context: Context, site: string, reason: 'signed-in' | 'sso', via?: string, held?: number): Promise<void> {
+  private async borrowSite(context: Context, site: string, reason: 'signed-in' | 'sso', via?: string, held?: number, came?: SiteCame): Promise<void> {
     const { owner, task } = context;
     // A renewal its owner allowed covers Claude's own sites for its task.
     if (context.renewing && RENEWAL_SITES.includes(site)) { await this.grantRenewalSites(owner, task.id, [site]); return; }
     if (await siteLent(this.deps.store, owner, site)) return;
     const outcome = await this.deps.borrow({ token: context.input.token, taskId: task.id, projectId: task.projectId, organizationId: context.organizationId,
-      owner, site: { site, reason, ...(via ? { from: via } : {}) } });
+      owner, site: { site, reason, ...(via ? { from: via } : {}), ...(came ? { came } : {}) } });
     if (outcome.status === 'granted') { await this.pushPolicies(owner); return; }
     if (outcome.status === 'denied') {
       await this.record(context, site, 'declined');
@@ -737,7 +740,7 @@ export class PersonBrowser {
     const page = held !== undefined ? ` Page ${held} waits on its way there and goes on by itself once it is lent: don’t open it again.` : '';
     throw new Waiting(outcome.requestId, reason === 'sso'
       ? `Signing in to ${site} with ${via ?? 'another account'} uses ${possessive(context.ownerName)} identity: asked them (or their Authorizer) to lend ${site} to agents.${page} Pause; you are woken when they answer.`
-      : `${possessive(context.ownerName)} Chrome is signed in to ${site}: asked them (or their Authorizer) to lend it to agents.${page} Pause; you are woken when they answer.`);
+      : `${possessive(context.ownerName)} Chrome is signed in to ${site}${came ? ` (the page went there from ${came.from})` : ''}: asked them (or their Authorizer) to lend it to agents.${page} Pause; you are woken when they answer.`);
   }
 
   /** The task's address in the console (its pages' links add `#tab-<page>`); `tab`: one of its tabs (its Status: a held page's link). */

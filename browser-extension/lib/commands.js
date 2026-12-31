@@ -9,7 +9,7 @@
 // sign-on into a site not yet lent. The person lends the site once, and tavya sends the command again.
 // A navigation stopped on its way (a redirect, a link) leaves the tab on tavya's held page (lib/held-page.js), never
 // on Chrome's "blocked by Chrome", and goes on by itself once the site is lent (resumeHeld, on tavya's new policy).
-import { siteAccess, ssoTarget, hostOf } from './policy.js';
+import { siteAccess, ssoTarget, hostOf, siteKey } from './policy.js';
 import { heldBody, HELD_HEADERS } from './held-page.js';
 
 const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
@@ -159,9 +159,12 @@ export function agentCommands(host) {
 
   /** Refuse a page (or a navigation's target) agents may not use; name what the agent may do about it.
    * `acted`: the command already did what it was asked (a click whose page then went there); else nothing happened.
-   * A site the person has not lent is `needs_site`: tavya asks them, lends it on a yes and sends the command again. */
-  function refusal(verdict, url, { acted = false, method, pageId } = {}) {
+   * A site the person has not lent is `needs_site`: tavya asks them, lends it on a yes and sends the command again.
+   * `came`: a navigation held on its way there, where it came from (`from`: a site, never an address; `redirect`: a
+   * server's redirect took it there), so tavya's ask can say so (wiki features/simple-permissions § Where it came from). */
+  function refusal(verdict, url, { acted = false, method, pageId, came } = {}) {
     const extra = { site: verdict.site, url, acted, ...(method ? { method } : {}), ...(typeof pageId === 'number' ? { page_id: pageId } : {}),
+      ...(came?.from && came.from !== verdict.site ? { from: came.from, ...(came.redirect ? { redirect: true } : {}) } : {}),
       ...(verdict.reason ? { reason: verdict.reason } : {}),
       ...(verdict.via ? { via: verdict.via } : {}), ...(verdict.category ? { category: verdict.category } : {}) };
     if (verdict.access === 'ask' || verdict.access === 'check') {
@@ -187,13 +190,13 @@ export function agentCommands(host) {
     let { url } = await cdp.location(tabId);
     const target = blocked?.url ?? url;
     const verdict = await tabAccess(tabId, target);
-    if (verdict.access !== 'allowed') throw refusal(verdict, target, { method: blocked?.method });
+    if (verdict.access !== 'allowed') throw refusal(verdict, target, { method: blocked?.method, came: blocked?.came });
     if (blocked && await goOn(tabId)) {
       // It may be stopped again on the way (a redirect to another site): asked about in turn.
       ({ url } = await cdp.location(tabId));
       const next = entry.blocked?.url ?? url;
       const now = await tabAccess(tabId, next);
-      if (now.access !== 'allowed') throw refusal(now, next, { method: entry.blocked?.method });
+      if (now.access !== 'allowed') throw refusal(now, next, { method: entry.blocked?.method, came: entry.blocked?.came });
       return { url, site: now.site };
     }
     return { url, site: verdict.site };
@@ -236,6 +239,22 @@ export function agentCommands(host) {
     return went;
   }
 
+  /**
+   * Where a navigation held in this tab came from: the site of the page that a server's redirect took on
+   * (`redirect`: Fetch names the request that caused it; its address is the last one let through in this tab),
+   * else of the page the tab shows (a link, or the page's own script). Only a site, never an address, and only a
+   * web page's: wording for tavya's ask, never a reason to lend anything.
+   */
+  async function cameFrom(tabId, entry, params) {
+    const redirect = typeof params.redirectedRequestId === 'string' && params.redirectedRequestId !== '' && typeof entry.going === 'string';
+    const before = redirect ? entry.going : (await cdp.location(tabId).catch(() => ({}))).url;
+    if (typeof before !== 'string' || !/^https?:/i.test(before)) return undefined;
+    // A site agents may use (lent, or open): judged by the policy alone (no look at sign-in data while Fetch holds the tab).
+    if ((await access(before, undefined, tabId, { quick: true }).catch(() => ({ access: 'blocked' }))).access === 'blocked') return undefined;
+    const from = siteKey(before);
+    return from ? { from, ...(redirect ? { redirect: true } : {}) } : undefined;
+  }
+
   /** Where a held page's link goes: the task's Status in tavya (where its request is decided), on tavya's own host only,
    * and only where the host can open it in a tab of the person's. */
   async function heldLink(taskId) {
@@ -263,11 +282,11 @@ export function agentCommands(host) {
     const files = entry.downloads.splice(0);
     const notes = entry.notes.splice(0);
     if (entry.blocked) {
-      const { url, method } = entry.blocked;
+      const { url, method, came } = entry.blocked;
       const verdict = await tabAccess(tabId, url);
       // Still held (its tab shows tavya's held page): it goes on by itself once lent (resumeHeld), or on the next command.
       if (verdict.access !== 'allowed') {
-        const error = refusal(verdict, url, { acted: true, method, pageId });
+        const error = refusal(verdict, url, { acted: true, method, pageId, came });
         throw Object.assign(error, { extra: { ...error.extra, notes } });
       }
       // Lent meanwhile: it goes on now.
@@ -492,7 +511,7 @@ export function agentCommands(host) {
         // Not allowed yet: nothing happened, and the stopped navigation still waits for the person's answer.
         if (verdict.access !== 'allowed') {
           if (resuming) state.blocked = stopped;
-          throw refusal(verdict, target, resuming ? { method: stopped.method } : {});
+          throw refusal(verdict, target, resuming ? { method: stopped.method, came: stopped.came } : {});
         }
         state.loading = true;
         if (type === 'reload') await cdp.send(tabId, 'Page.reload', {});
@@ -709,13 +728,18 @@ export function agentCommands(host) {
           return cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' });
         }
         const verdict = main ? await tabAccess(tabId, url).catch(() => ({ access: 'ask', site: hostOf(url) })) : { access: 'allowed' };
-        if (verdict.access === 'allowed') return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+        if (verdict.access === 'allowed') {
+          // Where its next hop comes from, if a redirect takes it on to a site not lent.
+          if (main) entry.going = url;
+          return cdp.send(tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+        }
         // Held: tavya's page in its place, saying why (never Chrome's "blocked by Chrome").
         const link = verdict.access === 'blocked' ? undefined : await heldLink(await host.taskOf(tabId)).catch(() => undefined);
-        entry.blocked = { url, method: params.request.method };
+        const came = await cameFrom(tabId, entry, params);
+        entry.blocked = { url, method: params.request.method, ...(came ? { came } : {}) };
         entry.held = { url, ...(link ? { link } : {}) };
         return cdp.send(tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 200, responseHeaders: HELD_HEADERS,
-          body: heldBody({ ...verdict, ...(link ? { link } : {}) }) })
+          body: heldBody({ ...verdict, url, ...(came ? { from: came.from, redirect: came.redirect } : {}), ...(link ? { link } : {}) }) })
           .catch(() => cdp.send(tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }));
       })().catch(() => {});
     } else if (method === 'Page.windowOpen') {

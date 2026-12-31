@@ -226,6 +226,7 @@ import type { BookmarkView } from '../domain/bookmarks.js';
 import { OWN_AGENT, statusTask, statusWaitsOn, todoClosed, waitsOnTask, type StatusAttachment, type StatusNow, type TodoItemView, type TodoList, type TodoRow } from '../domain/todos.js';
 import { TaskNeedsWatch, coarseNeeds } from './task-needs.js';
 import { siteRequestLine, vaultAskText, vaultItemName, vaultItemPhrase } from '../domain/vault-ask.js';
+import { siteCameWords } from '../domain/site-came.js';
 import { approverName, money as askMoney, offeredOwners, personalRequestTitle, spendAskTitle, taskRequests, type RawRequest } from './task-asks.js';
 import { askClosuresKey, askDismissalsKey, askOpen, conversationAsks, readAskClosures, readAsksOpenFrom, readAskDismissals, waitSignature, withFormAnswerRef, type AskClosure, type RequestRecord, type AskClosures, type AskDismissals, type AskDismissalState } from '../domain/task-asks.js';
 import type { TodoAskContext } from './task-todos.js';
@@ -9939,7 +9940,7 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
   /** A request for a site of a person's own Chrome (wiki features/simple-permissions): the Authorizer they chose decides first. */
   private async routePersonalSite(task: TaskRecord, request: CredentialAccessRequest, organizationId: string, named?: string[]): Promise<void> {
     const owner = request.ownerUserId!;
-    const { site, reason, from, personOnly } = request.site!;
+    const { site, reason, from, personOnly, came } = request.site!;
     const ownerName = (await this.deps.store.userDisplayName(owner)) ?? 'its owner';
     const app = reason === 'app' ? from ?? site.replace(/^app:/, '') : undefined;
     // An app only its owner may lend (the Terminal): it waits for them; no Authorizer is called.
@@ -9953,7 +9954,8 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
     const requesterName = requester ? (await this.deps.store.userDisplayName(requester)) ?? 'a member' : 'nobody';
     const ask = site === '*' ? `Let ${possessive(requesterName)} tasks use ${possessive(ownerName)} Chrome?`
       : app ? `Let agents use ${app} as ${ownerName}?`
-      : reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with ${possessive(ownerName)} ${from}` : ` as ${ownerName}`}?` : `Let agents use ${site} as ${ownerName}?`;
+      : reason === 'sso' ? `Let agents sign in to ${site}${from ? ` with ${possessive(ownerName)} ${from}` : ` as ${ownerName}`}?`
+      : `Let agents use ${site} as ${ownerName}?${came ? ` ${siteCameWords(came)}` : ''}`;
     const lends = site === '*' ? `lends ${possessive(ownerName)} Chrome to every task acting for ${requesterName}`
       : app ? `lends ${app} on ${possessive(ownerName)} computer to every task acting for them`
       : `lends ${site} in ${possessive(ownerName)} Chrome to every task acting for them`;
@@ -9961,7 +9963,8 @@ Read the task (get_task, get_conversation) before you decide. Resolve the reques
       `${ask}
 You decide for ${ownerName}. Task #${task.num ?? task.id} (${JSON.stringify(task.title)}) ${site === '*' ? `acts for ${requesterName} and asks to use ${possessive(ownerName)} own Chrome`
   : app ? `uses ${possessive(ownerName)} screen and asks to use ${app}, which holds their signed-in identity (mail, messages, money or passwords)`
-  : reason === 'sso' ? `is signing in to ${site}${from ? ` through ${from}` : ''} in ${possessive(ownerName)} Chrome` : `opened ${site}, where ${possessive(ownerName)} Chrome is signed in`}: agents there act as ${ownerName}.
+  : reason === 'sso' ? `is signing in to ${site}${from ? ` through ${from}` : ''} in ${possessive(ownerName)} Chrome` : `opened ${site}, where ${possessive(ownerName)} Chrome is signed in`}: agents there act as ${ownerName}.${came
+  ? ` Its page got there from ${came.from}${came.signIn ? ' (a redirect to a sign-in page)' : ''}: that says how, not that ${site} is the same account or that ${ownerName} lent it; lending ${site} lends only ${site}.` : ''}
 ${request.why ? `${untrustedBlock('reason from the requesting agent', request.why)}
 ` : ''}
 Read the task (get_task, get_conversation) and judge whether ${ownerName} would want this. Resolve the request exactly once by calling platform_request with POST /api/vault/requests/${request.id}/resolve?organizationId=${organizationId} and body {"action":"always"} (${lends}, until ${ownerName} revokes it) or {"action":"deny"}; if only ${ownerName} should decide, ask them to (below). Then briefly report the decision.`,
