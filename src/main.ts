@@ -64,7 +64,7 @@ import { beginRuntimeLifecycle, endRuntimeLifecycle } from './util/runtime-lifec
 import type { WorldHandle } from './world/types.js';
 import { DeployDrain, SHUTDOWN_BACKSTOP_MS } from './runtime/deploy-drain.js';
 import { foreignProcessesLive, probeForeignAnchors } from './util/process-liveness.js';
-import type { DeliveryChannel, KarmaxEvent } from './domain/types.js';
+import type { DeliveryChannel, KarmaxEvent, TaskRecord, TaskView } from './domain/types.js';
 
 /** Bytes of agent conversation records one hourly run moves to the object store. */
 const HISTORY_ARCHIVE_RUN_BYTES = 8 * 1024 ** 3;
@@ -1080,6 +1080,35 @@ async function main() {
 
   // Reconcile the task index against live workflows (settle anything lost on restart).
   const { reconcileTasks } = await import('./platform/reconcile.js');
+  // No task run reaches Temporal's history limit: one near it is started again
+  // from its stored state, one ended at it is recovered (src/platform/history-guard.ts).
+  const { HistoryGuard } = await import('./platform/history-guard.js');
+  const historyGuard = new HistoryGuard({
+    kvGet: (key) => store.kvGet(key), kvSet: async (key, value) => { await store.kvSet(key, value); },
+    appendEvent: (event) => store.appendEvent(event),
+    renew: (taskId, runId) => api.renewTaskRun(taskId, runId),
+    recover: (taskId) => api.recoverEndedRun(taskId),
+    report: reportError,
+  });
+  // A task waiting out of credits tries again as its credit grows (src/world/credit-waker.ts).
+  const { CreditWaker, waitsForCredit } = await import('./world/credit-waker.js');
+  const { computeCredit } = await import('./world/managed-compute.js');
+  const creditWaker = new CreditWaker({
+    credit: async (organizationId) => (await computeCredit(store, organizationId)).availableMicros,
+    retry: async (taskId) => {
+      if (!waitsForCredit((await store.getTask(taskId))?.lastView)) return false;
+      await client.workflow.getHandle(taskId).signal('retry');
+      return true;
+    },
+  });
+  const reconcileHooks = {
+    running: async (task: TaskRecord, view: TaskView, run: { runId: string; events: number; bytes: number }) => {
+      if (await historyGuard.observe(task, view, run)) return;
+      if (store.hosted && waitsForCredit(view))
+        await creditWaker.observe(task.id, await store.projectOrganizationAsync(task.projectId), view);
+    },
+    historyLimit: async (task: TaskRecord, view: TaskView, runId: string) => { await historyGuard.terminated(task, view, runId); },
+  };
   startupJobs.push(async () => {
     const health = await healCoordinators(client, TASK_QUEUE)
       .catch(() => ({ checked: 0, wedged: [], rebuilt: [], reported: [] }));
@@ -1088,7 +1117,7 @@ async function main() {
     for (const { workflowId, reason } of health.reported)
       console.warn(`  ! Coordinator ${workflowId} is wedged; left alone: ${reason}`);
 
-    const recon = await reconcileTasks(store, client).catch(() => ({ checked: 0, settled: 0 }));
+    const recon = await reconcileTasks(store, client, reconcileHooks).catch(() => ({ checked: 0, settled: 0 }));
     if (recon.settled) console.log(`  • Reconciled ${recon.settled} task(s) lost/finished while offline`);
     // An Authorizer's decide calls that ended while offline (KarmaxApi.settleAvatarCalls).
     await api.settleAvatarCalls().catch((error) => console.warn('  • Could not follow up Authorizer calls:', error));
@@ -1103,7 +1132,7 @@ async function main() {
   // active-and-progressing (and hid the recovery affordance, which requires a
   // failed status) until the next restart, which for a long-lived host is never.
   const reconcileSweep = new AsyncInterval(() => {
-    return reconcileTasks(store, client)
+    return reconcileTasks(store, client, reconcileHooks)
       .then((r) => {
         if (r.settled) console.log(`  • Reconciled ${r.settled} task(s) whose workflow ended without publishing`);
       })

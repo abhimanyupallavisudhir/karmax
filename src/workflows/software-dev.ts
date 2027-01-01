@@ -44,7 +44,7 @@ import {
 import { resetAtFromHint } from '../agent/limits.js';
 import { describeFailure, innermostMessage } from '../domain/failure-text.js';
 import { coordinatorSetting, coordinatorCheckIn, coordinatorRetryMinutes, wakeIntervalText } from '../domain/coordinator.js';
-import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS, DISK_MOVE_WAIT_MS, DISK_MOVE_WAITS, MOVING_TO_BIGGER_COMPUTER } from './failures.js';
+import { isCapacityFailure, isInfraFailure, limitFailureClassification, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_MS, CAPACITY_BACKOFF_MS, CAPACITY_WAIT_LIMIT_MS, INFRA_BACKOFF_MS, PROVIDER_WAIT_MS, PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, WORLD_WAIT_MS, WORLD_WAIT_LIMIT_MS, DISK_MOVE_WAIT_MS, DISK_MOVE_WAITS, MOVING_TO_BIGGER_COMPUTER } from './failures.js';
 import {
   TaskInput,
   TaskView,
@@ -384,6 +384,9 @@ export interface SoftwareDevInput extends TaskInput {
   /** Test override for how many events a run records before it continues as
    * new (CONTINUE_AFTER_EVENTS). */
   continueAfterEvents?: number;
+  /** Test override for how many history bytes a run records before it
+   * continues as new (CONTINUE_AFTER_BYTES). */
+  continueAfterBytes?: number;
   /** Test override for the first reread of the pull requests a task waits for
    * (PULL_REQUEST_RECHECK_MS); later rereads double it, up to a day. */
   pullRequestRecheckMs?: number;
@@ -879,6 +882,15 @@ const PULL_REQUEST_RECHECK_MS = 5 * 60 * 1000;
  * seven times (2026-11-25 to 2026-12-17). The wait now continues as new
  * between rounds once the run has grown, carrying its day's clock. */
 const CAPACITY_WAIT_CONTINUES = 'software-dev-capacity-wait-continues-v1';
+/** The same wait in Setup and Review never reaches a boundary where the run
+ * could continue as new, and each round re-ran the stage: ~75 events and
+ * ~130 KB a round in Review, so a day of 5-minute rounds was 20,000 events and
+ * 38 MB (Uuu #9 reached 75% of the limit on 2026-12-27; Setup waits grew
+ * ~6,000 events a day). Rounds now back off to half an hour (CAPACITY_BACKOFF_MS):
+ * a day's wait costs ~53 rounds in any stage. Nothing waits longer for it: the
+ * compute queue's waker asks the task to try again the moment room frees, and
+ * the credit waker the moment its organization's credit grows. */
+const CAPACITY_WAITS_BACK_OFF = 'software-dev-capacity-waits-back-off-v1';
 
 /**
  * Internal sentinel for cancellation. Throwing a plain Error out of workflow
@@ -3610,7 +3622,8 @@ async function softwareDevImpl(
           if (capacityClock) capacitySince ??= Date.now();
           const capacitySpent = capacityClock ? Date.now() - capacitySince! >= capacityLimit : capacityWaited >= capacityLimit;
           if (isCapacityFailure(err) && !capacitySpent && patched(STAGES_WAIT_FOR_CAPACITY)) {
-            const wait = CAPACITY_WAIT_MS[Math.min(capacityRounds++, CAPACITY_WAIT_MS.length - 1)]!;
+            const rounds = patched(CAPACITY_WAITS_BACK_OFF) ? CAPACITY_BACKOFF_MS : CAPACITY_WAIT_MS;
+            const wait = rounds[Math.min(capacityRounds++, rounds.length - 1)]!;
             capacityWaited += wait;
             attempt--; // waiting for room is not a resolve attempt
             const resume = { status, waitingFor };
@@ -7070,7 +7083,7 @@ Inspect the complete current diff and specifically compare its delta from the re
     const sooner = patched(CONTINUE_SOONER);
     return workflowInfo().historyLength - runStart.events
         >= (input.continueAfterEvents ?? (sooner ? CONTINUE_AFTER_EVENTS : CONTINUE_AFTER_EVENTS_BEFORE))
-      || workflowInfo().historySize - runStart.bytes >= (sooner ? CONTINUE_AFTER_BYTES : CONTINUE_AFTER_BYTES_BEFORE);
+      || workflowInfo().historySize - runStart.bytes >= (input.continueAfterBytes ?? (sooner ? CONTINUE_AFTER_BYTES : CONTINUE_AFTER_BYTES_BEFORE));
   };
   const retryContinuationLater = () => {
     continueRetryAt = workflowInfo().historyLength + CONTINUE_RETRY_EVENTS;

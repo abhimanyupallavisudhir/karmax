@@ -165,3 +165,12 @@ export const WORLD_WAIT_LIMIT_MS = 3 * 3_600_000;
  */
 export const CAPACITY_WAIT_MS = [30_000, 60_000, 120_000, 300_000] as const;
 export const CAPACITY_WAIT_LIMIT_MS = 24 * 3_600_000;
+/**
+ * The same wait's rounds from `software-dev-capacity-waits-back-off-v1`: each
+ * round re-runs the stage and is recorded in the run's history, so a wait of a
+ * day must cost a bounded number of them (~53), whichever stage waits. A task
+ * waiting loses no time by it: the compute queue's waker (src/world/compute-waker.ts)
+ * and the credit waker (src/world/credit-waker.ts) ask it to try again as soon
+ * as room or credit comes.
+ */
+export const CAPACITY_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 600_000, 1_200_000, 1_800_000] as const;

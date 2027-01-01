@@ -13457,6 +13457,58 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     return revived;
   }
 
+  /** Replace a task's running run `runId` by a new run of the same stage, from
+   * its stored state (src/platform/history-guard.ts): what a person's move to
+   * "Waiting for human input" and back does. A run waiting for a person keeps
+   * the question it asked; any other resumes its stage at once. */
+  async renewTaskRun(taskId: string, runId: string): Promise<boolean> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    if (task.workflow !== 'software-dev' && task.workflow !== 'goal')
+      throw new Error(`a ${task.workflow} run cannot be started again from its stored state`);
+    // It continued as new or was replaced since it was described: nothing to renew.
+    const live = await withTimeout(this.deps.client.workflow.getHandle(taskId).describe(), QUERY_TIMEOUT_MS);
+    if (live.runId !== runId || live.status.name !== 'RUNNING') return false;
+    // From here a message for its agent waits for the new run (`renewing`):
+    // the view below is what the new run starts from.
+    this.renewingRuns.add(taskId);
+    try { return await this.renewRun(task); } finally {
+      this.renewingRuns.delete(taskId);
+      void this.flushPendingMessages(taskId);
+    }
+  }
+
+  private async renewRun(task: TaskRecord): Promise<boolean> {
+    const view = await this.transitionSourceView(task);
+    if (['done', 'cancelled', 'failed'].includes(view.status)) return false;
+    // Landing: the outcome of a merge under way is known only to this run
+    // (availableStageTransitions offers nobody a move then either).
+    if (view.state?.lifecycleTransitionBlocked || view.pointOfNoReturnPassed)
+      throw new Error('it is landing its pull requests, which only its own run can finish');
+    const origin = view.state?.humanPauseOrigin as Stage | undefined;
+    const stage: Stage = origin ?? (view.stage === 'escalated' || view.stage === 'resolve' ? 'do' : view.stage);
+    const held = view.waitingFor?.kind === 'human';
+    await this.stopTaskActivity(task, view, "Started again from its stored state: its history neared Temporal's limit");
+    await this.startTransitionReplacement(task, view, stage, held);
+    return true;
+  }
+
+  /** While a run is renewed, a message for its agent is kept (the queue of
+   * wiki features/queued-messages) and handed to the new run: the old one,
+   * stopping, would take it into a history nothing reads again. Held in this
+   * process only: the one that renews is the one that takes messages (a
+   * draining app does neither), and a renewal a crash cut short holds none. */
+  private readonly renewingRuns = new Set<string>();
+  renewing(taskId: string): boolean {
+    return this.renewingRuns.has(taskId);
+  }
+
+  /** Start a task whose run Temporal terminated (at its history limit) again
+   * from its stored state, as its Retry would. */
+  async recoverEndedRun(taskId: string): Promise<void> {
+    await this.recoverFailedTask(taskId);
+  }
+
   private async recoverFailedTask(taskId: string): Promise<void> {
     const task = (await this.deps.store.getTask(taskId));
     const view = task?.lastView;
@@ -13479,7 +13531,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // production incidents were single-repo worktrees and retain enough fields in
     // TaskView to rebuild their plain handle safely. Refuse ambiguous multi-repo or
     // container recovery rather than risking work loss.
-    if (!world) {
+    // A run that ended in Setup before it had a computer has none to keep: its
+    // new run sets one up, with the conversation it had (a co-ordinator woken
+    // while out of credits, #1902).
+    const failedFrom = view.state?.failedFrom as Stage | undefined;
+    const setupAgain = !world && (failedFrom ?? view.stage) === 'setup' && !view.worldPath;
+    if (!world && !setupAgain) {
       const repos = input.project.repos?.filter(Boolean) ?? [];
       if (!view.worldPath || !view.branch) throw new Error('failed task has no preserved world to recover');
       if (input.project.worldProvider === 'container') throw new Error('legacy container task has no recoverable container handle');
@@ -13500,7 +13557,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
           : {}),
       };
     }
-    if (world.kind === 'worktree' && !fs.existsSync(world.root)) throw new Error(`preserved worktree no longer exists: ${world.root}`);
+    if (world?.kind === 'worktree' && !fs.existsSync(world.root)) throw new Error(`preserved worktree no longer exists: ${world.root}`);
     await this.withdrawCoordinatorClaims(task, view);
 
     // Resume in Do whatever stage failed: a run that died mid-Landing may have
@@ -13508,8 +13565,8 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // agent and the landing both re-read the live PRs rather than trusting the
     // checkpoint. The PR set, landing and point of no return carry over, so an
     // authorized landing that failed resumes as an integration repair.
-    const failedFrom = view.state?.failedFrom as Stage | undefined;
-    const checkpoint = (await this.transitionCheckpoint({ ...view, stage: failedFrom ?? view.stage }, 'do'));
+    const resumeStage: Stage = setupAgain ? 'setup' : 'do';
+    const checkpoint = (await this.transitionCheckpoint({ ...view, stage: failedFrom ?? view.stage }, resumeStage));
     const now = Date.now();
     const messages = [...checkpoint.messages, {
       id: `recovery-${now}`,
@@ -13554,7 +13611,7 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     const { failedFrom: _failedFrom, ...recoveredState } = view.state;
     const recovered: TaskView = {
       ...view,
-      stage: 'do',
+      stage: resumeStage,
       status: 'active',
       messages,
       error: undefined,
@@ -14643,7 +14700,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       // One its people may carry on says how (Continue); else Fork from here.
       if (view && view.status !== 'failed' && this.ended(current))
         throw new ConflictError(endedTaskAnswer(view, 'message', continuesInNewTask(current, view)));
-      const offered = !!view && this.projectedActions(view, current).some((action) => action.name === 'followUp');
+      const offered = !!view && this.projectedActions(view, current).some((action) => action.name === 'followUp')
+        && !this.renewing(task.id);
       const queues = conversation === MAIN_AGENT && this.queuesMessages(current, view);
       // The task takes it now (behind any message still kept, which go first).
       // A follow-up offered only to another agent (a hold on Merge) says so.
@@ -14675,6 +14733,8 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
   async flushPendingMessages(taskId: string): Promise<void> {
     let continuation: { task: TaskRecord; rest: PendingMessage[] } | undefined;
     await this.withPendingLock(taskId, async () => {
+      // Its run is being renewed: the new run takes them (renewTaskRun flushes again).
+      if (this.renewing(taskId)) return;
       let queue = await this.readPending(taskId);
       const before = queue.length;
       const continued: Array<{ messageId: string; task: TaskLink }> = [];
