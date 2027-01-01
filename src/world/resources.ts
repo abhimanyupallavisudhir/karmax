@@ -35,7 +35,9 @@ import { VaultItems, itemHandle, type VaultFieldName } from '../autonomy/vault-i
 import { handleRef, recordSecretRefs } from '../autonomy/task-secrets.js';
 import { ensureWorldExcluded } from './secret-exclude.js';
 import { dataFilledDisk, ComputerUnfit } from '../domain/computer-limits.js';
-import { checkWorldDisk, describeDisk, diskWasFull, isDiskFullMessage } from './disk.js';
+import { checkWorldDisk, describeDisk, diskWasFull } from './disk.js';
+import { ensureRoom } from './sync-room.js';
+export { SyncNoRoomError, syncCannotRetry } from './sync-room.js';
 import { filesTopLevelData, onDemandResource, type DataSizer } from './data-disk.js';
 import { choosableResource, dataChoiceOf, onDemandChoice, type DataChoice } from '../domain/task-data.js';
 import { expandPath } from '../util/expand.js';
@@ -200,26 +202,7 @@ export interface SyncWork { checkContinue?: () => Promise<void>; onProgress?: (p
 
 /** Whether merges may trust a copy's manifest (KARMAX_RESOURCE_FAST_SYNC=0 turns it off). */
 export function fastSync(): boolean { return process.env.KARMAX_RESOURCE_FAST_SYNC !== '0'; }
-/** Room left free on a world's disk after bringing data in. */
-const SYNC_HEADROOM_BYTES = 1024 ** 3;
 const NO_CHANGES_SET = (): ChangeSet => ({ files: new Map(), removedDirectories: [], addedDirectories: [] });
-
-/** Too little disk for the data coming in: nothing was brought in, and
- * retrying cannot help until there is more room. */
-export class SyncNoRoomError extends Error {
-  constructor(label: string, neededBytes: number, freeBytes: number) {
-    super(`${label}: bringing in ${size(neededBytes)} needs more room than the ${size(freeBytes)} free on this computer's disk. Nothing was brought in; give the task a bigger disk, or free space.`);
-    this.name = 'SyncNoRoomError';
-  }
-}
-function size(bytes: number): string {
-  const gb = bytes / 1024 ** 3;
-  return gb >= 10 ? `${Math.round(gb)} GB` : gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
-}
-/** Whether a failure bringing data in would only recur on retry: no room on the disk. */
-export function syncCannotRetry(error: unknown): boolean {
-  return error instanceof SyncNoRoomError || isDiskFullMessage(error instanceof Error ? error.message : String(error));
-}
 
 export interface StagedResourceCandidates {
   staged: string[];
@@ -4179,15 +4162,6 @@ function unionChanges(a: ChangeSet, b: CopyChanges): ChangeSet {
   for (const [file, change] of b.files) if (!files.has(file)) files.set(file, change);
   return { files, removedDirectories: [...new Set([...a.removedDirectories, ...b.removedDirectories])],
     addedDirectories: [...new Set([...a.addedDirectories, ...b.addedDirectories])] };
-}
-
-/** Refuse, before writing anything, data that would fill the world's disk:
- * a full disk also stops it from being saved or parked (pramana #227). */
-async function ensureRoom(place: ResticPlace, bytes: number): Promise<void> {
-  if (!(bytes > 0)) return;
-  const free = await place.world.exec('df', ['-Pk', '--', place.file ? path.posix.dirname(place.path) : place.path], { cwd: place.world.handle.root })
-    .then((result) => Number(result.stdout.trim().split('\n').pop()?.split(/\s+/)[3]) * 1024).catch(() => NaN);
-  if (Number.isFinite(free) && bytes + SYNC_HEADROOM_BYTES > free) throw new SyncNoRoomError(path.posix.basename(place.path), bytes, free);
 }
 
 /**

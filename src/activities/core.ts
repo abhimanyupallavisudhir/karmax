@@ -36,7 +36,7 @@ import { turnPlatformAccess, turnPlatformRequest } from '../agent/platform-reque
 import { acquireConfirmLock } from './confirm-lock.js';
 import { scriptOutput, reviewFiles } from './result-bounds.js';
 import { mapBatches } from '../util/async-batch.js';
-import { ResourceConflictError, syncCannotRetry, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress, type SyncProgress,
+import { ResourceConflictError, SyncNoRoomError, syncCannotRetry, type ResourceRefresh, type ResourceSaveProgress, type StagingProgress, type SyncProgress,
   type SyncWork } from '../world/resources.js';
 import { ResourceKeptChangingError } from '../world/resource-conflict.js';
 import { timingEnabled, installationTiming, withTiming, timed } from '../timing/index.js';
@@ -205,6 +205,8 @@ import { checkWorldDisk, diskNotice, diskRatio, diskWasFull, DISK_REARM_RATIO, D
   outOfDiskMessage, worldUsage, type DiskCheck } from '../world/disk.js';
 import { ComputerUnfit, DISK_CANNOT_HOLD_DATA, computerLimits, diskGrowsAtStart, diskHolding, providerLabel, type ComputerLimits } from '../domain/computer-limits.js';
 import { diskGrowthLine, outgrownDiskGb, planDiskGrowth, type DiskGrowth } from '../domain/disk-growth.js';
+import { SYNC_HEADROOM_BYTES } from '../world/sync-room.js';
+import { clearRestoreScratch } from '../world/restic-engine.js';
 import { clearSaveFailure, growForSave, stopAfterFailedSave, type SaveFailureDeps } from '../world/save-failure.js';
 import { taskProvider } from '../world/task-provider.js';
 import { materializeFileAttachments } from '../agent/files.js';
@@ -1274,8 +1276,14 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
    * ('in-place'); otherwise the task's Computer asks for the size and its
    * world moves at its next park ('move'). 'ask' when nothing it may use is
    * bigger. Said in the conversation, so people see what happened.
+   * `requiredGb`: the disk a step that refused to start measured it needs
+   * (what is used, plus `incomingBytes` of data it would write:
+   * {@link dataNeedsRoom}), in place of the full disk; data counts once, as the
+   * project's does. `tell: false` leaves the agent's conversation alone (the
+   * step is not its).
    */
-  async function outgrewDisk(world: World, taskId: string, organizationId: string, check: DiskCheck | undefined):
+  async function outgrewDisk(world: World, taskId: string, organizationId: string, check: DiskCheck | undefined,
+    options: { requiredGb?: number; incomingBytes?: number; tell?: boolean; reason?: string } = {}):
     Promise<{ growth: DiskGrowth; fromGb: number; line?: string }> {
     const handle = world.handle;
     const machine = (handle.meta?.machine as MachineShape | undefined) ?? (handle.meta?.computer as MachineShape | undefined);
@@ -1285,7 +1293,7 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const project = projectId ? await store.getProject(projectId) : undefined;
     if (!fromGb || !project) return { growth: { kind: 'ask', neededGb: fromGb, maxGb: fromGb }, fromGb };
     const data = await setupDataNeed(store, projectId, {}, { taskId }).catch(() => undefined);
-    const neededGb = outgrownDiskGb(measuredGb ?? fromGb, data?.bytes ?? 0);
+    const neededGb = outgrownDiskGb(Math.max(options.requiredGb ?? 0, measuredGb ?? fromGb), (data?.bytes ?? 0) + (options.incomingBytes ?? 0));
     const config = await store.effectiveTaskConfig(project, taskId).catch(() => undefined);
     const any = isAnyProvider(config?.worldProvider);
     const provider = (() => { try { return worlds.get(handle.kind); } catch { return undefined; } })();
@@ -1321,7 +1329,9 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     const line = diskGrowthLine(growth, fromGb);
     (await record(taskId, growth.kind === 'in-place' ? 'world.resized' : 'world.disk-outgrown', {
       from: { diskGb: fromGb }, to: { diskGb: growth.diskGb }, neededGb: growth.neededGb, inPlace: growth.kind === 'in-place',
-      reason: 'out-of-disk', ...(data ? { dataBytes: data.bytes } : {}) }));
+      reason: options.reason ?? 'out-of-disk', ...(options.requiredGb ? { requiredGb: options.requiredGb } : {}),
+      ...(data ? { dataBytes: data.bytes } : {}) }));
+    if (options.tell === false) return { growth, fromGb, line };
     const text = growth.kind === 'in-place'
       ? `[${BRAND} bigger disk] The disk was full. ${line}: every file is where it was, so the turn carries on.`
       : `[${BRAND} bigger disk] The disk was full. ${line}. The task continues by itself once it has moved: tracked files `
@@ -1330,6 +1340,52 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
     await deps.client?.workflow.getHandle(taskId).signal('followUp', message, 'do').catch(() => undefined);
     (await record(taskId, 'conversation.message', { role: 'do', message }));
     return { growth, fromGb, line };
+  }
+
+  /**
+   * Data tavya would write into a task's cloud world had no room there
+   * (SyncNoRoomError, refused before a byte was written; or a write the disk
+   * stopped): the world gets the disk it needs, as a turn's full disk does
+   * (outgrewDisk), sized from what the step needs. 'in-place' when it grew
+   * where it is: run the step again now. Otherwise a failure the workflow
+   * handles without a blind retry, which could only fail again:
+   * 'world-disk-outgrown' (it waits while the world moves to a bigger
+   * computer, then runs the step again) or 'world-disk-full' (nothing the task
+   * may use is bigger: a person, with Bigger disk). tavya-error
+   * 17ae45333697ebd9: a publication that could not fit asked a person to Retry.
+   */
+  /** Remove the scratch folders earlier restores left in the task's world
+   * (clearRestoreScratch); whether any went. */
+  async function clearDataLeftovers(taskId: string): Promise<boolean> {
+    const handle = (await store.currentWorld(taskId)) as WorldHandle | undefined;
+    if (!handle) return false;
+    const world = await openWorld(handle, taskId).catch(() => undefined);
+    const removed = world ? await clearRestoreScratch(world) : [];
+    if (removed.length) await record(taskId, 'resource.scratch-cleared', { removed }).catch(() => undefined);
+    return removed.length > 0;
+  }
+
+  // Their messages say it all, the step's own words first: no cause, whose message
+  // the workflow would read instead (innermostMessage).
+  async function dataNeedsRoom(taskId: string, error: unknown): Promise<'in-place'> {
+    const detail = error instanceof Error ? error.message : String(error);
+    const handle = (await store.currentWorld(taskId)) as WorldHandle | undefined;
+    if (!handle || !isRemote(handle.kind)) throw ApplicationFailure.create({ type: 'resource-no-room', nonRetryable: true, message: detail });
+    const world = await openWorld(handle, taskId);
+    const check = await measureWorldDisk(world, taskId, 20_000);
+    // What is used now, what the step would write, and the room it must leave.
+    const requiredGb = error instanceof SyncNoRoomError && check
+      ? Math.ceil((check.disk.usedKb * 1024 + error.neededBytes + SYNC_HEADROOM_BYTES) / 2 ** 30) : undefined;
+    const projectId = String(handle.meta?.projectId ?? (await store.taskProjectIdAsync(taskId)) ?? '');
+    const organizationId = (projectId ? (await store.getProject(projectId))?.organizationId : undefined) ?? 'org_personal';
+    const grew = await outgrewDisk(world, taskId, organizationId, check, { ...(requiredGb ? { requiredGb, incomingBytes: (error as SyncNoRoomError).neededBytes } : {}),
+      tell: false, reason: 'data-no-room' });
+    if (grew.growth.kind === 'in-place') return 'in-place';
+    if (grew.growth.kind === 'move') throw ApplicationFailure.create({ type: 'world-disk-outgrown', nonRetryable: true,
+      message: `${detail} ${grew.line}.` });
+    throw ApplicationFailure.create({ type: 'world-disk-full', nonRetryable: true,
+      message: `${detail} It needs about ${grew.growth.neededGb} GB of disk; no computer this task may use has more than ${grew.growth.maxGb} GB`
+        + `${grew.line ? ` (${grew.line})` : ''}. Bigger disk, or Parameters → Computer, gives it one.` });
   }
 
   /** Before an agent starts in a cloud world: make sure it can start (the
@@ -7565,18 +7621,37 @@ export function makeCoreActivities(deps: CoreActivityDeps) {
         catch { /* activity completion/cancellation */ }
       }, 5_000);
       try {
-        await leasedResources((resources) => resources.settleReview(taskId, {
-          ...(choice.keepOwn ? { keepOwn: true } : {}),
-          checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); },
-          // Publishing a changed resource is a save too: Review shows how far it has got.
-          onProgress: (next) => {
-            progress = next;
-            if (Date.now() - reported < STAGING_PROGRESS_EVERY_MS) return;
-            reported = Date.now();
-            void record(taskId, 'staging.progress', { ...next }).catch(() => undefined);
-          },
-        }));
+        let cleared = false; let grown = false;
+        for (;;) {
+          try {
+            await leasedResources((resources) => resources.settleReview(taskId, {
+              ...(choice.keepOwn ? { keepOwn: true } : {}),
+              checkContinue: async () => { context?.cancellationSignal.throwIfAborted(); },
+              // Publishing a changed resource is a save too: Review shows how far it has got.
+              onProgress: (next) => {
+                progress = next;
+                if (Date.now() - reported < STAGING_PROGRESS_EVERY_MS) return;
+                reported = Date.now();
+                void record(taskId, 'staging.progress', { ...next }).catch(() => undefined);
+              },
+            }));
+            break;
+          } catch (error) {
+            // No room for what it must write: what earlier restores left on the
+            // disk goes first, then the disk it needs; then again (once each).
+            if (!syncCannotRetry(error)) throw error;
+            if (!cleared) {
+              cleared = true;
+              if (await clearDataLeftovers(taskId)) continue;
+            }
+            if (grown) throw ApplicationFailure.create({ type: 'resource-no-room', nonRetryable: true,
+              message: error instanceof Error ? error.message : String(error) });
+            grown = true;
+            await dataNeedsRoom(taskId, error);
+          }
+        }
       } catch (error) {
+        if (error instanceof ApplicationFailure) throw error;
         // Saving again cannot resolve a conflict: the task's people must.
         // Its guide is what the agent needs to combine them.
         if (error instanceof ResourceConflictError)

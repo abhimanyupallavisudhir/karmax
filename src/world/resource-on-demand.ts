@@ -7,6 +7,9 @@ import { applyMerged, clearMerge, conflictKind, mergeFiles, type ConflictGroup, 
 import { ROOT_PART, partOf, partsTotals, validPartName, type ChangeSet, type Parts, type PartsCapture, type Repository,
   type ResticProgress, type ResticResources, type ResticRunOptions, type SnapshotNode } from './restic-engine.js';
 import type { World, WorldHandle } from './types.js';
+import { ensureRoom, size } from './sync-room.js';
+import { NativeWriteUnavailable } from './native-write.js';
+import { nativeReads } from './restic-native/index.js';
 import { isRemoteWorldKind, worldRepos } from './types.js';
 
 /**
@@ -227,6 +230,56 @@ export interface PartStamps {
   keep(name: string, snapshot: string, digest: string): Promise<void>;
 }
 
+/**
+ * Save what a world wrote into a part it never fetched (or dropped) without
+ * fetching the rest: its own files of the part (`entries`: the part's folder,
+ * or the top-level files) are backed up alone, and each one that is new or
+ * differs from the part's snapshot (`prior`) is grafted onto that snapshot on
+ * this host (restic-native graft: no bytes move, its blobs are the backup's).
+ * The files the world does not hold keep the part's; as for any unfetched
+ * part, not holding a file never deletes it. 'unchanged' when none differs;
+ * undefined when it cannot be done natively (native writes off, or a file
+ * where the part has a folder): the caller fetches the part instead.
+ */
+export async function overlayPart(restic: ResticResources, place: { world: World; path: string }, repository: Repository, name: string,
+  prior: Parts[string], entries: string[], options: ResticRunOptions & { quota: boolean; others?: OtherPlaces })
+  : Promise<{ part: Parts[string]; fresh: string[]; added: number } | 'unchanged' | undefined> {
+  if (!nativeReads() || !entries.length) return undefined;
+  const exclude = insidePart(options.others, name);
+  const { stamps: _stamps, partial: _partial, others: _others, ...running } = options as typeof options & { stamps?: unknown; partial?: unknown };
+  const mine = { world: place.world, path: place.path, entries, ...(exclude.length ? { exclude } : {}) };
+  // Saved before and untouched since (every park after the first): nothing is backed up (task #1677).
+  if (await restic.unchangedSince(mine, repository, prior.snapshot, { ...running, key: `${options.key}:own:${name}` })) return 'unchanged';
+  const own = await restic.backup(mine, repository, { ...running, key: `${options.key}:own:${name}` });
+  try {
+    const held = (await restic.nodes(repository, own.snapshot, entries)).filter((node) => node.type !== 'dir');
+    const saved = new Map((await restic.nodes(repository, prior.snapshot, held.map((node) => node.path))).map((node) => [node.path, node]));
+    const differs = held.filter((node) => {
+      const was = saved.get(node.path);
+      return !was || was.type !== node.type || was.size !== node.size || was.mtimeNs !== node.mtimeNs || was.mode !== node.mode;
+    });
+    if (!differs.length) return 'unchanged';
+    await options.checkContinue?.();
+    const written = await restic.writeFiles(repository, { parts: { [name]: prior } }, [differs.map((node) => ({ op: 'graft' as const, path: node.path,
+      from: { snapshot: own.snapshot, path: node.path }, asSaved: true }))], { partOf: () => name, quota: options.quota });
+    const part = written.parts?.[name];
+    if (!written.results[0]?.ok || !part) return undefined;
+    return { part, fresh: written.fresh, added: own.added + written.added };
+  } catch (error) {
+    if (error instanceof NativeWriteUnavailable) return undefined;
+    throw error;
+  } finally {
+    // Its blobs are the new part's now; the backup itself is named by nothing.
+    await restic.discard(repository, [own.snapshot]);
+  }
+}
+
+/** What a part fetched whole needs room for: the world wrote into (or merges
+ * into) a part it never fetched, and saving it takes all of the part's files. */
+function fetchingWhole(name: string, bytes: number): string {
+  return `fetching ${name === ROOT_PART ? 'its top-level files' : `${name}/`} (${size(bytes)}), which this computer never fetched, to save what was written there,`;
+}
+
 export interface PartsSave { capture: PartsCapture; fetched: Set<string>;
   /** The parts still held only in part, with what is held of each. */
   partial: Map<string, string[]>;
@@ -238,8 +291,9 @@ export interface PartsSave { capture: PartsCapture; fetched: Set<string>;
  * each part it holds (fetched, or created here) is backed up on its own and
  * replaces base's when it differs; every other part keeps base's snapshot.
  * A fetched part missing from the disk was deleted by the world. Files
- * written into a part the world never fetched join that part: it is fetched
- * first, around them, so they are not taken for the whole part.
+ * written into a part the world never fetched join that part's snapshot
+ * (overlayPart), which stays unfetched: they are not taken for the whole part,
+ * and the save needs no more disk than they take.
  */
 export async function saveParts(restic: ResticResources, place: { world: World; path: string }, repository: Repository,
   base: Parts, fetched: Set<string>, options: ResticRunOptions & { quota: boolean; others?: OtherPlaces; partial?: Map<string, string[]>; stamps?: PartStamps }): Promise<PartsSave> {
@@ -256,6 +310,7 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     await options.checkContinue?.();
     const found = await partialChanges(restic, place, repository, base[name]!.snapshot, name, paths);
     if (!found.changed.length) continue;
+    await ensureRoom(place, base[name]!.bytes, fetchingWhole(name, base[name]!.bytes));
     await completePartial(restic, place, repository, base[name]!.snapshot, name, paths, found.nodes, found.changed,
       { key: `${options.key}:complete:${name}`, ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
     partial.delete(name);
@@ -264,11 +319,21 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
     strays = true;
     completed.push({ part: name, changed: found.changed });
   }
+  // Parts written into without being fetched, saved as their snapshot with the world's own files laid onto it.
+  const overlaid = new Map<string, Exclude<Awaited<ReturnType<typeof overlayPart>>, undefined>>();
   for (const name of present) {
     if (!validPartName(name)) throw new Error(`cannot save a top-level entry named ${JSON.stringify(name)}`);
     if (held.has(name) || partial.has(name)) continue;
     if (base[name]) {
       await options.checkContinue?.();
+      // Only what the world wrote is saved, and nothing fetched: the disk it
+      // takes is the task's own files (tavya-error 17ae45333697ebd9: fetching
+      // pramana's 48.8 GiB of top-level databases around two files its app
+      // wrote filled a 70 GB disk). The part stays unfetched.
+      const laid = await overlayPart(restic, place, repository, name, base[name]!, name === ROOT_PART ? before.loose : [name], options);
+      if (laid) { overlaid.set(name, laid); continue; }
+      // Native writes off, or a file where the part has a folder: fetched whole, as before, if it fits.
+      await ensureRoom(place, base[name]!.bytes, fetchingWhole(name, base[name]!.bytes));
       await restic.restore(place, repository, base[name]!.snapshot, { key: `${options.key}:fetch:${name}`, keep: true,
         ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
       strays = true;
@@ -280,6 +345,12 @@ export async function saveParts(restic: ResticResources, place: { world: World; 
   const parts: Parts = { ...base };
   const fresh: string[] = [];
   let added = 0;
+  for (const [name, laid] of overlaid) {
+    if (laid === 'unchanged') continue;
+    parts[name] = laid.part;
+    fresh.push(...laid.fresh);
+    added += laid.added;
+  }
   for (const name of [...held].sort()) {
     await options.checkContinue?.();
     if (!present.has(name)) { delete parts[name]; held.delete(name); continue; }
@@ -463,9 +534,24 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
     if (!paths.length && !deletions.length && !lineMerged.length) { if (mine[name]) result[name] = mine[name]!; advanced(name); continue; }
     if (options.applied) for (const file of paths) options.applied[plan.theirs.files.get(file) === '+' ? 'added' : 'modified']++;
     if (options.applied) options.applied.deleted += deletions.length;
+    // A part the world never fetched, holding only what it wrote there: merged
+    // on the host, onto theirs' snapshot, and still not fetched (tavya-error
+    // 17ae45333697ebd9: pramana's 48.8 GiB of top-level files were fetched to
+    // merge a newer version around two files its app wrote, and filled the disk).
+    if (!held.has(name) && !partial.has(name) && o && !lineMerged.length) {
+      const laid = await mergeUnheld(restic, place, repository, name, theirs[name], o, plan, options);
+      if (laid) {
+        result[name] = laid.part;
+        fresh.push(...laid.fresh);
+        changed = true;
+        advanced(name);
+        continue;
+      }
+    }
     // Merged in the world: it needs this copy's version of the part on its disk.
     if (partial.has(name)) { await unmarkPartial(place.world, place.path, name, partial.get(name)!); partial.delete(name); }
     if (!held.has(name) && o) {
+      await ensureRoom(place, mine[name]!.bytes, fetchingWhole(name, mine[name]!.bytes));
       await restic.restore(place, repository, o, { key: `${options.key}:${name}:fetch`, keep: true,
         ...(options.checkContinue ? { checkContinue: options.checkContinue } : {}) });
     }
@@ -493,6 +579,55 @@ export async function mergeParts(restic: ResticResources, place: { world: World;
   }
   await clearMerge(place.world, repository.attachment.id);
   return { ...(changed ? { merged: { parts: result, ...partsTotals(result), added: 0, fresh } } : {}), fetched: held, partial };
+}
+
+/**
+ * Merge a part the world does not hold (it holds only the files it wrote
+ * there) without fetching it: theirs' snapshot with every file this copy
+ * changed laid onto it (grafted from `mine`, or deleted), as the merge in the
+ * world keeps them; and, of the files theirs changed that this copy did not,
+ * those the world holds brought up to theirs, so a later save does not take
+ * them back. Undefined when it cannot be done so (native writes off, theirs
+ * removed the part, folders added or removed, a file where the other has a
+ * folder): the caller merges in the world.
+ */
+async function mergeUnheld(restic: ResticResources, place: { world: World; path: string }, repository: Repository, name: string,
+  into: Parts[string] | undefined, mine: string, plan: { theirs: ChangeSet; ours: ChangeSet }, options: ResticRunOptions & { quota: boolean })
+  : Promise<{ part: Parts[string]; fresh: string[] } | undefined> {
+  if (!nativeReads() || !into || plan.ours.removedDirectories.length || plan.ours.addedDirectories.length) return undefined;
+  const edits = [...plan.ours.files].filter(([file, kind]) => kind !== '-' || plan.theirs.files.get(file) !== '-')
+    .map(([file, kind]) => kind === '-' ? { op: 'delete' as const, path: file }
+      : { op: 'graft' as const, path: file, from: { snapshot: mine, path: file }, asSaved: true });
+  let part = into; let fresh: string[] = [];
+  if (edits.length) {
+    try {
+      const written = await restic.writeFiles(repository, { parts: { [name]: into } }, [edits], { partOf: () => name, quota: options.quota });
+      if (!written.results[0]?.ok || !written.parts?.[name]) return undefined;
+      part = written.parts[name]!; fresh = written.fresh;
+    } catch (error) {
+      if (error instanceof NativeWriteUnavailable) return undefined;
+      throw error;
+    }
+  }
+  const stale = [...plan.theirs.files].filter(([file]) => !plan.ours.files.has(file));
+  const here = await presentIn(place, stale.map(([file]) => file));
+  const paths = stale.filter(([file, kind]) => kind !== '-' && here.has(file)).map(([file]) => file);
+  const deletions = stale.filter(([file, kind]) => kind === '-' && here.has(file)).map(([file]) => file);
+  if (paths.length || deletions.length)
+    await restic.applyPaths(place, repository, into.snapshot, { paths, deletions, removedDirectories: [] }, { ...options, key: `${options.key}:${name}:stale` });
+  return { part, fresh };
+}
+
+/** Which of `files` (relative to the resource's folder) are on the world's disk. */
+async function presentIn(place: { world: World; path: string }, files: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (let at = 0; at < files.length; at += 500) {
+    const run = await place.world.exec('bash', ['-c', 'cd -- "$1" || exit 0; shift; for f; do [ -e "$f" ] || [ -L "$f" ] && printf "%s\\0" "$f"; done; exit 0',
+      'present', place.path, ...files.slice(at, at + 500)], { cwd: place.world.handle.root, timeoutMs: 5 * 60_000 });
+    if (run.code !== 0) throw new Error(`could not look at the resource's files: ${run.stderr.trim().slice(0, 300)}`);
+    for (const file of run.stdout.split('\0')) if (file) found.add(file);
+  }
+  return found;
 }
 
 /** What changed from one part's snapshot to another's; none: the part is not there. */

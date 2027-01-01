@@ -28,6 +28,8 @@ import type { EdgeHold, ResourceEdge } from './resource-edge.js';
 import type { SnapshotVerification } from './resources.js';
 import type { World, WorldHandle } from './types.js';
 import { isRemoteWorldKind } from './types.js';
+import { isDiskFullMessage } from './disk.js';
+import { SYNC_HEADROOM_BYTES, freeBytes } from './sync-room.js';
 
 /**
  * Project resources saved and restored by restic (wiki features/resource-storage).
@@ -366,6 +368,18 @@ export class ResticResources {
       rootDigest: capture.snapshot, bytes: capture.bytes, files: capture.files, ...location };
   }
 
+  /** Whether a save of `place` would find nothing new or changed against
+   * `parent` (a dry run: no snapshot, nothing sent). Only its files are
+   * compared, by size and mtime as a save does: one `parent` holds that the
+   * place does not is no change. */
+  async unchangedSince(place: ResticPlace, attachment: Repository, parent: string, options: ResticRunOptions & { quota: boolean }): Promise<boolean> {
+    await this.ensureRepository(attachment);
+    const exclude = (place.exclude ?? []).map((relative) => exactPattern(path.posix.join(place.path, relative)));
+    const run = await this.backupOnce(place, attachment, { ...options, parent, exclude, dryRun: true, key: `${options.key}:unchanged` })
+      .catch((error) => { if (error instanceof NothingToSave) return { changed: true }; throw error; });
+    return !run.changed;
+  }
+
   /** Save `place` as a new snapshot. A file that changes while it is read
    * makes the save run again (incrementally, from what it just stored), so a
    * snapshot never mixes the before and after of a write. */
@@ -455,21 +469,29 @@ export class ResticResources {
       const move = scratch ? `\nshopt -s dotglob nullglob; e=(${quote(scratch)}/*); [ \${#e[@]} -eq 1 ] || { echo "expected one file" >&2; exit 3; }
 mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.path)}; mv -f -- "\${e[0]}" ${quote(place.path)}; rm -rf -- ${quote(scratch)}` : '';
       const prepare = scratch ? `rm -rf -- ${quote(scratch)}` : `mkdir -p -- ${quote(place.path)}`;
-      const run = await this.inWorld(place.world, attachment, 'read', false, args, { ...options, prefix: prepare, suffix: move });
-      if (run.code !== 0) throw resticFailure(run, 'restoring the resource');
+      // A scratch is named at random: no retry ever finds it, so a failed restore's is removed at once.
+      const run = await this.inWorld(place.world, attachment, 'read', false, args, { ...options, prefix: prepare, suffix: move })
+        .catch(async (error) => { if (scratch) await removeScratch(place.world, scratch); throw error; });
+      if (run.code !== 0) {
+        if (scratch) await removeScratch(place.world, scratch);
+        throw resticFailure(run, 'restoring the resource');
+      }
       return;
     }
     if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
     else fs.mkdirSync(place.path, { recursive: true });
-    const run = await this.onHost(attachment, 'read', false, args, options);
-    if (run.code !== 0) throw resticFailure(run, 'restoring the resource');
-    if (scratch) {
-      const entries = fs.readdirSync(scratch);
-      if (entries.length !== 1) throw new Error('restoring the resource failed: expected one file');
-      fs.mkdirSync(path.dirname(place.path), { recursive: true });
-      fs.rmSync(place.path, { recursive: true, force: true });
-      fs.renameSync(path.join(scratch, entries[0]!), place.path);
-      fs.rmSync(scratch, { recursive: true, force: true });
+    try {
+      const run = await this.onHost(attachment, 'read', false, args, options);
+      if (run.code !== 0) throw resticFailure(run, 'restoring the resource');
+      if (scratch) {
+        const entries = fs.readdirSync(scratch);
+        if (entries.length !== 1) throw new Error('restoring the resource failed: expected one file');
+        fs.mkdirSync(path.dirname(place.path), { recursive: true });
+        fs.rmSync(place.path, { recursive: true, force: true });
+        fs.renameSync(path.join(scratch, entries[0]!), place.path);
+      }
+    } finally {
+      if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
     }
   }
 
@@ -620,7 +642,18 @@ mkdir -p -- ${quote(path.posix.dirname(place.path))}; rm -rf -- ${quote(place.pa
   private async restoreKeeping(place: ResticPlace, attachment: Repository, snapshot: string, options: ResticRunOptions): Promise<void> {
     // Named by the job's key, so a retry restores into the same directory and resumes.
     const scratch = path.posix.join(place.world.handle.root, `.karmax-injection/restore-${crypto.createHash('sha256').update(options.key).digest('hex').slice(0, 12)}`);
-    await this.restore({ world: place.world, path: scratch }, attachment, snapshot, { ...options, keep: false });
+    try {
+      await this.restore({ world: place.world, path: scratch }, attachment, snapshot, { ...options, keep: false });
+    } catch (error) {
+      // What a restore stopped by a full disk wrote is what fills it: kept, it
+      // failed every later step in the world (a save, a park, the agent's own
+      // work, even starting a job) with "No space left on device", and a retry
+      // cannot resume it without room (tavya-error 17ae45333697ebd9). It goes;
+      // a restore stopped otherwise (a lost job, a dropped connection) stays, so
+      // that the retry resumes it.
+      if (isDiskFullMessage(errorText(error)) || await diskNearlyFull(place.world, scratch)) await removeScratch(place.world, scratch);
+      throw error;
+    }
     const merged = await place.world.exec('bash', ['-c', `${MERGE_TREE}\nmkdir -p -- "$2"; merge "$1" "$2"; rm -rf -- "$1"`, 'merge', scratch, place.path],
       { cwd: place.world.handle.root, timeoutMs: 10 * 60_000 });
     if (merged.code !== 0) throw new Error(`restoring the resource failed: ${(merged.stderr || merged.stdout).trim().slice(0, 300)}`);
@@ -2026,6 +2059,38 @@ function progressOf(line: string): ResticProgress | undefined {
 }
 
 function quote(value: string): string { return `'${value.replace(/'/g, `'\\''`)}'`; }
+
+/** Remove a restore's scratch folder from a world, whatever modes its files were restored with. */
+async function removeScratch(world: World, scratch: string): Promise<void> {
+  await world.exec('sh', ['-c', 'chmod -R u+w -- "$1" 2>/dev/null; rm -rf -- "$1"', 'remove-scratch', scratch],
+    { cwd: world.handle.root, timeoutMs: 10 * 60_000 }).catch(() => undefined);
+}
+
+/**
+ * Remove what restores left in a world's `.karmax-injection` to resume
+ * (`restore-*`: a part fetched into its scratch folder, a list), each only
+ * when nothing in it changed for `idleMinutes`, so a restore still writing
+ * keeps its own. For a step that found no room: a fetch cut short keeps its
+ * scratch for its retry, and one the disk could never hold kept the disk full
+ * (tavya-error 17ae45333697ebd9: 44 GiB of a lexicon fetched before the disk
+ * filled stayed, and every later step failed). The names removed.
+ */
+export async function clearRestoreScratch(world: World, idleMinutes = 2): Promise<string[]> {
+  const run = await world.exec('bash', ['-c', [
+    'cd -- .karmax-injection 2>/dev/null || exit 0',
+    'find . -mindepth 1 -maxdepth 1 -name "restore-*" -print0 | while IFS= read -r -d "" d; do',
+    '  [ -n "$(find "$d" -mmin -"$1" -print -quit 2>/dev/null)" ] && continue',
+    '  chmod -R u+w -- "$d" 2>/dev/null; rm -rf -- "$d" && printf "%s\\n" "${d#./}"',
+    'done; exit 0'].join('\n'), 'clear-scratch', String(idleMinutes)], { cwd: world.handle.root, timeoutMs: 10 * 60_000 }).catch(() => undefined);
+  return run?.code === 0 ? run.stdout.split('\n').filter(Boolean) : [];
+}
+
+/** Whether the disk that holds `target` has less room than data written into it must leave. */
+async function diskNearlyFull(world: World, target: string): Promise<boolean> {
+  return (await freeBytes(world, target)) < SYNC_HEADROOM_BYTES;
+}
+
+function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
 /** A native read's failure as the restic path words it ("reading the
  * resource failed: …"), with only the reader's own wording after it. */

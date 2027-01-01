@@ -110,3 +110,13 @@ export const OUT_OF_DISK = "Out of disk: this task's computer filled";
 export function isOutOfDiskEscalation(error: string | undefined): boolean {
   return typeof error === 'string' && error.includes(OUT_OF_DISK);
 }
+
+/** How a task stopped at publishing its data says so (software-dev
+ * applyReviewedResources). Stopped for want of disk (its view's `outOfDisk`),
+ * a bigger disk is its Retry: the sweep that gives it one publishes again
+ * (KarmaxApi.resumeOutOfDisk), instead of waking the agent. */
+export const RESOURCES_NOT_PUBLISHED = 'Could not publish resources:';
+
+export function isResourcePublishStop(error: string | undefined): boolean {
+  return typeof error === 'string' && error.startsWith(RESOURCES_NOT_PUBLISHED);
+}
