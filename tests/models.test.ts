@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
 import { claudeApiModels, claudeModelCatalog, codexModelCatalog, codexModels, claudeModels, mergeModels, modelDiscoveryFailureReason, resolveCodexModel, CODEX_FALLBACK_MODELS } from '../src/agent/models.js';
 
 describe('provider model discovery', () => {
@@ -128,6 +130,53 @@ describe('provider model discovery', () => {
       expect(probeHome && fs.existsSync(probeHome)).toBe(false);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  // Production, 2027-01-01: Claude Code still wrote into the probe home as it
+  // exited, so removing it met ENOTEMPTY; fs.rmSync's retries sleep the thread
+  // (100 + 200 + … + 500 ms), and the gateway's event loop stood still 1.9–2.0 s
+  // after every such discovery.
+  const WRITE_FOR_600_MS = `
+    const fs = require('node:fs');
+    const end = Date.now() + 600;
+    let i = 0;
+    process.stdout.write('writing');
+    while (Date.now() < end) { try { fs.writeFileSync(process.argv[1] + '/late-' + (i++ % 50), ''); } catch {} }`;
+  it('removes the probe home without blocking the event loop while Claude Code still writes there', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'karmax-claude-model-home-'));
+    fs.writeFileSync(path.join(home, '.credentials.json'), JSON.stringify({
+      claudeAiOauth: { accessToken: 'live-access-token', refreshToken: 'r', expiresAt: Date.now() + 60_000 },
+    }), { mode: 0o600 });
+    let probeHome: string | undefined;
+    let writer: ReturnType<typeof spawn> | undefined;
+    let longestGap = 0;
+    let last = performance.now();
+    const beat = setInterval(() => { const now = performance.now(); longestGap = Math.max(longestGap, now - last); last = now; }, 10);
+    try {
+      await claudeModels(home, 1_000, {
+        query: ({ options }: any) => {
+          probeHome = options.env.CLAUDE_CONFIG_DIR;
+          return {
+            supportedModels: async () => [{ value: 'sonnet', displayName: 'Sonnet' }],
+            // Like Claude Code exiting: it keeps writing for a while after close.
+            close() {
+              writer = spawn(process.execPath, ['-e', WRITE_FOR_600_MS, probeHome!], { stdio: ['ignore', 'pipe', 'ignore'] });
+              return new Promise((resolve) => writer!.stdout!.once('data', resolve));
+            },
+          };
+        },
+        apiModels: async () => [],
+      });
+      // A blocked loop shows as a gap only when the next beat runs.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(longestGap).toBeLessThan(500);
+      expect(fs.existsSync(probeHome!)).toBe(false);
+      if (writer && writer.exitCode === null) await new Promise((resolve) => writer!.once('exit', resolve));
+    } finally {
+      clearInterval(beat);
+      fs.rmSync(home, { recursive: true, force: true });
+      if (probeHome) fs.rmSync(probeHome, { recursive: true, force: true });
     }
   });
 });

@@ -174,8 +174,10 @@ export async function claudeModels(
       try { (await session?.close()); } finally {
         // Claude Code may still be writing there as it exits (ENOTEMPTY): retried,
         // and a scratch directory left in the temp dir never fails the model list.
-        try { fs.rmSync(probeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
-        catch (error) { console.warn(`[models] could not remove ${probeHome}: ${error instanceof Error ? error.message : String(error)}`); }
+        // Asynchronously: fs.rmSync sleeps the thread between its retries, and the
+        // gateway's event loop stood still 1.9–2.0 s after such a discovery (#1897).
+        await fs.promises.rm(probeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+          .catch((error) => console.warn(`[models] could not remove ${probeHome}: ${error instanceof Error ? error.message : String(error)}`));
       }
     }
   }
@@ -447,7 +449,9 @@ export async function acpModels(
   } finally {
     try { child.stdin?.end(); } catch { /* closed */ }
     if (!child.killed) child.kill();
-    fs.rmSync(scratch, { recursive: true, force: true });
+    // The killed agent may still be writing there: retried, asynchronously (as
+    // for Claude's probe home above), and never in place of the model list.
+    await fs.promises.rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
   }
 }
 
