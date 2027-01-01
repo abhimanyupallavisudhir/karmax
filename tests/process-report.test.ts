@@ -63,9 +63,10 @@ describe('process reports on a server loop', () => {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     process.env.ANTHROPIC_API_KEY = 'sk-ant-test-not-a-key';
     const rm = fs.rmSync;
-    const removals = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
-      throw Object.assign(new Error('ENOTEMPTY: directory not empty, rmdir'), { code: 'ENOTEMPTY' });
-    });
+    // Removed asynchronously (fs.rmSync's retries slept the gateway's loop, #1897).
+    const removals = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(
+      Object.assign(new Error('ENOTEMPTY: directory not empty, rmdir'), { code: 'ENOTEMPTY' }),
+    );
     let home: string | undefined;
     try {
       const models = await claudeModels(undefined, 1_000, {
