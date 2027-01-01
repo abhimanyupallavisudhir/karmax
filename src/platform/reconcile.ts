@@ -8,6 +8,7 @@ import { queryLiveView, withoutConversation } from './live-view.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { notifyChildSettlement } from './child-settlement.js';
 import { lifecycleReplacementInFlight, lifecycleReplacementKey } from './lifecycle-replacement.js';
+import { endedAtHistoryLimit, TEMPORAL_HISTORY_LIMIT } from './history-guard.js';
 
 const TERMINAL = ['done', 'failed', 'cancelled'];
 
@@ -48,7 +49,7 @@ async function warnOnLargeHistory(
   if (await store.kvGet(key)) return;
   (await store.kvSet(key, String(Date.now())));
   (await store.appendEvent({ taskId, type: 'workflow.history-large', ts: Date.now(),
-    payload: { runId: desc.runId, bytes, events, limitBytes: 50 * 1024 * 1024, limitEvents: 51_200 } }));
+    payload: { runId: desc.runId, bytes, events, limitBytes: TEMPORAL_HISTORY_LIMIT.bytes, limitEvents: TEMPORAL_HISTORY_LIMIT.events } }));
   console.warn(`[karmax] ${taskId}: workflow history is ${Math.round(bytes / 1048576)} MB / ${events} events; Temporal terminates it at 50 MB / 51,200`);
 }
 
@@ -86,7 +87,14 @@ function cancelledView(base: TaskView): TaskView {
  * workflow, and would otherwise render forever at the first stage ("setup"). We
  * treat those as failed too, so a restart cleans them up.
  */
-export async function reconcileTasks(store: Store, client: Client): Promise<{ checked: number; settled: number }> {
+export interface ReconcileHooks {
+  /** Every running task run, once described (src/platform/history-guard.ts, the credit waker). */
+  running?(task: TaskRecord, view: TaskView, run: { runId: string; events: number; bytes: number }): Promise<void>;
+  /** A run Temporal terminated at its history limit, once its failure is settled. */
+  historyLimit?(task: TaskRecord, view: TaskView, runId: string): Promise<void>;
+}
+
+export async function reconcileTasks(store: Store, client: Client, hooks: ReconcileHooks = {}): Promise<{ checked: number; settled: number }> {
   // A parent that continued as new no longer holds its child's handle, so the
   // settled durable view is what tells it the child ended. Best effort: the
   // next sweep skips a settled task, but each continued run of the parent
@@ -116,6 +124,8 @@ export async function reconcileTasks(store: Store, client: Client): Promise<{ ch
         const name = desc.status.name;
         if (name === 'RUNNING') {
           await warnOnLargeHistory(store, t.id, desc).catch(() => undefined);
+          if (hooks.running) await hooks.running(t, base, { runId: desc.runId, events: desc.historyLength ?? 0, bytes: desc.historySize ?? 0 })
+            .catch((error) => console.warn(`[karmax] ${t.id}: running-run check failed:`, error instanceof Error ? error.message : error));
           // Older executions restarted their turn counter at zero, colliding
           // with reservations from the previous run. The run-scoped turn IDs
           // now make a fresh retry safe. Recover only that proven historical
@@ -202,6 +212,9 @@ export async function reconcileTasks(store: Store, client: Client): Promise<{ ch
               : { ...failedView(base), error: closeReason ?? base.error ?? `workflow ${name.toLowerCase()}`, updatedAt: base.updatedAt };
         (await settle(t.id, next));
         settled++;
+        if (hooks.historyLimit && name === 'TERMINATED' && endedAtHistoryLimit(closeReason) && next.status === 'failed')
+          await hooks.historyLimit(t, next, desc.runId)
+            .catch((error) => console.warn(`[karmax] ${t.id}: history-limit recovery failed:`, error instanceof Error ? error.message : error));
       } catch (e) {
         if (e instanceof Error && e.message === 'operation timed out') return; // transient — don't fail a live task
         // workflow not found → lost (state reset) or never started (orphan row).

@@ -17,7 +17,7 @@ import { ActivityCancellationType, ApplicationFailure } from '@temporalio/common
 import type { coreActivities } from '../activities/core.js';
 import type { WorldHandle } from '../world/types.js';
 import type { coordinatorActivities } from '../activities/coordinator.js';
-import { isCapacityFailure, isInfraFailure, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_LIMIT_MS, CAPACITY_WAIT_MS, INFRA_BACKOFF_MS,
+import { isCapacityFailure, isInfraFailure, providerOutage, providerOutageGiveUp, jitteredWait, CAPACITY_WAIT_LIMIT_MS, CAPACITY_WAIT_MS, CAPACITY_BACKOFF_MS, INFRA_BACKOFF_MS,
   PROVIDER_RECOVERED_MS, PROVIDER_UNAVAILABLE, PROVIDER_WAIT_MS, stoppedWithoutProgress } from './failures.js';
 import { innermostMessage } from '../domain/failure-text.js';
 import { NO_MACHINE_FOR_A_DAY } from '../domain/escalation.js';
@@ -67,6 +67,8 @@ const coord = proxyActivities<coordinatorActivities>({ startToCloseTimeout: '30s
  * once a day of it is spent, instead of failing the task at once: an Authorizer's
  * decide call failed so and left its request pending for good (#1208). */
 const JUST_DO_WAITS_FOR_CAPACITY = 'just-do-waits-for-capacity-v1';
+/** Its rounds grow to 30 min (failures.ts CAPACITY_BACKOFF_MS), as software-dev's do (#1902). */
+const JUST_DO_CAPACITY_BACKS_OFF = 'just-do-capacity-backs-off-v1';
 /** A turn whose model provider was unavailable waits and continues (failures.ts PROVIDER_WAIT_MS). */
 const PROVIDER_OUTAGE_WAITS = 'provider-outage-waits-v1';
 /** A turn stopped because its model made no progress asks its creator, and
@@ -343,7 +345,7 @@ async function justDoImpl(
 
   /**
    * Wait for room after `err`, if it is a full provider limit: every 30 s to
-   * 5 min (each round ended early by Retry: the compute queue's waker, or a
+   * 30 min (each round ended early by Retry: the compute queue's waker, or a
    * person), and once a day has passed since the first refusal, ask the
    * task's people, saying so, until one of them answers (Retry or a message);
    * then a new day begins. False when `err` is not one: the caller fails as before.
@@ -353,7 +355,8 @@ async function justDoImpl(
     capacitySince ??= Date.now();
     const spent = Date.now() - capacitySince >= (input.capacityWaitLimitMs ?? CAPACITY_WAIT_LIMIT_MS);
     const detail = innermostMessage(err);
-    const wait = CAPACITY_WAIT_MS[Math.min(capacityRounds++, CAPACITY_WAIT_MS.length - 1)]!;
+    const rounds = patched(JUST_DO_CAPACITY_BACKS_OFF) ? CAPACITY_BACKOFF_MS : CAPACITY_WAIT_MS;
+    const wait = rounds[Math.min(capacityRounds++, rounds.length - 1)]!;
     const asked = msgs.length;
     status = 'waiting';
     waitingFor = spent

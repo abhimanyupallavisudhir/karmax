@@ -6,6 +6,7 @@ import { TASK_QUEUE } from '../src/temporal/config.js';
 import { git } from '../src/world/git.js';
 import { newId } from '../src/util/id.js';
 import { accountCoordinatorId } from '../src/coordinators/names.js';
+import { CAPACITY_BACKOFF_MS } from '../src/workflows/failures.js';
 import { bootPipelineHarness, pipelineGates, stopPipelineHarness, input, view } from './helpers/pipeline-harness.js';
 
 describe('software-dev pipeline: follow-ups, confirmation modes and recovery (real Temporal + git, mock agent)', () => {
@@ -494,9 +495,10 @@ describe('software-dev pipeline: follow-ups, confirmation modes and recovery (re
       const waiting = await view(handle);
       expect(waiting).toMatchObject({ stage: 'do', status: 'waiting',
         waitingFor: { kind: 'retry', detail: expect.stringContaining('the CPU limit is full') } });
-      // Not one activity retry at once: the first wait is 30 s, the fourth and later 5 min.
-      expect(waiting.waitingFor.until - Date.now()).toBeLessThanOrEqual([30_000, 60_000, 120_000][round] ?? 300_000);
-      expect(waiting.waitingFor.until - Date.now()).toBeGreaterThan(([30_000, 60_000, 120_000][round] ?? 300_000) - 15_000);
+      // Not one activity retry at once: 30 s, then longer rounds, up to 30 min (#1902).
+      const planned = CAPACITY_BACKOFF_MS[Math.min(round, CAPACITY_BACKOFF_MS.length - 1)]!;
+      expect(waiting.waitingFor.until - Date.now()).toBeLessThanOrEqual(planned);
+      expect(waiting.waitingFor.until - Date.now()).toBeGreaterThan(planned - 15_000);
       await handle.signal('retry');
       await expect.poll(async () => (await view(handle)).waitingFor?.until, { timeout: 15_000, interval: 200 }).not.toBe(waiting.waitingFor.until);
     }
