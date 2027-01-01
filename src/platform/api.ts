@@ -2952,16 +2952,7 @@ export class KarmaxApi {
       );
     }
     const limited = missingCredentialGrants.length > 0 || profileAttenuated;
-    const permissionGrants = [...new Set((args.permissionGrants ?? []).map((capability) => {
-      try { return exactCapability(capability); }
-      catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
-    }))];
-    for (const capability of permissionGrants) {
-      const checked = (await this.authz.check(token, capability, { projectId: project.id, organizationId }));
-      if (!checked.ok) throw new CapabilityError(personSessionUser(checked.record ?? caller)
-        ? `You can’t give a task the right to ${capabilityAction(capability)} in ${await this.placeWords(token, project.id)}: you don’t hold it there yourself.`
-        : `you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`, { detail: `you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`, missing: capability });
-    }
+    const permissionGrants = (await this.grantablePermissions(token, caller, project.id, organizationId, args.permissionGrants));
 
     this.assertProfilesVisible(args.profiles, project);
     // Task-scope overrides: the form's `params` plus the legacy flat fields.
@@ -4742,6 +4733,84 @@ export class KarmaxApi {
     return (await this.deps.store.getTask(run.id))!;
   }
 
+  /**
+   * Capabilities a caller gives a task's main agent as if approved through
+   * `request_permission` (`permissionGrants` of createTask and of PATCH
+   * /api/tasks/:id/authorization): each exact, and each held by the caller
+   * where the task works, else refused as a whole (nothing is granted).
+   */
+  private async grantablePermissions(token: string, caller: ScopedToken, projectId: string, organizationId: string,
+    raw: readonly string[] | undefined): Promise<Capability[]> {
+    const capabilities = [...new Set((raw ?? []).map((capability) => {
+      try { return exactCapability(capability); }
+      catch (error) { throw new ValidationError(error instanceof Error ? error.message : String(error)); }
+    }))];
+    for (const capability of capabilities) {
+      const checked = (await this.authz.check(token, capability, { projectId, organizationId }));
+      if (!checked.ok) throw new CapabilityError(personSessionUser(checked.record ?? caller)
+        ? `You can’t give a task the right to ${capabilityAction(capability)} in ${await this.placeWords(token, projectId)}: you don’t hold it there yourself.`
+        : `you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`, { detail: `you cannot grant ${capability}: ${checked.reason ?? 'permission denied'}`, missing: capability });
+    }
+    return capabilities;
+  }
+
+  /**
+   * Give a task's main agent capabilities as if approved through
+   * `request_permission`, changing nothing else about its authorization
+   * (PATCH /api/tasks/:id/authorization with only `permissionGrants`). The
+   * caller must hold each; requests of the task they satisfy are approved.
+   */
+  async grantTaskPermissions(token: string, taskId: string, raw: readonly string[]): Promise<TaskRecord> {
+    const task = (await this.deps.store.getTask(taskId));
+    if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const caller = (await this.require(token, 'create_task', { projectId: task.projectId, taskId }));
+    const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    const capabilities = (await this.grantablePermissions(token, caller, task.projectId, organizationId, raw));
+    (await this.grantMainAgent(task, organizationId, caller, capabilities));
+    return (await this.deps.store.getTask(taskId))!;
+  }
+
+  private async grantMainAgent(task: TaskRecord, organizationId: string, caller: ScopedToken, capabilities: Capability[]): Promise<void> {
+    if (!capabilities.length) return;
+    (await new PermissionRequests(this.deps.store, organizationId).grant({ taskId: task.id, projectId: task.projectId,
+      role: MAIN_AGENT, capabilities, by: caller.principal }));
+    (await this.approveSatisfiedRequests(task.id, organizationId, caller));
+  }
+
+  /** Approve the task's pending permission requests that what it holds now satisfies. */
+  private async approveSatisfiedRequests(taskId: string, organizationId: string, caller: ScopedToken): Promise<void> {
+    const requests = new PermissionRequests(this.deps.store, organizationId);
+    for (const request of (await requests.requests({ taskId, status: 'pending' }))) {
+      // A claimed request is being decided — possibly by the manual approval
+      // that is making this very update — and that decision finishes it.
+      const claim = (await requests.claim(request.id));
+      if (!claim) continue;
+      try {
+        if ((await requests.requests()).find((candidate) => candidate.id === request.id)?.status !== 'pending') continue;
+        if ((await this.permissionRequestSatisfied((await this.deps.store.getTask(taskId))!, request)))
+          await this.finishPermissionDecision(requests, request, 'approve', decidingPrincipal(caller), true, claim);
+      } finally {
+        (await requests.release(request.id, claim));
+      }
+    }
+  }
+
+  /**
+   * The vault grants a task holds beyond what its level gives, and those it
+   * asked for and was not given: what a PATCH that leaves `credentialGrants`
+   * out keeps. They are granted again like named ones, so a caller keeps only
+   * what it could grant (a refusal says so), and lowering a level never keeps
+   * a wildcard only the old level gave.
+   */
+  private async heldCredentialGrants(task: TaskRecord): Promise<string[]> {
+    const stored = task.params?._authorization as { capabilities?: string[]; missingCredentialGrants?: string[] } | undefined;
+    const selection = previousTaskGrants(task).authorization;
+    const fromLevel = selection && this.deps.authorization
+      ? (await this.deps.authorization.requestedCapabilities(task.projectId, selection).catch(() => [] as Capability[])) : [];
+    const held = (stored?.capabilities ?? []).filter((capability) => capability.startsWith('use-credential:') && !fromLevel.includes(capability));
+    return [...new Set([...held, ...(stored?.missingCredentialGrants ?? [])])];
+  }
+
   /** Change the job-shaped grant on a task — before it starts, or in-flight while
    * it runs (SPEC §5.5). The selected profile is always re-attenuated against the
    * immediate bearer, so an agent cannot use a human principal recorded on the
@@ -4751,22 +4820,30 @@ export class KarmaxApi {
   async setTaskAuthorization(
     token: string,
     taskId: string,
-    requested: string | AuthorizationSelection,
+    /** Absent: the level and scope it has (a PATCH that leaves them out). */
+    requestedOrCurrent: string | AuthorizationSelection | undefined,
+    /** Absent: the vault grants it has (`heldCredentialGrants`), unless `preserveCredentialGrants`. */
     credentialGrants?: string[],
     credentialPolicies?: VaultTaskPolicyOverrides,
     options: { allowAttenuation?: boolean; acceptAttenuation?: boolean; preserveCredentialGrants?: boolean;
       /** Granting it to start it: a refusal's summons also starts it once approved. */
-      queue?: boolean } = {},
+      queue?: boolean;
+      /** Added to its main agent's approved capabilities (`grantTaskPermissions`). */
+      permissionGrants?: readonly string[] } = {},
   ): Promise<TaskRecord> {
     credentialGrants = credentialGrants && credentialGrantsOf(credentialGrants);
     const task = (await this.deps.store.getTask(taskId));
     if (!task) throw new NotFoundError(`no task ${taskId}`);
+    const requested = requestedOrCurrent ?? (await this.taskGrants(task)).authorization ?? '';
+    if (credentialGrants === undefined && !options.preserveCredentialGrants) credentialGrants = (await this.heldCredentialGrants(task));
     // Drafts, armed triggers, and repeatable series have no running workflow — edit
     // their stored authorization in place. Everything else routes through the live
     // workflow update below (frozen only once it's cancelled/terminal).
     const editInPlace = !!task.params?.draft || task.params?.triggerState === 'armed' || !!task.params?.repeatable;
     const caller = (await this.require(token, 'create_task', { projectId: task.projectId, taskId }));
     const organizationId = (await this.deps.store.getProject(task.projectId))?.organizationId ?? 'org_personal';
+    // Checked before anything changes: a refusal leaves the task as it was.
+    const permissionGrants = (await this.grantablePermissions(token, caller, task.projectId, organizationId, options.permissionGrants));
     // A fork of an Avatar it may call acts with the Avatar's authorization,
     // whatever is asked for here (src/platform/avatars.ts).
     // A fork of an Authorizer it may call takes what it asks for of the Authorizer's
@@ -4790,6 +4867,7 @@ export class KarmaxApi {
       }
       (await this.deps.store.patchTaskParams(taskId, { _authorization: { ...granted, ...this.calledFor(granted.principal, person) },
         ...(mainAvatar.githubAccountId ? { _githubAccountId: mainAvatar.githubAccountId } : {}) }));
+      (await this.grantMainAgent(task, organizationId, caller, permissionGrants));
       return (await this.deps.store.getTask(taskId))!;
     }
     const grantorCaps = (await this.authorizationGrantorCaps(token, caller, requested, organizationId)
@@ -4906,20 +4984,8 @@ export class KarmaxApi {
       (await this.deps.store.patchTaskParams(taskId, { _agentAuthorization: agentAuthorizations }));
       updated = (await this.deps.store.getTask(taskId))!;
     }
-    const requests = new PermissionRequests(this.deps.store, organizationId);
-    for (const request of (await requests.requests({ taskId, status: 'pending' }))) {
-      // A claimed request is being decided — possibly by the manual approval
-      // that is making this very update — and that decision finishes it.
-      const claim = (await requests.claim(request.id));
-      if (!claim) continue;
-      try {
-        if ((await requests.requests()).find((candidate) => candidate.id === request.id)?.status !== 'pending') continue;
-        if ((await this.permissionRequestSatisfied((await this.deps.store.getTask(taskId))!, request)))
-          await this.finishPermissionDecision(requests, request, 'approve', decidingPrincipal(caller), true, claim);
-      } finally {
-        (await requests.release(request.id, claim));
-      }
-    }
+    if (permissionGrants.length) (await this.grantMainAgent(updated, organizationId, caller, permissionGrants));
+    else (await this.approveSatisfiedRequests(taskId, organizationId, caller));
     if (priorRevokedBy && updated.params?.repeatable)
       (await this.carryRunsOn(token, updated, requested, credentialGrants, credentialPolicies, options));
     // The project's Authorizer, now granted all it asks for by someone who may set
