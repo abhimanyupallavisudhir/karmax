@@ -57,6 +57,21 @@ describe('files written into a part the world never fetched', () => {
     expect(scratches(world)).toEqual([]);
   }, 180_000);
 
+  it('are dropped like a part held in part: refused while unsaved, freed once saved', async () => {
+    const f = await fixture(CORPUS);
+    const { task, world } = await f.task('App');
+    f.write(world, 'ocr/page-9.txt', 'ocr 9');
+    const refused = await f.tool(world, 'drop', `${RESOURCE}/ocr`);
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toMatch(/ocr\/page-9\.txt \(new\)/);
+    expect(f.inWorld(world)).toEqual({ 'ocr/page-9.txt': 'ocr 9' });
+    await f.resources.checkpoint(world.handle);
+    expect((await f.tool(world, 'drop', `${RESOURCE}/ocr`)).code).toBe(0);
+    expect(f.inWorld(world)).toEqual({});
+    await f.publish(task.id, 'review');
+    expect(await f.version(await f.current())).toEqual(f.hashed({ ...CORPUS, 'ocr/page-9.txt': 'ocr 9' }));
+  }, 180_000);
+
   it('are not saved again once the part has them', async () => {
     const f = await fixture(CORPUS);
     const { task, world } = await f.task('App');

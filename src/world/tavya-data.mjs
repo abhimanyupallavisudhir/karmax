@@ -585,7 +585,8 @@ async function drop(argumentsList) {
       throw new Refusal(`drop works on what was fetched: ${resource.label}/${relative} is not (tavya-data ls shows what is here)`);
     for (const name of names) {
       const held = fetched(resource);
-      const some = partial(resource, name);
+      // Held in part: the paths fetched, else only what this world wrote into a part it never fetched (saved onto it).
+      const some = held.has(name) ? [] : partial(resource, name).length ? partial(resource, name) : written(resource, name);
       if (!held.has(name) && !some.length) { if (names.length === 1) console.log(`${label(resource, name)} is not on this disk`); continue; }
       const changed = await changes(resource, name, held.has(name) ? undefined : some);
       if (changed.length && !discard)
@@ -600,6 +601,21 @@ async function drop(argumentsList) {
       console.log(`dropped ${label(resource, name)}${held.has(name) ? `: ${size(freed)} freed` : ' (what was here of it)'}; it is still in the project`);
     }
   }
+}
+
+/** The files of part `name` on this disk (a part never fetched: what the world wrote into it), another place's left out. */
+function written(resource, name) {
+  const found = [];
+  const visit = (relative) => {
+    if (elsewhere(resource, relative)) return;
+    const stat = fs.lstatSync(path.join(resource.path, relative), { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isDirectory()) { found.push(relative); return; }
+    for (const entry of fs.readdirSync(path.join(resource.path, relative))) visit(`${relative}/${entry}`);
+  };
+  if (name === ROOT_PART) found.push(...looseFiles(resource));
+  else visit(name);
+  return found;
 }
 
 /** Remove `relative` from the resource's folder, but not another place inside it (data deeper in a part). */
