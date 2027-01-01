@@ -278,7 +278,7 @@ async function main() {
   const installationOwner = (await identity.listUsers())[0];
   if (installationOwner) (await store.claimPersonalOrganization(installationOwner.id, installationOwner.name));
   (await store.migratePersonalOrganizationNames((await identity.listUsers())));
-  const { worlds, adapters, profiles, tokens, providerConnections, objectStore, storageLocations,
+  const { worlds, adapters, profiles, tokens, providerConnections, objectStore,
     resources, checkpoints, runners, worldAccess, payments, paymentRegistry, configHomes, hostedGit, histories } =
     await createExecutionServices({ store, client, broker, githubApp, p, deployment, provider, bootstrap: true,
       ...(separateWorker ? { coordinationDirectory: path.join(p.state, 'world-coordination') } : {}) });
@@ -1103,7 +1103,8 @@ async function main() {
   });
   const reconcileHooks = {
     running: async (task: TaskRecord, view: TaskView, run: { runId: string; events: number; bytes: number }) => {
-      if (await historyGuard.observe(task, view, run)) return;
+      // A renewal goes on beside the sweep: it may wait a minute for a cold replay.
+      if (await historyGuard.observe(task, view, run, { wait: false })) return;
       if (store.hosted && waitsForCredit(view))
         await creditWaker.observe(task.id, await store.projectOrganizationAsync(task.projectId), view);
     },

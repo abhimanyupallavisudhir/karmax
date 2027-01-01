@@ -30,7 +30,9 @@ export const RENEW_AT = 0.5;
  * eight hours of the fastest growth seen (38 MB a day), sweeps a minute apart. */
 export const RENEW_ANYWAY_AT = 0.75;
 
-/** A renewal that failed is tried again after this long. */
+/** A renewal that failed is tried again after this long: longer than a
+ * renewal may take (its read of the run, `RENEW_READ_TIMEOUT_MS` in the
+ * platform), so no two apps' sweeps renew one run at once. */
 export const RENEW_RETRY_MS = 15 * 60_000;
 /** A task renewed less than this long ago is not renewed again: its new run
  * starts with what it carries (its conversation, loaded page by page), and if
@@ -79,8 +81,23 @@ export class HistoryGuard {
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
-  /** A running task run, as the sweep described it. Returns whether it was renewed. */
-  async observe(task: Pick<TaskRecord, 'id' | 'projectId'>, view: TaskView, run: RunHistory): Promise<boolean> {
+  /** Renewals under way, by task: one may wait minutes for its run's replay. */
+  private readonly renewals = new Map<string, Promise<boolean>>();
+
+  /** Every renewal under way has ended. */
+  async idle(): Promise<void> {
+    while (this.renewals.size) await Promise.allSettled(this.renewals.values());
+  }
+
+  /** A running task run, as the sweep described it. Returns whether it was
+   * renewed; with `wait: false`, whether it is the guard's (a renewal of it
+   * started or is under way), without waiting for the renewal: reading a run
+   * that is not in the worker's cache waits for it to replay its history,
+   * which for a run this large takes up to a minute (tavya-error
+   * 22d2103d3d140e3e), and the sweep has every other task to see to. */
+  async observe(task: Pick<TaskRecord, 'id' | 'projectId'>, view: TaskView, run: RunHistory,
+    options: { wait?: boolean } = {}): Promise<boolean> {
+    if (this.renewals.has(task.id)) return options.wait === false || (await this.renewals.get(task.id)!);
     const share = historyShare(run);
     if (share < RENEW_AT || (share < RENEW_ANYWAY_AT && !quiet(view))) return false;
     // A renewal that failed (the run too slow to answer while it replays, say)
@@ -99,6 +116,13 @@ export class HistoryGuard {
           + 'what it starts with is too large to carry, so starting it again would not help'), detail: payload });
       return false;
     }
+    const renewal = this.renew(task, view, run, share, payload).finally(() => this.renewals.delete(task.id));
+    this.renewals.set(task.id, renewal);
+    return options.wait === false || renewal;
+  }
+
+  private async renew(task: Pick<TaskRecord, 'id' | 'projectId'>, view: TaskView, run: RunHistory, share: number,
+    payload: Record<string, unknown>): Promise<boolean> {
     try {
       if (!(await this.deps.renew(task.id, run.runId))) return false;
       await this.deps.kvSet(lastRenewalKey(task.id), String(this.now()));
