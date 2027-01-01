@@ -575,7 +575,7 @@ describe('the API', () => {
   });
 
   // A Task default read live is read at a waiting task's next try, which comes
-  // up to 5 minutes later (CAPACITY_WAIT_MS): saving it tries the tasks it held at once.
+  // up to 30 minutes later (CAPACITY_BACKOFF_MS): saving it tries the tasks it held at once.
   it('tries the waiting tasks a Task-default max price held again at once when it is removed or raised, not when lowered', async () => {
     const p = await project();
     const organizationId = p.organizationId!;
