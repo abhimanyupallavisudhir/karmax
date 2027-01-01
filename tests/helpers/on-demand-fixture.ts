@@ -112,7 +112,7 @@ export async function fixture(initial: Record<string, string>, options: { onDema
   const lease = async (world: World) => (await store.listResourceLeases(world.handle.id, world.handle.generation ?? 1))
     .find((candidate) => candidate.attachmentId === data.id && candidate.state === 'active')!;
   const parts = (revision: ResourceRevision) => storedRef(revision).parts!;
-  return { store, resources, project, data, first, task, subTask, worldFor, write, remove, inWorld, tool, current, version,
+  return { store, resources, worlds, project, data, first, task, subTask, worldFor, write, remove, inWorld, tool, current, version,
     hashed, publish, lease, parts, at };
 }
 

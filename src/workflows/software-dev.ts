@@ -36,7 +36,7 @@ import { renderConfirmPrompt, CONFIRM_PROMPT_DEFAULT, REPORT_REVIEW_NOTE } from 
 import { renderRespondPrompt, RESPOND_PROMPT_DEFAULT } from '../domain/respond-prompt.js';
 import { confirmLayersOf } from '../domain/confirm.js';
 import { FINISH_LABEL, finishTip } from '../domain/finish-action.js';
-import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, type FailureCause } from '../domain/escalation.js';
+import { failureAudience, failureCause, NO_MACHINE_FOR_A_DAY, RESOURCES_NOT_PUBLISHED, type FailureCause } from '../domain/escalation.js';
 import {
   MAIN_AGENT, QUIET_NOTICE, addressedTo, agentSelector, calledAgents, callsAgent, enqueueAgents, isParticipantKey, isQuietNotice,
   messageAuthor, participantLabel, participantRole, reviewerKey, selectorAgent,
@@ -2372,12 +2372,14 @@ async function softwareDevImpl(
     // sub-task's delivery that conflicts in turn gets its own; bounded overall.
     let lastGuide: string | undefined;
     let totalMergeRounds = 0;
+    let diskMoves = 0;
     for (;;) {
       applyingResources = true;
       status = 'active';
       await publish();
       let failure: string;
       let guide: string | undefined;
+      let noRoom: 'moving' | 'stopped' | undefined;
       try {
         // Publishing saves what changed since Review, as long as staging may
         // take: under 45 minutes it was cut short and began again for days
@@ -2393,7 +2395,30 @@ async function softwareDevImpl(
         failure = innermostMessage(err);
         resourceConflict = failureType(err) === 'resource-conflict';
         guide = resourceConflict ? conflictGuide(err) : undefined;
+        // No room on its computer's disk for what publishing writes (the
+        // activity's dataNeedsRoom): never "Retry publishes again", which
+        // cannot fit either (tavya-error 17ae45333697ebd9). New failure types
+        // here: no history holds them, so no patch marker is needed.
+        noRoom = failureHasType(err, 'world-disk-outgrown') ? 'moving'
+          : failureHasType(err, 'world-disk-full') || failureHasType(err, 'resource-no-room') ? 'stopped' : undefined;
       } finally { applyingResources = false; keepOwnRequested = false; }
+      // It was given a bigger computer: wait while its world parks and moves
+      // there (as a turn's full disk does), then publish again, with no person.
+      if (noRoom === 'moving' && diskMoves < DISK_MOVE_WAITS) {
+        diskMoves++;
+        const wait = DISK_MOVE_WAIT_MS * ((input.waitMinuteMs ?? 60_000) / 60_000);
+        status = 'waiting';
+        waitingFor = { kind: 'retry', summary: MOVING_TO_BIGGER_COMPUTER, detail: failure, until: Date.now() + wait };
+        retryRequested = false;
+        await publish();
+        await condition(() => cancelled || retryRequested || halted(), wait);
+        waitingFor = undefined;
+        status = 'active';
+        retryRequested = false;
+        if (cancelled) return 'cancelled';
+        if (halted()) throw new Cancelled();
+        continue;
+      }
       const perConflict = !!guide && !!world && patched(MERGE_ROUNDS_PER_CONFLICT);
       const roundsLeft = perConflict
         ? (guide === lastGuide ? mergeRounds : 0) < MAX_RESOURCE_MERGE_ROUNDS && totalMergeRounds < MAX_RESOURCE_MERGE_ROUNDS_TOTAL
@@ -2419,8 +2444,14 @@ async function softwareDevImpl(
       status = 'blocked';
       retryRequested = false;
       error = resourceConflict
-        ? `Could not publish resources: ${failure} ${mergeRounds ? 'The agent did not combine them. ' : ''}Nothing was lost: keep this task’s version of those files, or send a follow-up.`
-        : `Could not publish resources: ${failure} Nothing was lost; Retry publishes again.`;
+        ? `${RESOURCES_NOT_PUBLISHED} ${failure} ${mergeRounds ? 'The agent did not combine them. ' : ''}Nothing was lost: keep this task’s version of those files, or send a follow-up.`
+        : noRoom === 'moving'
+          ? `${RESOURCES_NOT_PUBLISHED} ${failure} Its computer has not moved after ${DISK_MOVE_WAITS} tries. Nothing was lost; Retry tries again, and Parameters → Computer chooses another.`
+          : noRoom
+            ? `${RESOURCES_NOT_PUBLISHED} ${failure} Nothing was lost; it publishes by itself once its disk is bigger, or Retry.`
+            : `${RESOURCES_NOT_PUBLISHED} ${failure} Nothing was lost; Retry publishes again.`;
+      // The console offers Bigger disk, and the sweep that gives it one retries (api resumeOutOfDisk).
+      outOfDisk = !!noRoom;
       if (managedByParent) {
         waitingFor = { kind: 'parent' };
         await notifyParent('blocked', error, resourceConflict ? ['keep_own'] : undefined);
@@ -2432,6 +2463,8 @@ async function softwareDevImpl(
       waitingFor = undefined;
       error = undefined;
       resourceConflict = false;
+      outOfDisk = false;
+      diskMoves = 0;
       stage = priorStage;
       status = 'active';
       if (cancelled) return 'cancelled';

@@ -46,7 +46,7 @@ import { capabilityAction, personPlace } from './authz/refusal-words.js';
 import { ownerAuthority } from './owner-authority.js';
 import { AppGrants } from '../auth/app-grants.js';
 import { WORKFLOW_TYPE, SIG, pinnedType, TASK_WORKFLOW_TASK_TIMEOUT } from '../workflows/names.js';
-import { isDelegationStop, isOutOfDiskEscalation, priceMayFreeMachine } from '../domain/escalation.js';
+import { isDelegationStop, isOutOfDiskEscalation, isResourcePublishStop, priceMayFreeMachine } from '../domain/escalation.js';
 import { restoreLapsedDelegations } from './delegation-restore.js';
 import { bundledStart, StartResolution } from './resolve-start.js';
 import { MANIFESTS, RETIRED_WORKFLOWS, RETIRED_WORKFLOW_HINT, WorkflowManifest, eventCatalog } from '../contrib/manifests.js';
@@ -8349,8 +8349,16 @@ export class KarmaxApi {
   async resumeOutOfDisk(taskId: string, text: string): Promise<boolean> {
     const view = (await this.deps.store.taskMetadataAsync(taskId))?.lastView;
     if (!view || view.status !== 'blocked' || !(view.outOfDisk || isOutOfDiskEscalation(view.error))) return false;
-    await this.deliverWorkflowMessage(taskId, text);
+    await this.wakeOutOfDisk(taskId, view, text);
     return true;
+  }
+
+  /** A task stopped Out of disk, now with a bigger one: told so, which wakes it.
+   * One stopped publishing its data for want of room is retried instead: a
+   * message would wake its agent, for nothing it must do. */
+  private async wakeOutOfDisk(taskId: string, view: Pick<TaskView, 'outOfDisk' | 'error'>, text: string): Promise<void> {
+    if (view.outOfDisk && isResourcePublishStop(view.error)) await (await this.workflowHandle(taskId)).signal(SIG.retry);
+    else await this.deliverWorkflowMessage(taskId, text);
   }
 
   async withLiveAccountWait<V extends Pick<TaskView, 'waitingFor'>>(taskId: string, view: V): Promise<V> {
@@ -15435,7 +15443,7 @@ When ready, call platform_request POST /api/tasks/${task.id}/messages with {"tex
       const world = await this.deps.store.currentWorld(taskId);
       const inPlace = grownNow || Boolean(world && diskGrowsAtStart(world.kind)
         && (() => { try { return this.deps.worlds?.get(world.kind).resize; } catch { return undefined; } })());
-      (await this.deliverWorkflowMessage(taskId, world && inPlace && diskGrowsAtStart(world.kind)
+      (await this.wakeOutOfDisk(taskId, task.lastView, world && inPlace && diskGrowsAtStart(world.kind)
         ? biggerDiskAtStartNotice(diskGb) : biggerDiskNotice(diskGb, current, inPlace)).catch(() => undefined));
     }
     return { diskGb, maxDiskGb, applied };

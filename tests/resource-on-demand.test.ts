@@ -167,11 +167,16 @@ describe('on-demand resources', () => {
     const saves = vi.spyOn(f.resources.restic, 'backup');
     try {
       expect((await f.resources.checkpoint(world.handle))[0]!.revisionId).toBe(parked!.revisionId);
-      // The loose files are never stamped, so restic looks, and finds nothing to save.
-      expect(saves.mock.calls.map(([place]) => place.entries)).toContainEqual(['README.md']);
-      for (const result of saves.mock.results) expect(await result.value).toMatchObject({ unchanged: true, added: 0 });
+      // The loose files were laid onto their part, not fetched with it, so the copy is as it was saved: its stamp says so, and nothing is read.
+      expect(saves).not.toHaveBeenCalled();
     } finally { saves.mockRestore(); }
     expect(await snapshots()).toEqual(before);
+    // Edited again: saved again.
+    f.write(world, 'README.md', 'readme, revised twice');
+    const [again] = await f.resources.checkpoint(world.handle);
+    expect(again!.revisionId).not.toBe(parked!.revisionId);
+    expect(await f.version((await f.store.getResourceRevision(again!.revisionId))!)).toEqual(f.hashed({ ...CORPUS,
+      'ocr/page-1.txt': 'corrected', 'README.md': 'readme, revised twice' }));
   }, 180_000);
 
   it('adds files written into a part the world never fetched to that part, deleting nothing', async () => {
@@ -182,8 +187,8 @@ describe('on-demand resources', () => {
     f.write(world, 'ocr/page-2.txt', 'overwritten without fetching');
     f.write(world, 'NOTES.md', 'a top-level file');
     expect(await f.resources.summarize(task.id, f.data.id)).toMatchObject({ added: 2, modified: 1, deleted: 0 });
-    // The world now holds those parts whole.
-    expect(f.inWorld(world)).toMatchObject({ 'ocr/page-1.txt': 'paid ocr 1', 'README.md': 'readme' });
+    // They are laid onto their parts, which the world still does not hold (tavya-error 17ae45333697ebd9).
+    expect(f.inWorld(world)).toEqual({ 'ocr/page-9.txt': 'ocr 9', 'ocr/page-2.txt': 'overwritten without fetching', 'NOTES.md': 'a top-level file' });
     await f.publish(task.id, 'careless');
     expect(await f.version(await f.current())).toEqual(f.hashed({ ...CORPUS, 'ocr/page-9.txt': 'ocr 9',
       'ocr/page-2.txt': 'overwritten without fetching', 'NOTES.md': 'a top-level file' }));
@@ -200,7 +205,7 @@ describe('on-demand resources', () => {
     f.write(mt.world, 'mt/z.txt', 'mt z');
     await f.publish(ocr.task.id, 'ocr');
     const afterOcr = await f.current();
-    // The MT world saves its copy, then drops mt: merging needs it again and fetches it.
+    // The MT world saves its copy, then drops mt: it is merged onto the newer mt on the host, not fetched again.
     await f.resources.checkpoint(mt.world.handle);
     expect((await f.tool(mt.world, 'drop', `${RESOURCE}/mt`)).code).toBe(0);
     await f.publish(mt.task.id, 'mt');
@@ -208,9 +213,9 @@ describe('on-demand resources', () => {
     expect(combined.parentRevisionId).toBe(afterOcr.id);
     expect(f.parts(combined).ocr).toEqual(f.parts(afterOcr).ocr);
     expect(await f.version(combined)).toEqual(f.hashed({ ...CORPUS, 'ocr/page-3.txt': 'ocr 3', 'mt/from-ocr.txt': 'ocr side', 'mt/z.txt': 'mt z' }));
-    // The later world never fetched ocr, so it holds none of it; it does hold the merged mt.
+    // The later world never fetched ocr and dropped mt, so it holds neither.
     expect(fs.existsSync(f.at(mt.world, 'ocr'))).toBe(false);
-    expect(f.inWorld(mt.world)).toEqual({ 'mt/x.txt': 'mt x', 'mt/z.txt': 'mt z', 'mt/from-ocr.txt': 'ocr side' });
+    expect(fs.existsSync(f.at(mt.world, 'mt'))).toBe(false);
   }, 240_000);
 
   it('refuses a file both changed differently, and keeps this task\'s version when asked', async () => {

@@ -41,7 +41,10 @@ export type TreeEdit =
  * at `path` already: `free` puts it beside it as "name (restored)"; otherwise
  * a file replaces a file (a version restored), never a folder.
  */
-export interface GraftEdit { op: 'graft'; path: string; from: { snapshot: string; path: string }; expect?: string; free?: boolean }
+export interface GraftEdit { op: 'graft'; path: string; from: { snapshot: string; path: string }; expect?: string; free?: boolean;
+  /** Keep the node exactly as it was saved, its times too, also over a file already there: a world's own file laid onto a
+   * part it never fetched (resource-on-demand.ts overlayPart), not a version restored. */
+  asSaved?: boolean }
 
 /** What a change did to one file or folder (the file activity log's row, D2). */
 export interface EditChange { path: string; op: 'add' | 'change' | 'delete' | 'move'; fromPath?: string; kind?: 'file' | 'folder' | 'link'; contentId?: string; size?: number }
@@ -213,7 +216,7 @@ export class TreeEditor {
     const replaced = name === placed.name ? placed.folder.nodes.get(name) : undefined;
     // A version restored over the file is a new version of it: modified now. A Trash item comes back as it was.
     const at = timestamp(this.now());
-    const graft: Loaded = { ...node, name, ...(replaced ? { mtime: at, ctime: at } : {}) };
+    const graft: Loaded = { ...node, name, ...(replaced && !edit.asSaved ? { mtime: at, ctime: at } : {}) };
     const counted = await this.count(graft);
     const before = replaced ? await this.count(replaced) : { files: 0, bytes: 0 };
     this.set(placed.folder, name, graft);
