@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { personDeviceUseKey, readDeviceUse } from '../src/scheduling/live-flow.j
 import { setRolloutStage } from '../src/platform/early-access.js';
 import { deviceAskCall, deviceStepText } from '../src/domain/person-devices.js';
 import { PERSON_ONLY_APPS, PERSON_SCREEN_MARK, SCRUBBED_TEXT, SCREEN_PROTOCOL, appSite, appSignInSites, loginFitsApp, screenFillField, scrubJsonl, scrubPersonScreenshots, scrubTree } from '../src/domain/person-screen.js';
+import { scrubTurnSessions } from '../src/agent/session-scrub.js';
 import { DESKTOP_TOOL_NAME, DESKTOP_TOOL_SCHEMA, desktopActionTitle, desktopToolSchema, forWorld, personScreenHandler } from '../src/agent/desktop-tool.js';
 import { BROWSER_CLIENT_ID, CLI_CLIENT_ID, DESKTOP_CLIENT_ID } from '../src/auth/oauth-server.js';
 
@@ -191,6 +192,30 @@ describe('screenshots leave agents’ sessions when the turn ends', () => {
     const { execFileSync } = await import('node:child_process');
     const out = execFileSync(process.execPath, [path.resolve('src/domain/person-screen-scrub.mjs'), dir, '0'], { encoding: 'utf8' });
     expect(JSON.parse(out)).toEqual({ files: 1, replaced: 1 });
+  });
+  it('on the host it runs beside the app, never holding its event loop', async () => {
+    // It reads every session file written in the last hour, whole: in tavya.io's worker that held the event loop
+    // still for 1.3–1.5 s several times an hour (#1897).
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scrub-host-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(dir, 'projects', 'p'), { recursive: true });
+    const session = path.join(dir, 'projects', 'p', 'session.jsonl');
+    fs.writeFileSync(session, `${claudeLine(true)}\n${claudeLine(false)}\n`);
+    const inDir = (target: unknown) => typeof target === 'string' && target.startsWith(dir);
+    const readdir = vi.spyOn(fs, 'readdirSync');
+    const readFile = vi.spyOn(fs, 'readFileSync');
+    const stat = vi.spyOn(fs, 'statSync');
+    try {
+      expect(await scrubTurnSessions({ configHome: dir, since: Date.now() })).toEqual({ files: 1, replaced: 1 });
+      expect(readdir.mock.calls.filter(([target]) => inDir(target))).toEqual([]);
+      expect(readFile.mock.calls.filter(([target]) => inDir(target))).toEqual([]);
+      expect(stat.mock.calls.filter(([target]) => inDir(target))).toEqual([]);
+    } finally {
+      readdir.mockRestore(); readFile.mockRestore(); stat.mockRestore();
+    }
+    const [person, own] = fs.readFileSync(session, 'utf8').split('\n');
+    expect(person).toContain(SCRUBBED_TEXT);
+    expect(own).toContain(PNG);
   });
 });
 
