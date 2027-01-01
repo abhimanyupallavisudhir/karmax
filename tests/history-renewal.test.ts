@@ -42,6 +42,8 @@ describe('a run near or at its history limit', () => {
     await h?.stop();
   });
 
+  /** Longer than an interactive move waits for a run's live view (QUERY_TIMEOUT_MS, 3 s). */
+  const COLD_REPLAY_MS = 4_500;
   const near = (runId: string) => ({ runId, events: Math.ceil(0.8 * TEMPORAL_HISTORY_LIMIT.events), bytes: 1_000 });
 
   it('starts it again from its stored state, keeping its question, and a message said meanwhile reaches the new run', async () => {
@@ -100,6 +102,55 @@ describe('a run near or at its history limit', () => {
       { timeout: 30_000, interval: 100 }).toBe(true);
     await handle().signal('cancel').catch(() => undefined);
   }, 240_000);
+
+  it('renews a run that must first replay its whole history to answer, as every large run must after a deploy', async () => {
+    // tavya-error 22d2103d3d140e3e (2027-01-01): a run of 21,023 events / 39 MB
+    // not in the worker's cache replayed for 25-36 s before it could answer a
+    // query; the renewal read it within an interactive move's 3 s and failed,
+    // after the deploy and every 15 minutes after. Here the run's first query
+    // takes longer than that bound and then ends as the server ends one it
+    // waited 30 s for while the worker replays; the next one is answered.
+    const repo = await h.makeRepo('history-renewal-cold');
+    const token = (await h.tokens.mintPrincipal('user:a', ['*'], undefined, undefined, 'org_personal')).token;
+    const project = await h.store.createProject('History renewal cold', { repos: [repo], defaultBase: 'main', defaultTarget: 'main', openGithubPr: false });
+    const task = await h.api.createTask(token, { projectId: project.id, workflow: 'software-dev',
+      prompt: '@say Waiting.\n@pause :: input -- Go on?', params: { confirm: { layers: [] } } });
+    const handle = () => h.client.workflow.getHandle(task.id);
+    await expect.poll(async () => {
+      const views = [await queryLiveView(handle()).catch(() => undefined), (await h.store.getTask(task.id))?.lastView];
+      return views.every((v) => v?.waitingFor?.kind === 'human' && v.waitingFor.detail === 'Go on?' && !v.agentTurn);
+    }, { timeout: 60_000, interval: 100 }).toBe(true);
+    const { runId } = await handle().describe();
+    const reported = reports.length;
+    const workflows = h.client.workflow as any;
+    const getHandle = workflows.getHandle;
+    let cold = true;
+    workflows.getHandle = (...args: any[]) => {
+      const real = getHandle.apply(workflows, args);
+      if (args[0] !== task.id) return real;
+      const slow = Object.create(real);
+      slow.query = async (name: string, ...rest: any[]) => {
+        if (name === 'view' && cold) {
+          // What the server answers a query the worker was too slow for
+          // (measured: after 30 s, the worker still replaying).
+          await new Promise((resolve) => setTimeout(resolve, COLD_REPLAY_MS));
+          cold = false;
+          throw Object.assign(new Error('Failed to query Workflow'), { cause: Object.assign(
+            new Error('4 DEADLINE_EXCEEDED: query timed out before a worker could process it'), { code: 4 }) });
+        }
+        return real.query(name, ...rest);
+      };
+      return slow;
+    };
+    try {
+      expect(await guard.observe((await h.store.getTask(task.id))!, (await h.store.getTask(task.id))!.lastView!, near(runId))).toBe(true);
+    } finally { workflows.getHandle = getHandle; }
+    expect(reports.slice(reported)).toEqual([]);
+    expect((await handle().describe()).runId).not.toBe(runId);
+    await expect.poll(async () => (await queryLiveView(handle()).catch(() => undefined))?.waitingFor?.detail,
+      { timeout: 60_000, interval: 100 }).toBe('Go on?');
+    await handle().signal('cancel').catch(() => undefined);
+  }, 180_000);
 
   it('recovers a run Temporal ended at its history limit, at the next reconcile sweep', async () => {
     const repo = await h.makeRepo('history-recovery');

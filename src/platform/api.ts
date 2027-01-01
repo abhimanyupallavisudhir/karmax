@@ -108,7 +108,7 @@ import { coordinatorRetryMinutes, coordinatorSetting, normalizeCoordinatorSettin
   readRolePromptMarker, ROLE_PROMPT_PARAM, type RolePromptMarker } from '../domain/coordinator.js';
 import { REPOSITORY_BRANCHES_RESOLVED_PARAM, TARGET_CHOSEN_PARAM, applyRepoBranches, normalizeRepoBranches, planRepositoryBranches, repoBranchesFor, repositoryBranchDefaults, targetChosen } from './branch-defaults.js';
 import { withTimeout } from '../util/timeout.js';
-import { liveConversation, liveViewFailure, queryLiveView, withoutConversation } from './live-view.js';
+import { liveConversation, liveViewFailure, queryLiveView, queryLiveViewBy, withoutConversation } from './live-view.js';
 import { firstRunInput } from './task-start.js';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -419,6 +419,16 @@ function unwrapCause(e: unknown): string {
 
 /** How long to wait on a live workflow query before falling back to the snapshot. */
 const QUERY_TIMEOUT_MS = 3000;
+/** How long the history guard waits for a run's live view before renewing it
+ * (`renewTaskRun`). The runs it renews are the largest there are, and one not
+ * in the worker's cache (after a deploy, every one; the cache holds fewer
+ * workflows than run) answers only once it has replayed its whole history:
+ * 25-36 s for 39 MB (tavya-error 22d2103d3d140e3e), so up to ~50 s at the
+ * 50 MB limit, with room for a busy worker; the server gives up on one query
+ * after 30 s, so it is asked again (`queryLiveViewBy`). A query records
+ * nothing in the run's history, and the wait holds no sweep (the guard renews
+ * in the background). */
+const RENEW_READ_TIMEOUT_MS = 3 * 60_000;
 
 /**
  * How long to wait for the durable engine to *accept* a new workflow before we
@@ -8106,12 +8116,12 @@ export class KarmaxApi {
    * execution closure during cleanup; replacement waits for that separately.
    * Every active/waiting mutation requires the authoritative query and fails
    * closed when it cannot be obtained. */
-  private async transitionSourceView(task: TaskRecord): Promise<TaskView> {
+  private async transitionSourceView(task: TaskRecord, boundMs = QUERY_TIMEOUT_MS): Promise<TaskView> {
     const snapshot = task.lastView;
     if (!snapshot) throw new Error('task has no lifecycle state yet');
     if (['done', 'cancelled', 'failed'].includes(snapshot.status)) return (await this.deps.store.withPendingReviewInfo(task.id, snapshot));
     try {
-      return (await this.deps.store.withPendingReviewInfo(task.id, await this.liveViewWithConversation(task.id)));
+      return (await this.deps.store.withPendingReviewInfo(task.id, await this.liveViewWithConversation(task.id, boundMs)));
     } catch (error) {
       throw new Error(`Cannot move ${task.title}: the live workflow stage is unavailable (${liveViewFailure(unwrapCause(error))}). Try again once the worker is healthy.`);
     }
@@ -8121,13 +8131,12 @@ export class KarmaxApi {
    * run (`queryLiveView`), the conversation from the publication the run names,
    * with what the run added since (`liveConversation`). A run that names none
    * (it is loading its conversation) or one a newer publication has just
-   * replaced is asked again, within the query's bound. */
-  private async liveViewWithConversation(taskId: string): Promise<TaskView> {
-    const deadline = Date.now() + QUERY_TIMEOUT_MS;
+   * replaced is asked again, within the query's bound (`boundMs`: a person's
+   * move waits seconds; the history guard, a cold replay's worth). */
+  private async liveViewWithConversation(taskId: string, boundMs = QUERY_TIMEOUT_MS): Promise<TaskView> {
+    const deadline = Date.now() + boundMs;
     for (;;) {
-      const query = queryLiveView(await this.workflowHandle(taskId));
-      query.catch(() => undefined);
-      const live = await withTimeout(query, Math.max(1, deadline - Date.now()));
+      const live = await queryLiveViewBy(await this.workflowHandle(taskId), deadline);
       if (!live || typeof live !== 'object' || !live.stage || !live.status)
         throw new Error('the workflow returned no lifecycle view');
       const { conversationRef: _reference, conversationPatch: _patch, ...view } = live;
@@ -13469,6 +13478,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
     // It continued as new or was replaced since it was described: nothing to renew.
     const live = await withTimeout(this.deps.client.workflow.getHandle(taskId).describe(), QUERY_TIMEOUT_MS);
     if (live.runId !== runId || live.status.name !== 'RUNNING') return false;
+    // First have the worker load the run (a cold one replays its whole
+    // history before it answers), so that the hold below, during which a
+    // person's message waits, lasts only as long as the renewal itself.
+    await queryLiveViewBy(this.deps.client.workflow.getHandle(taskId, runId), Date.now() + RENEW_READ_TIMEOUT_MS).catch((error) => {
+      throw new Error(`its run did not answer within ${RENEW_READ_TIMEOUT_MS / 60_000} minutes (${liveViewFailure(unwrapCause(error))})`);
+    });
     // From here a message for its agent waits for the new run (`renewing`):
     // the view below is what the new run starts from.
     this.renewingRuns.add(taskId);
@@ -13479,8 +13494,12 @@ Resolve the request exactly once by calling platform_request with POST /api/perm
   }
 
   private async renewRun(task: TaskRecord): Promise<boolean> {
-    const view = await this.transitionSourceView(task);
+    // Loaded just now, so it answers at once, unless evicted again meanwhile.
+    const view = await this.transitionSourceView(task, RENEW_READ_TIMEOUT_MS);
     if (['done', 'cancelled', 'failed'].includes(view.status)) return false;
+    // This app began draining beside a new release while it waited for the
+    // run to answer: the new one's guard renews it (its sweep runs there).
+    if (this.draining) return false;
     // Landing: the outcome of a merge under way is known only to this run
     // (availableStageTransitions offers nobody a move then either).
     if (view.state?.lifecycleTransitionBlocked || view.pointOfNoReturnPassed)

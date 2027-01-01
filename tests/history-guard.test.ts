@@ -8,6 +8,7 @@ import { MANIFESTS } from '../src/contrib/manifests.js';
 import { reconcileTasks } from '../src/platform/reconcile.js';
 import { HistoryGuard, RENEW_AT, RENEW_ANYWAY_AT, RENEW_MIN_INTERVAL_MS, RENEW_RETRY_MS, TEMPORAL_HISTORY_LIMIT, endedAtHistoryLimit, historyShare }
   from '../src/platform/history-guard.js';
+import { queryLiveViewBy, queryTimedOutOnServer } from '../src/platform/live-view.js';
 import { CreditWaker, CLEARLY_ENOUGH_MICROS, RETRY_GAP_MS } from '../src/world/credit-waker.js';
 import type { TaskView } from '../src/domain/types.js';
 
@@ -103,6 +104,30 @@ describe('history guard', () => {
     expect(calls).toHaveLength(2);
   });
 
+  it('renews in the background for the sweep, which a slow renewal does not hold up, and starts no second one meanwhile', async () => {
+    // A renewal may wait minutes for a cold replay (tavya-error 22d2103d3d140e3e):
+    // the reconcile sweep goes on, and leaves the run to the guard until it ends.
+    let finish!: (renewed: boolean) => void;
+    const { g, events, calls } = guard({ renew: () => new Promise<boolean>((resolve) => { finish = resolve; }) });
+    expect(await g.observe(task, view(), share(0.8), { wait: false })).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(events).toEqual([]);
+    expect(await g.observe(task, view(), share(0.8), { wait: false })).toBe(true);
+    expect(calls).toHaveLength(1);
+    finish(true);
+    await g.idle();
+    expect(events.map((e) => e.type)).toEqual(['workflow.history-renewed']);
+    expect(await g.observe(task, view(), share(0.8), { wait: false })).toBe(false);
+  });
+
+  it('reports a background renewal that failed, as one it waited for', async () => {
+    const { g, events, reports } = guard({ renew: async () => { throw new Error('operation timed out'); } });
+    expect(await g.observe(task, view(), share(0.8), { wait: false })).toBe(true);
+    await g.idle();
+    expect(events.map((e) => e.type)).toEqual(['workflow.history-renewal-failed']);
+    expect(String(reports[0]?.error.message)).toMatch(/Could not renew run run-1 .*operation timed out/);
+  });
+
   it('recovers a run Temporal ended at the limit, or reports why it could not', async () => {
     const ok = guard();
     const failed = view({ stage: 'failed', status: 'failed', error: 'workflow terminated: Workflow history count exceeds limit.', state: { failedFrom: 'do' } });
@@ -166,6 +191,33 @@ describe('history guard', () => {
     // Its conversation goes with it, by reference.
     expect((await store.conversationSnapshot(t.id, recovery.conversation))!.messages.map((m: any) => m.id)).toEqual(expect.arrayContaining(['m0', 'a1']));
     expect((await store.getTask(t.id))?.lastView).toMatchObject({ stage: 'setup', status: 'active' });
+  });
+});
+
+describe('reading a run that first replays its history', () => {
+  // The Temporal server waits 30 s for a worker to answer a query; a run not in
+  // the worker's cache replays first, 36 s for 39 MB (tavya-error 22d2103d3d140e3e).
+  const serverGaveUp = () => Object.assign(new Error('Failed to query Workflow'), {
+    cause: Object.assign(new Error('4 DEADLINE_EXCEEDED: query timed out before a worker could process it'), { code: 4 }) });
+
+  it('asks again while the server gives up before the worker answers, until its own deadline', async () => {
+    let asked = 0;
+    const handle = { query: async () => { asked++; if (asked < 3) throw serverGaveUp(); return { stage: 'review', status: 'blocked' }; } };
+    expect(await queryLiveViewBy(handle, Date.now() + 60_000)).toMatchObject({ stage: 'review' });
+    expect(asked).toBe(3);
+  });
+
+  it('gives up at its deadline, and at once on any other failure', async () => {
+    let asked = 0;
+    await expect(queryLiveViewBy({ query: async () => { asked++; throw serverGaveUp(); } }, Date.now() + 500)).rejects.toThrow('Failed to query Workflow');
+    expect(asked).toBe(1);
+    asked = 0;
+    await expect(queryLiveViewBy({ query: async () => { asked++; throw new Error('Workflow Task in failed state'); } }, Date.now() + 60_000))
+      .rejects.toThrow('failed state');
+    expect(asked).toBe(1);
+    await expect(queryLiveViewBy({ query: () => new Promise(() => undefined) }, Date.now() + 50)).rejects.toThrow('operation timed out');
+    expect(queryTimedOutOnServer(new Error('operation timed out'))).toBe(false);
+    expect(queryTimedOutOnServer(serverGaveUp())).toBe(true);
   });
 });
 
