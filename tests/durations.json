@@ -1185,6 +1185,8 @@
   "tests/target-sync.test.ts": 5.6,
   "tests/task-addresses.browser.test.ts": 41.7,
   "tests/task-approval-banner.browser.test.ts": 10.2,
+  "tests/task-authorization-patch.test.ts": 0.8,
+  "tests/task-authorization-route.test.ts": 2.8,
   "tests/task-authorizer-gateway.test.ts": 3.1,
   "tests/task-authorizer.browser.test.ts": 16.1,
   "tests/task-authorizer.test.ts": 16.6,
