@@ -109,6 +109,7 @@ import { RelayHub } from './relay-hub.js';
 import { relayStoppedWhy, type RelaySignInState } from '../domain/browsing-relay.js';
 import type { Client } from '@temporalio/client';
 import { KarmaxApi, CapabilityError, NotFoundError, ValidationError } from '../platform/api.js';
+import { authorizationSelectionFromBody, onlyPermissionGrants, taskAuthorizationPatch } from './task-authorization-body.js';
 import { coarseNeeds } from '../platform/task-needs.js';
 import { ConflictError, FeatureOffError } from '../platform/errors.js';
 import { isTaskReference, namesNoAttempt } from '../platform/task-ref.js';
@@ -1060,17 +1061,6 @@ function credentialGrantsFromBody(value: unknown): string[] | undefined {
 function attenuationAcceptance(value: unknown): boolean | string[] | undefined {
   if (value === true) return true;
   return Array.isArray(value) ? value.map(String) : undefined;
-}
-
-function authorizationSelectionFromBody(value: unknown): AuthorizationSelection | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.level !== 'string' || typeof candidate.scope !== 'string') return undefined;
-  return {
-    level: candidate.level,
-    scope: candidate.scope as AuthorizationSelection['scope'],
-    ...(Array.isArray(candidate.projectIds) ? { projectIds: candidate.projectIds.map(String) } : {}),
-  };
 }
 
 function legacyAuthorizationSelection(profileId: unknown): AuthorizationSelection {
@@ -9714,12 +9704,14 @@ export class Gateway {
       if (taskAuthMatch && method === 'PATCH') {
         const b = await this.body(req);
         try {
+          // A PATCH: what it leaves out stays as it is, and what it does not know is refused.
+          const patch = taskAuthorizationPatch(b);
+          if (onlyPermissionGrants(patch))
+            return this.json(res, 200, await api.grantTaskPermissions(token, taskAuthMatch[1]!, patch.permissionGrants!));
           return this.json(res, 200, await api.setTaskAuthorization(token, taskAuthMatch[1]!,
-            authorizationSelectionFromBody(b.authorization) ?? String(b.profileId ?? ''),
-            Array.isArray(b.credentialGrants) ? b.credentialGrants.map(String) : undefined,
-            b.credentialPolicies && typeof b.credentialPolicies === 'object' && !Array.isArray(b.credentialPolicies)
-              ? b.credentialPolicies as any : undefined,
-            { allowAttenuation: b.allowAttenuation === true, acceptAttenuation: b.acceptAttenuation === true }));
+            patch.authorization, patch.credentialGrants, patch.credentialPolicies,
+            { allowAttenuation: patch.allowAttenuation, acceptAttenuation: patch.acceptAttenuation,
+              permissionGrants: patch.permissionGrants }));
         } catch (e) {
           // Frozen in-flight (cancelled / past the point of no return / finished),
           // or a stale draft edit — the workflow validator's reason is authoritative.
