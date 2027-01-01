@@ -7,13 +7,15 @@
  * The scrubber (src/domain/person-screen-scrub.mjs) replaces only images beside PERSON_SCREEN_MARK, so screenshots
  * of the task's own computer stay. Best effort: a failure is logged, never fails the turn.
  */
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { karmaxHome } from '../config/paths.js';
 import type { World } from '../world/types.js';
 import type { Provider } from '../domain/types.js';
-import { PERSON_SCREEN_MARK, scrubPersonScreenshots, scrubTree } from '../domain/person-screen-scrub.mjs';
+import { PERSON_SCREEN_MARK, scrubPersonScreenshots } from '../domain/person-screen-scrub.mjs';
 import { isRemoteAgentWorld, REMOTE_ROOT } from './remote-process.js';
 import { readStoredSession, saveSessionContent, storedSession } from './session-store.js';
 
@@ -24,6 +26,18 @@ const SLACK_MS = 60 * 60_000;
 const STORED_MAX = 1024 * 1024 * 1024;
 
 export interface ScrubResult { files: number; replaced: number }
+
+const run = promisify(execFile);
+
+/**
+ * A folder of the host, scrubbed by the same command a cloud computer runs, in a process of its own: the walk reads
+ * every session file written since the turn began, whole, and in the app's own process that held its event loop
+ * still for 1.3–1.5 s several times an hour on tavya.io (#1897).
+ */
+async function scrubOnHost(root: string, since: number): Promise<ScrubResult> {
+  const { stdout } = await run(process.execPath, [SCRUBBER, root, String(since)], { timeout: 120_000, maxBuffer: 64 * 1024 });
+  try { return JSON.parse(stdout) as ScrubResult; } catch { return { files: 0, replaced: 0 }; }
+}
 
 export async function scrubTurnSessions(args: { world?: World; configHome?: string; provider?: Provider; session?: string; since: number }): Promise<ScrubResult> {
   const since = Math.max(0, args.since - SLACK_MS);
@@ -38,9 +52,9 @@ export async function scrubTurnSessions(args: { world?: World; configHome?: stri
     try { add(JSON.parse(ran.stdout) as ScrubResult); } catch { /* it printed nothing: nothing replaced */ }
   }
   // On the host: a local world's agent home, and tavya's own Messages-API sessions.
-  if (args.configHome && fs.existsSync(args.configHome)) add(scrubTree(args.configHome, since));
+  if (args.configHome && fs.existsSync(args.configHome)) add(await scrubOnHost(args.configHome, since));
   const messages = path.join(karmaxHome(), 'agent-sessions', 'claude-messages');
-  if (fs.existsSync(messages)) add(scrubTree(messages, since));
+  if (fs.existsSync(messages)) add(await scrubOnHost(messages, since));
   // The host's copy of an exported session (OpenCode, Kimi, Antigravity, Freehand): saved again, scrubbed.
   const stored = args.provider && args.session ? storedSession(args.provider, args.session) : undefined;
   if (stored && stored.savedAt >= since && stored.bytes <= STORED_MAX) {
