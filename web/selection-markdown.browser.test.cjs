@@ -101,6 +101,29 @@ const byName = (part) => messages.find((m) => m.name.includes(part)).text;
     // Starting inside a sublist: the sublist stands on its own, then the next item keeps its number.
     md = await page.evaluate((src) => { show(src); return copy({ text: 'Desktop: unchanged' }, { text: 'a browser test at', offset: 1 }); }, brief);
     assert.equal(md, '- Desktop: unchanged unless a table is genuinely wider than the column.\n- If you add a full-screen/expand view, keep it a small icon with a tooltip; no extra text.\n\n3. **Tests**: a', 'a selection from a sublist into the next item');
+    // The same in a loose list (a blank line before the sublist): it came out as "2. - (e) …", a list inside an item's first line.
+    const loose = '1. One.\n2. **Two** decides it:\n\n   - **(e) The Nanda passage** (l. 6). Leans short.\n   - **(g) Other evidence.** Moderate.\n3. Three.';
+    md = await page.evaluate((src) => { show(src); return copy({ text: '(e) The' }, { text: 'Leans short.', offset: 12 }); }, loose);
+    assert.equal(md, '- **(e) The Nanda passage** (l. 6). Leans short.', 'a sublist item of a loose list stands on its own');
+    md = await page.evaluate((src) => { show(src); return copy({ text: 'decides' }, { text: 'Leans', offset: 5 }); }, loose);
+    assert.equal(md, '2. decides it:\n\n   - **(e) The Nanda passage** (l. 6). Leans', 'from the item\'s own text, it stays item 2 with its sublist nested');
+    // Plain text in one block (the file viewer's text files): code, its lines counted.
+    const plainCode = await page.evaluate(() => {
+      const root = document.getElementById('root');
+      root.className = '';
+      root.innerHTML = '<pre class="reader-code"></pre>';
+      const pre = root.firstChild;
+      pre.textContent = 'a = 1\n  b = 2\n  c = 3\nd = 4\n';
+      const text = pre.firstChild, range = document.createRange();
+      range.setStart(text, text.data.indexOf('b = 2'));
+      range.setEnd(text, text.data.indexOf('c = 3') + 5);
+      const part = TavyaSelection.rootMarkdown(range, pre, { kind: 'code', lang: 'py', source: pre.textContent });
+      const all = document.createRange();
+      all.selectNodeContents(pre);
+      return [part, TavyaSelection.rootMarkdown(all, pre, { kind: 'code', lang: 'py', source: pre.textContent })];
+    });
+    assert.deepEqual([plainCode[0].md, plainCode[0].lines], ['```py\n  b = 2\n  c = 3\n```', [2, 3]], 'selected lines, indentation kept, numbered');
+    assert.deepEqual([plainCode[1].md, plainCode[1].lines], ['```py\na = 1\n  b = 2\n  c = 3\nd = 4\n```', [1, 4]], 'the whole file, exactly');
     // A heading cut in half stays a heading.
     md = await page.evaluate((src) => { show(src); return copy({ text: 'request (2026', offset: 8 }, { text: 'Figure out' }); }, brief);
     assert.equal(md, '## (2026-12-01)\n\n"On mobile, tables and such can get pretty squished.', 'a cut heading stays a heading');

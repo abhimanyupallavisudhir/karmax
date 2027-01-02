@@ -26,7 +26,7 @@ function decl(name) {
 
 const FUNCTIONS = ['wikiScopeInfo', 'scopeTitle', 'wikiView', 'wikiViewOptionsHtml', 'wikiViewChoices', 'hasMath', 'loadWikiRefs', 'wikiUrl', 'wikiRead',
   'forgetWikiReads', 'paintWikiRead', 'openWikiEntry', 'wikiEnclosingEntry', 'wikiTreeHtml', 'wireWikiView',
-  'wikiBody', 'renderWikiHome', 'renderWikiPage', 'policyTip', 'wireWikiLocalLinks', 'wikiRoute', 'wikiViewFromQuery', 'isNewTabClick', 'plainClick', 'wikiEntryHref', 'decodeRoutePart',
+  'wikiBody', 'renderWikiHome', 'renderWikiPage', 'memorySource', 'policyTip', 'wireWikiLocalLinks', 'wikiRoute', 'wikiViewFromQuery', 'isNewTabClick', 'plainClick', 'wikiEntryHref', 'decodeRoutePart',
   'renderFlag', 'setMathjaxEnabled', 'mountMarkdownSurface', 'paintMarkdownSurface', 'texToggleHtml', 'wireTexToggles',
   'paintWikiBranchNotice', 'branchNoticeHtml'];
 const DECLS = ['wikiReadCache', 'wikiReadsInFlight', 'wikiIsDefault', 'wikiGlyph', 'wikiTaskIds', 'wikiGeneration', 'wikiNoticeShown', 'BRANCH_ICON',

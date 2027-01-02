@@ -19,8 +19,37 @@ everything between them (#1682): tool groups ("Worked 4 min · 3 steps"), their 
 follow-ups, the computer's setup, the line where a fork began, system notes, queued messages, the wait line, the
 error, request and review cards. A selection may hold only such items, or run across several messages and what lies
 between. On Files it works on the Preview of a Markdown file and the code view of any text
-file. The mechanism keys off rendered Markdown roots (`.msg-text.md`) and the Files code view, so the wiki, Notes and
-the Status card could turn it on later with one line each. They are not part of this change.
+file.
+
+**Previewed documents (#1910, 2 Jan 2027).** The same menu, with the same behaviour, works wherever tavya shows a
+human-readable file or document:
+
+| Surface | Opened from | Copy | Card footer |
+|---|---|---|---|
+| File viewer (`showArtifactViewer`, `.artifact-reader-content`): Markdown | Review info (Artifacts), Status-card attachments, message and form attachments, the Review gallery, Files' Artifacts gallery, a Files preview (Space) | whole → its exact source; part → Markdown | the file's name · where it is from: the task (`project · #num title`), a gallery item's own task, or in Files `project · branch · commit` |
+| File viewer: text and code (`pre.reader-code`) | the same | a fence in the file's language, lines counted | headed by its path and lines; where it is from |
+| File viewer: a bookmarked message | Files' Artifacts gallery | as a Markdown file | who · when, then its task |
+| Memory page (`#wiki-pane .wiki-md`): a page, the Index's "In every prompt" entries and table of contents | Memory | as a Markdown file | the page's name · `project · Memory` |
+| A task's working memory (`#agent-notes .notes-body`) | its task page | as a Markdown file | Working memory · the task |
+| Files (`#files-body`), as before | Files, Keep on this device | as before | a Markdown file now names itself: `README.md · main · a1b2c3d`, project |
+
+Not on: images, PDFs, video and audio in the viewer (nothing new); a web page in the viewer (its own frame); a draft's
+Preview in the Memory editor (not a page yet); the Status card (not a document); diffs; the public pages (docs,
+changelog), which are tavya's own site rather than someone's file.
+
+**One mechanism.** A surface is added to `installSelectionMenu`'s `areas` and `roots`, and says what it shows by
+stamping `tavyaSource` (`{ text, name, path, lang, title, when, from }`) on the element it renders into
+(`documentSurface` reads it; the working memory is read from the page's state). The menu is not forked.
+
+**In a dialog.** The file viewer is a modal `<dialog>`: the top layer, with everything outside it inert. A menu on
+`<body>` would sit under it and take no clicks. So the menu and the image go inside the open dialog the selection is in
+(`layerOf`). The menu stays inside the visible box of the area it serves (`boundsOf`): below the last line, else above
+the first, else at the area's edge, never over the viewer's own toolbar (in the conversation, never over the composer).
+Esc dismisses the menu and is cancelled, so the viewer stays open; a second Esc closes the viewer. The viewer leaves
+alone keys pressed in the menu or the image: ← → move between the menu's buttons and do not step to the next file.
+If Back closes the viewer while the image shows, the image goes with it.
+
+Mock-up for social media (the owner’s report, all of its item 2, drawn by the shipped code, 2×; the text is `social-report.md`): `node design/selection-share/social-card.cjs`; `PASSAGE=split` cuts it at item boundaries into the fewest cards no taller than 4:5, "1/3" in the footer (PNGs are not tracked).
 
 ## The menu
 
@@ -143,10 +172,14 @@ followed by a `ts` fence holding the two selected lines of code (`export functio
   to the card's width (29 Dec 2026: a table selected alone came out 380 px wide, its right-hand columns cut off; before
   and after: `node design/selection-share/table-card.cjs`). It is drawn at 2× (or devicePixelRatio if higher), so it
   stays crisp in Slack and on Retina screens.
-- **Footer, left:** *who · when* (the message's author(s) and date; for a file, its branch and short commit). Under it
-  the source: *project · #num title*. For a file, its path and line range head the card instead.
+- **Footer, left:** *who · when* (the message's author(s) and date; for a file, its name, and in Files its branch and
+  short commit). Under it the source: *project · #num title* (a Memory page: *project · Memory*). For code, its path and
+  line range head the card instead. A line too long for the card ends at a colon (a title's subtitle goes:
+  *xatra · #64 Early Sātavāhana–Khāravela–Śuṅga chronology*), else after the last whole word that fits, with "…"
+  (`shortenLine`). A CSS ellipsis cut mid-word ("side-…").
 - **Footer, right:** the brand lockup, the installation's mark plus **tavya.io**. A self-hosted install shows its own
-  name.
+  name. On a dark card the mark has a 1 px hairline ring (30 % white), as an app icon has on a dark home screen: its
+  dark tile sank into the card. The mark itself is unchanged.
 - **Privacy:** only what was selected, plus the source line. There are no URLs, tokens, e-mail addresses or avatars. "You"
   becomes the person's display name, since "You" means nothing to whoever receives the image. Same-origin images in
   the selection are embedded. A cross-origin image that forbids it shows its alt text, because a browser cannot draw it.
@@ -227,11 +260,17 @@ Touch targets are 44 px.
   loads nothing; a long card is cut at 4 000 px.
 - **The overlay** (`web/selection-overlay.browser.test.cjs`): Copied, refused and unsupported; ×, Esc and the backdrop
   close it, the focus returns and Tab stays inside; a phone at 390 px with Share.
-- Screenshots of the shipped feature go in the PR.
+- **Previewed documents** (`web/selection-reader.browser.test.cjs`): in the file viewer the menu and the image show
+  inside the dialog and take clicks, Esc dismisses the menu and not the viewer, ← → in the menu do not step files,
+  the menu never covers the viewer's toolbar; exact source, a sublist item of a loose list, a text file as code with
+  its lines, no menu over an image; Memory and the working memory; the footers. `SHOTS=dir`: light and dark, 1280 and
+  390 px.
+- Screenshots are not tracked: `SHOTS=<dir> node web/selection-reader.browser.test.cjs` draws the menu and the card in
+  the viewer; `node design/selection-share/social-card.cjs [dir]` draws the social cards.
 
 ## Decisions taken (say if you want otherwise)
 
 1. Conversation code blocks with a language get highlight.js colouring **on the page too**, so the card looks like the page
    as asked. Today only Files colours code.
 2. "You" in the card is the person's name.
-3. Wiki, Notes and Status are left for later (the same code, with one line each to turn on).
+3. Memory pages and the working memory have it since #1910; the Status card does not (it is not a document).
