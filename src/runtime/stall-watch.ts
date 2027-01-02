@@ -104,9 +104,17 @@ function summarize(profile) {
   }
   heaviest ??= fallback;
   const stack = [];
-  for (let id = heaviest; id !== undefined && stack.length < 12; id = parent.get(id)) {
+  // At most 12 frames; if none of them is ours (a module loaded on first use:
+  // tsx and Node's loader), then "…" and the first frame of ours that called it.
+  const ours = (frame) => / \(src\//.test(frame);
+  let id = heaviest;
+  for (; id !== undefined && stack.length < 12; id = parent.get(id)) {
     const frame = name(nodes.get(id).callFrame);
     if (frame && frame !== '(root)') stack.push(frame);
+  }
+  if (!stack.some(ours)) for (; id !== undefined; id = parent.get(id)) {
+    const frame = name(nodes.get(id).callFrame);
+    if (ours(frame)) { stack.push('…', frame); break; }
   }
   const top = [...own].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([frame, count]) => ({ frame, share: samples ? count / samples : 0 }));
   return { samples, top, stack };
