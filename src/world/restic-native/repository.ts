@@ -1,11 +1,12 @@
 import { Readable } from 'node:stream';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { isFastKey, openKeyFile, type ResticKeyFile } from '../restic-keys.js';
 import { BlobIndex, indexColumns, type IndexEntry, type IndexFile } from './blob-index.js';
 import { RepositoryFileMissing, type RepositoryBackend } from './backend.js';
 import { masterKeyOf, sha256, type CipherKey } from './crypto.js';
 import { blobSize, openBlob, openUnpacked, RepositoryIntegrityError, type BlobType } from './format.js';
 import { readBudget, type ReadLease } from './read-budget.js';
+import { turnSpent, yieldTurn } from '../../util/loop-turn.js';
 
 /**
  * A restic repository read in-process (wiki features/resource-storage §
@@ -194,10 +195,10 @@ export class NativeRepository {
           return [name, data];
         }));
         for (const [name, data] of read) {
-          await yieldTurn();
+          await nextTurn();
           const columns = indexColumns(openUnpacked<IndexFile>(this.key, data, 'an index file'));
           for (let from = 0; from < columns.count; from += ADD_SLICE) {
-            await yieldTurn();
+            await nextTurn();
             index.addColumns(columns, from, Math.min(columns.count, from + ADD_SLICE));
           }
           index.loaded.add(name);
@@ -306,7 +307,12 @@ export class NativeRepository {
       const plains = this.fetch(group);
       // Each tree is loading from the moment its read starts: a `tree` call meanwhile waits for it.
       const loads = group.map(({ key }, at) => {
-        const load = plains.then((parts) => this.parsedTree(key, parts[at]!)).finally(() => this.loading.delete(key));
+        // Parsed one at a time between turns of the loop: a group's trees resolve together, and 2,000 of
+        // them parsed in one go held the worker for 1.5 s (#1897).
+        const load = plains.then(async (parts) => {
+          if (turnSpent()) await yieldTurn();
+          return this.parsedTree(key, parts[at]!);
+        }).finally(() => this.loading.delete(key));
         this.loading.set(key, load);
         load.catch(() => {});
         return load;
@@ -531,12 +537,17 @@ export class NativeRepository {
       return (await Promise.all(coalesce(moved.map((blob) => ({ ...blob, size: blobSize(blob.entry) }))).map((part) => this.fetch(part, true, signal)))).flat();
     }
     this.stats.requests++; this.stats.bytes += bytes.length;
-    return group.map(({ id, entry }) => {
+    // A group is up to GROUP_BYTES: decrypting, decompressing and hashing it
+    // whole holds the loop, so the loop turns between blobs once a stretch is spent.
+    const plains: Buffer[] = [];
+    for (const { id, entry } of group) {
+      if (turnSpent()) await yieldTurn();
       const plain = openBlob(this.key, bytes.subarray(entry.offset - first.offset, entry.offset - first.offset + entry.length), entry.uncompressedLength);
       if (sha256(plain) !== id) throw new RepositoryIntegrityError('a blob does not match its id');
       this.stats.blobs++;
-      return plain;
-    });
+      plains.push(plain);
+    }
+    return plains;
   }
 }
 

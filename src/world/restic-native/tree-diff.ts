@@ -1,3 +1,4 @@
+import { turnSpent, yieldTurn } from '../../util/loop-turn.js';
 import { contentIdentityOf } from './identity.js';
 import type { TreeNode } from './repository.js';
 
@@ -46,6 +47,9 @@ export async function diffTrees(repository: { tree(id: string): Promise<TreeNode
     for (const node of before) names.set(node.name, { before: node });
     for (const node of after) names.set(node.name, { ...names.get(node.name), after: node });
     for (const [name, pair] of names) {
+      // Trees already loaded resolve at once, so without this a level's
+      // folders (PREFETCH of them, every file's identity hashed) never let the loop turn.
+      if (turnSpent()) await yieldTurn();
       const path = work.path ? `${work.path}/${name}` : name;
       const was = pair.before && factsOf(pair.before), now = pair.after && factsOf(pair.after);
       if (was && now && was.type === now.type) {
