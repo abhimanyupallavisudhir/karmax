@@ -181,7 +181,7 @@ describe('review artifact viewer', () => {
         addEventListener: (_name: string, handler: (event: any) => void) => { shellKeydown = handler; } },
       URL: { createObjectURL: () => 'blob:test' }, esc: (s: string) => s, ICON: new Proxy({}, { get: () => '' }),
       history: { state: null, pushState: vi.fn(), back: vi.fn() }, location: { href: 'http://x/task' }, navigator: {},
-      renderMarkdown: () => '', texToggleHtml: () => '', mountMarkdownSurface: vi.fn(), wireTexToggles: vi.fn(), closeTask, S: state,
+      renderMarkdown: () => '', texToggleHtml: () => '', mountMarkdownSurface: vi.fn(), wireTexToggles: vi.fn(), closeTask, S: state, viewerPlace: () => '',
       $: select, resetChord: vi.fn(), inRail: () => false,
       focusedEnterAction: () => null,
       // Esc tries the page's own Escape commands first (none here), then closes the top panel.

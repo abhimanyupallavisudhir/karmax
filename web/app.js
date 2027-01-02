@@ -6244,14 +6244,18 @@ function ensureMathJax() {
 
 // ── Select text → Copy (Markdown) / Screenshot (card) ──────────────────────
 // web/selection-share.js draws the menu; the console says what each rendered
-// surface is (a message: who said it and when, its exact text; a file: its
-// path, language and text), what else sits in the conversation (an item: a
-// tool group, a step, a card, a note), what of it is a control, and what a
-// card's footer names. Design: design/selection-share/DESIGN.md.
+// surface is (a message: who said it and when, its exact text; a previewed
+// document: its text, name, path and language, and where it is from), what
+// else sits in the conversation (an item: a tool group, a step, a card, a
+// note), what of it is a control, and what a card's footer names.
+// Where it works: the conversation; Files; the file viewer (Artifacts, Review,
+// Status and message attachments, galleries, a Files preview); Memory pages;
+// a task's working memory. Design: design/selection-share/DESIGN.md.
 function installSelectionMenu() {
   globalThis.TavyaSelection?.install({
-    areas: '#ck-thread, #files-body',
-    roots: '.msg-text, .files-source-view',
+    areas: '#ck-thread, #files-body, .artifact-reader-content, #wiki-pane, #agent-notes',
+    // A draft's Preview in the Memory editor is not a page yet: no menu there.
+    roots: '.msg-text:not(.wiki-preview), .files-source-view, .reader-code',
     items: '.thread > *',
     // Of a message, all but its text (describe says who and when); a disclosure's own
     // "Details"/"Output" toggle; the controls that read more of the conversation; text for screen readers.
@@ -6267,11 +6271,8 @@ function installSelectionMenu() {
   });
 }
 function selectionSurface(root) {
-  const file = root.closest('.files-content');
-  if (file) {
-    const shown = file.tavyaSource || {};
-    return { kind: root.classList.contains('files-source-view') ? 'code' : 'markdown', source: shown.text, lang: shown.lang || '', path: shown.path || '' };
-  }
+  const doc = documentSurface(root);
+  if (doc) return { kind: root.matches('.files-source-view, .reader-code') ? 'code' : 'markdown', source: doc.text, lang: doc.lang || '', path: doc.path || '', doc };
   const msg = root.closest('.msg');
   const meta = msg?.querySelector(':scope > .msg-meta');
   const role = meta?.querySelector('.role')?.textContent.trim() || '';
@@ -6280,26 +6281,61 @@ function selectionSurface(root) {
   const who = role === 'You' ? S.user?.name || S.user?.email?.split('@')[0] || 'You' : role;
   return { kind: root.classList.contains('md') ? 'markdown' : 'plain', source: meta?.querySelector('.msg-copy')?.dataset.copyMsg, who, ts, user: !!msg?.classList.contains('user') };
 }
-/** A card's footer: who and when, then where it was said (project · #num title) or the file's project and version. */
-function selectionCard(parts) {
-  const named = (list) => [...new Set(list.filter(Boolean))].join(', ');
-  const fileView = parts.some((part) => part.root.closest('.files-content'));
-  const day = (ts, withTime) => (ts ? new Date(ts).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}) }) : '');
-  if (fileView) {
-    const node = S.filesNode, project = projectById(filesProjectId());
-    const version = node?.source?.kind === 'repository' ? `${node.source.branch} · ${String(node.source.commit || '').slice(0, 7)}` : '';
-    const base = (parts[0].path || '').split('/').pop() || 'file';
-    return { foot: { who: version, where: project?.name || '' }, name: base.replace(/\.[^.]*$/, '') };
+/**
+ * A previewed document's own account of itself, for Copy and its card: `{ text,
+ * name, path, lang, title?, when?, from? }`. `text` is what Copy gives when all
+ * of it is selected; `from` is where it is from (project · #num title, Memory…);
+ * a file in Files has none (its project and version say it). Each surface
+ * stamps it on its rendered element (Files, the file viewer, Memory) or is
+ * read from what the page shows (a task's working memory).
+ */
+function documentSurface(root) {
+  if (root.tavyaSource) return root.tavyaSource;
+  if (root.matches('.notes-body') && S.view) {
+    const notes = agentNotesOf(S.view);
+    return notes?.content ? { text: notes.content, name: 'Working memory', path: notes.path || '', title: 'Working memory', from: taskPlaceLabel(S.view) } : null;
   }
-  const v = S.view;
-  const record = taskRecord(v?.taskId);
+  return null;
+}
+/** Where a task's things are from, as a card says it: project · #num title. */
+function taskPlaceLabel(v, record = taskRecord(v?.taskId)) {
   const project = projectById(record?.projectId || v?.projectId || S.projectId);
   const num = v?.num ?? record?.num;
   const title = v?.title || record?.title || '';
+  return [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
+}
+/** The Files page's place: its project and the version shown (branch · commit). */
+function filesPlace() {
+  const node = S.filesNode, project = projectById(filesProjectId());
+  const version = node?.source?.kind === 'repository' ? `${node.source.branch} · ${String(node.source.commit || '').slice(0, 7)}` : '';
+  return { project: project?.name || '', version };
+}
+/** Where the file viewer's file is from when its opener does not say: the task shown, else Files. */
+function viewerPlace() {
+  if (isFilesTab()) { const files = filesPlace(); return [files.project, files.version].filter(Boolean).join(' · '); }
+  return S.view?.taskId ? taskPlaceLabel(S.view) : '';
+}
+/** A card's footer: who and when, then where it was said (project · #num title); a document's name and where it is from. */
+function selectionCard(parts) {
+  const named = (list) => [...new Set(list.filter(Boolean))].join(', ');
+  const day = (ts, withTime) => (ts ? new Date(ts).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', ...(withTime ? { hour: '2-digit', minute: '2-digit' } : {}) }) : '');
+  const doc = parts.find((part) => part.doc)?.doc;
+  if (doc) {
+    const base = (doc.path || doc.name || '').split('/').pop() || doc.name || 'file';
+    const name = base.replace(/\.[^.]*$/, '') || 'file';
+    // Code heads the card with its path and lines; anything else names itself in the footer.
+    const code = parts.some((part) => part.kind === 'code');
+    if (doc.from == null) {
+      const { project, version } = filesPlace();
+      return { foot: { who: code ? version : [base, version].filter(Boolean).join(' · '), where: project }, name };
+    }
+    return { foot: { who: code ? '' : doc.title || base, when: day(doc.when, false), where: doc.from }, name };
+  }
+  const v = S.view;
+  const num = v?.num ?? taskRecord(v?.taskId)?.num;
   const stamps = parts.map((part) => part.ts).filter(Boolean);
   return {
-    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], stamps.length === 1),
-      where: [project?.name, [num != null ? `#${num}` : '', title].filter(Boolean).join(' ')].filter(Boolean).join(' · ') },
+    foot: { who: named(parts.map((part) => part.who)), when: day(stamps[0], stamps.length === 1), where: taskPlaceLabel(v) },
     name: `${siteName().toLowerCase()}${num != null ? `-${num}` : ""}`,
   };
 }
@@ -18198,7 +18234,7 @@ function middleCutHtml(name) {
 // full-screen sheet whose tools fold into ⋯, a swipe turns the page, and Back
 // closes it.
 // `onClose(item)` gets the item shown last (Files focuses its row); `spaceCloses`: Space closes it too (a preview, as Quick Look).
-async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex, share, onClose, spaceCloses }) {
+async function showArtifactViewer({ name, path, url, view, text, images, refresh, gallery, links: places, writer, tex, share, from, title, when, onClose, spaceCloses }) {
   const previousFocus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.setAttribute('aria-labelledby', 'artifact-reader-title');
@@ -18251,16 +18287,23 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
     more.hidden = !tools.querySelector(':scope > :not([hidden])');
     content.className = 'artifact-reader-content';
     content.innerHTML = '';
+    // What Copy and Screenshot say of a document shown here (web/selection-share.js): its text, name, and where it is from.
+    const doc = item.view === 'markdown' || item.view === 'text'
+      ? { text: item.text, name: item.name, path: item.path || item.name, lang: item.view === 'text' ? FV.language(item.name) || '' : '', title: item.title, when: item.when, from: item.from ?? viewerPlace() } : null;
+    delete content.tavyaSource;
     if (!item.view) {
       content.innerHTML = `<p class="artifact-error">This file can’t be shown here. Download it instead.</p>`;
     } else if (item.view === 'markdown') {
       content.classList.add('msg-text', 'md');
+      content.tavyaSource = doc;
       // Its images sit beside it (`item.images` says where); without that, their alt text.
       mountMarkdownSurface(content, (math) => withTaskLinks(renderMarkdown(item.text, { math }), item.writer), (body) => FV.resolveImages(body, item.images || (() => null)));
       wireTexToggles(dialog);
     } else if (item.view === 'text') {
       const pre = document.createElement('pre');
+      pre.className = 'reader-code';
       pre.textContent = item.text;
+      pre.tavyaSource = doc;
       content.appendChild(pre);
     } else if (item.view === 'pdf') {
       mountPdf(item, item.url, false);
@@ -18387,7 +18430,7 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
       if (ticket === stepping) loading(false);
     }
   };
-  const first = { name, path, url, view, text, images, refresh, links: places, writer, tex, share };
+  const first = { name, path, url, view, text, images, refresh, links: places, writer, tex, share, from, title, when };
   mount(first);
   if (gallery) { ahead.set(gallery.at, Promise.resolve(first)); loadAround(gallery.at); }
   dialog.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => step(Number(button.dataset.step))));
@@ -18436,6 +18479,8 @@ async function showArtifactViewer({ name, path, url, view, text, images, refresh
   }, { passive: true });
   // Consume Escape before the shell dispatcher can also close the task behind us.
   dialog.addEventListener('keydown', (event) => {
+    // The selection's menu and its image keep their own keys (← → move between its buttons).
+    if (event.target?.closest?.('.sel-menu, .shot-overlay')) return;
     const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
     const free = !event.target?.closest?.('video, audio, input, textarea, select, iframe');
     // ← → (and j k, as on a Files page) step; Space closes a preview.
@@ -33748,7 +33793,7 @@ async function galleryMessageItem(item) {
   const task = viewerLinkHtml(taskAddress(projectBase(item.projectId), { id: item.taskId, num: item.num, attempt: item.attempt }), ICON.chat, `#${item.num ?? ''}`, item.title, item.title);
   const text = one.text ?? item.excerpt;
   // The TeX button only where there is math, as in the conversation.
-  return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text),
+  return { name: `${item.authorLabel}${when ? ` · ${when}` : ''}`, view: 'markdown', text, tex: hasMath(text), title: item.authorLabel, when: item.written, from: galleryPlace(item),
     links: `${task}${viewerLinkHtml(bookmarkedMessageHref(item), ICON.bookmark, 'Open in conversation')}` };
 }
 
@@ -33809,13 +33854,18 @@ async function openArtifactGallery(items, at) {
     const item = items[i];
     if (item.kind === 'message') return galleryMessageItem(item);
     const resolved = await resolveGalleryArtifact(item);
-    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), path: item.path, links: artifactGalleryLinks(item) };
+    return { ...(await artifactItem(resolved, () => resolveGalleryArtifact(item, { fresh: true }), galleryMarkdownImages(item))), path: item.path, links: artifactGalleryLinks(item), from: galleryPlace(item) };
   };
   const first = await load(at);
   if (items.length < 2 && !first.view) return downloadArtifact(first);
   return showArtifactViewer({ ...first, ...(items.length > 1 ? { gallery: { order: items.map((_, i) => i), at, load } } : {}) });
 }
 
+// Where a gallery item is from, as a card's footer says it: its task, else its project.
+function galleryPlace(item) {
+  if (item.kind === 'file' || item.num == null) return projectById(item.projectId)?.name || '';
+  return taskPlaceLabel({ num: item.num, title: item.title, projectId: item.projectId }, null);
+}
 // Where a gallery file comes from: its task, and its place in Files when it has one.
 function artifactGalleryLinks(item) {
   if (item.kind === 'file') return viewerLinkHtml(filesRoute(item.projectId, item.path, ''), ICON.files, 'Show in Files', item.path);
@@ -36863,9 +36913,12 @@ function renderWikiHome(info, proj, pane, data) {
       <div class="wiki-uncond-head"><b>Table of contents</b>${policyTip('Agents get the names and descriptions, and open an entry with read_memory when they need it.')}<span class="grow"></span>${tex(data.tocText)}</div>
       <div class="msg-text md wiki-md wiki-toc"></div>
     </div>` : '');
-  pane.querySelectorAll('.wiki-always-row .wiki-md').forEach((el, i) =>
-    mountMarkdownSurface(el, (math) => renderMessageBody(untitled(always[i]), math), (body) => wireWikiLocalLinks(body, proj)));
+  pane.querySelectorAll('.wiki-always-row .wiki-md').forEach((el, i) => {
+    el.tavyaSource = memorySource(info, proj, { text: untitled(always[i]), name: always[i].name || always[i].path, path: always[i].path });
+    mountMarkdownSurface(el, (math) => renderMessageBody(untitled(always[i]), math), (body) => wireWikiLocalLinks(body, proj));
+  });
   const toc = pane.querySelector('.wiki-toc');
+  if (toc) toc.tavyaSource = memorySource(info, proj, { text: data.tocText, name: 'Table of contents' });
   if (toc) mountMarkdownSurface(toc, (math) => renderMessageBody(data.tocText, math), (body) => wireWikiLocalLinks(body, proj));
   wireTexToggles(pane);
   pane.querySelectorAll('.wiki-uncond-edit').forEach((b) => b.addEventListener('click', async () => {
@@ -36878,6 +36931,11 @@ function renderWikiHome(info, proj, pane, data) {
   }));
 }
 
+/** A Memory page as Copy and its card see it (documentSurface): its text and name, from "<project> · Memory". */
+function memorySource(info, proj, { text, name, path = '' }) {
+  const owner = info?.title || proj?.name || '';
+  return { text: String(text || ''), name, path, title: name, from: [owner, 'Memory'].filter(Boolean).join(' · ') };
+}
 function renderWikiPage(info, proj, pane, page) {
   // A built-in is always editable (the edit shadows the bundled default); its
   // delete button appears only once customized, and restores that default.
@@ -36896,6 +36954,7 @@ function renderWikiPage(info, proj, pane, page) {
       ${page.files?.length ? `<div class="settings-divider"></div><div class="task-sub">${page.files.map((f) => `<code>${esc(f)}</code>`).join(' ')}</div>` : ''}
       <div class="inline-form" style="margin-top:10px">${page._wikiWritable === false ? (info.scope === 'project' ? '<span class="task-sub">Read-only branch view</span>' : '') : `<button class="btn sm" id="wiki-page-edit">Edit</button>${remove}`}${hasMath(wikiBody(page.content)) ? texToggleHtml(!markdownEnabled()) : ''}</div>
     </div>`;
+  pane.querySelector('.wiki-md').tavyaSource = memorySource(info, proj, { text: wikiBody(page.content), name: page.name || page.path, path: page.path });
   mountMarkdownSurface(pane.querySelector('.wiki-md'), (math) => renderMessageBody(wikiBody(page.content), math), (body) => wireWikiLocalLinks(body, proj, page.path || ''));
   wireTexToggles(pane);
   $('#wiki-page-delete')?.addEventListener('click', async () => {
