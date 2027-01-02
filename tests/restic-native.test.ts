@@ -794,6 +794,53 @@ describe('tree diff', () => {
   }, 60_000);
 });
 
+/** The longest the event loop stood still while `work` ran (a 1 ms timer's longest gap). */
+async function longestStall<T>(work: () => Promise<T>): Promise<{ result: T; stall: number }> {
+  let last = performance.now(), stall = 0;
+  const timer = setInterval(() => { const now = performance.now(); stall = Math.max(stall, now - last); last = now; }, 1);
+  try {
+    const result = await work();
+    stall = Math.max(stall, performance.now() - last);
+    return { result, stall };
+  } finally { clearInterval(timer); }
+}
+
+describe('the event loop while trees are read (#1897)', () => {
+  // Production's worker stood still 1.5–1.7 s in parsedTree and tree-diff's
+  // factsOf: a group of trees resolved together and was decrypted, hashed and
+  // parsed in one go, and a level of folders already loaded was compared
+  // without the loop ever turning.
+  it('reads 1,500 trees of one store read letting the loop turn between them', async () => {
+    const fixture = makeRepository({ version: 2 });
+    for (let d = 0; d < 1500; d++) {
+      fs.mkdirSync(path.join(fixture.source, `d${d}`));
+      for (let f = 0; f < 60; f++) fs.writeFileSync(path.join(fixture.source, `d${d}/f${f}.txt`), `${d}-${f}`);
+    }
+    const snapshot = fixture.snapshot();
+    treeCache.clear();
+    const repository = await NativeRepository.open(fixture.backend, PASSWORD);
+    const root = (await repository.snapshot(snapshot)).tree;
+    const folders = (await repository.tree(root)).map((node) => node.subtree!);
+    expect(folders).toHaveLength(1500);
+    const { stall } = await longestStall(() => repository.trees(folders));
+    expect(repository.stats.trees).toBe(1501);
+    expect(stall).toBeLessThan(150);
+  }, 120_000);
+
+  it('compares a level of loaded folders letting the loop turn', async () => {
+    // 1,000 folders on each side under other tree ids holding the same 200 files: every file's facts are read, nothing differs.
+    const files: TreeNode[] = Array.from({ length: 200 }, (_, f) => ({ name: `f${f}.txt`, type: 'file', size: 1,
+      content: [crypto.createHash('sha256').update(String(f)).digest('hex')] }));
+    const folders = (side: string): TreeNode[] => Array.from({ length: 1000 }, (_, d) => ({ name: `d${d}`, type: 'dir', subtree: `${side}${d}` }));
+    const trees = new Map<string, TreeNode[]>([['before', folders('b')], ['after', folders('a')]]);
+    for (let d = 0; d < 1000; d++) { trees.set(`b${d}`, files.map((node) => ({ ...node }))); trees.set(`a${d}`, files.map((node) => ({ ...node }))); }
+    const repository = { tree: async (id: string) => trees.get(id)! };
+    const { result, stall } = await longestStall(() => diffTrees(repository, 'before', 'after'));
+    expect(result).toEqual([]);
+    expect(stall).toBeLessThan(150);
+  }, 60_000);
+});
+
 describe('the blob index', () => {
   it('holds a blob in under 100 bytes and finds every one', () => {
     const index = new BlobIndex();
