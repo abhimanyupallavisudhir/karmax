@@ -7633,6 +7633,9 @@ button.files-link { border: 0; background: none; font: inherit; text-align: left
 .shot-who { color: var(--ink-2); font-weight: 550; }
 .shot-brand { display: flex; flex: none; align-items: center; gap: 7px; margin-left: auto; color: var(--ink); }
 .shot-brand img { width: 20px; height: 20px; border-radius: 6px; }
+/* On a dark card a dark tile would sink into it: a hairline ring keeps its edge (the mark itself is untouched). */
+html[data-theme="dark"] .shot-brand img, :root.dark .shot-brand img { box-shadow: 0 0 0 1px rgb(255 255 255 / .3); }
+@media (prefers-color-scheme: dark) { html:not([data-theme="light"]) .shot-brand img { box-shadow: 0 0 0 1px rgb(255 255 255 / .3); } }
 .shot-brand span { font-size: 15px; font-weight: 680; letter-spacing: -0.035em; font-variation-settings: "opsz" 32; }
 
 /* A linked account's ask opened in the other account's window (#1596). */

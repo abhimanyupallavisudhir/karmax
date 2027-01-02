@@ -206,13 +206,18 @@
     const start = ordered ? Number.parseInt(el.getAttribute('start') || '1', 10) || 1 : 1;
     const loose = el.classList.contains('md-loose');
     const before = [], items = [];
+    // Whether any of an item's own text (not its sublists') is selected.
+    const ownText = (li) => [...li.childNodes].some((node) => node.nodeName !== 'UL' && node.nodeName !== 'OL' && meets(ctx.range, node)
+      && squash(node.nodeType === 3 ? clip(node, ctx.range) : clippedText(node, ctx.range)));
     [...el.children].filter((child) => child.tagName === 'LI').forEach((li, index) => {
       if (!meets(ctx.range, li)) return;
       const parts = blocks(li, ctx);
       if (!parts.length) return;
       // An item whose own text is not selected (the selection starts in its
-      // sublist): its sublist stands on its own, no empty item above it.
-      if (!items.length && !parts[0].lead && !loose) { before.push(joinBlocks(parts)); return; }
+      // sublist): its sublist stands on its own, no empty item above it. In a
+      // loose list too, where the item's text is a paragraph (it came out as
+      // "2. - (e) …", a list inside an item's first line).
+      if (!items.length && !ownText(li)) { before.push(joinBlocks(parts)); return; }
       const mark = ordered ? `${start + index}${marker} ` : `${marker} `;
       const body = joinBlocks(parts, loose ? '\n\n' : '\n');
       items.push(body.split('\n').map((line, n) => (n === 0 ? mark + line : line ? ' '.repeat(mark.length) + line : '')).join('\n'));
@@ -245,6 +250,19 @@
     if (clipped.compareBoundaryPoints(Range.START_TO_START, all) < 0) clipped.setStart(all.startContainer, all.startOffset);
     if (clipped.compareBoundaryPoints(Range.END_TO_END, all) > 0) clipped.setEnd(all.endContainer, all.endOffset);
     const whole = squash(clippedText(root, clipped)) === squash(clippedText(root, all));
+    if (kind === 'code' && !root.querySelector('.files-line')) {
+      // Plain text in one block (the file viewer's): its lines are counted, not marked.
+      const before = document.createRange();
+      before.setStart(root, 0);
+      before.setEnd(clipped.startContainer, clipped.startOffset);
+      const earlier = before.toString().split('\n');
+      // A selection that starts at a line's first character keeps that line's indentation.
+      const lead = /^[ \t]*$/.test(earlier.at(-1)) ? earlier.at(-1) : '';
+      const text = whole && source != null ? source.replace(/\r\n?/g, '\n').replace(/\n$/, '') : (lead + clippedText(root, clipped)).replace(/\n$/, '');
+      const first = whole ? 1 : earlier.length;
+      const ticks = '`'.repeat(Math.max(2, ...(text.match(/`+/g) || []).map((run) => run.length)) + 1);
+      return { md: `${ticks}${lang || ''}\n${text}\n${ticks}`, whole, text, lines: [first, first + text.split('\n').length - 1] };
+    }
     if (kind === 'code') {
       const lines = [...root.querySelectorAll('.files-line')].filter((line) => meets(clipped, line) && clippedText(line, clipped) !== '');
       // A selection that starts at a line's first character keeps that line's indentation.
@@ -609,7 +627,30 @@
     await Promise.all([...frame.querySelectorAll('img')].map((img) => (img.complete ? null : new Promise((done) => { img.onload = img.onerror = done; }))));
     await document.fonts?.ready;
     fitCard(frame);
+    frame.querySelectorAll('.shot-source > span').forEach(shortenLine);
     return frame;
+  }
+
+  /**
+   * A footer line too long for the card, shortened where it reads well rather
+   * than cut mid-word by an ellipsis: at a colon (a title's subtitle goes),
+   * else at the last whole word that fits, then "…".
+   */
+  function shortenLine(span) {
+    const fits = () => span.scrollWidth <= span.clientWidth + 0.5;
+    if (fits()) return;
+    const full = span.textContent;
+    const colon = full.indexOf(': ');
+    if (colon > 0) {
+      span.textContent = full.slice(0, colon);
+      if (fits()) return;
+    }
+    const words = full.slice(0, colon > 0 ? colon : undefined).split(' ');
+    while (words.length > 1) {
+      words.pop();
+      span.textContent = `${words.join(' ').replace(/[\s,;:·–—-]+$/, '')}…`;
+      if (fits()) return;
+    }
   }
 
   // A table may widen a card to this (CSS px) rather than wrap its headers; prose stays at 640 (styles.css .shot-card).
@@ -754,6 +795,14 @@
       return !!el?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], .cm-editor, .sel-menu');
     };
     const areaOf = (node) => (node?.nodeType === 1 ? node : node?.parentElement)?.closest(config.areas) || null;
+    // Where the menu and the image go: an open dialog the area is in (a modal
+    // dialog is the top layer, and everything outside it inert), else the page.
+    const layerOf = (area) => area?.closest('dialog[open]') || document.body;
+    /** The part of the screen the menu may use: the area's visible box, so it never covers what is around it (a dialog's toolbar, the composer). */
+    const boundsOf = (area) => {
+      const box = area?.isConnected ? area.getBoundingClientRect() : null;
+      return { top: Math.max(4, box ? box.top + 2 : 0), bottom: Math.min(innerHeight - 4, box ? box.bottom - 2 : innerHeight) };
+    };
     /**
      * What `range` holds, in page order: each rendered root it touches (a
      * message, a file: `{ root, …describe(root) }`) and, between them, each
@@ -837,19 +886,22 @@
       const gap = touch() ? 30 : 8;
       const w = menu.offsetWidth, h = menu.offsetHeight;
       const last = rects.at(-1), first = rects[0];
+      const { top, bottom } = boundsOf(shown.area);
       // Beside where the pointer let go: below the last line, or above the first for a selection made upward.
       let x = shown.forward ? last.right : first.left;
       let y = shown.forward ? last.bottom + gap : first.top - h - gap;
-      if (y + h > innerHeight - 4) y = first.top - h - (touch() ? 14 : gap);
-      if (y < 4) y = Math.min(innerHeight - h - 4, last.bottom + gap);
+      if (y + h > bottom) y = first.top - h - (touch() ? 14 : gap);
+      if (y < top) y = Math.max(top, Math.min(bottom - h, last.bottom + gap));
       x = Math.min(innerWidth - w - 6, Math.max(6, x - w / 2));
-      const visible = rects.some((rect) => rect.bottom > 0 && rect.top < innerHeight);
+      const visible = rects.some((rect) => rect.bottom > top && rect.top < bottom);
       menu.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
       menu.style.visibility = visible ? '' : 'hidden';
     }
 
     function show(state) {
       if (!menu) build();
+      const layer = layerOf(state.area);
+      if (menu.parentElement !== layer) layer.appendChild(menu);
       shown = state;
       menu.hidden = false;
       menu.classList.toggle('touch', touch());
@@ -864,6 +916,8 @@
       returnFocus = null;
     }
     function evaluate() {
+      // The image went with the dialog it showed in (Back closed the file viewer under it).
+      if (overlay && !overlay.root.isConnected) closeOverlay(false);
       if (pointerDown || overlay) return;
       const state = current();
       if (!state) { if (!menu?.contains(document.activeElement)) hide(); return; }
@@ -972,7 +1026,7 @@
       const fit = () => { if (img.naturalWidth) img.style.width = `${Math.round(img.naturalWidth / (blob.scale || 2))}px`; };
       img.addEventListener('load', fit);
       fit();
-      document.body.appendChild(root);
+      layerOf(area).appendChild(root);
       overlay = { root, url, before, area };
       (root.querySelector('.shot-act.primary') || root.querySelector('.shot-close')).focus({ preventScroll: true });
       if (outcome === 'copied') config.onCopied?.('image');
@@ -1041,6 +1095,8 @@
       }
       if (!menu || menu.hidden) return;
       if (event.key === 'Escape') {
+        // Only the menu goes: not the dialog it sits in (a cancelled Esc closes no dialog).
+        event.preventDefault();
         event.stopPropagation();
         hide();
         return;
