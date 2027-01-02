@@ -125,3 +125,31 @@ it('never reports a loop that is mostly idle', async () => {
   for (let i = 0; i < 30; i++) { holdTheLoopForATest(10); await new Promise((resolve) => setTimeout(resolve, 40)); }
   expect(busy).toEqual([]);
 });
+
+// #1897: a 2.2 s stall after a deploy was a module compiled on first load, and
+// its stack ran out at 12 frames of tsx and Node's loader before reaching the
+// code of ours that loaded it. The report now ends with that code.
+it('names our own code even below a deep stack of library frames', () => {
+  const summarize = new Function(`${SUMMARIZE}; return summarize;`)() as (profile: unknown) => Omit<StallReport, 'blockedMs'>;
+  const node = (id: number, functionName: string, url: string, children: number[] = []) =>
+    ({ id, callFrame: { functionName, url, lineNumber: 0 }, children });
+  const library = Array.from({ length: 14 }, (_, i) => node(10 + i, `load${i}`, 'node:internal/modules/cjs/loader', [10 + i + 1]));
+  const nodes = [
+    node(1, '(root)', '', [2]),
+    node(2, 'startupJob', 'file:///app/src/main.ts', [3]),
+    node(3, 'loadProvider', 'file:///app/src/world/connections.ts', [10]),
+    ...library.slice(0, -1),
+    node(23, 'load13', 'node:internal/modules/cjs/loader', [24]),
+    node(24, 'runCallSync', 'file:///app/node_modules/esbuild/lib/main.js'),
+  ];
+  const stack = summarize({ nodes, samples: Array<number>(20).fill(24) }).stack;
+  expect(stack[0]).toBe('runCallSync (node_modules/esbuild/lib/main.js:1)');
+  expect(stack).toHaveLength(14);
+  expect(stack.at(-2)).toBe('…');
+  expect(stack.at(-1)).toBe('loadProvider (src/world/connections.ts:1)');
+  const message = describeStall({ blockedMs: 2_200, ...summarize({ nodes, samples: Array<number>(20).fill(24) }) });
+  expect(message).toContain('← … ← loadProvider (src/world/connections.ts:1)');
+  // A stack that reaches our code within the cap is left as it was.
+  expect(summarize({ nodes: [node(1, '(root)', '', [2]), node(2, 'f', 'file:///app/src/a.ts', [3]), node(3, 'g', 'node:fs')], samples: [3, 3] }).stack)
+    .toEqual(['g (node:fs:1)', 'f (src/a.ts:1)']);
+});
