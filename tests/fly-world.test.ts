@@ -106,13 +106,18 @@ describe('Fly.io sizes and prices', () => {
     it('books a finished run whole in slices, and names the row an earlier release booked it as', async () => {
       const ended = started + 2 * HOUR + 7_000;
       machine([{ type: 'start', status: 'started', timestamp: started }, { type: 'exit', status: 'stopped', timestamp: ended }]);
-      const events = await runs();
-      expect(total(events)).toBe(ended - started);
-      expect(events.at(-1)!.endedAt).toBe(ended);
-      // Until 2026-12-27 a run was one row, `<machine>:<start>`, booked when it
-      // ended: its slices must not book it a second time.
-      expect(events.every((event) => event.partOf === `m_1:${started}`)).toBe(true);
-      expect(events.every((event) => event.id !== `m_1:${started}`)).toBe(true);
+      // The clock is fixed: usage reads back only 7 days, and on the real clock
+      // this run fell out of that window on 2027-01-02.
+      vi.useFakeTimers({ now, toFake: ['Date'] });
+      try {
+        const events = await runs();
+        expect(total(events)).toBe(ended - started);
+        expect(events.at(-1)!.endedAt).toBe(ended);
+        // Until 2026-12-27 a run was one row, `<machine>:<start>`, booked when it
+        // ended: its slices must not book it a second time.
+        expect(events.every((event) => event.partOf === `m_1:${started}`)).toBe(true);
+        expect(events.every((event) => event.id !== `m_1:${started}`)).toBe(true);
+      } finally { vi.useRealTimers(); }
     });
 
     it('ends a run still going at a world’s deletion, in slices too', async () => {
